@@ -1,3 +1,4 @@
+use ahash::AHashMap;
 use std::collections::{BTreeMap, HashMap};
 use std::iter::Enumerate;
 use std::sync::Arc;
@@ -220,6 +221,9 @@ struct TokenizerInner {
     /// Lowest id owned by the added vocabulary, or `u32::MAX` when there is none.
     /// Allows to skip the added vocabulary lookup if the token id is lower than this value.
     added_id_min: u32,
+    /// Sorted model ids that spell a special added token under another id, and so are skipped
+    /// with `skip_special_tokens` too. Empty for almost every tokenizer.
+    special_model_ids: Box<[u32]>,
     /// The model + added tokens vocab size
     total_vocab_size: usize,
     /// Which token plays which role (`"eos_token"` -> `"</s>"`), so a `tokenizer.json` can carry
@@ -271,6 +275,7 @@ impl Tokenizer {
             .copied()
             .min()
             .unwrap_or(u32::MAX);
+        let special_model_ids = special_model_ids(&added_vocabulary, &model);
         let added_outside_model = added_vocabulary
             .get_vocab()
             .keys()
@@ -286,6 +291,7 @@ impl Tokenizer {
                 post_processor,
                 decoder,
                 added_id_min,
+                special_model_ids,
                 total_vocab_size,
                 role_to_token,
                 padding,
@@ -316,7 +322,51 @@ impl Tokenizer {
             Override::With(params) => Some(params),
         }
     }
+
+    /// Whether `id` is a model id that spells a special token, see
+    /// [`TokenizerInner::special_model_ids`].
+    #[inline]
+    fn spells_special_token(&self, id: u32) -> bool {
+        let ids = &self.inner.special_model_ids;
+        !ids.is_empty() && ids.binary_search(&id).is_ok()
+    }
 }
+
+/// The model ids whose token is the content of a special added token with a different id.
+///
+/// 0.23 skips a token on decode when its text is a special token, whatever its id. CamemBERT's
+/// vocabulary lists `<unk>` at 3, its unk id, and at 4, the id of the special added token, so
+/// every unknown character encodes to 3 and must still be skipped.
+fn special_model_ids(added_vocabulary: &BucketAddedVocabulary, model: &Model) -> Box<[u32]> {
+    let specials: AHashMap<String, u32> = added_vocabulary
+        .get_added_tokens_decoder()
+        .into_iter()
+        .filter(|(_, token)| token.special)
+        .map(|(id, token)| (token.content, id))
+        .collect();
+    if specials.is_empty() {
+        return Box::new([]);
+    }
+    // A Unigram vocabulary is a list, so a token can be in it under several ids, and
+    // `token_to_id` finds only the last one. The scan visits the ids in order.
+    #[cfg(feature = "unigram")]
+    if let Model::Unigram(unigram) = model {
+        return unigram
+            .vocab
+            .iter()
+            .zip(0u32..)
+            .filter(|((token, _), id)| specials.get(token).is_some_and(|added| added != id))
+            .map(|(_, id)| id)
+            .collect();
+    }
+    let mut ids: Vec<u32> = specials
+        .iter()
+        .filter_map(|(token, &added)| model.token_to_id(token).filter(|&id| id != added))
+        .collect();
+    ids.sort_unstable();
+    ids.into_boxed_slice()
+}
+
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Input {
@@ -717,6 +767,9 @@ impl Tokenizer {
                     return (!skip_special_tokens || !flags.special)
                         .then(|| String::from_utf8_lossy(bytes).into_owned());
                 }
+                if skip_special_tokens && self.spells_special_token(id) {
+                    return None;
+                }
                 self.inner.model.id_to_token(id)
             })
             .collect()
@@ -902,7 +955,9 @@ impl Tokenizer {
             } else {
                 None
             };
-            if skip_special_tokens && added.is_some_and(|(_, flags)| flags.special) {
+            if skip_special_tokens
+                && (added.is_some_and(|(_, flags)| flags.special) || self.spells_special_token(id))
+            {
                 continue;
             }
             // Prefer the model vocab's bytes over the added token bytes
@@ -1923,6 +1978,93 @@ mod tests {
         let ids = [256, u32::from(b'h'), u32::from(b'i'), 257];
         assert_eq!(pipeline.decode(&ids, false).unwrap(), "<s>hi<x>");
         assert_eq!(pipeline.decode(&ids, true).unwrap(), "hi<x>");
+    }
+
+    // The model has its own `<mask>`, and the special added token takes another id.
+    #[test]
+    fn byte_level_decode_skips_a_model_id_that_spells_a_special_token() {
+        use crate::models::bpe::{BpeConfig, Vocab};
+        use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
+
+        let mut vocab: Vocab = (0..=255u8)
+            .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
+            .collect();
+        vocab.insert("<mask>".to_string(), 256);
+        let bpe = BPE::from_config(BpeConfig {
+            vocab,
+            byte_level: true,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        added
+            .add_tokens(
+                [AddedToken::from("<mask>", true)],
+                257,
+                |_| None,
+                None::<&Normalizer>,
+            )
+            .unwrap();
+        let pipeline = Tokenizer::from_parts(
+            added,
+            Vec::new(),
+            PreTokenizer::None,
+            Model::BPE(bpe),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let ids = [256, u32::from(b'h'), u32::from(b'i'), 257];
+        assert_eq!(pipeline.decode(&ids, false).unwrap(), "<mask>hi<mask>");
+        assert_eq!(pipeline.decode(&ids, true).unwrap(), "hi");
+    }
+
+    // CamemBERT lists `<unk>` twice: at 3, its unk id, and at 4, which the special added token
+    // takes. Unknown characters encode to 3, and 0.23 skips them by their text.
+    #[cfg(feature = "unigram")]
+    #[test]
+    fn decode_skips_a_model_id_that_spells_a_special_token() {
+        let vocab = ["<s>", "</s>", "a", "<unk>", "<unk>"]
+            .into_iter()
+            .map(|token| (token.to_string(), -1.0))
+            .collect();
+        let unigram = Unigram::from(vocab, Some(3), false).unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        added
+            .add_tokens(
+                [AddedToken::from("<unk>", true)],
+                5,
+                |token| (token == "<unk>").then_some(4),
+                None::<&Normalizer>,
+            )
+            .unwrap();
+        let pipeline = Tokenizer::from_parts(
+            added,
+            Vec::new(),
+            PreTokenizer::None,
+            Model::Unigram(unigram),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let ids = pipeline
+            .encode("a?a", &EncodeOptions::default())
+            .wait()
+            .unwrap()[0]
+            .ids()
+            .iter()
+            .map(|token| token.id())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [2, 3, 2]);
+        assert_eq!(pipeline.decode_tokens(&ids, false), ["a", "<unk>", "a"]);
+        assert_eq!(pipeline.decode_tokens(&ids, true), ["a", "a"]);
+        assert_eq!(pipeline.decode_tokens(&[4], true), Vec::<String>::new());
     }
 
     #[test]
