@@ -5,7 +5,8 @@ use tk_encode::tokenizer::Result;
 
 pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor) -> Result<()> {
     let (single, pair) = (post_processor.single(), post_processor.pair());
-    if is_default(single, pair) {
+    let trim = post_processor.byte_level_trim();
+    if is_default(single, pair) && trim.is_empty() {
         out.null();
         return Ok(());
     }
@@ -14,13 +15,20 @@ pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor
     out.type_tag("TemplateProcessing");
     write_pieces(out, "single", single);
     write_pieces(out, "pair", pair);
+    if !trim.is_empty() {
+        out.key("byte_level_trim");
+        out.arr_open();
+        for &add_prefix_space in trim {
+            out.bool(add_prefix_space);
+        }
+        out.arr_close();
+    }
     out.obj_close();
     Ok(())
 }
 
 /// Whether these two templates are the frame that does nothing: `$A`, and `$A $B` with the default
-/// type ids. That is [`PostProcessor::default`], which is what a missing `post_processor`
-/// and a `ByteLevel` both produce.
+/// type ids. A missing `post_processor` uses this frame with offset trimming disabled.
 fn is_default(single: &Template, pair: &Template) -> bool {
     single.n_special() == 0
         && single.a_type_id == 0

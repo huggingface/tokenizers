@@ -51,6 +51,29 @@ impl Replace {
     pub fn pattern(&self) -> &ReplacePattern {
         &self.pattern
     }
+
+    pub(crate) fn for_each_match(
+        &self,
+        input: &str,
+        mut visit: impl FnMut(usize, usize),
+    ) -> Result<()> {
+        match &self.search {
+            Search::Literal(literal) => {
+                let width = literal.pattern().len();
+                for start in literal.matches(input.as_bytes()) {
+                    visit(start, start + width);
+                }
+            }
+            Search::Regex(regex) => {
+                for found in regex.find_iter(input) {
+                    let (start, end) = found?;
+                    visit(start, end);
+                }
+            }
+            Search::Nothing => {}
+        }
+        Ok(())
+    }
 }
 
 /// Builds the text with every match swapped for `content`. Borrows the input back untouched when

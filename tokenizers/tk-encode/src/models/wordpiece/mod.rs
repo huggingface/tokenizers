@@ -143,18 +143,23 @@ impl WordPiece {
     /// longest entry the rest of it starts with once the continuing-subword prefix
     /// is put in front, and so on. A piece with no entry at all anywhere in the
     /// word makes the whole word one unk token.
-    fn tokenize_word(
+    fn tokenize_word<const OFFSETS: bool>(
         &self,
         sequence: &str,
         candidate: &mut Vec<u8>,
         output: &mut Vec<Token>,
+        offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
         let checkpoint = output.len();
+        let offsets_checkpoint = offsets.len();
 
         let char_len = sequence.chars().count();
         if char_len > self.max_input_chars_per_word {
             let unk_id = self.unk_token.ok_or(Error::MissingUnkToken)?;
             output.push(Token::from(unk_id));
+            if OFFSETS {
+                offsets.push((0, sequence.len()));
+            }
             return Ok(());
         }
 
@@ -183,12 +188,34 @@ impl WordPiece {
                 let unk_id = self.unk_token.ok_or(Error::MissingUnkToken)?;
                 output.truncate(checkpoint);
                 output.push(Token::from(unk_id));
+                if OFFSETS {
+                    offsets.truncate(offsets_checkpoint);
+                    offsets.push((0, sequence.len()));
+                }
                 return Ok(());
             };
             output.push(Token::from(token_id));
-            start += match_len - prefix_len;
+            let end = start + (match_len - prefix_len);
+            if OFFSETS {
+                offsets.push((start, end));
+            }
+            start = end;
         }
         Ok(())
+    }
+
+    pub(crate) fn tokenize_with_offsets(
+        &self,
+        sequence: &str,
+        scratch: &mut WordPieceScratch,
+        output: &mut Vec<Token>,
+        offsets: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        // The cache stores IDs only, so keep the byte positions from the matching pass.
+        if sequence.is_empty() {
+            return Ok(());
+        }
+        self.tokenize_word::<true>(sequence, &mut scratch.candidate, output, offsets)
     }
 
     pub(crate) fn id_to_token(&self, id: u32) -> Option<String> {
@@ -273,7 +300,7 @@ impl pipeline::Tokenize for WordPiece {
         };
 
         let start = output.len();
-        self.tokenize_word(sequence, candidate, output)?;
+        self.tokenize_word::<false>(sequence, candidate, output, &mut Vec::new())?;
 
         word_cache.insert(placement, output[start..].iter().map(|token| token.id()));
         Ok(())

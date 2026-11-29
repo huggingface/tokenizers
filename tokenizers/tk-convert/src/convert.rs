@@ -657,9 +657,8 @@ fn lower_template_processing(root: &mut Map<String, Value>) -> Result<(), Conver
 
 /// Whether a `Sequence` member adds no tokens, so dropping it changes no ids.
 ///
-/// Anything that is not a `TemplateProcessing` is one: a `ByteLevel` post-processor only re-tags
-/// offsets, which the pipeline does not keep. A `TemplateProcessing` is one when its pieces are
-/// the default arrangement, `$A` and `$A $B` with type ids 0 then 1.
+/// Anything that is not a `TemplateProcessing` is one. A `TemplateProcessing` is one when its
+/// pieces are the default arrangement, `$A` and `$A $B` with type ids 0 then 1.
 fn adds_no_tokens(member: &Value) -> bool {
     if component_type(member) != Some("TemplateProcessing") {
         return true;
@@ -683,7 +682,8 @@ fn adds_no_tokens(member: &Value) -> bool {
     is("single", &[("A", 0)]) && is("pair", &[("A", 0), ("B", 1)])
 }
 
-/// Replace a `Sequence` post-processor with the one member that actually adds tokens.
+/// Replace a `Sequence` with the one member that adds tokens, retaining offset trimming from a
+/// ByteLevel member even when its template doesn't add anything.
 ///
 fn collapse_sequence(node: &mut Value) -> Result<(), ConvertError> {
     let members = node
@@ -700,8 +700,48 @@ fn collapse_sequence(node: &mut Value) -> Result<(), ConvertError> {
         (None, _) if members.is_empty() => return Err(ConvertError::PostProcessorSequenceEmpty),
         (None, _) => 0,
     };
+    let trim: Vec<_> = members
+        .iter()
+        .filter_map(|member| member.get("byte_level_trim").and_then(Value::as_array))
+        .flatten()
+        .cloned()
+        .collect();
     *node = members.swap_remove(chosen);
+    if !trim.is_empty() {
+        if node.is_null() {
+            *node = Value::Object(default_post_processor_template());
+        }
+        if let Some(pp) = node.as_object_mut() {
+            pp.insert("byte_level_trim".into(), Value::Array(trim));
+        }
+    }
     Ok(())
+}
+
+fn byte_level_trim(pp: &Map<String, Value>) -> Option<bool> {
+    (pp.get("trim_offsets").and_then(Value::as_bool) == Some(true)).then(|| {
+        pp.get("add_prefix_space")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    })
+}
+
+fn set_byte_level_trim(pp: &mut Map<String, Value>, add_prefix_space: bool) {
+    pp.insert(
+        "byte_level_trim".into(),
+        serde_json::json!([add_prefix_space]),
+    );
+}
+
+fn default_post_processor_template() -> Map<String, Value> {
+    Map::from_iter([
+        ("type".into(), Value::from("TemplateProcessing")),
+        ("single".into(), serde_json::json!([{"seq": "A"}])),
+        (
+            "pair".into(),
+            serde_json::json!([{"seq": "A"}, {"seq": "B", "type_id": 1}]),
+        ),
+    ])
 }
 
 /// `BertProcessing` and `RobertaProcessing` name the template they imply, only this pass has to know what the old names meant.
@@ -759,6 +799,11 @@ fn lower_bert_like(pp: &Map<String, Value>, kind: &str) -> Result<Value, Convert
     out.insert("type".to_string(), Value::from("TemplateProcessing"));
     out.insert("single".to_string(), Value::Array(single));
     out.insert("pair".to_string(), Value::Array(pair));
+    if kind == "RobertaProcessing"
+        && let Some(add_prefix_space) = byte_level_trim(pp)
+    {
+        set_byte_level_trim(&mut out, add_prefix_space);
+    }
     Ok(Value::Object(out))
 }
 
@@ -788,9 +833,14 @@ fn lower_template_node(node: &mut Value) -> Result<(), ConvertError> {
             *node = lowered;
             return Ok(());
         }
-        // TODO: depending on how we implement the byte level post processor we might have to re implement that
         "ByteLevel" => {
-            *node = Value::Null;
+            *node = if let Some(add_prefix_space) = byte_level_trim(pp) {
+                let mut template = default_post_processor_template();
+                set_byte_level_trim(&mut template, add_prefix_space);
+                Value::Object(template)
+            } else {
+                Value::Null
+            };
             return Ok(());
         }
         "TemplateProcessing" => {}

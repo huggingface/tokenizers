@@ -116,6 +116,9 @@ WordLevel  { "type", "unk_token":str, "vocab": {token: id} }
 ```text
 { "type", "single": [ Piece, … ], "pair": [ Piece, … ] }
 
+        + "byte_level_trim": [bool, …]    optional offset trim passes in order
+                                           each bool indicates whether to account for a prefix space
+
 Piece = { "seq": "A"|"B"  }               one input sequence
       | { "ids": [int, …] }               a run of special tokens, by id
 
@@ -124,7 +127,8 @@ Piece = { "seq": "A"|"B"  }               one input sequence
 
 A run carries its own ids, so there is no `special_tokens` table and no placeholder names: the
 strings behind the ids are in the vocabulary already. The `1.0` spelling — a `SpecialToken`
-wrapper naming a table entry — is one more thing tk-convert rewrites.
+wrapper naming a table entry — is one more thing tk-convert rewrites. Trimming affects offsets
+only. Missing `byte_level_trim` leaves offsets unchanged.
 
 ## AddedToken
 

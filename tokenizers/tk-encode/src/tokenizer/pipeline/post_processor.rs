@@ -18,6 +18,7 @@ fn push_type_ids(run: &[(Token, u8)], out: &mut Vec<u8>) {
 pub struct PostProcessor {
     single: Template,
     pair: Template,
+    byte_level_trim: Box<[bool]>,
 }
 
 impl PostProcessor {
@@ -37,7 +38,11 @@ impl PostProcessor {
             problems.push("the `pair` template does not reference sequence B");
         }
         if problems.is_empty() {
-            Ok(Self { single, pair })
+            Ok(Self {
+                single,
+                pair,
+                byte_level_trim: Box::default(),
+            })
         } else {
             Err(problems.join("; ").into())
         }
@@ -52,6 +57,18 @@ impl PostProcessor {
     pub fn pair(&self) -> &Template {
         &self.pair
     }
+
+    /// ByteLevel trim passes in order. Each flag says whether that pass may add a prefix space.
+    pub fn byte_level_trim(&self) -> &[bool] {
+        &self.byte_level_trim
+    }
+
+    /// Set the prefix-space convention for each ByteLevel trim pass.
+    #[must_use]
+    pub fn with_byte_level_trim(mut self, passes: Box<[bool]>) -> Self {
+        self.byte_level_trim = passes;
+        self
+    }
 }
 
 impl Default for PostProcessor {
@@ -62,6 +79,7 @@ impl Default for PostProcessor {
                 b_type_id: Some(1),
                 ..Template::default()
             },
+            byte_level_trim: Box::default(),
         }
     }
 }

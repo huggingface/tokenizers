@@ -29,12 +29,12 @@ fn is_control(c: char) -> bool {
 }
 
 /// Whether BERT text cleaning removes `c` entirely
-fn clean_text_removes(c: char) -> bool {
+pub(crate) fn clean_text_removes(c: char) -> bool {
     c == '\0' || c == '\u{fffd}' || is_control(c)
 }
 
 /// The whitespace folding BERT text cleaning applies to kept characters
-fn clean_text_map(c: char) -> char {
+pub(crate) fn clean_text_map(c: char) -> char {
     if is_whitespace(c) { ' ' } else { c }
 }
 
@@ -47,7 +47,7 @@ fn clean_text_map(c: char) -> char {
 /// as is Japanese Hiragana and Katakana. Those alphabets are used to write
 /// space-separated words, so they are not treated specially and handled
 /// like for all of the other languages.
-fn is_chinese_char(c: char) -> bool {
+pub(crate) fn is_chinese_char(c: char) -> bool {
     matches!(
         c as usize,
         0x4E00..=0x9FFF |

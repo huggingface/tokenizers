@@ -41,6 +41,10 @@ impl PrecompiledNormalizer {
     pub fn charsmap(&self) -> Option<&[u8]> {
         self.charsmap.as_deref()
     }
+
+    pub(crate) fn for_each_replacement(&self, input: &str, visit: impl FnMut(usize, usize, &str)) {
+        for_each_replacement(&self.parsed, input, visit);
+    }
 }
 
 impl pipeline::Normalize for PrecompiledNormalizer {
@@ -49,38 +53,40 @@ impl pipeline::Normalize for PrecompiledNormalizer {
     }
 }
 
+fn for_each_replacement(
+    precompiled: &Precompiled,
+    input: &str,
+    mut visit: impl FnMut(usize, usize, &str),
+) {
+    for (start, grapheme) in input.grapheme_indices(true) {
+        if grapheme.len() < 6
+            && let Some(replacement) = precompiled.transform(grapheme)
+        {
+            visit(start, start + grapheme.len(), replacement);
+            continue;
+        }
+        for (index, character) in grapheme.char_indices() {
+            let end = index + character.len_utf8();
+            if let Some(replacement) = precompiled.transform(&grapheme[index..end]) {
+                visit(start + index, start + end, replacement);
+            }
+        }
+    }
+}
+
 impl pipeline::Normalize for Precompiled {
     fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
         let mut transformed: Option<String> = None;
-        for (g_idx, grapheme) in input.grapheme_indices(true) {
-            if grapheme.len() < 6
-                && let Some(replacement) = self.transform(grapheme)
-            {
-                let string = transformed.get_or_insert_with(|| {
-                    let mut s = String::with_capacity(input.len());
-                    s.push_str(&input[..g_idx]);
-                    s
-                });
-                string.push_str(replacement);
-                continue;
-            }
-            for (c_idx, character) in grapheme.char_indices() {
-                if let Some(replacement) =
-                    self.transform(&grapheme[c_idx..c_idx + character.len_utf8()])
-                {
-                    let string = transformed.get_or_insert_with(|| {
-                        let mut s = String::with_capacity(input.len());
-                        s.push_str(&input[..g_idx + c_idx]);
-                        s
-                    });
-                    string.push_str(replacement);
-                } else if let Some(transformed) = transformed.as_mut() {
-                    transformed.push(character);
-                }
-            }
-        }
-        if let Some(string) = transformed {
-            Ok(Cow::Owned(string))
+        let mut previous = 0;
+        for_each_replacement(self, input, |start, end, replacement| {
+            let output = transformed.get_or_insert_with(|| String::with_capacity(input.len()));
+            output.push_str(&input[previous..start]);
+            output.push_str(replacement);
+            previous = end;
+        });
+        if let Some(mut output) = transformed {
+            output.push_str(&input[previous..]);
+            Ok(Cow::Owned(output))
         } else {
             Ok(Cow::Borrowed(input))
         }

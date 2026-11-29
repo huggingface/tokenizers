@@ -50,7 +50,9 @@ trait SinkMode {
     /// Records the looked-up value of the pair the last two symbols form.
     fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32);
     /// Records the symbol itself.
-    fn push_symbol(&mut self, symbol: u32);
+    fn push_symbol(&mut self, symbol: u32, range: (usize, usize));
+    /// A fused unknown covers this atom as well as the atom that first emitted it.
+    fn extend_previous(&mut self, _end: usize) {}
 }
 
 /// The flat symbol array plus the lowest-ranked adjacent pair, which is the first merge multipass
@@ -66,8 +68,30 @@ impl SinkMode for MultipassSink<'_> {
         self.lowest_merge = self.lowest_merge.min(merge);
     }
     #[inline(always)]
-    fn push_symbol(&mut self, symbol: u32) {
+    fn push_symbol(&mut self, symbol: u32, _range: (usize, usize)) {
         self.symbols.push(symbol);
+    }
+}
+
+struct OffsetSink<'a> {
+    inner: MultipassSink<'a>,
+    offsets: &'a mut Vec<(usize, usize)>,
+}
+
+impl SinkMode for OffsetSink<'_> {
+    fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32) {
+        self.inner.record_pair(merge, previous, symbol);
+    }
+
+    fn push_symbol(&mut self, symbol: u32, range: (usize, usize)) {
+        self.inner.push_symbol(symbol, range);
+        self.offsets.push(range);
+    }
+
+    fn extend_previous(&mut self, end: usize) {
+        if !self.inner.symbols.is_empty() {
+            self.offsets.last_mut().unwrap().1 = end;
+        }
     }
 }
 
@@ -95,7 +119,7 @@ impl SinkMode for QueueSink<'_> {
         }
     }
     #[inline(always)]
-    fn push_symbol(&mut self, _symbol: u32) {}
+    fn push_symbol(&mut self, _symbol: u32, _range: (usize, usize)) {}
 }
 
 /// Feeds each converted symbol to the [`SinkMode`], with its pair looked up exactly once: both
@@ -109,7 +133,7 @@ struct SymbolSink<M> {
 impl<M: SinkMode> SymbolSink<M> {
     // inlining here is very important
     #[inline(always)]
-    fn push(&mut self, tables: &BpeTables, symbol: u32) {
+    fn push(&mut self, tables: &BpeTables, symbol: u32, range: (usize, usize)) {
         // This byte is not in the vocabulary: skip it
         if symbol == NO_SYMBOL {
             return;
@@ -119,14 +143,25 @@ impl<M: SinkMode> SymbolSink<M> {
             self.mode.record_pair(merge, self.previous_symbol, symbol);
         }
         self.previous_symbol = symbol;
-        self.mode.push_symbol(symbol);
+        self.mode.push_symbol(symbol, range);
     }
 
     /// Pushes each of `bytes` as the symbol `byte_symbols` maps it to.
     #[inline(always)]
-    fn push_bytes(&mut self, tables: &BpeTables, byte_symbols: &[u32; 256], bytes: &[u8]) {
-        for &byte in bytes {
-            self.push(tables, byte_symbols.at(byte as usize));
+    fn push_bytes(
+        &mut self,
+        tables: &BpeTables,
+        byte_symbols: &[u32; 256],
+        bytes: &[u8],
+        start: usize,
+    ) {
+        for (offset, &byte) in bytes.iter().enumerate() {
+            let position = start + offset;
+            self.push(
+                tables,
+                byte_symbols.at(byte as usize),
+                (position, position + 1),
+            );
         }
     }
 }
@@ -147,6 +182,30 @@ impl BPE {
         };
         self.convert(sequence, &mut sink);
         sink.mode.lowest_merge
+    }
+
+    /// Convert and preserve each atom's range in the pretoken before any BPE merge.
+    pub(super) fn convert_with_offsets(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        offsets: &mut Vec<(usize, usize)>,
+    ) -> u64 {
+        symbols.clear();
+        symbols.reserve(sequence.len());
+        offsets.reserve(sequence.len());
+        let mut sink = SymbolSink {
+            mode: OffsetSink {
+                inner: MultipassSink {
+                    symbols,
+                    lowest_merge: u64::MAX,
+                },
+                offsets,
+            },
+            previous_symbol: NO_SYMBOL,
+        };
+        self.convert(sequence, &mut sink);
+        sink.mode.inner.lowest_merge
     }
 
     /// Converts one pretoken to pair entries and cold queue keys for the hot/cold queue.
@@ -207,7 +266,7 @@ fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut Symbo
             if ascii >= 0x80 {
                 break;
             }
-            sink.push(tables, tables.fold.get_ascii(ascii));
+            sink.push(tables, tables.fold.get_ascii(ascii), (pos, pos + 1));
             pos += 1;
         }
         if pos >= bytes.len() {
@@ -217,11 +276,12 @@ fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut Symbo
         let char_len = UTF8_LEN[lead as usize] as usize;
         let folded = tables.fold.get_bytes(bytes, pos, lead, char_len);
         if folded != NO_SYMBOL {
-            sink.push(tables, folded);
+            sink.push(tables, folded, (pos, pos + char_len));
         } else {
             for offset in 0..char_len {
                 let byte = bytes.at(pos + offset) as usize;
-                sink.push(tables, byte_symbols.at(byte));
+                let position = pos + offset;
+                sink.push(tables, byte_symbols.at(byte), (position, position + 1));
             }
         }
         pos += char_len;
@@ -239,13 +299,20 @@ fn convert_chars<M: SinkMode>(
     let mut in_unk_run = false;
     let sequence_bytes = sequence.as_bytes();
     for (start, character) in sequence.char_indices() {
+        let end = start + character.len_utf8();
         let symbol = tables.fold.get_char(character);
         if symbol != NO_SYMBOL {
             in_unk_run = false;
-            sink.push(tables, symbol);
+            sink.push(tables, symbol, (start, end));
         } else {
-            let atom_bytes = &sequence_bytes[start..start + character.len_utf8()];
-            push_unknown(tables, atoms, &mut in_unk_run, atom_bytes, sink);
+            push_unknown(
+                tables,
+                atoms,
+                &mut in_unk_run,
+                &sequence_bytes[start..end],
+                start,
+                sink,
+            );
         }
     }
 }
@@ -272,7 +339,8 @@ fn convert_affixed<M: SinkMode>(
             Atoms::Bytes => 1,
             Atoms::Chars { .. } => UTF8_LEN[sequence_bytes[pos] as usize] as usize,
         };
-        let atom = &sequence_bytes[pos..pos + atom_len];
+        let start = pos;
+        let atom = &sequence_bytes[start..start + atom_len];
         let mut len = 0;
         if pos > 0 {
             // Inside the sequence: insert the continuing subword prefix
@@ -297,9 +365,9 @@ fn convert_affixed<M: SinkMode>(
         match symbol {
             Some(symbol) => {
                 in_unk_run = false;
-                sink.push(tables, symbol);
+                sink.push(tables, symbol, (start, pos));
             }
-            None => push_unknown(tables, atoms, &mut in_unk_run, atom, sink),
+            None => push_unknown(tables, atoms, &mut in_unk_run, atom, start, sink),
         }
     }
 }
@@ -312,22 +380,25 @@ fn push_unknown<M: SinkMode>(
     atoms: &Atoms,
     in_unk_run: &mut bool,
     atom: &[u8],
+    start: usize,
     sink: &mut SymbolSink<M>,
 ) {
     match atoms {
-        Atoms::Bytes => sink.push_bytes(tables, &tables.byte_internal, atom),
+        Atoms::Bytes => sink.push_bytes(tables, &tables.byte_internal, atom, start),
         Atoms::Chars {
             byte_fallback,
             unk_token,
             fuse_unk,
         } => {
             if let Some(fallback) = byte_fallback {
-                sink.push_bytes(tables, fallback, atom);
+                sink.push_bytes(tables, fallback, atom, start);
                 *in_unk_run = false;
             } else if let Some(unk) = unk_token {
-                // with fuse_unk the run already emitted its unk, so this atom adds nothing
-                if !(*fuse_unk && *in_unk_run) {
-                    sink.push(tables, *unk);
+                let end = start + atom.len();
+                if *fuse_unk && *in_unk_run {
+                    sink.mode.extend_previous(end);
+                } else {
+                    sink.push(tables, *unk, (start, end));
                 }
                 *in_unk_run = true;
             }

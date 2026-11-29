@@ -139,6 +139,20 @@ impl WordLevel {
     }
 }
 
+impl WordLevel {
+    pub(crate) fn tokenize_with_offsets(
+        &self,
+        sequence: &str,
+        scratch: &mut (),
+        output: &mut Vec<Token>,
+        offsets: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        pipeline::Tokenize::tokenize(self, sequence, scratch, output)?;
+        offsets.push((0, sequence.len()));
+        Ok(())
+    }
+}
+
 impl pipeline::Tokenize for WordLevel {
     type Scratch = ();
     fn init_scratch(&self) -> Self::Scratch {}

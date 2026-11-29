@@ -103,21 +103,15 @@ fn pad_one(encoding: &mut Encoding, target_length: usize, params: &PaddingParams
         }
     }
 
-    let offsets = encoding.offsets.take().map(|offsets| {
-        let mut offsets = offsets.into_vec();
-        match params.direction {
-            PaddingDirection::Left => {
-                offsets.splice(0..0, std::iter::repeat_n((0, 0), pad_length));
-            }
-            PaddingDirection::Right => offsets.resize(target_length, (0, 0)),
-        }
-        offsets.into_boxed_slice()
-    });
+    let mut alignment = encoding.alignment.take();
+    if let Some(alignment) = alignment.as_mut() {
+        alignment.pad(pad_length, params.direction == PaddingDirection::Left);
+    }
     *encoding = Encoding {
         ids,
         type_ids: Some(type_ids),
         attention_mask: Some(attention_mask),
-        offsets,
+        alignment,
     };
 }
 
@@ -134,7 +128,7 @@ mod tests {
             ids: make_tokens(ids),
             type_ids: None,
             attention_mask: None,
-            offsets: None,
+            alignment: None,
         }
     }
 
@@ -221,7 +215,7 @@ mod tests {
             ids: make_tokens(0..3),
             type_ids: Some(vec![1, 1, 1]),
             attention_mask: None,
-            offsets: None,
+            alignment: None,
         }];
         let params = PaddingParams {
             strategy: PaddingStrategy::Fixed(5),
@@ -241,7 +235,7 @@ mod tests {
             ids: make_tokens(0..3),
             type_ids: Some(vec![1, 1, 1]),
             attention_mask: None,
-            offsets: None,
+            alignment: None,
         }];
         let params = PaddingParams {
             strategy: PaddingStrategy::Fixed(5),

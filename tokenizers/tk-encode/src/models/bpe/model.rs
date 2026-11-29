@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
-use crate::models::bpe::merge_multipass::merge_multipass;
+use crate::models::bpe::merge_multipass::{merge_multipass, merge_with_offsets};
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
@@ -89,40 +89,40 @@ impl BPE {
         self.vocab.id_to_token_bytes(id)
     }
 
-    pub(crate) fn supports_byte_offsets(&self) -> bool {
-        self.is_byte_level() && self.affixes.is_none()
-    }
-
-    /// Match the emitted tokens against the original pre-token before assigning ranges.
-    pub(crate) fn append_byte_offsets(
+    /// Encode one pretoken and keep the original byte positions of its atoms.
+    pub(crate) fn tokenize_with_offsets(
         &self,
-        text: &str,
-        start: usize,
-        tokens: &[Token],
+        sequence: &str,
+        scratch: &mut BpeScratch,
+        output: &mut Vec<Token>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
-        let mut cursor = 0;
-        for token in tokens {
-            let bytes = self
-                .id_to_token_bytes(token.id())
-                .ok_or("cannot determine the source bytes of a BPE token")?;
-            let end = cursor + bytes.len();
-            // Sparse vocabularies can drop bytes. A length alone would assign subsequent
-            // tokens to the wrong positions, including after merges across a dropped byte.
-            if bytes.is_empty() || text.as_bytes().get(cursor..end) != Some(bytes) {
-                return Err(
-                    "cannot determine offsets when BPE tokens do not cover the input".into(),
-                );
-            }
-            offsets.push((
-                start + text.floor_char_boundary(cursor),
-                start + text.ceil_char_boundary(end),
-            ));
-            cursor = end;
+        if sequence.is_empty() {
+            return Ok(());
         }
-        if cursor != text.len() {
-            return Err("cannot determine offsets when BPE tokens do not cover the input".into());
+        let (key, hash) = key_and_hash(sequence.as_bytes());
+        if let Some(id) = self.fold_id_keyed(key, hash) {
+            output.push(Token::from(id));
+            offsets.push((0, sequence.len()));
+            return Ok(());
         }
+
+        // Cached IDs do not retain which source bytes each symbol consumed.
+        let first_span = offsets.len();
+        let symbols = &mut scratch.symbols;
+        let first_merge = self.convert_with_offsets(sequence, symbols, offsets);
+        merge_with_offsets(
+            &self.tables,
+            symbols,
+            first_merge,
+            &mut offsets[first_span..],
+        );
+        offsets.truncate(first_span + symbols.len());
+        output.extend(
+            symbols
+                .iter()
+                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+        );
         Ok(())
     }
 

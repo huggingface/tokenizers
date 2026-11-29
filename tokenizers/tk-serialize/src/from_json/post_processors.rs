@@ -70,5 +70,13 @@ fn read_template(cfg: &Json<'_>) -> Result<PostProcessor> {
         Ok(t)
     };
 
-    PostProcessor::new(template_for("single")?, template_for("pair")?)
+    let mut post_processor = PostProcessor::new(template_for("single")?, template_for("pair")?)?;
+    if let Some(passes) = cfg.field("byte_level_trim") {
+        let passes = passes
+            .as_array()
+            .and_then(|items| items.iter().map(Json::as_bool).collect::<Option<_>>())
+            .ok_or("post_processor.byte_level_trim must be an array of booleans")?;
+        post_processor = post_processor.with_byte_level_trim(passes);
+    }
+    Ok(post_processor)
 }
