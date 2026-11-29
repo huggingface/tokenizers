@@ -11,7 +11,7 @@ use crate::models::wordlevel::WordLevel;
 use crate::models::wordpiece::{WordPiece, WordPieceScratch};
 pub use crate::pipeline::encode_options::EncodeOptions;
 pub use crate::pipeline::encode_options::Override;
-use crate::utils::truncation::{truncate_pair, truncate_sequences};
+use crate::utils::truncation::truncate_sequences;
 use crate::{
     Decoder, PaddingParams, TruncationParams,
     models::bpe::{BPE, BpeScratch},
@@ -534,19 +534,102 @@ struct AlignedToken {
     word: u32,
 }
 
+// The sequence walker is specialized for each output, so the ID-only path keeps its batched
+// model call and compiles out the closures that project token ranges.
+trait SequenceOutput {
+    const WITH_OFFSETS: bool;
+
+    fn special(&mut self, id: u32, project: impl FnOnce() -> (usize, usize));
+
+    fn tokenize(
+        &mut self,
+        model: &Model,
+        pre_tokens: PreTokens<'_>,
+        scratch: &mut ModelScratch,
+        project: impl Fn(usize, usize) -> (usize, usize),
+    ) -> Result<()>;
+}
+
+impl SequenceOutput for Vec<Token> {
+    const WITH_OFFSETS: bool = false;
+
+    fn special(&mut self, id: u32, _: impl FnOnce() -> (usize, usize)) {
+        self.push(id.into());
+    }
+
+    fn tokenize(
+        &mut self,
+        model: &Model,
+        pre_tokens: PreTokens<'_>,
+        scratch: &mut ModelScratch,
+        _: impl Fn(usize, usize) -> (usize, usize),
+    ) -> Result<()> {
+        self.reserve(pre_tokens.spans().len());
+        model.tokenize_spans(pre_tokens, scratch, self)
+    }
+}
+
+#[derive(Default)]
+struct AlignedSequence {
+    tokens: Vec<AlignedToken>,
+    word: u32,
+    ids: Vec<Token>,
+    offsets: Vec<(usize, usize)>,
+}
+
+impl SequenceOutput for AlignedSequence {
+    const WITH_OFFSETS: bool = true;
+
+    fn special(&mut self, id: u32, project: impl FnOnce() -> (usize, usize)) {
+        self.tokens.push(AlignedToken {
+            id: id.into(),
+            offsets: project(),
+            word: self.word,
+        });
+        self.word += 1;
+    }
+
+    fn tokenize(
+        &mut self,
+        model: &Model,
+        pre_tokens: PreTokens<'_>,
+        scratch: &mut ModelScratch,
+        project: impl Fn(usize, usize) -> (usize, usize),
+    ) -> Result<()> {
+        for (span, pre_token) in pre_tokens.iter() {
+            model.tokenize_with_offsets(pre_token, scratch, &mut self.ids, &mut self.offsets)?;
+            debug_assert_eq!(self.ids.len(), self.offsets.len());
+            let base = span.start as usize;
+            for (id, (start, end)) in self.ids.drain(..).zip(self.offsets.drain(..)) {
+                self.tokens.push(AlignedToken {
+                    id,
+                    offsets: project(base + start, base + end),
+                    word: self.word,
+                });
+            }
+            self.word += 1;
+        }
+        Ok(())
+    }
+}
+
 /// The segment iterator advances its cursor through a match before yielding the preceding
-/// text. Track the end of the last yielded segment to retain the full matched source range.
+/// text. With alignment enabled, track the end of the last yielded segment to recover the range.
+#[inline]
 fn segments_with_ranges<'a, 'b, M: PatternMatcher>(
     mut segments: SpecialSegmentIterator<'a, 'b, M>,
+    with_offsets: bool,
 ) -> impl Iterator<Item = (Segment<'a>, std::ops::Range<usize>)> + use<'a, 'b, M> {
     let mut end = 0;
     std::iter::from_fn(move || {
         let segment = segments.next()?;
         let start = end;
-        end = match &segment {
-            Segment::Text { text, input_offset } => input_offset + text.len(),
-            Segment::SpecialToken(_) => segments.offset,
-        };
+        if with_offsets {
+            end = match &segment {
+                Segment::Text { text, input_offset } => input_offset + text.len(),
+                Segment::SpecialToken(_) => segments.offset,
+            };
+        }
         Some((segment, start..end))
     })
 }
@@ -792,55 +875,39 @@ impl Tokenizer {
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
     ) -> Result<Encoding> {
-        if options.return_offsets {
-            return self.encode_with_alignment(input, options, scratch);
-        }
-        match input {
-            Input::Single(seq) => {
-                let toks = self.encode_sequence_with(&seq, 0, options, scratch)?;
-                Ok(self.post_process(toks, None, options)?)
-            }
-            // Each side of a pair is a sequence of its own, so both start at offset 0.
-            Input::Pair(s1, s2) => {
-                let a = self.encode_sequence_with(&s1, 0, options, scratch)?;
-                let b = self.encode_sequence_with(&s2, 0, options, scratch)?;
-                Ok(self.post_process(a, Some(b), options)?)
-            }
-        }
-    }
-
-    fn encode_with_alignment(
-        &self,
-        input: Input,
-        options: &EncodeOptions,
-        scratch: &mut EncodeScratch,
-    ) -> Result<Encoding> {
         let (a, b) = match &input {
             Input::Single(a) => (a.as_str(), None),
             Input::Pair(a, b) => (a.as_str(), Some(b.as_str())),
         };
-        let a_tokens = self.encode_aligned_sequence(a, options, scratch)?;
-        let b_tokens = b
-            .map(|text| self.encode_aligned_sequence(text, options, scratch))
+        if options.return_offsets {
+            return self.encode_with_alignment(a, b, options, scratch);
+        }
+        // Each side of a pair starts at offset zero.
+        let a = self.encode_sequence_with(a, 0, options, scratch)?;
+        let b = b
+            .map(|text| self.encode_sequence_with(text, 0, options, scratch))
             .transpose()?;
-        let processor = &self.inner.post_processor;
-        let template = if b.is_some() {
-            processor.pair()
-        } else {
-            processor.single()
+        self.post_process(a, b, options)
+    }
+
+    fn encode_with_alignment(
+        &self,
+        a: &str,
+        b: Option<&str>,
+        options: &EncodeOptions,
+        scratch: &mut EncodeScratch,
+    ) -> Result<Encoding> {
+        let mut encode_side = |text| -> Result<Vec<AlignedToken>> {
+            let mut aligned = AlignedSequence::default();
+            self.encode_sequence_into(text, 0, options, scratch, &mut aligned)?;
+            Ok(aligned.tokens)
         };
-        let n_special = if options.add_special_tokens {
-            template.n_special()
-        } else {
-            0
-        };
-        let (mut a_tokens, mut b_tokens) = truncate_sequences(
-            a_tokens,
-            b_tokens,
-            self.resolve_truncation(&options.truncation),
-            n_special,
-        )?;
-        for &add_prefix_space in processor.byte_level_trim() {
+        let a_tokens = encode_side(a)?;
+        let b_tokens = b.map(encode_side).transpose()?;
+        let template = self.template(b_tokens.is_some());
+        let (mut a_tokens, mut b_tokens) =
+            self.truncate_for_template(template, a_tokens, b_tokens, options)?;
+        for &add_prefix_space in self.inner.post_processor.byte_level_trim() {
             self.trim_byte_level_offsets(a, &mut a_tokens, add_prefix_space);
             if let Some((text, tokens)) = b.zip(b_tokens.as_mut()) {
                 self.trim_byte_level_offsets(text, tokens, add_prefix_space);
@@ -862,11 +929,7 @@ impl Tokenizer {
             alignment.pad(template.suffix.len(), false);
         }
 
-        let mut encoding = if options.add_special_tokens {
-            template.post_process::<true>(a_ids, b_ids)
-        } else {
-            template.post_process::<false>(a_ids, b_ids)
-        };
+        let mut encoding = Self::apply_template(template, a_ids, b_ids, options);
         debug_assert_eq!(encoding.len(), alignment.offsets.len());
         encoding.alignment = Some(Box::new(alignment));
         Ok(encoding)
@@ -900,92 +963,6 @@ impl Tokenizer {
         }
     }
 
-    fn encode_aligned_sequence(
-        &self,
-        input: &str,
-        options: &EncodeOptions,
-        scratch: &mut EncodeScratch,
-    ) -> Result<Vec<AlignedToken>> {
-        let mut output = Vec::new();
-        let mut word = 0u32;
-        let vocab = &self.inner.added_vocabulary;
-        let mut ids = Vec::new();
-        let mut offsets = Vec::new();
-        for (segment, source) in segments_with_ranges(SpecialSegmentIterator::new(
-            input,
-            vocab,
-            false,
-            options.encode_special_tokens,
-        )) {
-            match segment {
-                Segment::SpecialToken(id) => {
-                    output.push(AlignedToken {
-                        id: id.into(),
-                        offsets: (source.start, source.end),
-                        word,
-                    });
-                    word += 1;
-                }
-                Segment::Text { text, input_offset } => {
-                    let aligned = aligned_normalizer::normalize_aligned(
-                        &self.inner.normalizers,
-                        text,
-                        input_offset,
-                    )?;
-                    for (segment, range) in segments_with_ranges(SpecialSegmentIterator::new(
-                        &aligned.text,
-                        vocab,
-                        true,
-                        options.encode_special_tokens,
-                    )) {
-                        match segment {
-                            Segment::SpecialToken(id) => {
-                                let (start, end) = aligned.map_range(range.start, range.end);
-                                output.push(AlignedToken {
-                                    id: id.into(),
-                                    offsets: (input_offset + start, input_offset + end),
-                                    word,
-                                });
-                                word += 1;
-                            }
-                            Segment::Text {
-                                text,
-                                input_offset: normalized_offset,
-                            } => {
-                                let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
-                                    text,
-                                    &mut scratch.split,
-                                    &mut scratch.pre_tokens,
-                                )?;
-                                for (span, pre_token) in pre_tokens.iter() {
-                                    self.inner.model.tokenize_with_offsets(
-                                        pre_token,
-                                        &mut scratch.model,
-                                        &mut ids,
-                                        &mut offsets,
-                                    )?;
-                                    debug_assert_eq!(ids.len(), offsets.len());
-                                    let base = normalized_offset + span.start as usize;
-                                    for (id, (start, end)) in ids.drain(..).zip(offsets.drain(..)) {
-                                        let (start, end) =
-                                            aligned.map_range(base + start, base + end);
-                                        output.push(AlignedToken {
-                                            id,
-                                            offsets: (input_offset + start, input_offset + end),
-                                            word,
-                                        });
-                                    }
-                                    word += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(output)
-    }
-
     /// Decode a slice of token ids to a Vec of the tokens' string representation
     pub fn decode_tokens(&self, ids: &[u32], skip_special_tokens: bool) -> Vec<String> {
         ids.iter()
@@ -1001,102 +978,123 @@ impl Tokenizer {
             .collect()
     }
 
-    /// Pick the template the input shape calls for and let it add the specials.
-    ///
-    /// Two instantiations, chosen here, so `add_special_tokens` is a constant inside.
     fn post_process(
         &self,
         s1: Vec<Token>,
         s2: Option<Vec<Token>>,
         options: &EncodeOptions,
     ) -> Result<Encoding> {
-        let pp = &self.inner.post_processor;
-        let template = if s2.is_some() { pp.pair() } else { pp.single() };
+        let template = self.template(s2.is_some());
+        let (s1, s2) = self.truncate_for_template(template, s1, s2, options)?;
+        Ok(Self::apply_template(template, s1, s2, options))
+    }
+
+    fn template(&self, is_pair: bool) -> &Template {
+        let processor = &self.inner.post_processor;
+        if is_pair {
+            processor.pair()
+        } else {
+            processor.single()
+        }
+    }
+
+    fn truncate_for_template<T>(
+        &self,
+        template: &Template,
+        s1: Vec<T>,
+        s2: Option<Vec<T>>,
+        options: &EncodeOptions,
+    ) -> Result<(Vec<T>, Option<Vec<T>>)> {
         let num_added_specials = if options.add_special_tokens {
             template.n_special()
         } else {
             0
         };
         let truncation = self.resolve_truncation(&options.truncation);
-        let (s1, s2) = truncate_pair(s1, s2, truncation, num_added_specials)?;
-        Ok(if options.add_special_tokens {
+        truncate_sequences(s1, s2, truncation, num_added_specials)
+    }
+
+    fn apply_template(
+        template: &Template,
+        s1: Vec<Token>,
+        s2: Option<Vec<Token>>,
+        options: &EncodeOptions,
+    ) -> Encoding {
+        if options.add_special_tokens {
             template.post_process::<true>(s1, s2)
         } else {
             template.post_process::<false>(s1, s2)
-        })
+        }
     }
 
-    /// Encode one sequence, appending its ids to `output`.
-    ///
-    /// Takes the buffer rather than returning one, so a caller that already owns somewhere to put
-    /// the ids -- [`Self::encode_into`] -- pays neither an allocation nor a copy for them.
+    /// Encode one sequence, appending tokens to the caller's output.
     ///
     /// `offset` is where `input` starts in its sequence: the parallel encoder hands over slices of
     /// a longer sequence, and `PrependScheme::First` needs to know which slice opens it.
-    fn encode_sequence_into(
+    fn encode_sequence_into<O: SequenceOutput>(
         &self,
         input: &str,
         offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
-        output: &mut Vec<Token>,
+        output: &mut O,
     ) -> Result<()> {
-        // First, we extract all special tokens from the non-normalized input
-        for segment in SpecialSegmentIterator::new(
-            input,
-            &self.inner.added_vocabulary,
-            false,
-            options.encode_special_tokens,
+        let vocab = &self.inner.added_vocabulary;
+        for (segment, range) in segments_with_ranges(
+            SpecialSegmentIterator::new(input, vocab, false, options.encode_special_tokens),
+            O::WITH_OFFSETS,
         ) {
-            match segment {
-                Segment::SpecialToken(token) => {
-                    output.push(Token::from(token));
+            let (text, input_offset) = match segment {
+                Segment::SpecialToken(id) => {
+                    output.special(id, || (offset + range.start, offset + range.end));
+                    continue;
                 }
-                Segment::Text {
-                    text: chunk,
-                    input_offset,
-                } => {
-                    let normalized =
-                        normalize_all(&self.inner.normalizers, chunk, offset + input_offset)?;
-
-                    // Extract special tokens from the normalized input
-                    for segment in SpecialSegmentIterator::new(
-                        &normalized,
-                        &self.inner.added_vocabulary,
-                        true,
-                        options.encode_special_tokens,
-                    ) {
-                        match segment {
-                            Segment::SpecialToken(token) => {
-                                output.push(Token::from(token));
-                            }
-                            Segment::Text {
-                                text: normalized_chunk,
-                                ..
-                            } => {
-                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
-                                // so the length limit of `pre_tokens` applies to the normalized chunk.
-                                let EncodeScratch {
-                                    model: model_scratch,
-                                    pre_tokens,
-                                    split: pre_tokenizer_scratch,
-                                } = &mut *scratch;
-                                let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
-                                    normalized_chunk,
-                                    pre_tokenizer_scratch,
-                                    pre_tokens,
-                                )?;
-                                output.reserve(pre_tokens.spans().len());
-                                self.inner.model.tokenize_spans(
-                                    pre_tokens,
-                                    model_scratch,
-                                    output,
-                                )?;
-                            }
-                        }
-                    }
+                Segment::Text { text, input_offset } => (text, offset + input_offset),
+            };
+            let normalizers = &self.inner.normalizers;
+            let plain;
+            let aligned = O::WITH_OFFSETS
+                .then(|| aligned_normalizer::normalize_aligned(normalizers, text, input_offset))
+                .transpose()?;
+            let normalized = match &aligned {
+                Some(aligned) => aligned.text.as_ref(),
+                None => {
+                    plain = normalize_all(normalizers, text, input_offset)?;
+                    plain.as_ref()
                 }
             };
+            let project = |start, end| {
+                let (start, end) = aligned
+                    .as_ref()
+                    .expect("offset projection requires aligned text")
+                    .map_range(start, end);
+                (input_offset + start, input_offset + end)
+            };
+
+            for (segment, range) in segments_with_ranges(
+                SpecialSegmentIterator::new(normalized, vocab, true, options.encode_special_tokens),
+                O::WITH_OFFSETS,
+            ) {
+                match segment {
+                    Segment::SpecialToken(id) => {
+                        output.special(id, || project(range.start, range.end));
+                    }
+                    Segment::Text { text, input_offset } => {
+                        // Normalization can grow the text, so pre-token limits apply to this chunk.
+                        let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
+                            text,
+                            &mut scratch.split,
+                            &mut scratch.pre_tokens,
+                        )?;
+                        output.tokenize(
+                            &self.inner.model,
+                            pre_tokens,
+                            &mut scratch.model,
+                            |start, end| project(input_offset + start, input_offset + end),
+                        )?;
+                    }
+                }
+            }
         }
         Ok(())
     }

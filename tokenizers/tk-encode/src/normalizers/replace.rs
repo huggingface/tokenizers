@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use crate::pipeline;
 use crate::utils::search::Search;
@@ -52,11 +52,7 @@ impl Replace {
         &self.pattern
     }
 
-    pub(crate) fn for_each_match(
-        &self,
-        input: &str,
-        mut visit: impl FnMut(usize, usize),
-    ) -> Result<()> {
+    fn for_each_match(&self, input: &str, mut visit: impl FnMut(usize, usize)) -> Result<()> {
         match &self.search {
             Search::Literal(literal) => {
                 let width = literal.pattern().len();
@@ -74,47 +70,35 @@ impl Replace {
         }
         Ok(())
     }
-}
 
-/// Builds the text with every match swapped for `content`. Borrows the input back untouched when
-/// nothing matched, which is what keeps the common case free of allocation.
-fn replace_matches<'a>(
-    input: &'a str,
-    content: &str,
-    matches: impl Iterator<Item = Result<(usize, usize)>>,
-) -> Result<Cow<'a, str>> {
-    let mut replaced: Option<String> = None;
-    let mut last_end = 0;
-    for found in matches {
-        let (start, end) = found?;
-        let replaced: &mut String =
-            replaced.get_or_insert_with(|| String::with_capacity(input.len()));
-        replaced.push_str(&input[last_end..start]);
-        replaced.push_str(content);
-        last_end = end;
-    }
-    Ok(match replaced {
-        Some(mut replaced) => {
-            replaced.push_str(&input[last_end..]);
-            Cow::Owned(replaced)
+    /// Emit the unchanged spans and replacements, keeping the consumed range of each match.
+    pub(crate) fn rewrite(
+        &self,
+        input: &str,
+        mut emit: impl FnMut(Range<usize>, Option<&str>),
+    ) -> Result<bool> {
+        let mut previous = None;
+        self.for_each_match(input, |start, end| {
+            emit(previous.unwrap_or(0)..start, None);
+            emit(start..end, Some(&self.content));
+            previous = Some(end);
+        })?;
+        if let Some(end) = previous {
+            emit(end..input.len(), None);
         }
-        None => Cow::Borrowed(input),
-    })
+        Ok(previous.is_some())
+    }
 }
 
 impl pipeline::Normalize for Replace {
     fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
-        match &self.search {
-            Search::Literal(literal) => {
-                let width = literal.pattern().len();
-                let matches = literal
-                    .matches(input.as_bytes())
-                    .map(|start| Ok((start, start + width)));
-                replace_matches(input, &self.content, matches)
-            }
-            Search::Regex(regex) => replace_matches(input, &self.content, regex.find_iter(input)),
-            Search::Nothing => Ok(Cow::Borrowed(input)),
-        }
+        let mut output = None;
+        self.rewrite(input, |range, replacement| {
+            output
+                .get_or_insert_with(|| String::with_capacity(input.len()))
+                .push_str(replacement.unwrap_or_else(|| &input[range]));
+        })?;
+        Ok(output.map_or(Cow::Borrowed(input), Cow::Owned))
     }
 }
 

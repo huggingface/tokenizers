@@ -9,8 +9,12 @@ use unicode_normalization::char::{
     canonical_combining_class, compose, decompose_canonical, decompose_compatible,
 };
 
+#[cfg(feature = "normalizers")]
+use unicode_normalization::{
+    IsNormalized, is_nfc_quick, is_nfd_quick, is_nfkc_quick, is_nfkd_quick,
+};
+
 use super::normalizer::{Normalize, Normalizer};
-use crate::normalizers::metaspace::PrependScheme;
 use crate::tokenizer::Result;
 use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
 
@@ -77,68 +81,63 @@ pub(super) fn normalize_aligned<'a>(
         sources: None,
     };
     for normalizer in normalizers {
-        let normalized = normalizer.normalize(&aligned.text, offset)?;
-        match normalized {
-            Cow::Borrowed(text) => {
-                if text.as_ptr() == aligned.text.as_ptr() && text.len() == aligned.text.len() {
-                    continue;
-                }
-                // The only borrowing rewrite is Strip, which returns an input subslice.
-                let start = if text.is_empty() {
-                    0
-                } else {
-                    text.as_ptr() as usize - aligned.text.as_ptr() as usize
-                };
-                let sources = (start..start + text.len())
-                    .map(|position| aligned.source_byte(position))
-                    .collect();
-                aligned = AlignedText {
-                    text: Cow::Owned(text.to_owned()),
-                    sources: Some(sources),
-                };
-            }
-            Cow::Owned(text) => {
-                let mut rewrite = Rewrite {
-                    input: &aligned,
-                    expected: &text,
-                    sources: Vec::with_capacity(text.len()),
-                    matches: true,
-                };
-                rewrite.record(normalizer, offset)?;
-                if !rewrite.matches || rewrite.sources.len() != text.len() {
-                    return Err(format!("source ranges disagree with {normalizer:?} output").into());
-                }
-                let sources = rewrite.sources;
-                aligned = AlignedText {
-                    text: Cow::Owned(text),
-                    sources: Some(sources),
-                };
-            }
+        let mut rewrite = Rewrite {
+            input: &aligned,
+            text: String::new(),
+            sources: Vec::new(),
+        };
+        if rewrite.apply(normalizer, offset)? {
+            let Rewrite { text, sources, .. } = rewrite;
+            aligned = AlignedText {
+                text: Cow::Owned(text),
+                sources: Some(sources),
+            };
         }
     }
     Ok(aligned)
 }
 
-/// Records the normalizer's edits against its actual output, keeping the regular
-/// normalization path as the authority on which text the model sees.
+/// Emits normalized text together with the source range of each byte.
 struct Rewrite<'a, 'input> {
     input: &'a AlignedText<'input>,
-    expected: &'a str,
+    text: String,
     sources: Vec<SourceRange>,
-    matches: bool,
 }
 
 impl Rewrite<'_, '_> {
-    fn record(&mut self, normalizer: &Normalizer, offset: usize) -> Result<()> {
+    fn apply(&mut self, normalizer: &Normalizer, offset: usize) -> Result<bool> {
         let input = self.input;
         let text = input.text.as_ref();
         match normalizer {
-            Normalizer::Strip(_) => unreachable!("Strip always borrows"),
-            Normalizer::Lowercase(_) => self.copy_chars(|c| c.to_lowercase()),
+            Normalizer::Strip(strip) => {
+                let trimmed = strip.normalize(text, offset)?;
+                if trimmed.len() == text.len() {
+                    return Ok(false);
+                }
+                if !trimmed.is_empty() {
+                    let start = trimmed.as_ptr() as usize - text.as_ptr() as usize;
+                    self.copy(start, start + trimmed.len());
+                }
+            }
+            Normalizer::Lowercase(_) => {
+                use crate::normalizers::utils::lowercases_to_self;
+                if text.chars().all(lowercases_to_self) {
+                    return Ok(false);
+                }
+                self.copy_chars(char::to_lowercase);
+            }
             Normalizer::Prepend(prepend) => {
-                let first = self.input.source_byte(0);
-                self.replacement(&prepend.prepend, first);
-                self.copy(0, text.len());
+                let normalized = prepend.normalize(text, offset)?;
+                if normalized.len() == text.len() {
+                    return Ok(false);
+                }
+                self.sources.extend(std::iter::repeat_n(
+                    input.source_byte(0),
+                    normalized.len() - text.len(),
+                ));
+                self.sources
+                    .extend((0..text.len()).map(|i| input.source_byte(i)));
+                self.text = normalized.into_owned();
             }
             Normalizer::ByteLevel(_) => {
                 for (position, &byte) in text.as_bytes().iter().enumerate() {
@@ -149,79 +148,59 @@ impl Rewrite<'_, '_> {
                 }
             }
             Normalizer::Metaspace(metaspace) => {
-                let delimiter = metaspace.delimiter();
-                let scheme = metaspace.prepend();
-                if metaspace.drop_whitespace() {
-                    let opens_sequence = offset == 0 && !text.starts_with(char::is_whitespace);
-                    for (index, word) in text.split_whitespace().enumerate() {
-                        let start = word.as_ptr() as usize - text.as_ptr() as usize;
-                        if should_prepend(scheme, opens_sequence && index == 0)
-                            && !word.starts_with(delimiter)
-                        {
-                            self.character(delimiter, self.input.source_byte(start));
-                        }
-                        self.copy(start, start + word.len());
-                    }
-                } else {
-                    if should_prepend(scheme, offset == 0)
-                        && !text.starts_with(' ')
-                        && !text.starts_with(delimiter)
-                    {
-                        self.character(delimiter, self.input.source_byte(0));
-                    }
-                    self.copy_chars(|c| std::iter::once(if c == ' ' { delimiter } else { c }));
+                if text.is_empty() {
+                    return Ok(false);
                 }
+                metaspace.rewrite(text, offset, |range, delimiter| match delimiter {
+                    Some(delimiter) => self.character(delimiter, input.source_byte(range.start)),
+                    None => self.copy(range.start, range.end),
+                });
             }
             Normalizer::Replace(replace) => {
-                let mut previous = 0;
-                replace.for_each_match(text, |start, end| {
-                    self.copy(previous, start);
-                    // The legacy replacement is attached to the last consumed character.
-                    // A zero-width match is attached to the preceding character, if any.
-                    let source = end
-                        .checked_sub(1)
-                        .map_or((0, 0), |position| self.input.source_byte(position));
-                    self.replacement(&replace.content, source);
-                    previous = end;
-                })?;
-                self.copy(previous, text.len());
+                return replace.rewrite(text, |range, replacement| {
+                    if let Some(replacement) = replacement {
+                        // The legacy replacement uses the last consumed character,
+                        // or the preceding character for a zero-width match.
+                        let source = range
+                            .end
+                            .checked_sub(1)
+                            .map_or((0, 0), |position| input.source_byte(position));
+                        self.replacement(replacement, source);
+                    } else {
+                        self.copy(range.start, range.end);
+                    }
+                });
             }
             #[cfg(feature = "normalizers")]
             Normalizer::StripAccents(strip) => {
+                if !text.chars().any(|c| strip.is_combining_mark(c)) {
+                    return Ok(false);
+                }
                 self.copy_chars(|c| (!strip.is_combining_mark(c)).then_some(c));
             }
             #[cfg(feature = "normalizers")]
             Normalizer::Nmt(_) => {
                 use crate::normalizers::unicode::{nmt_removes, nmt_to_space};
+                if !text.chars().any(|c| nmt_removes(c) || nmt_to_space(c) != c) {
+                    return Ok(false);
+                }
                 self.copy_chars(|c| (!nmt_removes(c)).then(|| nmt_to_space(c)));
             }
             #[cfg(feature = "normalizers")]
             Normalizer::Bert(bert) => {
-                use crate::normalizers::bert::{
-                    clean_text_map, clean_text_removes, is_chinese_char,
+                let strip_accents = bert.strips_accents();
+                if bert.is_noop(text, strip_accents) {
+                    return Ok(false);
+                }
+                let cleaned = bert.clean(
+                    text.char_indices()
+                        .map(|(start, c)| (c, input.source_byte(start))),
+                );
+                let cleaned = if strip_accents {
+                    normalize_unicode(cleaned, false, false)?
+                } else {
+                    cleaned.collect()
                 };
-
-                let mut cleaned = Vec::new();
-                for (start, c) in text.char_indices() {
-                    if bert.clean_text && clean_text_removes(c) {
-                        continue;
-                    }
-                    let source = self.input.source_byte(start);
-                    let c = if bert.clean_text {
-                        clean_text_map(c)
-                    } else {
-                        c
-                    };
-                    if bert.handle_chinese_chars && is_chinese_char(c) {
-                        cleaned.extend([(' ', source), (c, source), (' ', source)]);
-                    } else {
-                        cleaned.push((c, source));
-                    }
-                }
-                let strip_accents = bert.strip_accents.unwrap_or(bert.lowercase);
-                if strip_accents {
-                    cleaned = normalize_unicode(cleaned, false, false)?;
-                }
                 for (c, source) in cleaned {
                     if strip_accents && c.is_mark_nonspacing() {
                         continue;
@@ -237,6 +216,16 @@ impl Rewrite<'_, '_> {
             }
             #[cfg(feature = "normalizers")]
             Normalizer::NFD(_) | Normalizer::NFKD(_) | Normalizer::NFC(_) | Normalizer::NFKC(_) => {
+                let quick = match normalizer {
+                    Normalizer::NFD(_) => is_nfd_quick(text.chars()),
+                    Normalizer::NFKD(_) => is_nfkd_quick(text.chars()),
+                    Normalizer::NFC(_) => is_nfc_quick(text.chars()),
+                    _ => is_nfkc_quick(text.chars()),
+                };
+                if matches!(quick, IsNormalized::Yes) {
+                    return Ok(false);
+                }
+                // The ID-only Unicode iterators yield characters without source positions.
                 let compatible = matches!(normalizer, Normalizer::NFKD(_) | Normalizer::NFKC(_));
                 let recompose = matches!(normalizer, Normalizer::NFC(_) | Normalizer::NFKC(_));
                 let chars = text
@@ -249,9 +238,9 @@ impl Rewrite<'_, '_> {
             #[cfg(feature = "normalizers")]
             Normalizer::Precompiled(precompiled) => {
                 let mut edits = Vec::new();
-                let mut previous = 0;
+                let mut previous = None;
                 precompiled.for_each_replacement(text, |start, end, replacement| {
-                    edits.extend(text[previous..start].chars().map(|c| (c, 0)));
+                    edits.extend(text[previous.unwrap_or(0)..start].chars().map(|c| (c, 0)));
                     let original_len = text[start..end].chars().count();
                     let replacement_len = replacement.chars().count();
                     edits.extend(replacement.chars().map(|c| (c, 0)));
@@ -265,8 +254,11 @@ impl Rewrite<'_, '_> {
                         // previous emitted character, even across replacement spans.
                         *change -= (original_len - replacement_len) as isize;
                     }
-                    previous = end;
+                    previous = Some(end);
                 });
+                let Some(previous) = previous else {
+                    return Ok(false);
+                };
                 edits.extend(text[previous..].chars().map(|c| (c, 0)));
                 let sources: Vec<_> = text
                     .char_indices()
@@ -277,7 +269,7 @@ impl Rewrite<'_, '_> {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn copy_chars<I: IntoIterator<Item = char>>(&mut self, transform: impl Fn(char) -> I) {
@@ -292,31 +284,18 @@ impl Rewrite<'_, '_> {
 
     fn copy(&mut self, start: usize, end: usize) {
         let input = self.input;
-        self.check(&input.text.as_bytes()[start..end]);
+        self.text.push_str(&input.text[start..end]);
         self.sources
             .extend((start..end).map(|position| input.source_byte(position)));
     }
 
     fn replacement(&mut self, text: &str, source: SourceRange) {
-        self.check(text.as_bytes());
+        self.text.push_str(text);
         self.sources.extend(std::iter::repeat_n(source, text.len()));
     }
 
     fn character(&mut self, c: char, source: SourceRange) {
         self.replacement(c.encode_utf8(&mut [0; 4]), source);
-    }
-
-    fn check(&mut self, bytes: &[u8]) {
-        let start = self.sources.len();
-        self.matches &= self.expected.as_bytes().get(start..start + bytes.len()) == Some(bytes);
-    }
-}
-
-fn should_prepend(scheme: PrependScheme, opens_sequence: bool) -> bool {
-    match scheme {
-        PrependScheme::Always => true,
-        PrependScheme::First => opens_sequence,
-        PrependScheme::Never => false,
     }
 }
 

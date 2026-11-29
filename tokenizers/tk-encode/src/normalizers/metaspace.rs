@@ -69,46 +69,61 @@ impl MetaspaceNormalizer {
     }
 }
 
+impl MetaspaceNormalizer {
+    /// Visit each copied span or delimiter, with the delimiter's source byte.
+    pub(crate) fn rewrite(
+        &self,
+        input: &str,
+        offset: usize,
+        mut copy: impl FnMut(std::ops::Range<usize>, Option<char>),
+    ) {
+        if self.drop_whitespace {
+            let mut opens_sequence = offset == 0 && !input.starts_with(char::is_whitespace);
+            for word in input.split_whitespace() {
+                let start = word.as_ptr() as usize - input.as_ptr() as usize;
+                if self.should_prepend(opens_sequence) && !word.starts_with(self.delimiter) {
+                    copy(start..start, Some(self.delimiter));
+                }
+                opens_sequence = false;
+                copy(start..start + word.len(), None);
+            }
+        } else {
+            if self.should_prepend(offset == 0)
+                && !input.starts_with(' ')
+                && !input.starts_with(self.delimiter)
+            {
+                copy(0..0, Some(self.delimiter));
+            }
+            // Only spaces become delimiters; tabs and newlines are left alone.
+            let mut start = 0;
+            for space in memchr::memchr_iter(b' ', input.as_bytes()) {
+                copy(start..space, None);
+                copy(space..space + 1, Some(self.delimiter));
+                start = space + 1;
+            }
+            copy(start..input.len(), None);
+        }
+    }
+
+    fn should_prepend(&self, opens_sequence: bool) -> bool {
+        match self.prepend {
+            PrependScheme::Always => true,
+            PrependScheme::First => opens_sequence,
+            PrependScheme::Never => false,
+        }
+    }
+}
+
 impl pipeline::Normalize for MetaspaceNormalizer {
     fn normalize<'a>(&self, input: &'a str, offset: usize) -> Result<Cow<'a, str>> {
-        // Return empty input as is
         if input.is_empty() {
             return Ok(Cow::Borrowed(input));
         }
-        // The delimiter is 3 bytes where a space is 1, so the rewrite grows by 2 bytes per space, hence we allocate a bit more space
         let mut rewritten = String::with_capacity(input.len() + input.len() / 2);
-        if self.drop_whitespace {
-            let mut opens_the_sequence = offset == 0 && !input.starts_with(char::is_whitespace);
-            for word in input.split_whitespace() {
-                let prepend = match self.prepend {
-                    PrependScheme::Always => true,
-                    PrependScheme::First => opens_the_sequence,
-                    PrependScheme::Never => false,
-                };
-                if prepend && !word.starts_with(self.delimiter) {
-                    rewritten.push(self.delimiter);
-                }
-                opens_the_sequence = false;
-                rewritten.push_str(word);
-            }
-        } else {
-            let prepend = match self.prepend {
-                PrependScheme::Always => true,
-                PrependScheme::First => offset == 0,
-                PrependScheme::Never => false,
-            };
-            if prepend && !input.starts_with(' ') && !input.starts_with(self.delimiter) {
-                rewritten.push(self.delimiter);
-            }
-            // Only spaces become delimiters; tabs and newlines are left alone
-            let mut rest = input;
-            while let Some(space) = memchr::memchr(b' ', rest.as_bytes()) {
-                rewritten.push_str(&rest[..space]);
-                rewritten.push(self.delimiter);
-                rest = &rest[space + 1..];
-            }
-            rewritten.push_str(rest);
-        }
+        self.rewrite(input, offset, |range, delimiter| match delimiter {
+            Some(delimiter) => rewritten.push(delimiter),
+            None => rewritten.push_str(&input[range]),
+        });
         Ok(Cow::Owned(rewritten))
     }
 }

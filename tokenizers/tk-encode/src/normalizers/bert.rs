@@ -29,12 +29,12 @@ fn is_control(c: char) -> bool {
 }
 
 /// Whether BERT text cleaning removes `c` entirely
-pub(crate) fn clean_text_removes(c: char) -> bool {
+fn clean_text_removes(c: char) -> bool {
     c == '\0' || c == '\u{fffd}' || is_control(c)
 }
 
 /// The whitespace folding BERT text cleaning applies to kept characters
-pub(crate) fn clean_text_map(c: char) -> char {
+fn clean_text_map(c: char) -> char {
     if is_whitespace(c) { ' ' } else { c }
 }
 
@@ -47,7 +47,7 @@ pub(crate) fn clean_text_map(c: char) -> char {
 /// as is Japanese Hiragana and Katakana. Those alphabets are used to write
 /// space-separated words, so they are not treated specially and handled
 /// like for all of the other languages.
-pub(crate) fn is_chinese_char(c: char) -> bool {
+fn is_chinese_char(c: char) -> bool {
     matches!(
         c as usize,
         0x4E00..=0x9FFF |
@@ -113,7 +113,34 @@ impl BertNormalizer {
         }
     }
 
-    fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
+    pub(crate) fn strips_accents(&self) -> bool {
+        self.strip_accents.unwrap_or(self.lowercase)
+    }
+
+    pub(crate) fn clean<T: Copy>(
+        &self,
+        input: impl Iterator<Item = (char, T)>,
+    ) -> impl Iterator<Item = (char, T)> {
+        input
+            .flat_map(move |(c, source)| {
+                if self.clean_text && clean_text_removes(c) {
+                    return [None; 3];
+                }
+                let c = if self.clean_text {
+                    clean_text_map(c)
+                } else {
+                    c
+                };
+                if self.handle_chinese_chars && is_chinese_char(c) {
+                    [Some((' ', source)), Some((c, source)), Some((' ', source))]
+                } else {
+                    [Some((c, source)), None, None]
+                }
+            })
+            .flatten()
+    }
+
+    pub(crate) fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
         if strip_accents && !matches!(is_nfd_quick(input.chars()), IsNormalized::Yes) {
             return false;
         }
@@ -129,28 +156,13 @@ impl BertNormalizer {
 
 impl pipeline::Normalize for BertNormalizer {
     fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
-        let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
+        let strip_accents = self.strips_accents();
 
         if self.is_noop(input, strip_accents) {
             return Ok(input.into());
         }
 
-        let cleaned = input
-            .chars()
-            .filter(|&c| !(self.clean_text && clean_text_removes(c)))
-            .flat_map(|c| {
-                let c = if self.clean_text {
-                    clean_text_map(c)
-                } else {
-                    c
-                };
-                if self.handle_chinese_chars && is_chinese_char(c) {
-                    [Some(' '), Some(c), Some(' ')]
-                } else {
-                    [Some(c), None, None]
-                }
-            })
-            .flatten();
+        let cleaned = self.clean(input.chars().map(|c| (c, ()))).map(|(c, ())| c);
 
         // `.nfd()` changes the iterator's type, so the stage toggles can't be
         // plain `if`s mid-chain: each config combination gets its own
