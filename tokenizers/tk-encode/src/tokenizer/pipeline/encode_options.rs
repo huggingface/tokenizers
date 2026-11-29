@@ -9,6 +9,12 @@ pub struct EncodeOptions {
     /// Whether special tokens found in the sequence should go through the tokenizer model (`true`)
     /// or be replaced by their id in the vocabulary (`false`). Defaults to `false`.
     pub encode_special_tokens: bool,
+    /// Collect original-text byte offsets. Defaults to `false`.
+    ///
+    /// This is currently supported for single sequences using WordLevel or byte-level BPE
+    /// without affixes, normalization, matched added tokens or truncation. Offsets are raw
+    /// source ranges, before legacy ByteLevel whitespace trimming.
+    pub return_offsets: bool,
     /// Override the tokenizer's padding options. Defaults to [`Override::InheritConfig`].
     pub padding: Override<PaddingParams>,
     pub truncation: Override<TruncationParams>,
@@ -19,6 +25,7 @@ impl Default for EncodeOptions {
         Self {
             add_special_tokens: true,
             encode_special_tokens: false,
+            return_offsets: false,
             padding: Override::InheritConfig,
             truncation: Override::InheritConfig,
         }

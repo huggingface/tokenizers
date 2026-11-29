@@ -486,6 +486,7 @@ pub struct Encoding {
     pub(crate) type_ids: Option<Vec<u8>>,
     /// `None` if the encoding is not padded (mask is all ones)
     pub(crate) attention_mask: Option<Vec<u8>>,
+    pub(crate) offsets: Option<Box<[(usize, usize)]>>,
 }
 
 impl Encoding {
@@ -494,6 +495,7 @@ impl Encoding {
             ids: Vec::new(),
             type_ids: None,
             attention_mask: None,
+            offsets: None,
         }
     }
 
@@ -507,6 +509,7 @@ impl Encoding {
             ids,
             type_ids,
             attention_mask,
+            offsets: None,
         }
     }
 }
@@ -530,6 +533,14 @@ impl Encoding {
 
     pub fn attention_mask(&self) -> Option<&[u8]> {
         self.attention_mask.as_deref()
+    }
+
+    /// Half-open byte ranges in the original input, if requested at encode time.
+    ///
+    /// Multiple tokens may cover the same UTF-8 character. Inserted special and padding
+    /// tokens use `(0, 0)`.
+    pub fn offsets(&self) -> Option<&[(usize, usize)]> {
+        self.offsets.as_deref()
     }
 }
 /// Iterator yields results in completion order
@@ -668,7 +679,16 @@ impl Tokenizer {
         );
 
         #[cfg(feature = "parallelism")]
-        parallel::encode(self, inputs, options)
+        {
+            // The offset path works on a full sequence so its ranges stay relative to the input.
+            if options.return_offsets {
+                return EncodeHandle::blocking(
+                    self.encode_serial(inputs, options),
+                    self.resolve_padding(&options.padding).cloned(),
+                );
+            }
+            parallel::encode(self, inputs, options)
+        }
     }
 
     fn encode_serial(&self, inputs: Inputs, options: &EncodeOptions) -> Vec<Result<Encoding>> {
@@ -693,6 +713,12 @@ impl Tokenizer {
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
     ) -> Result<Encoding> {
+        if options.return_offsets {
+            return match input {
+                Input::Single(seq) => self.encode_single_with_offsets(&seq, options, scratch),
+                Input::Pair(..) => Err("offsets for paired sequences are not supported yet".into()),
+            };
+        }
         match input {
             Input::Single(seq) => {
                 let toks = self.encode_sequence_with(&seq, 0, options, scratch)?;
@@ -705,6 +731,67 @@ impl Tokenizer {
                 Ok(self.post_process(a, Some(b), options)?)
             }
         }
+    }
+
+    fn encode_single_with_offsets(
+        &self,
+        input: &str,
+        options: &EncodeOptions,
+        scratch: &mut EncodeScratch,
+    ) -> Result<Encoding> {
+        if !self.inner.normalizers.is_empty() {
+            return Err("offsets with normalization are not supported yet".into());
+        }
+        if self.resolve_truncation(&options.truncation).is_some() {
+            return Err("offsets with truncation are not supported yet".into());
+        }
+        if [false, true].into_iter().any(|normalized| {
+            self.inner
+                .added_vocabulary
+                .extract_next(input, 0, normalized, options.encode_special_tokens)
+                .is_some()
+        }) {
+            return Err("offsets for matched added tokens are not supported yet".into());
+        }
+
+        let byte_bpe = match &self.inner.model {
+            Model::BPE(bpe) if bpe.supports_byte_offsets() => Some(bpe),
+            #[cfg(feature = "wordlevel")]
+            Model::WordLevel(_) => None,
+            _ => return Err("offsets for this tokenizer model are not supported yet".into()),
+        };
+        let spans = self.inner.pre_tokenizer.pre_tokens(
+            input,
+            &mut scratch.split,
+            &mut scratch.pre_tokens,
+        )?;
+        let mut ids = Vec::with_capacity(spans.spans().len());
+        let mut offsets = Vec::with_capacity(spans.spans().len());
+        let template = self.inner.post_processor.single();
+        if options.add_special_tokens {
+            offsets.resize(template.prefix.len(), (0, 0));
+        }
+        for (span, text) in spans.iter() {
+            let range = span.range();
+            let first = ids.len();
+            self.inner
+                .model
+                .tokenize(text, &mut scratch.model, &mut ids)?;
+            if let Some(bpe) = byte_bpe {
+                bpe.append_byte_offsets(text, range.start, &ids[first..], &mut offsets)?;
+            } else {
+                debug_assert_eq!(ids.len(), first + 1);
+                offsets.push((range.start, range.end));
+            }
+        }
+
+        let mut encoding = self.post_process(ids, None, options)?;
+        if options.add_special_tokens {
+            offsets.resize(offsets.len() + template.suffix.len(), (0, 0));
+        }
+        debug_assert_eq!(encoding.len(), offsets.len());
+        encoding.offsets = Some(offsets.into_boxed_slice());
+        Ok(encoding)
     }
 
     /// Decode a slice of token ids to a Vec of the tokens' string representation
@@ -843,12 +930,16 @@ impl Tokenizer {
     ///
     /// Falls back to the general path when the post-processor actually has something to add
     /// around the sequence, since that has to assemble a whole `Encoding` anyway.
+    /// Use `encode` to request offsets.
     pub fn encode_into(
         &self,
         input: &str,
         options: &EncodeOptions,
         out: &mut Vec<Token>,
     ) -> Result<()> {
+        if options.return_offsets {
+            return Err("use encode instead of encode_into to request offsets".into());
+        }
         let mut scratch = self.inner.scratch_pool.get(&self.inner.model);
         let template = self.inner.post_processor.single();
         let reproduces_sequence = self.resolve_truncation(&options.truncation).is_none()

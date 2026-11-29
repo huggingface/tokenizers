@@ -89,6 +89,43 @@ impl BPE {
         self.vocab.id_to_token_bytes(id)
     }
 
+    pub(crate) fn supports_byte_offsets(&self) -> bool {
+        self.is_byte_level() && self.affixes.is_none()
+    }
+
+    /// Match the emitted tokens against the original pre-token before assigning ranges.
+    pub(crate) fn append_byte_offsets(
+        &self,
+        text: &str,
+        start: usize,
+        tokens: &[Token],
+        offsets: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        let mut cursor = 0;
+        for token in tokens {
+            let bytes = self
+                .id_to_token_bytes(token.id())
+                .ok_or("cannot determine the source bytes of a BPE token")?;
+            let end = cursor + bytes.len();
+            // Sparse vocabularies can drop bytes. A length alone would assign subsequent
+            // tokens to the wrong positions, including after merges across a dropped byte.
+            if bytes.is_empty() || text.as_bytes().get(cursor..end) != Some(bytes) {
+                return Err(
+                    "cannot determine offsets when BPE tokens do not cover the input".into(),
+                );
+            }
+            offsets.push((
+                start + text.floor_char_boundary(cursor),
+                start + text.ceil_char_boundary(end),
+            ));
+            cursor = end;
+        }
+        if cursor != text.len() {
+            return Err("cannot determine offsets when BPE tokens do not cover the input".into());
+        }
+        Ok(())
+    }
+
     /// The string representation of a token, with printable markers of unprintable bytes
     pub(crate) fn id_to_token(&self, id: u32) -> Option<String> {
         if !self.is_byte_level() {

@@ -304,6 +304,22 @@ fn assert_matches_released(repo: &str, file: &str) {
 #[test]
 fn gpt2() {
     assert_matches_released("gpt2", "gpt2.json");
+
+    // A single UTF-8 character can produce several byte-level tokens. Each must map
+    // to the whole character in the original input, as in the release's offsets API.
+    let path = format!("{DATA}/gpt2.json");
+    let legacy = Released::from_file(&path).unwrap();
+    let current = tk_serialize::from_json(&tk_convert::canonicalize_file(&path).unwrap()).unwrap();
+    let input = "i⭢j";
+    let expected = legacy.encode(input, false).unwrap();
+    let mut options = EncodeOptions::no_specials();
+    let default = current.encode(input, &options).wait().unwrap();
+    assert_eq!(default[0].offsets(), None);
+
+    options.return_offsets = true;
+    let encoded = current.encode(input, &options).wait().unwrap();
+    assert_eq!(encoded[0].ids(), default[0].ids());
+    assert_eq!(encoded[0].offsets(), Some(expected.get_offsets()));
 }
 
 #[test]
