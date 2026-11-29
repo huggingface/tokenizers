@@ -682,31 +682,62 @@ fn adds_no_tokens(member: &Value) -> bool {
     is("single", &[("A", 0)]) && is("pair", &[("A", 0), ("B", 1)])
 }
 
-/// Replace a `Sequence` with the one member that adds tokens, retaining offset trimming from a
-/// ByteLevel member even when its template doesn't add anything.
-///
+/// Expand nested sequences before lowering so we still know which processor frames the input.
+fn collect_processors(node: &mut Value, members: &mut Vec<Value>) -> Result<(), ConvertError> {
+    if component_type(node) == Some("Sequence")
+        && let Some(processors) = node.get_mut("processors")
+    {
+        let processors = processors
+            .as_array_mut()
+            .filter(|items| !items.is_empty())
+            .ok_or(ConvertError::PostProcessorSequenceEmpty)?;
+        for processor in processors {
+            collect_processors(processor, members)?;
+        }
+    } else {
+        members.push(node.take());
+    }
+    Ok(())
+}
+
+/// Lower a processor sequence to one template and an ordered list of offset trim passes.
 fn collapse_sequence(node: &mut Value) -> Result<(), ConvertError> {
-    let members = node
-        .get_mut("processors")
-        .and_then(Value::as_array_mut)
-        .ok_or(ConvertError::PostProcessorSequenceEmpty)?;
-    let mut adding = members
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| !adds_no_tokens(m));
-    let chosen = match (adding.next(), adding.next()) {
-        (Some(_), Some(_)) => return Err(ConvertError::PostProcessorSequenceAmbiguous),
-        (Some((i, _)), None) => i,
-        (None, _) if members.is_empty() => return Err(ConvertError::PostProcessorSequenceEmpty),
-        (None, _) => 0,
-    };
-    let trim: Vec<_> = members
-        .iter()
-        .filter_map(|member| member.get("byte_level_trim").and_then(Value::as_array))
-        .flatten()
-        .cloned()
-        .collect();
-    *node = members.swap_remove(chosen);
+    let mut members = Vec::new();
+    collect_processors(node, &mut members)?;
+    let mut chosen = None;
+    let mut frame = None;
+    let mut trim = Vec::new();
+    for member in &mut members {
+        // TemplateProcessing leaves special tokens in separate encodings. BERT and RoBERTa
+        // insert them into the content encodings, which changes later trims' first-token rule.
+        let member_frame = match component_type(member) {
+            Some("BertProcessing") => Some("after_bert"),
+            Some("RobertaProcessing") => Some("after_roberta"),
+            _ => None,
+        };
+        lower_template_node(member)?;
+        if let Some(passes) = member.get("byte_level_trim").and_then(Value::as_array) {
+            trim.extend(passes.iter().map(|pass| match (frame, pass.as_bool()) {
+                (Some(frame), Some(true)) => Value::from(frame),
+                _ => pass.clone(),
+            }));
+        }
+        if !adds_no_tokens(member) {
+            if chosen.is_some() {
+                return Err(ConvertError::PostProcessorSequenceAmbiguous);
+            }
+            frame = member_frame.or_else(|| {
+                let passes = member.get("byte_level_trim")?.as_array()?;
+                passes.iter().find_map(|pass| match pass.as_str() {
+                    Some("after_bert") => Some("after_bert"),
+                    Some("after_roberta") => Some("after_roberta"),
+                    _ => None,
+                })
+            });
+            chosen = Some(member.take());
+        }
+    }
+    *node = chosen.unwrap_or_else(|| members.swap_remove(0));
     if !trim.is_empty() {
         if node.is_null() {
             *node = Value::Object(default_post_processor_template());
@@ -821,10 +852,7 @@ fn lower_template_node(node: &mut Value) -> Result<(), ConvertError> {
     let Some(pp) = node.as_object_mut() else {
         return Ok(());
     };
-    if kind == "Sequence"
-        && let Some(children) = pp.get_mut("processors")
-    {
-        lower_template_node(children)?;
+    if kind == "Sequence" && pp.contains_key("processors") {
         return collapse_sequence(node);
     }
     match kind.as_str() {

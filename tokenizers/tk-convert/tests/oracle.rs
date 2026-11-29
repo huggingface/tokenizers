@@ -323,6 +323,35 @@ fn gpt2() {
 }
 
 #[test]
+fn byte_level_trim_after_roberta_matches_release() {
+    let path = format!("{DATA}/gpt2.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    config["post_processor"] = serde_json::json!({
+        "type": "Sequence",
+        "processors": [
+            {"type": "Sequence", "processors": [
+                {"type": "RobertaProcessing", "cls": ["<|endoftext|>", 50256],
+                 "sep": ["<|endoftext|>", 50256], "trim_offsets": true, "add_prefix_space": false}
+            ]},
+            {"type": "ByteLevel", "trim_offsets": true, "add_prefix_space": true, "use_regex": true}
+        ]
+    });
+    let json = config.to_string();
+    let legacy = Released::from_bytes(json.as_bytes()).unwrap();
+    let canonical = tk_convert::canonicalize_str(&json).unwrap();
+    let current = tk_serialize::from_json(&canonical).unwrap();
+    let input = " hello";
+
+    let expected = legacy.encode(input, true).unwrap();
+    let mut options = EncodeOptions::default();
+    options.return_offsets = true;
+    let encoded = current.encode(input, &options).wait().unwrap();
+    assert_eq!(encoded[0].ids(), expected.get_ids());
+    assert_eq!(encoded[0].offsets(), Some(expected.get_offsets()));
+}
+
+#[test]
 fn bert_base_uncased() {
     assert_matches_released("bert-base-uncased", "bert-base-uncased.json");
 }

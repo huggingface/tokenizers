@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
-use tk::pipeline::{self, Token};
+use tk::pipeline::{self, Alignment, Token};
 
 use crate::dlpack::{DLPackExporter, Field};
 use crate::input::PyInput;
@@ -12,7 +12,7 @@ pub struct Encoding {
     inner: pipeline::Encoding,
     type_ids: OnceLock<Vec<u32>>,
     attention_mask: OnceLock<Vec<u32>>,
-    alignment: Option<Alignment>,
+    alignment: Option<Box<Alignment>>,
 }
 
 impl From<pipeline::Encoding> for Encoding {
@@ -24,13 +24,6 @@ impl From<pipeline::Encoding> for Encoding {
             alignment: None,
         }
     }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct Alignment {
-    offsets: Vec<(usize, usize)>,
-    words: Vec<Option<u32>>,
-    sequences: Vec<Option<usize>>,
 }
 
 type PickledAlignment = (Vec<(usize, usize)>, Vec<Option<u32>>, Vec<Option<usize>>);
@@ -67,31 +60,21 @@ impl CharacterPositions {
 
 impl Encoding {
     pub(crate) fn with_positions(
-        encoding: pipeline::Encoding,
+        mut encoding: pipeline::Encoding,
         positions: CharacterPositions,
     ) -> Self {
-        let mut output = Self::from(encoding);
-        if let (Some(offsets), Some(words), Some(sequences)) = (
-            output.inner.offsets(),
-            output.inner.word_ids(),
-            output.inner.sequence_ids(),
-        ) {
-            let offsets = offsets
-                .iter()
-                .zip(sequences)
-                .map(|(&offsets, &sequence)| {
-                    sequence.map_or((0, 0), |sequence| {
-                        positions.character_range(sequence, offsets)
-                    })
-                })
-                .collect();
-            output.alignment = Some(Alignment {
-                offsets,
-                words: words.to_vec(),
-                sequences: sequences.to_vec(),
-            });
+        let mut alignment = encoding.take_alignment();
+        if let Some(alignment) = &mut alignment {
+            for (offset, &sequence) in alignment.offsets.iter_mut().zip(&alignment.sequence_ids) {
+                *offset = sequence.map_or((0, 0), |sequence| {
+                    positions.character_range(sequence, *offset)
+                });
+            }
         }
-        output
+        Self {
+            alignment,
+            ..Self::from(encoding)
+        }
     }
 
     pub(crate) fn get_ids(&self) -> &[u32] {
@@ -158,7 +141,7 @@ impl Encoding {
     fn word_ids(&self) -> Option<&[Option<u32>]> {
         self.alignment
             .as_ref()
-            .map(|alignment| alignment.words.as_slice())
+            .map(|alignment| alignment.word_ids.as_slice())
     }
 
     /// The originating input sequence for each token, if requested.
@@ -166,7 +149,7 @@ impl Encoding {
     fn sequence_ids(&self) -> Option<&[Option<usize>]> {
         self.alignment
             .as_ref()
-            .map(|alignment| alignment.sequences.as_slice())
+            .map(|alignment| alignment.sequence_ids.as_slice())
     }
 
     /// Find the first token covering a character position within an input sequence.
@@ -176,7 +159,7 @@ impl Encoding {
         alignment
             .offsets
             .iter()
-            .zip(&alignment.sequences)
+            .zip(&alignment.sequence_ids)
             .position(|(&(start, end), &seq)| {
                 seq == Some(sequence_index) && (start..end).contains(&char_pos)
             })
@@ -203,9 +186,9 @@ impl Encoding {
     fn word_to_tokens(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
         let alignment = self.alignment.as_ref()?;
         let mut indices = alignment
-            .words
+            .word_ids
             .iter()
-            .zip(&alignment.sequences)
+            .zip(&alignment.sequence_ids)
             .enumerate()
             .filter_map(|(index, (&word, &seq))| {
                 (word == Some(word_index) && seq == Some(sequence_index)).then_some(index)
@@ -262,8 +245,8 @@ impl Encoding {
             self.alignment.as_ref().map(|alignment| {
                 (
                     alignment.offsets.clone(),
-                    alignment.words.clone(),
-                    alignment.sequences.clone(),
+                    alignment.word_ids.clone(),
+                    alignment.sequence_ids.clone(),
                 )
             }),
         );
@@ -287,22 +270,21 @@ impl Encoding {
                         "encoding alignment must have one entry per token",
                     ));
                 }
-                Ok(Alignment {
+                Ok(Box::new(Alignment {
                     offsets,
-                    words,
-                    sequences,
-                })
+                    word_ids: words,
+                    sequence_ids: sequences,
+                }))
             })
             .transpose()?;
+        let inner = pipeline::Encoding::new(
+            ids.into_iter().map(Token::from).collect(),
+            Some(type_ids),
+            Some(attention_mask),
+        );
         Ok(Self {
-            inner: pipeline::Encoding::new(
-                ids.into_iter().map(Token::from).collect(),
-                Some(type_ids),
-                Some(attention_mask),
-            ),
-            type_ids: OnceLock::new(),
-            attention_mask: OnceLock::new(),
             alignment,
+            ..Self::from(inner)
         })
     }
 

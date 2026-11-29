@@ -1,6 +1,6 @@
 //! The `post_processor` object, written back out of the two `Template`s it was lowered into.
 use super::writer::Out;
-use tk_encode::pipeline::{PostProcessor, Template, Token};
+use tk_encode::pipeline::{ByteLevelTrim, PostProcessor, Template, Token};
 use tk_encode::tokenizer::Result;
 
 pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor) -> Result<()> {
@@ -18,8 +18,13 @@ pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor
     if !trim.is_empty() {
         out.key("byte_level_trim");
         out.arr_open();
-        for &add_prefix_space in trim {
-            out.bool(add_prefix_space);
+        for pass in trim {
+            match pass {
+                ByteLevelTrim::All => out.bool(false),
+                ByteLevelTrim::PreservePrefix => out.bool(true),
+                ByteLevelTrim::AfterBert => out.str("after_bert"),
+                ByteLevelTrim::AfterRoberta => out.str("after_roberta"),
+            }
         }
         out.arr_close();
     }

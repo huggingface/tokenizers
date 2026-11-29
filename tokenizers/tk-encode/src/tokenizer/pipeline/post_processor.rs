@@ -13,12 +13,23 @@ fn push_type_ids(run: &[(Token, u8)], out: &mut Vec<u8>) {
     out.extend(run.iter().map(|&(_, id)| id));
 }
 
+/// Whether a ByteLevel trim pass exempts the first token's prefix space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByteLevelTrim {
+    All,
+    PreservePrefix,
+    /// BERT has already inserted a prefix token in A.
+    AfterBert,
+    /// RoBERTa has already inserted a prefix token in both sequences.
+    AfterRoberta,
+}
+
 /// The templates to wrap around one sequence and around a pair.
 #[derive(Debug)]
 pub struct PostProcessor {
     single: Template,
     pair: Template,
-    byte_level_trim: Box<[bool]>,
+    byte_level_trim: Box<[ByteLevelTrim]>,
 }
 
 impl PostProcessor {
@@ -58,14 +69,13 @@ impl PostProcessor {
         &self.pair
     }
 
-    /// ByteLevel trim passes in order. Each flag says whether that pass may add a prefix space.
-    pub fn byte_level_trim(&self) -> &[bool] {
+    /// ByteLevel trim passes in execution order.
+    pub fn byte_level_trim(&self) -> &[ByteLevelTrim] {
         &self.byte_level_trim
     }
 
-    /// Set the prefix-space convention for each ByteLevel trim pass.
     #[must_use]
-    pub fn with_byte_level_trim(mut self, passes: Box<[bool]>) -> Self {
+    pub fn with_byte_level_trim(mut self, passes: Box<[ByteLevelTrim]>) -> Self {
         self.byte_level_trim = passes;
         self
     }

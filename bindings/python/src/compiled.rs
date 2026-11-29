@@ -103,6 +103,7 @@ impl CompiledTokenizer {
     ///
     /// Returns:
     ///     Encoding
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (input, *, add_special_tokens=true, encode_special_tokens=false, return_offsets=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
     fn encode(
         &self,
@@ -205,6 +206,7 @@ impl CompiledTokenizer {
     ///
     /// Returns:
     ///     List[Encoding]
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (inputs, *, add_special_tokens=true, encode_special_tokens=false, return_offsets=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
     fn encode_batch(
         &self,

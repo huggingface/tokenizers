@@ -40,7 +40,7 @@ mod post_processor;
 mod pre_tokenizer;
 
 pub use normalizer::{Normalize, Normalizer, NormalizerChain, normalize_all};
-pub use post_processor::{PostProcessor, Template};
+pub use post_processor::{ByteLevelTrim, PostProcessor, Template};
 pub use pre_tokenizer::{PreTokenize, PreTokenizer, PreTokenizerScratch, PreTokens};
 pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
 
@@ -490,11 +490,12 @@ pub struct Encoding {
     pub(crate) alignment: Option<Box<Alignment>>,
 }
 
+/// Source positions for each token. Offsets use byte indices in a Rust encoding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Alignment {
-    offsets: Vec<(usize, usize)>,
-    word_ids: Vec<Option<u32>>,
-    sequence_ids: Vec<Option<usize>>,
+pub struct Alignment {
+    pub offsets: Vec<(usize, usize)>,
+    pub word_ids: Vec<Option<u32>>,
+    pub sequence_ids: Vec<Option<usize>>,
 }
 
 impl Alignment {
@@ -680,6 +681,13 @@ impl Encoding {
         self.attention_mask.as_deref()
     }
 
+    /// Take the alignment arrays, leaving this encoding without alignment metadata.
+    ///
+    /// A language binding can translate the detached offsets without retaining the byte ranges.
+    pub fn take_alignment(&mut self) -> Option<Box<Alignment>> {
+        self.alignment.take()
+    }
+
     /// Half-open byte ranges in the original input, if requested at encode time.
     ///
     /// Multiple tokens may cover the same UTF-8 character. Inserted special and padding
@@ -841,16 +849,7 @@ impl Tokenizer {
         );
 
         #[cfg(feature = "parallelism")]
-        {
-            // The offset path works on a full sequence so its ranges stay relative to the input.
-            if options.return_offsets {
-                return EncodeHandle::blocking(
-                    self.encode_serial(inputs, options),
-                    self.resolve_padding(&options.padding).cloned(),
-                );
-            }
-            parallel::encode(self, inputs, options)
-        }
+        parallel::encode(self, inputs, options)
     }
 
     fn encode_serial(&self, inputs: Inputs, options: &EncodeOptions) -> Vec<Result<Encoding>> {
@@ -907,10 +906,14 @@ impl Tokenizer {
         let template = self.template(b_tokens.is_some());
         let (mut a_tokens, mut b_tokens) =
             self.truncate_for_template(template, a_tokens, b_tokens, options)?;
-        for &add_prefix_space in self.inner.post_processor.byte_level_trim() {
-            self.trim_byte_level_offsets(a, &mut a_tokens, add_prefix_space);
+        for &trim in self.inner.post_processor.byte_level_trim() {
+            let add_prefix_space = trim != ByteLevelTrim::All;
+            let a_prefixed = options.add_special_tokens
+                && matches!(trim, ByteLevelTrim::AfterBert | ByteLevelTrim::AfterRoberta);
+            self.trim_byte_level_offsets(a, &mut a_tokens, add_prefix_space, a_prefixed);
             if let Some((text, tokens)) = b.zip(b_tokens.as_mut()) {
-                self.trim_byte_level_offsets(text, tokens, add_prefix_space);
+                let b_prefixed = options.add_special_tokens && trim == ByteLevelTrim::AfterRoberta;
+                self.trim_byte_level_offsets(text, tokens, add_prefix_space, b_prefixed);
             }
         }
 
@@ -940,6 +943,7 @@ impl Tokenizer {
         input: &str,
         tokens: &mut [AlignedToken],
         add_prefix_space: bool,
+        starts_with_special_token: bool,
     ) {
         let is_space = |ch: &char| *ch == 'Ġ' || ch.is_whitespace();
         for (index, token) in tokens.iter_mut().enumerate() {
@@ -949,7 +953,8 @@ impl Tokenizer {
             let (start, end) = &mut token.offsets;
             let leading = value.chars().take_while(is_space).count();
             let trailing = value.chars().rev().take_while(is_space).count();
-            if leading != 0 && !((index == 0 || *start == 0) && add_prefix_space && leading == 1) {
+            let first = (index == 0 && !starts_with_special_token) || *start == 0;
+            if leading != 0 && !(first && add_prefix_space && leading == 1) {
                 *start = input[*start..*end]
                     .char_indices()
                     .nth(leading)
