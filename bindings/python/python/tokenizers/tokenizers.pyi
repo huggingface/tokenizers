@@ -656,6 +656,27 @@ class Tokenizer:
         ```
         """
     @staticmethod
+    def from_sentencepiece(
+        model: Model, *, add_dummy_prefix: bool = True, remove_extra_whitespaces: bool = True
+    ) -> Tokenizer:
+        """
+        A tokenizer made of a SentencePiece `model` and SentencePiece's whitespace rules.
+        Set the other components afterwards.
+
+        The flags are the fields of the same name in the `normalizer_spec` of a `.model` file.
+        They apply to each piece of text between added tokens with `normalized=False`.
+        The tokenizer shares `model`, as `Tokenizer(model)` does.
+
+        Args:
+            model:
+                The model that turns words into ids.
+            add_dummy_prefix:
+                Writes a `▁` in front of the text, even when it already starts with one.
+            remove_extra_whitespaces:
+                Drops the spaces at the start of the text and the `▁` at its end, and writes one
+                `▁` for each run of spaces.
+        """
+    @staticmethod
     def from_str(json: str) -> Tokenizer:
         """
         Loads a tokenizer from a JSON string, in the `tokenizer.json` format.
