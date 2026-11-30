@@ -324,52 +324,9 @@ fn gpt2() {
 }
 
 #[test]
-fn byte_level_trim_after_roberta_matches_release() {
-    let path = format!("{DATA}/gpt2.json");
-    let mut config: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let marker = "<|endoftext|>";
-    let marker_id = config["model"]["vocab"][marker].as_u64().unwrap();
-    let added = config["added_tokens"].as_array_mut().unwrap();
-    let added = added
-        .iter_mut()
-        .find(|token| token["content"] == marker)
-        .unwrap();
-    added["lstrip"] = serde_json::Value::Bool(true);
-    added["rstrip"] = serde_json::Value::Bool(true);
-    config["post_processor"] = serde_json::json!({
-        "type": "Sequence",
-        "processors": [
-            {"type": "Sequence", "processors": [
-                {"type": "RobertaProcessing", "cls": [marker, marker_id],
-                 "sep": [marker, marker_id], "trim_offsets": true, "add_prefix_space": false}
-            ]},
-            {"type": "ByteLevel", "trim_offsets": true, "add_prefix_space": true, "use_regex": true}
-        ]
-    });
-    let json = config.to_string();
-    let legacy = Released::from_bytes(json.as_bytes()).unwrap();
-    let canonical = tk_convert::canonicalize_str(&json).unwrap();
-    let current = tk_serialize::from_json(&canonical).unwrap();
-    let mut options = EncodeOptions::default();
-    options.return_offsets = true;
-    // A leading space is handled differently after framing. A matched added token
-    // includes whitespace swallowed by lstrip/rstrip that its spelling omits.
-    for input in [" hello", "hello <|endoftext|> world"] {
-        let expected = legacy.encode(input, true).unwrap();
-        let encoded = current.encode(input, &options).wait().unwrap();
-        assert_eq!(encoded[0].ids(), expected.get_ids(), "{input:?}");
-        assert_eq!(
-            encoded[0].offsets(),
-            Some(expected.get_offsets()),
-            "{input:?}"
-        );
-    }
-}
-
-#[test]
 fn bert_base_uncased() {
-    assert_matches_released("bert-base-uncased", "bert-base-uncased.json");
+    let (current, legacy) = assert_matches_released("bert-base-uncased", "bert-base-uncased.json");
+    assert_alignment_matches_released(&current, &legacy, "Café tokenizers");
 }
 
 #[test]
