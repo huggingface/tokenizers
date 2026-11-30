@@ -151,6 +151,12 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
         canonicalize_merges(model)?;
     }
 
+    if let Some(normalizer) = root.get_mut("normalizer")
+        && !keep_legacy_normalizer(normalizer)
+    {
+        *normalizer = Value::Null;
+    }
+
     // Both read the `pre_tokenizer` slot and write elsewhere -- the normalizer chain, the model --
     // so they run before the per-component fill below sees either.
     lower_metaspace_pre_tokenizer(root)?;
@@ -230,6 +236,21 @@ fn tagged(tag: &str, fields: &[(&str, Value)]) -> Value {
         obj.insert((*k).to_string(), v.clone());
     }
     Value::Object(obj)
+}
+
+/// A null charsmap in an exported SentencePiece config means there is no normalization
+/// to apply. Drop only these steps, keeping the order of the remaining sequence members.
+fn keep_legacy_normalizer(node: &mut Value) -> bool {
+    match component_type(node) {
+        Some("Precompiled") => !matches!(node.get("precompiled_charsmap"), Some(Value::Null)),
+        Some("Sequence") => {
+            if let Some(members) = node.get_mut("normalizers").and_then(Value::as_array_mut) {
+                members.retain_mut(keep_legacy_normalizer);
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 /// Append `normalizer` to the chain, after whatever the config already declared.

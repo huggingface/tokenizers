@@ -503,6 +503,57 @@ fn is_idempotent() {
 
 // ---- end to end ------------------------------------------------------------------------------
 
+#[test]
+fn null_precompiled_charsmap_leaves_other_normalizers_in_order() {
+    use serde_json::json;
+    use tk_encode::pipeline::EncodeOptions;
+
+    let no_charsmap = json!({"type": "Precompiled", "precompiled_charsmap": null});
+    let cases = [
+        (no_charsmap.clone(), 1),
+        (
+            json!({"type": "Sequence", "normalizers": [
+                {"type": "Lowercase"},
+                {"type": "Sequence", "normalizers": [
+                    no_charsmap,
+                    {"type": "Replace", "pattern": {"String": "é"}, "content": "e"}
+                ]}
+            ]}),
+            2,
+        ),
+    ];
+    for (normalizer, expected_id) in cases {
+        let legacy = json!({
+            "version": "1.0",
+            "model": {"type": "WordLevel", "vocab": {"[UNK]": 0, "É": 1, "e": 2}, "unk_token": "[UNK]"},
+            "normalizer": normalizer,
+        });
+        let canonical = canonicalize_str(&legacy.to_string()).unwrap();
+        let tokenizer = tk_serialize::from_json(&canonical).unwrap();
+        let encodings = tokenizer
+            .encode("É", &EncodeOptions::no_specials())
+            .wait()
+            .unwrap();
+        let ids: Vec<_> = encodings[0].ids().iter().map(|token| token.id()).collect();
+        assert_eq!(ids, [expected_id]);
+    }
+}
+
+#[test]
+fn keeps_precompiled_normalizers_without_an_explicit_null_map() {
+    use serde_json::json;
+
+    for normalizer in [
+        json!({"type": "Precompiled"}),
+        json!({"type": "Precompiled", "precompiled_charsmap": "YQ=="}),
+    ] {
+        let mut legacy = config(UNIGRAM, "");
+        legacy["normalizer"] = normalizer.clone();
+        canonicalize_value(&mut legacy).unwrap();
+        assert_eq!(legacy["normalizer"], normalizer);
+    }
+}
+
 /// The test that proves the point of the module: after this pass the *canonical* reader can read
 /// the file. `tk_serialize` is a dev-dependency with every component feature on, so this cannot
 /// silently drop to "read nothing and pass".
