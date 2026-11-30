@@ -26,46 +26,49 @@ pub(super) struct AlignedText<'a> {
     sources: Option<Vec<SourceRange>>,
 }
 
+impl<'a> From<Cow<'a, str>> for AlignedText<'a> {
+    fn from(text: Cow<'a, str>) -> Self {
+        Self {
+            text,
+            sources: None,
+        }
+    }
+}
+
 impl AlignedText<'_> {
     pub(super) fn map_range(&self, start: usize, end: usize) -> SourceRange {
         debug_assert!(start <= end && end <= self.text.len());
+        let Some(sources) = &self.sources else {
+            // A byte-level symbol may start or end inside a UTF-8 character.
+            return (
+                self.text.floor_char_boundary(start),
+                self.text.ceil_char_boundary(end),
+            );
+        };
         if start == end {
-            let point = match &self.sources {
-                Some(sources) => sources.get(start).map_or_else(
-                    || sources.last().map_or(0, |range| range.1),
-                    |range| range.0,
-                ),
-                None => start,
-            };
+            let point = sources.get(start).map_or_else(
+                || sources.last().map_or(0, |range| range.1),
+                |range| range.0,
+            );
             return (point, point);
         }
 
-        if let Some(sources) = &self.sources {
-            let mut covered = sources[start];
-            for &(next_start, next_end) in &sources[start + 1..end] {
-                covered.0 = covered.0.min(next_start);
-                covered.1 = covered.1.max(next_end);
-            }
-            covered
-        } else {
-            // A byte-level piece may start or end inside a UTF-8 character.
-            let mut first = start;
-            let mut last = end;
-            while !self.text.is_char_boundary(first) {
-                first -= 1;
-            }
-            while !self.text.is_char_boundary(last) {
-                last += 1;
-            }
-            (first, last)
+        let mut covered = sources[start];
+        for &(next_start, next_end) in &sources[start + 1..end] {
+            covered.0 = covered.0.min(next_start);
+            covered.1 = covered.1.max(next_end);
         }
+        covered
     }
 
     fn source_byte(&self, position: usize) -> SourceRange {
-        self.sources.as_ref().map_or_else(
-            || self.map_range(position, position + 1),
-            |sources| sources[position],
-        )
+        self.map_range(position, position + 1)
+    }
+
+    fn source_characters(&self) -> impl Iterator<Item = (char, SourceRange)> {
+        self.text
+            .char_indices()
+            .map(|(start, ch)| (ch, self.source_byte(start)))
     }
 }
 
@@ -76,10 +79,7 @@ pub(super) fn normalize_aligned<'a>(
     input: &'a str,
     offset: usize,
 ) -> Result<AlignedText<'a>> {
-    let mut aligned = AlignedText {
-        text: Cow::Borrowed(input),
-        sources: None,
-    };
+    let mut aligned = AlignedText::from(Cow::Borrowed(input));
     for normalizer in normalizers {
         let mut rewrite = Rewrite {
             input: &aligned,
@@ -119,13 +119,7 @@ impl Rewrite<'_, '_> {
                     self.copy(start, start + trimmed.len());
                 }
             }
-            Normalizer::Lowercase(_) => {
-                use crate::normalizers::utils::lowercases_to_self;
-                if text.chars().all(lowercases_to_self) {
-                    return Ok(false);
-                }
-                self.copy_chars(char::to_lowercase);
-            }
+            Normalizer::Lowercase(_) => return Ok(self.map_characters(char::to_lowercase)),
             Normalizer::Prepend(prepend) => {
                 let normalized = prepend.normalize(text, offset)?;
                 if normalized.len() == text.len() {
@@ -173,18 +167,11 @@ impl Rewrite<'_, '_> {
             }
             #[cfg(feature = "normalizers")]
             Normalizer::StripAccents(strip) => {
-                if !text.chars().any(|c| strip.is_combining_mark(c)) {
-                    return Ok(false);
-                }
-                self.copy_chars(|c| (!strip.is_combining_mark(c)).then_some(c));
+                return Ok(self.map_characters(|c| strip.map_char(c)));
             }
             #[cfg(feature = "normalizers")]
             Normalizer::Nmt(_) => {
-                use crate::normalizers::unicode::{nmt_removes, nmt_to_space};
-                if !text.chars().any(|c| nmt_removes(c) || nmt_to_space(c) != c) {
-                    return Ok(false);
-                }
-                self.copy_chars(|c| (!nmt_removes(c)).then(|| nmt_to_space(c)));
+                return Ok(self.map_characters(crate::normalizers::unicode::Nmt::map_char));
             }
             #[cfg(feature = "normalizers")]
             Normalizer::Bert(bert) => {
@@ -192,10 +179,7 @@ impl Rewrite<'_, '_> {
                 if bert.is_noop(text, strip_accents) {
                     return Ok(false);
                 }
-                let cleaned = bert.clean(
-                    text.char_indices()
-                        .map(|(start, c)| (c, input.source_byte(start))),
-                );
+                let cleaned = bert.clean(input.source_characters());
                 let cleaned = if strip_accents {
                     normalize_unicode(cleaned, false, false)?
                 } else {
@@ -228,10 +212,9 @@ impl Rewrite<'_, '_> {
                 // The ID-only Unicode iterators yield characters without source positions.
                 let compatible = matches!(normalizer, Normalizer::NFKD(_) | Normalizer::NFKC(_));
                 let recompose = matches!(normalizer, Normalizer::NFC(_) | Normalizer::NFKC(_));
-                let chars = text
-                    .char_indices()
-                    .map(|(start, c)| (c, self.input.source_byte(start)));
-                for (c, source) in normalize_unicode(chars, compatible, recompose)? {
+                for (c, source) in
+                    normalize_unicode(input.source_characters(), compatible, recompose)?
+                {
                     self.character(c, source);
                 }
             }
@@ -242,8 +225,9 @@ impl Rewrite<'_, '_> {
                 precompiled.for_each_replacement(text, |start, end, replacement| {
                     edits.extend(text[previous.unwrap_or(0)..start].chars().map(|c| (c, 0)));
                     let original_len = text[start..end].chars().count();
-                    let replacement_len = replacement.chars().count();
+                    let written = edits.len();
                     edits.extend(replacement.chars().map(|c| (c, 0)));
+                    let replacement_len = edits.len() - written;
                     if replacement_len >= original_len {
                         let inserted = replacement_len - original_len;
                         for (_, change) in edits.iter_mut().rev().take(inserted) {
@@ -260,9 +244,9 @@ impl Rewrite<'_, '_> {
                     return Ok(false);
                 };
                 edits.extend(text[previous..].chars().map(|c| (c, 0)));
-                let sources: Vec<_> = text
-                    .char_indices()
-                    .map(|(start, _)| self.input.source_byte(start))
+                let sources: Vec<_> = input
+                    .source_characters()
+                    .map(|(_, source)| source)
                     .collect();
                 for (c, source) in project_character_edits(edits, &sources)? {
                     self.character(c, source);
@@ -272,14 +256,22 @@ impl Rewrite<'_, '_> {
         Ok(true)
     }
 
-    fn copy_chars<I: IntoIterator<Item = char>>(&mut self, transform: impl Fn(char) -> I) {
-        let input = self.input;
-        for (start, c) in input.text.char_indices() {
-            let source = input.source_byte(start);
+    fn map_characters<I: IntoIterator<Item = char>>(
+        &mut self,
+        transform: impl Fn(char) -> I,
+    ) -> bool {
+        if self.input.text.chars().all(|c| {
+            let mut mapped = transform(c).into_iter();
+            mapped.next() == Some(c) && mapped.next().is_none()
+        }) {
+            return false;
+        }
+        for (c, source) in self.input.source_characters() {
             for replacement in transform(c) {
                 self.character(replacement, source);
             }
         }
+        true
     }
 
     fn copy(&mut self, start: usize, end: usize) {

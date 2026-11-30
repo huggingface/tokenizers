@@ -132,7 +132,6 @@ wrapper naming a table entry — is one more thing tk-convert rewrites. Trimming
 only. `true` preserves the first token's single prefix space, while `false` trims it. The string
 forms use the `true` rule after BERT or RoBERTa has prefixed one or both sequences with specials.
 
-
 ## AddedToken
 
 ```text

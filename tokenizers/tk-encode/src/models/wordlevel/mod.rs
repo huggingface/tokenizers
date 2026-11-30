@@ -137,9 +137,7 @@ impl WordLevel {
     pub fn get_vocab_size(&self) -> usize {
         self.vocab.len()
     }
-}
 
-impl WordLevel {
     pub(crate) fn tokenize_with_offsets(
         &self,
         sequence: &str,

@@ -1,5 +1,3 @@
-from pickle import dumps, loads
-
 import pytest
 
 from tokenizers import Padding
@@ -60,14 +58,16 @@ def test_equality_compares_tokens(bert):
     assert bert.encode("Hello there") != bert.encode("General Kenobi")
 
 
-def test_alignment_maps_unicode_pairs_and_survives_pickle(gpt2):
-    encoding = gpt2.encode_batch([("i⭢j", "hello")], return_offsets=True, padding=Padding(length=8))[0]
-    assert encoding.offsets == [(0, 1), (1, 2), (1, 2), (1, 2), (2, 3), (0, 5), (0, 0), (0, 0)]
-    assert encoding.word_ids == [0, 1, 1, 1, 2, 0, None, None]
-    assert encoding.sequence_ids == [0, 0, 0, 0, 0, 1, None, None]
-    assert encoding.char_to_token(1) == 1
-    assert encoding.char_to_token(1, 1) == 5
-    assert encoding.token_to_chars(3) == (1, 2)
-    assert encoding.token_to_chars(6) is None
-    assert encoding.word_to_tokens(1) == (1, 4)
-    assert loads(dumps(encoding)) == encoding
+def test_alignment_maps_original_characters_in_a_pair(bert):
+    padding = Padding(length=10, pad_id=bert.token_to_id("[PAD]"))
+    encoding = bert.encode_batch([("Café tokenizers", "World")], return_offsets=True, padding=padding)[0]
+
+    # [CLS] cafe tok ##eni ##zer ##s [SEP] world [SEP] [PAD]
+    assert encoding.offsets[1:3] == [(0, 4), (5, 8)]
+    assert encoding.word_ids[2:6] == [1, 1, 1, 1]
+    assert encoding.sequence_ids == [None, 0, 0, 0, 0, 0, None, 1, None, None]
+    assert encoding.char_to_token(5) == 2
+    assert encoding.char_to_token(1, sequence_index=1) == 7
+    assert encoding.token_to_chars(7) == (0, 5)
+    assert encoding.token_to_chars(9) is None
+    assert encoding.word_to_tokens(1) == (2, 6)

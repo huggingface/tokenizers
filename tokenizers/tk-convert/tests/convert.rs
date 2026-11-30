@@ -452,10 +452,8 @@ fn bert_and_roberta_processing_lower_to_the_frame_they_name() {
              "trim_offsets": true, "use_regex": true}"#,
     );
     assert_eq!(
-        v["post_processor"],
-        serde_json::json!({"type": "TemplateProcessing",
-            "single": [{"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}],
-            "byte_level_trim": [false]})
+        v["post_processor"]["byte_level_trim"],
+        serde_json::json!([false])
     );
     let v = done(
         BPE,

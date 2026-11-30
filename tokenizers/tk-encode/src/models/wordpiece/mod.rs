@@ -212,9 +212,6 @@ impl WordPiece {
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
         // The cache stores IDs only, so keep the byte positions from the matching pass.
-        if sequence.is_empty() {
-            return Ok(());
-        }
         self.tokenize_word::<true>(sequence, &mut scratch.candidate, output, offsets)
     }
 

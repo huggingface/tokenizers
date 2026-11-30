@@ -43,9 +43,7 @@ const UTF8_LEN: [u8; 256] = {
 };
 
 /// Collects the converted symbols of a sequence into whatever the engine that merges it needs.
-/// The implementing type picks which: [`MultipassSink`] or [`QueueSink`]. The mode is a type
-/// rather than a runtime flag so the conversion loops are compiled once per engine, without a
-/// per-symbol test.
+/// Each engine gets its own conversion loop, so it needs no per-symbol runtime mode check.
 trait SinkMode {
     /// Records the looked-up value of the pair the last two symbols form.
     fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32);
@@ -57,39 +55,29 @@ trait SinkMode {
 
 /// The flat symbol array plus the lowest-ranked adjacent pair, which is the first merge multipass
 /// applies.
-struct MultipassSink<'a> {
+struct MultipassSink<'a, const OFFSETS: bool> {
     symbols: &'a mut Vec<u32>,
     lowest_merge: u64,
+    offsets: &'a mut Vec<(usize, usize)>,
 }
 
-impl SinkMode for MultipassSink<'_> {
+impl<const OFFSETS: bool> SinkMode for MultipassSink<'_, OFFSETS> {
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
         self.lowest_merge = self.lowest_merge.min(merge);
     }
+
     #[inline(always)]
-    fn push_symbol(&mut self, symbol: u32, _range: (usize, usize)) {
-        self.symbols.push(symbol);
-    }
-}
-
-struct OffsetSink<'a> {
-    inner: MultipassSink<'a>,
-    offsets: &'a mut Vec<(usize, usize)>,
-}
-
-impl SinkMode for OffsetSink<'_> {
-    fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32) {
-        self.inner.record_pair(merge, previous, symbol);
-    }
-
     fn push_symbol(&mut self, symbol: u32, range: (usize, usize)) {
-        self.inner.push_symbol(symbol, range);
-        self.offsets.push(range);
+        self.symbols.push(symbol);
+        if OFFSETS {
+            self.offsets.push(range);
+        }
     }
 
+    #[inline(always)]
     fn extend_previous(&mut self, end: usize) {
-        if !self.inner.symbols.is_empty() {
+        if OFFSETS && !self.symbols.is_empty() {
             self.offsets.last_mut().unwrap().1 = end;
         }
     }
@@ -167,45 +155,30 @@ impl<M: SinkMode> SymbolSink<M> {
 }
 
 impl BPE {
-    /// Converts one pretoken to internal IDs, returning the lowest-ranked adjacent pair,
-    /// `u64::MAX` when no pair merges.
-    pub(super) fn convert_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) -> u64 {
-        symbols.clear();
-        // a word never has more symbols than bytes, so one reserve covers every push
-        symbols.reserve(sequence.len());
-        let mut sink = SymbolSink {
-            mode: MultipassSink {
-                symbols,
-                lowest_merge: u64::MAX,
-            },
-            previous_symbol: NO_SYMBOL,
-        };
-        self.convert(sequence, &mut sink);
-        sink.mode.lowest_merge
-    }
-
-    /// Convert and preserve each atom's range in the pretoken before any BPE merge.
-    pub(super) fn convert_with_offsets(
+    /// Converts a pretoken to symbols for multipass, returning the lowest-ranked adjacent pair.
+    /// The offset specialization also records each emitted symbol's original range.
+    pub(super) fn convert_multipass<const OFFSETS: bool>(
         &self,
         sequence: &str,
         symbols: &mut Vec<u32>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> u64 {
         symbols.clear();
+        // A pretoken never has more symbols than bytes.
         symbols.reserve(sequence.len());
-        offsets.reserve(sequence.len());
+        if OFFSETS {
+            offsets.reserve(sequence.len());
+        }
         let mut sink = SymbolSink {
-            mode: OffsetSink {
-                inner: MultipassSink {
-                    symbols,
-                    lowest_merge: u64::MAX,
-                },
+            mode: MultipassSink::<OFFSETS> {
+                symbols,
+                lowest_merge: u64::MAX,
                 offsets,
             },
             previous_symbol: NO_SYMBOL,
         };
         self.convert(sequence, &mut sink);
-        sink.mode.inner.lowest_merge
+        sink.mode.lowest_merge
     }
 
     /// Converts one pretoken to pair entries and cold queue keys for the hot/cold queue.

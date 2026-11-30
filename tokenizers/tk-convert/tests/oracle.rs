@@ -35,7 +35,7 @@
 #![cfg(feature = "bench-baseline")]
 
 use tk_convert::ConvertError;
-use tk_encode::pipeline::{EncodeOptions, Override};
+use tk_encode::pipeline::{EncodeOptions, Override, Tokenizer};
 use tk_encode::{
     PaddingDirection, PaddingParams, PaddingStrategy, TruncationDirection, TruncationParams,
     TruncationStrategy,
@@ -240,7 +240,7 @@ fn released_truncation(params: &TruncationParams) -> release::TruncationParams {
     }
 }
 
-fn assert_matches_released(repo: &str, file: &str) {
+fn assert_matches_released(repo: &str, file: &str) -> (Tokenizer, Released) {
     let path = format!("{DATA}/{file}");
     let canonical = match tk_convert::canonicalize_file(&path) {
         Ok(c) => c,
@@ -299,18 +299,10 @@ fn assert_matches_released(repo: &str, file: &str) {
         "{repo} diverges from the released crate:\n{}",
         diverged.join("\n")
     );
+    (pipeline, base)
 }
 
-#[test]
-fn gpt2() {
-    assert_matches_released("gpt2", "gpt2.json");
-
-    // A single UTF-8 character can produce several byte-level tokens. Each must map
-    // to the whole character in the original input, as in the release's offsets API.
-    let path = format!("{DATA}/gpt2.json");
-    let legacy = Released::from_file(&path).unwrap();
-    let current = tk_serialize::from_json(&tk_convert::canonicalize_file(&path).unwrap()).unwrap();
-    let input = "i⭢j";
+fn assert_alignment_matches_released(current: &Tokenizer, legacy: &Released, input: &str) {
     let expected = legacy.encode(input, false).unwrap();
     let mut options = EncodeOptions::no_specials();
     let default = current.encode(input, &options).wait().unwrap();
@@ -319,7 +311,16 @@ fn gpt2() {
     options.return_offsets = true;
     let encoded = current.encode(input, &options).wait().unwrap();
     assert_eq!(encoded[0].ids(), default[0].ids());
+    assert_eq!(encoded[0].ids(), expected.get_ids());
     assert_eq!(encoded[0].offsets(), Some(expected.get_offsets()));
+    assert_eq!(encoded[0].word_ids(), Some(expected.get_word_ids()));
+}
+
+#[test]
+fn gpt2() {
+    let (current, legacy) = assert_matches_released("gpt2", "gpt2.json");
+    // Each byte-level token for the arrow must map to the whole UTF-8 character.
+    assert_alignment_matches_released(&current, &legacy, "i⭢j");
 }
 
 #[test]
@@ -327,12 +328,21 @@ fn byte_level_trim_after_roberta_matches_release() {
     let path = format!("{DATA}/gpt2.json");
     let mut config: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let marker = "<|endoftext|>";
+    let marker_id = config["model"]["vocab"][marker].as_u64().unwrap();
+    let added = config["added_tokens"].as_array_mut().unwrap();
+    let added = added
+        .iter_mut()
+        .find(|token| token["content"] == marker)
+        .unwrap();
+    added["lstrip"] = serde_json::Value::Bool(true);
+    added["rstrip"] = serde_json::Value::Bool(true);
     config["post_processor"] = serde_json::json!({
         "type": "Sequence",
         "processors": [
             {"type": "Sequence", "processors": [
-                {"type": "RobertaProcessing", "cls": ["<|endoftext|>", 50256],
-                 "sep": ["<|endoftext|>", 50256], "trim_offsets": true, "add_prefix_space": false}
+                {"type": "RobertaProcessing", "cls": [marker, marker_id],
+                 "sep": [marker, marker_id], "trim_offsets": true, "add_prefix_space": false}
             ]},
             {"type": "ByteLevel", "trim_offsets": true, "add_prefix_space": true, "use_regex": true}
         ]
@@ -341,14 +351,20 @@ fn byte_level_trim_after_roberta_matches_release() {
     let legacy = Released::from_bytes(json.as_bytes()).unwrap();
     let canonical = tk_convert::canonicalize_str(&json).unwrap();
     let current = tk_serialize::from_json(&canonical).unwrap();
-    let input = " hello";
-
-    let expected = legacy.encode(input, true).unwrap();
     let mut options = EncodeOptions::default();
     options.return_offsets = true;
-    let encoded = current.encode(input, &options).wait().unwrap();
-    assert_eq!(encoded[0].ids(), expected.get_ids());
-    assert_eq!(encoded[0].offsets(), Some(expected.get_offsets()));
+    // A leading space is handled differently after framing. A matched added token
+    // includes whitespace swallowed by lstrip/rstrip that its spelling omits.
+    for input in [" hello", "hello <|endoftext|> world"] {
+        let expected = legacy.encode(input, true).unwrap();
+        let encoded = current.encode(input, &options).wait().unwrap();
+        assert_eq!(encoded[0].ids(), expected.get_ids(), "{input:?}");
+        assert_eq!(
+            encoded[0].offsets(),
+            Some(expected.get_offsets()),
+            "{input:?}"
+        );
+    }
 }
 
 #[test]
@@ -363,7 +379,10 @@ fn t5_base() {
 
 #[test]
 fn albert_base_v1() {
-    assert_matches_released("albert-base-v1", "albert-base-v1-tokenizer.json");
+    let (current, legacy) =
+        assert_matches_released("albert-base-v1", "albert-base-v1-tokenizer.json");
+    // NFKD expands the ligature into two letters with the same source character.
+    assert_alignment_matches_released(&current, &legacy, "ﬁ");
 }
 
 #[test]

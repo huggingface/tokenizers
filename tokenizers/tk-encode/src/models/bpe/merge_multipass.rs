@@ -108,27 +108,14 @@ use std::cmp;
 
 const NOT_LEGAL: u64 = u64::MAX;
 
-/// Iteratively merges a word in place until it has no legal merge left
-pub(super) fn merge_multipass(tables: &BpeTables, symbols: &mut Vec<u32>, target_merge: u64) {
-    merge::<false>(tables, symbols, target_merge, &mut []);
-}
-
-pub(super) fn merge_with_offsets(
-    tables: &BpeTables,
-    symbols: &mut Vec<u32>,
-    target_merge: u64,
-    offsets: &mut [(usize, usize)],
-) {
-    debug_assert_eq!(symbols.len(), offsets.len());
-    merge::<true>(tables, symbols, target_merge, offsets);
-}
-
-fn merge<const OFFSETS: bool>(
+/// Iteratively merges a pretoken, keeping each merged symbol's source range when requested.
+pub(super) fn merge_multipass<const OFFSETS: bool>(
     tables: &BpeTables,
     symbols: &mut Vec<u32>,
     mut target_merge: u64,
     offsets: &mut [(usize, usize)],
 ) {
+    debug_assert!(!OFFSETS || symbols.len() == offsets.len());
     let mut len = symbols.len();
     if len < 2 || target_merge == NOT_LEGAL {
         return;

@@ -499,15 +499,11 @@ pub struct Alignment {
 }
 
 impl Alignment {
-    fn append(&mut self, tokens: Vec<AlignedToken>, sequence: usize, source: &str) -> Vec<Token> {
+    fn append(&mut self, tokens: Vec<AlignedToken>, sequence: usize) -> Vec<Token> {
         tokens
             .into_iter()
             .map(|token| {
-                let (start, end) = token.offsets;
-                self.offsets.push((
-                    source.floor_char_boundary(start),
-                    source.ceil_char_boundary(end),
-                ));
+                self.offsets.push(token.offsets);
                 self.word_ids.push(Some(token.word));
                 self.sequence_ids.push(Some(sequence));
                 token.id
@@ -533,84 +529,47 @@ struct AlignedToken {
     id: Token,
     offsets: (usize, usize),
     word: u32,
+    // Added tokens can match whitespace absent from their vocabulary spelling.
+    matched_whitespace: Option<TrimWhitespace>,
 }
 
-// The sequence walker is specialized for each output, so the ID-only path keeps its batched
-// model call and compiles out the closures that project token ranges.
-trait SequenceOutput {
-    const WITH_OFFSETS: bool;
-
-    fn special(&mut self, id: u32, project: impl FnOnce() -> (usize, usize));
-
-    fn tokenize(
-        &mut self,
-        model: &Model,
-        pre_tokens: PreTokens<'_>,
-        scratch: &mut ModelScratch,
-        project: impl Fn(usize, usize) -> (usize, usize),
-    ) -> Result<()>;
+#[derive(Clone, Copy)]
+struct TrimWhitespace {
+    leading: usize,
+    trailing: usize,
 }
 
-impl SequenceOutput for Vec<Token> {
-    const WITH_OFFSETS: bool = false;
-
-    fn special(&mut self, id: u32, _: impl FnOnce() -> (usize, usize)) {
-        self.push(id.into());
-    }
-
-    fn tokenize(
-        &mut self,
-        model: &Model,
-        pre_tokens: PreTokens<'_>,
-        scratch: &mut ModelScratch,
-        _: impl Fn(usize, usize) -> (usize, usize),
-    ) -> Result<()> {
-        self.reserve(pre_tokens.spans().len());
-        model.tokenize_spans(pre_tokens, scratch, self)
-    }
-}
-
-#[derive(Default)]
-struct AlignedSequence {
-    tokens: Vec<AlignedToken>,
-    word: u32,
-    ids: Vec<Token>,
-    offsets: Vec<(usize, usize)>,
-}
-
-impl SequenceOutput for AlignedSequence {
-    const WITH_OFFSETS: bool = true;
-
-    fn special(&mut self, id: u32, project: impl FnOnce() -> (usize, usize)) {
-        self.tokens.push(AlignedToken {
-            id: id.into(),
-            offsets: project(),
-            word: self.word,
-        });
-        self.word += 1;
-    }
-
-    fn tokenize(
-        &mut self,
-        model: &Model,
-        pre_tokens: PreTokens<'_>,
-        scratch: &mut ModelScratch,
-        project: impl Fn(usize, usize) -> (usize, usize),
-    ) -> Result<()> {
-        for (span, pre_token) in pre_tokens.iter() {
-            model.tokenize_with_offsets(pre_token, scratch, &mut self.ids, &mut self.offsets)?;
-            debug_assert_eq!(self.ids.len(), self.offsets.len());
-            let base = span.start as usize;
-            for (id, (start, end)) in self.ids.drain(..).zip(self.offsets.drain(..)) {
-                self.tokens.push(AlignedToken {
-                    id,
-                    offsets: project(base + start, base + end),
-                    word: self.word,
-                });
-            }
-            self.word += 1;
+impl TrimWhitespace {
+    fn of(text: &str) -> Self {
+        let space = crate::utils::byte_level::BYTES_CHAR_LOOKUP[b' ' as usize];
+        let is_space = |ch: &char| *ch == space || ch.is_whitespace();
+        Self {
+            leading: text.chars().take_while(is_space).count(),
+            trailing: text.chars().rev().take_while(is_space).count(),
         }
-        Ok(())
+    }
+}
+
+type AddedTokenAlignment = ((usize, usize), Option<TrimWhitespace>);
+
+fn push_added_token<const ALIGNED: bool>(
+    id: u32,
+    ids: &mut Vec<Token>,
+    tokens: &mut Vec<AlignedToken>,
+    word: &mut u32,
+    alignment: impl FnOnce() -> AddedTokenAlignment,
+) {
+    if ALIGNED {
+        let (offsets, matched_whitespace) = alignment();
+        tokens.push(AlignedToken {
+            id: id.into(),
+            offsets,
+            word: *word,
+            matched_whitespace,
+        });
+        *word += 1;
+    } else {
+        ids.push(id.into());
     }
 }
 
@@ -836,6 +795,9 @@ impl Tokenizer {
     ///
     /// This way, special / added tokens declared on raw or normalized text are both caught.
     /// The remaining text is pre-tokenized and run through the model span by span.
+    ///
+    /// When offsets are requested, each input is processed whole and the handle is ready when
+    /// this method returns. Batch inputs can still be processed in parallel.
     pub fn encode(&self, inputs: impl Into<Inputs>, options: &EncodeOptions) -> EncodeHandle {
         let inputs = inputs.into();
         assert!(
@@ -897,37 +859,29 @@ impl Tokenizer {
         scratch: &mut EncodeScratch,
     ) -> Result<Encoding> {
         let mut encode_side = |text| -> Result<Vec<AlignedToken>> {
-            let mut aligned = AlignedSequence::default();
-            self.encode_sequence_into(text, 0, options, scratch, &mut aligned)?;
-            Ok(aligned.tokens)
+            let mut tokens = Vec::new();
+            self.encode_sequence::<true>(text, 0, options, scratch, &mut Vec::new(), &mut tokens)?;
+            Ok(tokens)
         };
         let a_tokens = encode_side(a)?;
         let b_tokens = b.map(encode_side).transpose()?;
         let template = self.template(b_tokens.is_some());
         let (mut a_tokens, mut b_tokens) =
             self.truncate_for_template(template, a_tokens, b_tokens, options)?;
-        for &trim in self.inner.post_processor.byte_level_trim() {
-            let add_prefix_space = trim != ByteLevelTrim::All;
-            let a_prefixed = options.add_special_tokens
-                && matches!(trim, ByteLevelTrim::AfterBert | ByteLevelTrim::AfterRoberta);
-            self.trim_byte_level_offsets(a, &mut a_tokens, add_prefix_space, a_prefixed);
-            if let Some((text, tokens)) = b.zip(b_tokens.as_mut()) {
-                let b_prefixed = options.add_special_tokens && trim == ByteLevelTrim::AfterRoberta;
-                self.trim_byte_level_offsets(text, tokens, add_prefix_space, b_prefixed);
-            }
+        self.trim_byte_level_offsets(a, &mut a_tokens, false, options.add_special_tokens);
+        if let Some((text, tokens)) = b.zip(b_tokens.as_mut()) {
+            self.trim_byte_level_offsets(text, tokens, true, options.add_special_tokens);
         }
 
         let mut alignment = Alignment::default();
         if options.add_special_tokens {
             alignment.pad(template.prefix.len(), false);
         }
-        let a_ids = alignment.append(a_tokens, 0, a);
+        let a_ids = alignment.append(a_tokens, 0);
         if options.add_special_tokens {
             alignment.pad(template.infix.len(), false);
         }
-        let b_ids = b_tokens
-            .zip(b)
-            .map(|(tokens, text)| alignment.append(tokens, 1, text));
+        let b_ids = b_tokens.map(|tokens| alignment.append(tokens, 1));
         if options.add_special_tokens {
             alignment.pad(template.suffix.len(), false);
         }
@@ -942,28 +896,42 @@ impl Tokenizer {
         &self,
         input: &str,
         tokens: &mut [AlignedToken],
-        add_prefix_space: bool,
-        starts_with_special_token: bool,
+        second_sequence: bool,
+        add_special_tokens: bool,
     ) {
-        let is_space = |ch: &char| *ch == 'Ġ' || ch.is_whitespace();
+        let passes = self.inner.post_processor.byte_level_trim();
+        if passes.is_empty() {
+            return;
+        }
         for (index, token) in tokens.iter_mut().enumerate() {
-            let Some(value) = self.id_to_token(token.id.id()) else {
+            let Some(TrimWhitespace { leading, trailing }) =
+                token.matched_whitespace.or_else(|| {
+                    let value = self.inner.model.id_to_token(token.id.id())?;
+                    Some(TrimWhitespace::of(&value))
+                })
+            else {
                 continue;
             };
             let (start, end) = &mut token.offsets;
-            let leading = value.chars().take_while(is_space).count();
-            let trailing = value.chars().rev().take_while(is_space).count();
-            let first = (index == 0 && !starts_with_special_token) || *start == 0;
-            if leading != 0 && !(first && add_prefix_space && leading == 1) {
-                *start = input[*start..*end]
-                    .char_indices()
-                    .nth(leading)
-                    .map_or(*end, |(offset, _)| *start + offset);
-            }
-            if trailing != 0
-                && let Some((offset, _)) = input[..*end].char_indices().nth_back(trailing - 1)
-            {
-                *end = offset.max(*start);
+            for &trim in passes {
+                let prefixed = add_special_tokens
+                    && match trim {
+                        ByteLevelTrim::AfterBert => !second_sequence,
+                        ByteLevelTrim::AfterRoberta => true,
+                        _ => false,
+                    };
+                let first = (index == 0 && !prefixed) || *start == 0;
+                if leading != 0 && !(first && trim != ByteLevelTrim::All && leading == 1) {
+                    *start = input[*start..*end]
+                        .char_indices()
+                        .nth(leading)
+                        .map_or(*end, |(offset, _)| *start + offset);
+                }
+                if trailing != 0
+                    && let Some((offset, _)) = input[..*end].char_indices().nth_back(trailing - 1)
+                {
+                    *end = offset.max(*start);
+                }
             }
         }
     }
@@ -1036,53 +1004,70 @@ impl Tokenizer {
     ///
     /// `offset` is where `input` starts in its sequence: the parallel encoder hands over slices of
     /// a longer sequence, and `PrependScheme::First` needs to know which slice opens it.
-    fn encode_sequence_into<O: SequenceOutput>(
+    fn encode_sequence_into(
         &self,
         input: &str,
         offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
-        output: &mut O,
+        ids: &mut Vec<Token>,
     ) -> Result<()> {
+        self.encode_sequence::<false>(input, offset, options, scratch, ids, &mut Vec::new())
+    }
+
+    // The ID-only specialization keeps batched model calls and compiles out provenance.
+    fn encode_sequence<const ALIGNED: bool>(
+        &self,
+        input: &str,
+        offset: usize,
+        options: &EncodeOptions,
+        scratch: &mut EncodeScratch,
+        ids: &mut Vec<Token>,
+        tokens: &mut Vec<AlignedToken>,
+    ) -> Result<()> {
+        let mut word = 0;
+        let mut offsets = Vec::new();
         let vocab = &self.inner.added_vocabulary;
+        let trim = ALIGNED && !self.inner.post_processor.byte_level_trim().is_empty();
         for (segment, range) in segments_with_ranges(
             SpecialSegmentIterator::new(input, vocab, false, options.encode_special_tokens),
-            O::WITH_OFFSETS,
+            ALIGNED,
         ) {
             let (text, input_offset) = match segment {
                 Segment::SpecialToken(id) => {
-                    output.special(id, || (offset + range.start, offset + range.end));
+                    push_added_token::<ALIGNED>(id, ids, tokens, &mut word, || {
+                        let offsets = (offset + range.start, offset + range.end);
+                        (offsets, trim.then(|| TrimWhitespace::of(&input[range])))
+                    });
                     continue;
                 }
                 Segment::Text { text, input_offset } => (text, offset + input_offset),
             };
             let normalizers = &self.inner.normalizers;
-            let plain;
-            let aligned = O::WITH_OFFSETS
-                .then(|| aligned_normalizer::normalize_aligned(normalizers, text, input_offset))
-                .transpose()?;
-            let normalized = match &aligned {
-                Some(aligned) => aligned.text.as_ref(),
-                None => {
-                    plain = normalize_all(normalizers, text, input_offset)?;
-                    plain.as_ref()
-                }
+            let aligned = if ALIGNED {
+                aligned_normalizer::normalize_aligned(normalizers, text, input_offset)?
+            } else {
+                normalize_all(normalizers, text, input_offset)?.into()
             };
+            let normalized = aligned.text.as_ref();
             let project = |start, end| {
-                let (start, end) = aligned
-                    .as_ref()
-                    .expect("offset projection requires aligned text")
-                    .map_range(start, end);
+                let (start, end) = aligned.map_range(start, end);
                 (input_offset + start, input_offset + end)
             };
 
             for (segment, range) in segments_with_ranges(
                 SpecialSegmentIterator::new(normalized, vocab, true, options.encode_special_tokens),
-                O::WITH_OFFSETS,
+                ALIGNED,
             ) {
                 match segment {
                     Segment::SpecialToken(id) => {
-                        output.special(id, || project(range.start, range.end));
+                        push_added_token::<ALIGNED>(id, ids, tokens, &mut word, || {
+                            let offsets = project(range.start, range.end);
+                            (
+                                offsets,
+                                trim.then(|| TrimWhitespace::of(&normalized[range])),
+                            )
+                        });
                     }
                     Segment::Text { text, input_offset } => {
                         // Normalization can grow the text, so pre-token limits apply to this chunk.
@@ -1091,12 +1076,31 @@ impl Tokenizer {
                             &mut scratch.split,
                             &mut scratch.pre_tokens,
                         )?;
-                        output.tokenize(
-                            &self.inner.model,
-                            pre_tokens,
-                            &mut scratch.model,
-                            |start, end| project(input_offset + start, input_offset + end),
-                        )?;
+                        let model = &self.inner.model;
+                        if ALIGNED {
+                            for (span, pre_token) in pre_tokens.iter() {
+                                model.tokenize_with_offsets(
+                                    pre_token,
+                                    &mut scratch.model,
+                                    ids,
+                                    &mut offsets,
+                                )?;
+                                debug_assert_eq!(ids.len(), offsets.len());
+                                let base = input_offset + span.start as usize;
+                                for (id, (start, end)) in ids.drain(..).zip(offsets.drain(..)) {
+                                    tokens.push(AlignedToken {
+                                        id,
+                                        offsets: project(base + start, base + end),
+                                        word,
+                                        matched_whitespace: None,
+                                    });
+                                }
+                                word += 1;
+                            }
+                        } else {
+                            ids.reserve(pre_tokens.spans().len());
+                            model.tokenize_spans(pre_tokens, &mut scratch.model, ids)?;
+                        }
                     }
                 }
             }
@@ -1337,6 +1341,22 @@ pub enum Model {
     WordPiece(WordPiece),
 }
 
+// Every tokenization entry point pairs the model with its matching scratch variant.
+macro_rules! tokenize_with_scratch {
+    ($model:expr, $scratch:expr, $method:ident, $input:expr, $($output:expr),+) => {
+        match ($model, $scratch) {
+            (Self::BPE(model), ModelScratch::BPE(scratch)) => model.$method($input, scratch, $($output),+),
+            #[cfg(feature = "unigram")]
+            (Self::Unigram(model), ModelScratch::Unigram(scratch)) => model.$method($input, scratch, $($output),+),
+            #[cfg(feature = "wordlevel")]
+            (Self::WordLevel(model), ModelScratch::WordLevel(scratch)) => model.$method($input, scratch, $($output),+),
+            #[cfg(feature = "wordpiece")]
+            (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => model.$method($input, scratch, $($output),+),
+            _ => unreachable!(),
+        }
+    };
+}
+
 impl Model {
     fn tokenize_with_offsets(
         &self,
@@ -1345,24 +1365,7 @@ impl Model {
         ids: &mut Vec<Token>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
-        match (self, scratch) {
-            (Self::BPE(model), ModelScratch::BPE(scratch)) => {
-                model.tokenize_with_offsets(text, scratch, ids, offsets)
-            }
-            #[cfg(feature = "unigram")]
-            (Self::Unigram(model), ModelScratch::Unigram(scratch)) => {
-                model.tokenize_with_offsets(text, scratch, ids, offsets)
-            }
-            #[cfg(feature = "wordlevel")]
-            (Self::WordLevel(model), ModelScratch::WordLevel(scratch)) => {
-                model.tokenize_with_offsets(text, scratch, ids, offsets)
-            }
-            #[cfg(feature = "wordpiece")]
-            (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => {
-                model.tokenize_with_offsets(text, scratch, ids, offsets)
-            }
-            _ => unreachable!(),
-        }
+        tokenize_with_scratch!(self, scratch, tokenize_with_offsets, text, ids, offsets)
     }
 
     /// `id -> token` used by [`Tokenizer::decode`]
@@ -1428,24 +1431,7 @@ impl Tokenize for Model {
         scratch: &mut Self::Scratch,
         output: &mut Vec<Token>,
     ) -> Result<()> {
-        match (self, scratch) {
-            (Self::BPE(model), ModelScratch::BPE(scratch)) => {
-                model.tokenize(sequence, scratch, output)
-            }
-            #[cfg(feature = "unigram")]
-            (Self::Unigram(model), ModelScratch::Unigram(scratch)) => {
-                model.tokenize(sequence, scratch, output)
-            }
-            #[cfg(feature = "wordlevel")]
-            (Self::WordLevel(model), ModelScratch::WordLevel(scratch)) => {
-                model.tokenize(sequence, scratch, output)
-            }
-            #[cfg(feature = "wordpiece")]
-            (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => {
-                model.tokenize(sequence, scratch, output)
-            }
-            _ => unreachable!(),
-        }
+        tokenize_with_scratch!(self, scratch, tokenize, sequence, output)
     }
 
     // inlining was measured faster (4% e2e) on x86
@@ -1456,24 +1442,7 @@ impl Tokenize for Model {
         scratch: &mut Self::Scratch,
         output: &mut Vec<Token>,
     ) -> Result<()> {
-        match (self, scratch) {
-            (Self::BPE(model), ModelScratch::BPE(scratch)) => {
-                model.tokenize_spans(pre_tokens, scratch, output)
-            }
-            #[cfg(feature = "unigram")]
-            (Self::Unigram(model), ModelScratch::Unigram(scratch)) => {
-                model.tokenize_spans(pre_tokens, scratch, output)
-            }
-            #[cfg(feature = "wordlevel")]
-            (Self::WordLevel(model), ModelScratch::WordLevel(scratch)) => {
-                model.tokenize_spans(pre_tokens, scratch, output)
-            }
-            #[cfg(feature = "wordpiece")]
-            (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => {
-                model.tokenize_spans(pre_tokens, scratch, output)
-            }
-            _ => unreachable!(),
-        }
+        tokenize_with_scratch!(self, scratch, tokenize_spans, pre_tokens, output)
     }
 
     fn init_scratch(&self) -> Self::Scratch {

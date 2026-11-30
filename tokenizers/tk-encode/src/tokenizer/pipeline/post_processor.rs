@@ -15,6 +15,7 @@ fn push_type_ids(run: &[(Token, u8)], out: &mut Vec<u8>) {
 
 /// Whether a ByteLevel trim pass exempts the first token's prefix space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ByteLevelTrim {
     All,
     PreservePrefix,

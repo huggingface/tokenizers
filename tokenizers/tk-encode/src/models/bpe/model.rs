@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
-use crate::models::bpe::merge_multipass::{merge_multipass, merge_with_offsets};
+use crate::models::bpe::merge_multipass::merge_multipass;
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
@@ -108,21 +108,9 @@ impl BPE {
         }
 
         // Cached IDs do not retain which source bytes each symbol consumed.
-        let first_span = offsets.len();
         let symbols = &mut scratch.symbols;
-        let first_merge = self.convert_with_offsets(sequence, symbols, offsets);
-        merge_with_offsets(
-            &self.tables,
-            symbols,
-            first_merge,
-            &mut offsets[first_span..],
-        );
-        offsets.truncate(first_span + symbols.len());
-        output.extend(
-            symbols
-                .iter()
-                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-        );
+        self.merge_word_multipass::<true>(sequence, symbols, offsets);
+        self.push_tokens(symbols, output);
         Ok(())
     }
 
@@ -225,9 +213,38 @@ impl BPE {
             self.convert_queue(sequence, symbols, queue_scratch);
             merge_with_queue(&self.tables, symbols, queue_scratch);
         } else {
-            let first_merge = self.convert_multipass(sequence, symbols);
-            merge_multipass(&self.tables, symbols, first_merge);
+            self.merge_word_multipass::<false>(sequence, symbols, &mut Vec::new());
         }
+    }
+
+    #[inline]
+    fn merge_word_multipass<const OFFSETS: bool>(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        offsets: &mut Vec<(usize, usize)>,
+    ) {
+        let first = if OFFSETS { offsets.len() } else { 0 };
+        let first_merge = self.convert_multipass::<OFFSETS>(sequence, symbols, offsets);
+        let ranges = if OFFSETS {
+            &mut offsets[first..]
+        } else {
+            &mut []
+        };
+        merge_multipass::<OFFSETS>(&self.tables, symbols, first_merge, ranges);
+        if OFFSETS {
+            offsets.truncate(first + symbols.len());
+        }
+    }
+
+    /// The merge engines produce internal symbols; map them back to vocabulary IDs.
+    #[inline(always)]
+    fn push_tokens(&self, symbols: &[u32], output: &mut Vec<Token>) {
+        output.extend(
+            symbols
+                .iter()
+                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+        );
     }
 }
 
@@ -286,12 +303,7 @@ impl pipeline::Tokenize for BPE {
 
         let start = output.len();
         self.merge_word(sequence, symbols, queue);
-        // the merge engines work in internal ids; `unmap` takes them back to the vocab's own ids
-        output.extend(
-            symbols
-                .iter()
-                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-        );
+        self.push_tokens(symbols, output);
         if let Some(cache) = word_cache.as_mut()
             && let Some(at) = insert_at
         {
@@ -400,12 +412,7 @@ impl pipeline::Tokenize for BPE {
             unsafe { output.set_len(cursor) };
             let start = output.len();
             self.merge_word(sequence, symbols, queue);
-            // the merge engines work in internal ids; `unmap` takes them back to the vocab's own ids
-            output.extend(
-                symbols
-                    .iter()
-                    .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-            );
+            self.push_tokens(symbols, output);
 
             // We know the merge, we can cache it now
             if let Some(cache) = cache_slot.as_deref_mut()

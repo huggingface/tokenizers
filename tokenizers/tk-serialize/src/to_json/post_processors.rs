@@ -24,6 +24,7 @@ pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor
                 ByteLevelTrim::PreservePrefix => out.bool(true),
                 ByteLevelTrim::AfterBert => out.str("after_bert"),
                 ByteLevelTrim::AfterRoberta => out.str("after_roberta"),
+                other => return Err(format!("unknown ByteLevel trim pass: {other:?}").into()),
             }
         }
         out.arr_close();
