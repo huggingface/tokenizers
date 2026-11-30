@@ -36,7 +36,7 @@ Add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tokenizers = "1.0.0"
+tokenizers = "1.0.0-rc.5"
 ```
 
 The default features cover inference: every model, normalizer and pre-tokenizer, batch encoding
@@ -45,7 +45,7 @@ across threads, and writing a tokenizer back out as JSON.
 Downloading from the Hugging Face Hub is opt-in:
 
 ```toml
-tokenizers = { version = "1.0.0", features = ["http"] }
+tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
 ```
 
 Training is not in this crate yet, because its API will still change. To train a model,
@@ -55,7 +55,7 @@ For a smaller build, turn the defaults off and keep only what your `tokenizer.js
 A config that names a component you compiled out fails at load.
 
 ```toml
-tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
+tokenizers = { version = "1.0.0-rc.5", default-features = false, features = ["bpe"] }
 ```
 
 | Feature | Default | What it turns on |
