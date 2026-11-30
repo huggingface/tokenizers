@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use tk::pipeline;
 use tk::vocab::bucket_added_vocabulary::AddedToken;
@@ -157,6 +157,35 @@ impl Tokenizer {
     #[pyo3(signature = (model))]
     fn new(model: Bound<'_, Model>) -> Self {
         Self::from_spec(TokenizerSpec::from_model(Model::spec(&model).clone()))
+    }
+
+    /// A tokenizer made of a SentencePiece `model` and SentencePiece's whitespace rules.
+    /// Set the other components afterwards.
+    ///
+    /// The flags are the fields of the same name in the `normalizer_spec` of a `.model` file.
+    /// They apply to each piece of text between added tokens with `normalized=False`.
+    /// The tokenizer shares `model`, as `Tokenizer(model)` does.
+    ///
+    /// Args:
+    ///     model:
+    ///         The model that turns words into ids.
+    ///     add_dummy_prefix:
+    ///         Writes a `▁` in front of the text, even when it already starts with one.
+    ///     remove_extra_whitespaces:
+    ///         Drops the spaces at the start of the text and the `▁` at its end, and writes one
+    ///         `▁` for each run of spaces.
+    #[staticmethod]
+    #[pyo3(signature = (model, *, add_dummy_prefix=true, remove_extra_whitespaces=true))]
+    fn from_sentencepiece(
+        model: Bound<'_, Model>,
+        add_dummy_prefix: bool,
+        remove_extra_whitespaces: bool,
+    ) -> Self {
+        Self::from_spec(TokenizerSpec::from_sentencepiece(
+            Model::spec(&model).clone(),
+            add_dummy_prefix,
+            remove_extra_whitespaces,
+        ))
     }
 
     /// Loads a tokenizer from a `tokenizer.json` file.
@@ -559,6 +588,37 @@ impl TokenizerSpec {
             post_processor: None,
             decoder: None,
             model: Some(model),
+        }
+    }
+
+    /// A tokenizer made of a SentencePiece `model`, with a normalizer that rewrites whitespace
+    /// as SentencePiece's `Normalizer::Normalize` does.
+    pub(crate) fn from_sentencepiece(
+        model: ComponentSpec,
+        add_dummy_prefix: bool,
+        remove_extra_whitespaces: bool,
+    ) -> Self {
+        let replace_regex = |pattern: &str, content: &str| json!({"type": "Replace", "pattern": {"Regex": pattern}, "content": content});
+        let mut normalizers: Vec<Value> = Vec::new();
+        if remove_extra_whitespaces {
+            normalizers.push(replace_regex("^ +", ""));
+            normalizers.push(replace_regex(" +", " "));
+        }
+        normalizers.push(json!({"type": "Replace", "pattern": {"String": " "}, "content": "▁"}));
+        if remove_extra_whitespaces {
+            // SentencePiece also strips a trailing `▁` the text itself carried.
+            normalizers.push(replace_regex("▁+$", ""));
+        }
+        if add_dummy_prefix {
+            normalizers.push(json!({"type": "Prepend", "prepend": "▁"}));
+        }
+        let Value::Object(normalizer) = json!({"type": "Sequence", "normalizers": normalizers})
+        else {
+            unreachable!("`json!` of an object literal is an object");
+        };
+        Self {
+            normalizer: Some(ComponentSpec::from_json(Normalizer::ITEMS_KEY, normalizer)),
+            ..Self::from_model(model)
         }
     }
 
