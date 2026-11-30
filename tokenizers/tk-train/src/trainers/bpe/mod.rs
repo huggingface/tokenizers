@@ -431,7 +431,7 @@ impl BpeTrainer {
         words: &[Word],
         counts: &[u64],
         p: &Option<ProgressBar>,
-    ) -> (AHashMap<Pair, i32>, AHashMap<Pair, AHashSet<usize>>) {
+    ) -> (AHashMap<Pair, i64>, AHashMap<Pair, AHashSet<usize>>) {
         words
             .maybe_par_iter()
             .enumerate()
@@ -439,13 +439,25 @@ impl BpeTrainer {
                 let mut pair_counts = AHashMap::new();
                 let mut where_to_update: AHashMap<Pair, AHashSet<usize>> = AHashMap::new();
 
-                for window in word.get_chars().windows(2) {
-                    let cur_pair: Pair = (window[0], window[1]);
+                let mut chars = word.get_chars_iter();
+                let mut prev = match chars.next() {
+                    Some(c) => c,
+                    None => {
+                        if let Some(p) = &p {
+                            p.inc(1);
+                        }
+                        return (pair_counts, where_to_update);
+                    }
+                };
+                for cur in chars {
+                    let cur_pair: Pair = (prev, cur);
 
                     // Initialize pair_counts and where_to_update for this pair if we just saw it
                     // Then update counts
-                    *pair_counts.entry(cur_pair).or_default() += counts[i] as i32;
+                    *pair_counts.entry(cur_pair).or_default() += counts[i] as i64;
                     where_to_update.entry(cur_pair).or_default().insert(i);
+
+                    prev = cur;
                 }
 
                 if let Some(p) = &p {
@@ -627,7 +639,7 @@ impl BpeTrainer {
 
             // Introduce new formed pairs
             for ((pair, change), iw) in changes {
-                let count = change * counts[iw] as i32;
+                let count = change * counts[iw] as i64;
                 *pair_counts.entry(pair).or_default() += count;
                 if change > 0 {
                     where_to_update.entry(pair).or_default().insert(iw);

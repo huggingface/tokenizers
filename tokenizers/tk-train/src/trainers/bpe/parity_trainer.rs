@@ -640,10 +640,18 @@ impl ParityBpeTrainer {
                 let mut pair_counts: AHashMap<Pair, i64> = AHashMap::new();
                 let mut where_to_update: AHashMap<Pair, AHashSet<usize>> = AHashMap::new();
 
-                for window in word.get_chars().windows(2) {
-                    let cur_pair: Pair = (window[0], window[1]);
+                let mut chars = word.get_chars_iter();
+                let mut prev = match chars.next() {
+                    Some(c) => c,
+                    None => {
+                        return (pair_counts, where_to_update);
+                    }
+                };
+                for cur in chars {
+                    let cur_pair: Pair = (prev, cur);
                     *pair_counts.entry(cur_pair).or_default() += counts[i] as i64;
                     where_to_update.entry(cur_pair).or_default().insert(i);
+                    prev = cur;
                 }
 
                 (pair_counts, where_to_update)
@@ -1506,7 +1514,7 @@ impl ParityBpeTrainer {
         let word_start = WordPtr(words.as_mut_ptr());
 
         #[allow(clippy::type_complexity)]
-        let changes: Vec<(Vec<(Pair, i32)>, usize, i64)> = positions
+        let changes: Vec<(Vec<(Pair, i64)>, usize, i64)> = positions
             .maybe_par_iter()
             .map(|&i| unsafe {
                 // Edition ≥2021 closures capture the `.0` field (a non-Sync raw
@@ -1528,7 +1536,7 @@ impl ParityBpeTrainer {
         for (merge_changes, iw, reduction) in changes {
             length_reduction += reduction;
             for (change_pair, change) in merge_changes {
-                let count = change as i64 * counts[iw] as i64;
+                let count = change * counts[iw] as i64;
                 *pair_counts.entry(change_pair).or_default() += count;
                 if change > 0 {
                     where_to_update.entry(change_pair).or_default().insert(iw);

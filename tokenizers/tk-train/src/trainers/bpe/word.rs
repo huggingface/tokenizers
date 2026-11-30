@@ -102,8 +102,8 @@ impl Word {
         c2: u32,
         replacement: u32,
         max_length: usize,
-    ) -> Vec<(Pair, i32)> {
-        let mut changes: Vec<(Pair, i32)> = vec![];
+    ) -> Vec<(Pair, i64)> {
+        let mut changes: Vec<(Pair, i64)> = vec![];
         let mut i = 0;
         loop {
             if i >= self.symbols.len() {
@@ -132,9 +132,9 @@ impl Word {
                     }
                 }
 
-                self.symbols.insert(i, new_s); // Insert replacement before first char of pair
-                self.symbols.remove(i + 1); // Remove first char of pair
-                self.symbols.remove(i + 1); // And then the second
+                // Replace the pair in place: overwrite the first symbol and drop the second.
+                self.symbols[i] = new_s;
+                self.symbols.remove(i + 1);
 
                 // If there are other characters after the pair
                 if i < self.symbols.len() - 1 {
@@ -200,10 +200,10 @@ mod tests {
         assert_eq!(
             changes,
             &[
-                ((1u32, 2u32), -1i32), // count for ('e', 'l') should be decreased by 1.
-                ((1u32, 4u32), 1i32),  // count for ('e', 'll') should be increased by 1.
-                ((2u32, 3u32), -1i32), // count for ('l', 'o') should be decreased by 1.
-                ((4u32, 3u32), 1i32),  // count for ('ll', 'o') should be increased by 1.
+                ((1u32, 2u32), -1i64), // count for ('e', 'l') should be decreased by 1.
+                ((1u32, 4u32), 1i64),  // count for ('e', 'll') should be increased by 1.
+                ((2u32, 3u32), -1i64), // count for ('l', 'o') should be decreased by 1.
+                ((4u32, 3u32), 1i64),  // count for ('ll', 'o') should be increased by 1.
             ]
         );
     }
@@ -235,10 +235,10 @@ mod tests {
         assert_eq!(
             changes,
             &[
-                ((1u32, 2u32), -1i32), // count for ('e', 'l') should be decreased by 1.
-                // ((1u32, 4u32), 1i32),  Missing since this would be larger than 2
-                ((2u32, 3u32), -1i32), // count for ('l', 'o') should be decreased by 1.
-                                       // ((4u32, 3u32), 1i32), Missing since this would be larger than 2
+                ((1u32, 2u32), -1i64), // count for ('e', 'l') should be decreased by 1.
+                // ((1u32, 4u32), 1i64),  Missing since this would be larger than 2
+                ((2u32, 3u32), -1i64), // count for ('l', 'o') should be decreased by 1.
+                                       // ((4u32, 3u32), 1i64), Missing since this would be larger than 2
             ]
         );
     }

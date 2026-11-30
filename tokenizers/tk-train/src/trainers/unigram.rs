@@ -15,7 +15,7 @@ use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
 type SentencePiece = (String, f64);
 
 // A full sentence or word + it's count within the dataset
-type Sentence = (String, u32);
+type Sentence = (String, u64);
 
 fn digamma(mut x: f64) -> f64 {
     let mut result = 0.0;
@@ -63,7 +63,7 @@ pub struct UnigramTrainer {
 
     pub max_piece_length: usize,
     seed_size: usize,
-    words: AHashMap<String, u32>,
+    words: AHashMap<String, u64>,
 }
 
 /// Builds a [`UnigramTrainer`]. Every field has a default, so `build` cannot fail -- the
@@ -79,7 +79,7 @@ pub struct UnigramTrainerBuilder {
     unk_token: Option<Option<String>>,
     max_piece_length: Option<usize>,
     seed_size: Option<usize>,
-    words: Option<AHashMap<String, u32>>,
+    words: Option<AHashMap<String, u64>>,
 }
 
 impl UnigramTrainerBuilder {
@@ -128,7 +128,7 @@ impl UnigramTrainerBuilder {
         self
     }
 
-    pub fn words(&mut self, words: AHashMap<String, u32>) -> &mut Self {
+    pub fn words(&mut self, words: AHashMap<String, u64>) -> &mut Self {
         self.words = Some(words);
         self
     }
@@ -262,10 +262,21 @@ impl UnigramTrainer {
     }
 
     fn required_chars(&self, word_counts: &[Sentence]) -> AHashSet<String> {
-        word_counts
-            .iter()
-            .flat_map(|(s, _count)| s.chars())
-            .chain(self.initial_alphabet.iter().copied())
+        // `char` is at most U+10FFFF, so a bitmap dedupes the corpus in one pass instead of
+        // allocating a `String` per character occurrence.
+        let mut seen = vec![false; char::MAX as usize + 1];
+        for (sentence, _count) in word_counts {
+            for c in sentence.chars() {
+                seen[c as usize] = true;
+            }
+        }
+        for c in &self.initial_alphabet {
+            seen[*c as usize] = true;
+        }
+        seen.iter()
+            .enumerate()
+            .filter(|&(_, present)| *present)
+            .map(|(code, _)| char::from_u32(code as u32).expect("a char code point"))
             .map(|c| c.to_string())
             .collect()
     }
@@ -277,7 +288,7 @@ impl UnigramTrainer {
         // Put all sentences in a string, separated by \0
         let total: usize = sentences.iter().map(|(s, _)| s.len()).sum::<usize>() + sentences.len();
         let mut flat_string = String::with_capacity(total);
-        let mut all_chars: AHashMap<char, u32> = AHashMap::new();
+        let mut all_chars = vec![0u64; char::MAX as usize + 1];
         let c_sentence_boundary = '\0';
         for (string, n) in sentences {
             if string.is_empty() {
@@ -290,7 +301,7 @@ impl UnigramTrainer {
             flat_string.push(c_sentence_boundary);
             for c in string.chars() {
                 if c != c_sentence_boundary {
-                    *all_chars.entry(c).or_insert(0) += n;
+                    all_chars[c as usize] += n;
                 }
             }
         }
@@ -302,7 +313,12 @@ impl UnigramTrainer {
         //  Basic chars need to be in sentence pieces.
         let mut seed_sentencepieces: Vec<SentencePiece> = vec![];
 
-        let mut sall_chars: Vec<_> = all_chars.into_iter().map(|(a, b)| (b, a)).collect();
+        let mut sall_chars: Vec<_> = all_chars
+            .iter()
+            .enumerate()
+            .filter(|&(_, count)| *count > 0)
+            .map(|(code, count)| (*count, char::from_u32(code as u32).unwrap()))
+            .collect();
         // Reversed order
         sall_chars.sort_by_key(|&(count, character)| (Reverse(count), character));
         let mut substr_index: Vec<_> = suffix
@@ -327,11 +343,11 @@ impl UnigramTrainer {
 
         // Fill seed_sentencepieces
         for (count, character) in sall_chars {
-            seed_sentencepieces.push((character.to_string(), count.into()));
+            seed_sentencepieces.push((character.to_string(), count as f64));
         }
 
         // sort by decreasing score
-        substr_index.sort_by_key(|&a| Reverse(a));
+        substr_index.sort_by_key(|&a| std::cmp::Reverse(a));
         for (score, char_string) in substr_index {
             // Just in case
             assert!(self.is_valid_sentencepiece(char_string));
@@ -351,7 +367,7 @@ impl UnigramTrainer {
         sentences: &[Sentence],
     ) -> Vec<SentencePiece> {
         let mut always_keep = vec![true; pieces.len()];
-        let mut alternatives: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
+        let mut alternatives: Vec<Option<Vec<usize>>> = vec![None; pieces.len()];
 
         let bos_id = pieces.len() + 1;
         let eos_id = pieces.len() + 2;
@@ -361,13 +377,15 @@ impl UnigramTrainer {
         // from the vocabulary.
         // To do so, we take the second best segmentation of sentencepiece[i].
         // alternatives[i] stores the sequence of second best sentencepieces.
+        // Reuse a single lattice across vocabulary pieces.
+        let mut lattice = Lattice::from("", bos_id, eos_id);
         for (id, (token, _score)) in pieces.iter().enumerate() {
             // Always keep unk.
             if id == 0 {
                 always_keep[id] = false;
                 continue;
             }
-            let mut lattice = Lattice::from(token, bos_id, eos_id);
+            lattice.set_sentence(token);
             model.populate_nodes(&mut lattice);
 
             let nbests = lattice.nbest(2);
@@ -379,7 +397,7 @@ impl UnigramTrainer {
                 always_keep[id] = true;
                 for node in &nbests[1] {
                     let alt_id = node.id;
-                    alternatives[id].push(alt_id);
+                    alternatives[id].get_or_insert_with(Vec::new).push(alt_id);
                 }
             }
         }
@@ -436,7 +454,7 @@ impl UnigramTrainer {
             if freq[id] == 0.0 && !always_keep[id] {
                 // not found in Viterbi path. Can remove this entry safely.
                 continue;
-            } else if alternatives[id].is_empty() {
+            } else if alternatives[id].as_ref().is_none_or(|v| v.is_empty()) {
                 // no alternatives. Keeps this entry.
                 new_pieces.push((token.to_string(), *score));
             } else {
@@ -454,11 +472,11 @@ impl UnigramTrainer {
                 // new_sum = current_sum - freq[i] + freq[i] * alternatives.size()
                 //         = current_sum + freq[i] (alternatives - 1)
 
-                let logsum_alt = (sum + freq[id] * (alternatives.len() - 1) as f64).ln();
+                let logsum_alt = (sum + freq[id] * (alternatives[id].as_ref().unwrap().len() as f64 - 1.0)).ln();
 
                 // The frequencies of alternatives are increased by freq[i].
                 let mut logprob_alt = 0.0;
-                for n in &alternatives[id] {
+                for n in alternatives[id].as_ref().unwrap() {
                     logprob_alt += (freq[*n] + freq[id]).ln() - logsum_alt;
                 }
 
@@ -508,16 +526,16 @@ impl UnigramTrainer {
         }
     }
 
-    fn run_e_step(&self, model: &Unigram, sentences: &[Sentence]) -> (f64, u32, Vec<f64>) {
-        let all_sentence_freq: u32 = sentences.iter().map(|(_a, b)| *b).sum();
+    fn run_e_step(&self, model: &Unigram, sentences: &[Sentence]) -> (f64, u64, Vec<f64>) {
+        let all_sentence_freq: u64 = sentences.iter().map(|(_a, b)| *b).sum();
 
         let chunk_size = std::cmp::max(sentences.len() / current_num_threads(), 1);
-        let collected: (f64, u32, Vec<f64>) = sentences
+        let collected: (f64, u64, Vec<f64>) = sentences
             .maybe_par_chunks(chunk_size)
             .map(|sentences_chunk| {
                 let mut expected: Vec<f64> = vec![0.0; model.len()];
                 let mut objs: f64 = 0.0;
-                let mut ntokens: u32 = 0;
+                let mut ntokens: u64 = 0;
                 let mut lattice =
                     Lattice::from(sentences_chunk[0].0.as_str(), model.bos_id, model.eos_id);
 
@@ -532,7 +550,7 @@ impl UnigramTrainer {
                     if log::log_enabled!(log::Level::Debug) {
                         let mut ids = Vec::new();
                         lattice.viterbi_token_ids(&mut ids);
-                        ntokens += ids.len() as u32;
+                        ntokens += ids.len() as u64;
                     }
                     objs -= z / (all_sentence_freq as f64);
                 }
@@ -652,7 +670,7 @@ impl UnigramTrainer {
                     new_model.len(),
                     _objective,
                     _num_tokens,
-                    _num_tokens as f64 / model.len() as f64
+                    _num_tokens as f64 / new_model.len() as f64
                 );
                 if let Some(p) = &progress {
                     p.inc(1);
@@ -698,7 +716,7 @@ impl Trainer for UnigramTrainer {
         S: AsRef<str> + Send,
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
-        let words: Result<AHashMap<String, u32>> = iterator
+        let words: Result<AHashMap<String, u64>> = iterator
             .maybe_par_bridge()
             .map(|sequence| {
                 let words = process(sequence.as_ref())?;
@@ -923,6 +941,297 @@ mod tests {
     }
 
     #[test]
+    fn training_preserves_token_probabilities_for_dump_corpus() {
+        let templates = ["the quick brown fox jumps over the lazy dog"];
+        let corpus: Vec<String> = (0..5_000usize)
+            .map(|index| format!("{} sample{:08}", templates[index % templates.len()], index))
+            .collect();
+        let mut trainer = UnigramTrainer::builder()
+            .show_progress(false)
+            .vocab_size(256)
+            .n_sub_iterations(2)
+            .seed_size(50_000)
+            .build()
+            .unwrap();
+        trainer
+            .feed(corpus.iter().map(String::as_str), |sentence| {
+                Ok(vec![sentence.to_owned()])
+            })
+            .unwrap();
+        let mut model = Unigram::default();
+        trainer.train(&mut model).unwrap();
+
+        // Golden token probabilities (bit-exact) for this corpus, used to catch
+        // regressions in optimized training paths.
+        let expected: Vec<(String, u64)> = vec![
+        (" ".to_string(), 13834694920946266472u64),
+        ("0".to_string(), 13841779599036102871u64),
+        ("00".to_string(), 13843278461317164080u64),
+        ("01".to_string(), 13843277109706782975u64),
+        ("02".to_string(), 13843277109781433352u64),
+        ("03".to_string(), 13843277109833694268u64),
+        ("04".to_string(), 13843274963836907469u64),
+        ("05".to_string(), 13843022941862051463u64),
+        ("055".to_string(), 13845343202983068528u64),
+        ("056".to_string(), 13845343202983056004u64),
+        ("057".to_string(), 13845343202983047654u64),
+        ("058".to_string(), 13845343202983047654u64),
+        ("059".to_string(), 13845343203024198492u64),
+        ("06".to_string(), 13843022941862052055u64),
+        ("065".to_string(), 13845343202983068528u64),
+        ("066".to_string(), 13845343202983056003u64),
+        ("067".to_string(), 13845343205072696158u64),
+        ("068".to_string(), 13845343205072696158u64),
+        ("069".to_string(), 13845343205111407566u64),
+        ("07".to_string(), 13843022941862052458u64),
+        ("075".to_string(), 13845343205072715856u64),
+        ("076".to_string(), 13845343205072703389u64),
+        ("077".to_string(), 13845343205072695083u64),
+        ("078".to_string(), 13845343205072695083u64),
+        ("079".to_string(), 13845343205111406489u64),
+        ("08".to_string(), 13843022941862052460u64),
+        ("085".to_string(), 13845343205072715856u64),
+        ("086".to_string(), 13845343205072703389u64),
+        ("087".to_string(), 13845343205072695083u64),
+        ("088".to_string(), 13845343205072695083u64),
+        ("089".to_string(), 13845343205111406489u64),
+        ("09".to_string(), 13843022941862057822u64),
+        ("095".to_string(), 13845343205066117139u64),
+        ("096".to_string(), 13845343205066104673u64),
+        ("097".to_string(), 13845343205066096360u64),
+        ("098".to_string(), 13845343205066096360u64),
+        ("099".to_string(), 13845343205104822717u64),
+        ("1".to_string(), 13841911959174129158u64),
+        ("10".to_string(), 13843280614766646987u64),
+        ("11".to_string(), 13843278177599233760u64),
+        ("12".to_string(), 13843278177672572717u64),
+        ("13".to_string(), 13843278177739389492u64),
+        ("14".to_string(), 13843274544003715058u64),
+        ("15".to_string(), 13843022941866167300u64),
+        ("155".to_string(), 13845342096101581526u64),
+        ("156".to_string(), 13845342096101569134u64),
+        ("157".to_string(), 13845342096101560874u64),
+        ("158".to_string(), 13845342096101560874u64),
+        ("159".to_string(), 13845342096141652135u64),
+        ("16".to_string(), 13843022941866172809u64),
+        ("165".to_string(), 13845342096101581526u64),
+        ("166".to_string(), 13845342096101569134u64),
+        ("167".to_string(), 13845342064634236316u64),
+        ("168".to_string(), 13845342064634236316u64),
+        ("169".to_string(), 13845342064673194991u64),
+        ("17".to_string(), 13843022941866176482u64),
+        ("175".to_string(), 13845342064634255888u64),
+        ("176".to_string(), 13845342064634243502u64),
+        ("177".to_string(), 13845342064634235245u64),
+        ("178".to_string(), 13845342064634235245u64),
+        ("179".to_string(), 13845342064673193924u64),
+        ("18".to_string(), 13843022941866176482u64),
+        ("185".to_string(), 13845342064634255888u64),
+        ("186".to_string(), 13845342064634243502u64),
+        ("187".to_string(), 13845342064634235245u64),
+        ("188".to_string(), 13845342064634235245u64),
+        ("189".to_string(), 13845342064673193924u64),
+        ("19".to_string(), 13843022941863844201u64),
+        ("194".to_string(), 13845467976292207983u64),
+        ("195".to_string(), 13845342064628518681u64),
+        ("196".to_string(), 13845342064628506296u64),
+        ("197".to_string(), 13845342064628498038u64),
+        ("198".to_string(), 13845342064628498038u64),
+        ("199".to_string(), 13845342064667466783u64),
+        ("2".to_string(), 13841911959159712598u64),
+        ("20".to_string(), 13843280614772429454u64),
+        ("21".to_string(), 13843278177604934209u64),
+        ("22".to_string(), 13843278177678273224u64),
+        ("23".to_string(), 13843278177745089972u64),
+        ("24".to_string(), 13843274544009339866u64),
+        ("25".to_string(), 13843022941863835567u64),
+        ("254".to_string(), 13845467976292203076u64),
+        ("255".to_string(), 13845342095965328473u64),
+        ("256".to_string(), 13845342095965316083u64),
+        ("257".to_string(), 13845342095965307821u64),
+        ("258".to_string(), 13845342095965307821u64),
+        ("259".to_string(), 13845342096005395996u64),
+        ("26".to_string(), 13843022941863841075u64),
+        ("264".to_string(), 13845467976292201257u64),
+        ("265".to_string(), 13845342095965328473u64),
+        ("266".to_string(), 13845342095965316083u64),
+        ("267".to_string(), 13845342064497346486u64),
+        ("268".to_string(), 13845342064497346486u64),
+        ("269".to_string(), 13845342064536302023u64),
+        ("27".to_string(), 13843022941863844748u64),
+        ("274".to_string(), 13845467976292200045u64),
+        ("275".to_string(), 13845342064497366050u64),
+        ("276".to_string(), 13845342064497353671u64),
+        ("277".to_string(), 13845342064497345413u64),
+        ("278".to_string(), 13845342064497345413u64),
+        ("279".to_string(), 13845342064536300956u64),
+        ("28".to_string(), 13843022941863844748u64),
+        ("284".to_string(), 13845467976292200045u64),
+        ("285".to_string(), 13845342064497366050u64),
+        ("286".to_string(), 13845342064497353671u64),
+        ("287".to_string(), 13845342064497345413u64),
+        ("288".to_string(), 13845342064497345413u64),
+        ("289".to_string(), 13845342064536300956u64),
+        ("29".to_string(), 13843022941863846701u64),
+        ("294".to_string(), 13845467976292170330u64),
+        ("295".to_string(), 13845342064490660040u64),
+        ("296".to_string(), 13845342064490647657u64),
+        ("297".to_string(), 13845342064490639404u64),
+        ("298".to_string(), 13845342064490639404u64),
+        ("299".to_string(), 13845342064529610300u64),
+        ("3".to_string(), 13841911959059846797u64),
+        ("30".to_string(), 13843280614828126493u64),
+        ("31".to_string(), 13843278177658408856u64),
+        ("32".to_string(), 13843278177732416123u64),
+        ("33".to_string(), 13843278177799233261u64),
+        ("34".to_string(), 13843274544061547161u64),
+        ("35".to_string(), 13843022941863835717u64),
+        ("354".to_string(), 13845467976292200680u64),
+        ("355".to_string(), 13845342095956088113u64),
+        ("356".to_string(), 13845342095956075722u64),
+        ("357".to_string(), 13845342095956067460u64),
+        ("358".to_string(), 13845342095956067460u64),
+        ("359".to_string(), 13845342095996156040u64),
+        ("36".to_string(), 13843153515066075681u64),
+        ("364".to_string(), 13845458721577493232u64),
+        ("365".to_string(), 13845342095942771388u64),
+        ("366".to_string(), 13845342095942758350u64),
+        ("367".to_string(), 13845342064474575234u64),
+        ("368".to_string(), 13845342064474575234u64),
+        ("369".to_string(), 13845342064513531174u64),
+        ("37".to_string(), 13843153515066080517u64),
+        ("374".to_string(), 13845458721577491859u64),
+        ("375".to_string(), 13845342064474595886u64),
+        ("376".to_string(), 13845342064474582851u64),
+        ("377".to_string(), 13845342064474574170u64),
+        ("378".to_string(), 13845342064474574170u64),
+        ("379".to_string(), 13845342064513530109u64),
+        ("38".to_string(), 13843153515066080517u64),
+        ("384".to_string(), 13845458721577491859u64),
+        ("385".to_string(), 13845342064474595886u64),
+        ("386".to_string(), 13845342064474582851u64),
+        ("387".to_string(), 13845342064474574170u64),
+        ("388".to_string(), 13845342064474574170u64),
+        ("389".to_string(), 13845342064513530109u64),
+        ("39".to_string(), 13843153515066092413u64),
+        ("394".to_string(), 13845458721577457977u64),
+        ("395".to_string(), 13845342064467889783u64),
+        ("396".to_string(), 13845342064467876758u64),
+        ("397".to_string(), 13845342064467868066u64),
+        ("398".to_string(), 13845342064467868066u64),
+        ("399".to_string(), 13845342064506839370u64),
+        ("4".to_string(), 13842191473637325948u64),
+        ("40".to_string(), 13843285487731679038u64),
+        ("41".to_string(), 13843281123266053503u64),
+        ("42".to_string(), 13843281123339723225u64),
+        ("43".to_string(), 13843281123430056539u64),
+        ("44".to_string(), 13843274959345954138u64),
+        ("45".to_string(), 13843153515072983770u64),
+        ("454".to_string(), 13845458721576740881u64),
+        ("455".to_string(), 13845340413739453645u64),
+        ("456".to_string(), 13845340413739440738u64),
+        ("457".to_string(), 13845340413739432133u64),
+        ("458".to_string(), 13845340413739432133u64),
+        ("459".to_string(), 13845340413778873823u64),
+        ("46".to_string(), 13843153515072991040u64),
+        ("464".to_string(), 13845458721576738823u64),
+        ("465".to_string(), 13845340413739453645u64),
+        ("466".to_string(), 13845340413739440738u64),
+        ("467".to_string(), 13845340382783656584u64),
+        ("468".to_string(), 13845340382783656584u64),
+        ("469".to_string(), 13845340382821984374u64),
+        ("47".to_string(), 13843153515072995888u64),
+        ("474".to_string(), 13845458721576737449u64),
+        ("475".to_string(), 13845340382783677031u64),
+        ("476".to_string(), 13845340382783664130u64),
+        ("477".to_string(), 13845340382783655535u64),
+        ("478".to_string(), 13845340382783655535u64),
+        ("479".to_string(), 13845340382821983315u64),
+        ("48".to_string(), 13843153515072995888u64),
+        ("484".to_string(), 13845458721576737449u64),
+        ("485".to_string(), 13845340382783677031u64),
+        ("486".to_string(), 13845340382783664130u64),
+        ("487".to_string(), 13845340382783655535u64),
+        ("488".to_string(), 13845340382783655535u64),
+        ("489".to_string(), 13845340382821983315u64),
+        ("49".to_string(), 13843153515073007795u64),
+        ("494".to_string(), 13845458721576703502u64),
+        ("495".to_string(), 13845340382777081812u64),
+        ("496".to_string(), 13845340382777068911u64),
+        ("497".to_string(), 13845340382777060316u64),
+        ("498".to_string(), 13845340382777060316u64),
+        ("499".to_string(), 13845340382815403214u64),
+        ("5".to_string(), 13845467976292207983u64),
+        ("55".to_string(), 13844232893510528362u64),
+        ("56".to_string(), 13844232893510533246u64),
+        ("57".to_string(), 13844232893510536500u64),
+        ("58".to_string(), 13844232893510536500u64),
+        ("59".to_string(), 13844232893482497092u64),
+        ("6".to_string(), 13845467919997212641u64),
+        ("65".to_string(), 13844232893510450543u64),
+        ("66".to_string(), 13844232893510455425u64),
+        ("67".to_string(), 13844232910729492148u64),
+        ("68".to_string(), 13844232910729492148u64),
+        ("69".to_string(), 13844232910702420704u64),
+        ("7".to_string(), 13845467863702217299u64),
+        ("75".to_string(), 13844232910729486725u64),
+        ("76".to_string(), 13844232910729491596u64),
+        ("77".to_string(), 13844232910729494842u64),
+        ("78".to_string(), 13844232910729494842u64),
+        ("79".to_string(), 13844232910702423400u64),
+        ("8".to_string(), 13845467807407221957u64),
+        ("85".to_string(), 13844232910729486725u64),
+        ("86".to_string(), 13844232910729491596u64),
+        ("87".to_string(), 13844232910729494842u64),
+        ("88".to_string(), 13844232910729494842u64),
+        ("89".to_string(), 13844232910702423400u64),
+        ("9".to_string(), 13845467751112226614u64),
+        ("95".to_string(), 13844232910734002156u64),
+        ("96".to_string(), 13844232910734007026u64),
+        ("97".to_string(), 13844232910734010273u64),
+        ("98".to_string(), 13844232910734010273u64),
+        ("99".to_string(), 13844232910706928939u64),
+        ("a".to_string(), 13838500800256763020u64),
+        ("b".to_string(), 13838500800256763024u64),
+        ("c".to_string(), 13838500800256763016u64),
+        ("d".to_string(), 13845467694817231272u64),
+        ("e".to_string(), 13838500800256763024u64),
+        ("f".to_string(), 13838500800256763036u64),
+        ("g".to_string(), 13845467638522235930u64),
+        ("h".to_string(), 13845467582227240588u64),
+        ("i".to_string(), 13838500800256763012u64),
+        ("j".to_string(), 13838500800256763068u64),
+        ("k".to_string(), 13838500800256763020u64),
+        ("l".to_string(), 13838500800256763024u64),
+        ("m".to_string(), 13845467525932245246u64),
+        ("mp".to_string(), 13838500800256763048u64),
+        ("n".to_string(), 13838500800256763028u64),
+        ("o".to_string(), 13836026795183168276u64),
+        ("p".to_string(), 13845467469637249904u64),
+        ("q".to_string(), 13838500800256763012u64),
+        ("r".to_string(), 13836939858969101500u64),
+        ("s".to_string(), 13838500800256763048u64),
+        ("t".to_string(), 13845467413342254562u64),
+        ("the ".to_string(), 13836939858969101496u64),
+        ("u".to_string(), 13836939858969101500u64),
+        ("v".to_string(), 13838500800256763028u64),
+        ("w".to_string(), 13838500800256763024u64),
+        ("x".to_string(), 13838500800256763068u64),
+        ("y".to_string(), 13845467357047259220u64),
+        ("y dog sample0000".to_string(), 13838500800256763020u64),
+        ("z".to_string(), 13838500800256763020u64),
+
+        ];
+        let mut actual: Vec<(String, u64)> = model
+            .vocab()
+            .iter()
+            .map(|(piece, score)| (piece.clone(), score.to_bits()))
+            .collect();
+        actual.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn test_to_log_prob() {
         let mut a = vec![("".to_string(), 1.0), ("".to_string(), 2.0)];
         to_log_prob(&mut a);
@@ -936,12 +1245,12 @@ mod tests {
     #[test]
     fn train_is_deterministic_for_different_word_orders() {
         let words = [
-            ("the quick brown fox".to_string(), 8),
-            ("a tokenizer converts text".to_string(), 5),
-            ("unicode includes characters".to_string(), 3),
-            ("common patterns from data".to_string(), 4),
+            ("the quick brown fox".to_string(), 8u64),
+            ("a tokenizer converts text".to_string(), 5u64),
+            ("unicode includes characters".to_string(), 3u64),
+            ("common patterns from data".to_string(), 4u64),
         ];
-        let train = |words: AHashMap<String, u32>| {
+        let train = |words: AHashMap<String, u64>| {
             let trainer = UnigramTrainer::builder()
                 .show_progress(false)
                 .vocab_size(32)

@@ -34,9 +34,6 @@ fn test_populate_nodes_unk() {
     assert_eq!(lattice.nodes[lattice.begin_nodes[0][0]].id, 0);
     assert_eq!(lattice.nodes[lattice.begin_nodes[1][0]].id, 0);
     assert_eq!(lattice.nodes[lattice.begin_nodes[2][0]].id, 0);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[0][0]].node_id, 2);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[1][0]].node_id, 3);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[2][0]].node_id, 4);
 }
 
 #[test]
@@ -83,11 +80,6 @@ fn test_populate_nodes() {
     assert_eq!(lattice.nodes[lattice.begin_nodes[1][0]].id, 2);
     assert_eq!(lattice.nodes[lattice.begin_nodes[1][1]].id, 4);
     assert_eq!(lattice.nodes[lattice.begin_nodes[2][0]].id, 0);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[0][0]].node_id, 2);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[0][1]].node_id, 3);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[1][0]].node_id, 4);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[1][1]].node_id, 5);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[2][0]].node_id, 6);
 }
 
 #[test]
