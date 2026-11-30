@@ -94,6 +94,7 @@ the pipeline keeps apart — so canonically it is spelled as the two it is:
 - `prepend` says which pieces get the delimiter in front.
 - `whitespace_match` says which characters count as whitespace.
 - `collapse_contiguous` writes one delimiter for a run of whitespace, and drops the runs at a piece's edges.
+  `any_unicode` needs it `true`: a reader refuses `any_unicode` with `collapse_contiguous: false`.
 - `skip_prefix` leaves the prefix out when the piece already starts with whitespace or the delimiter.
 - `trim_trailing_delimiters` drops the delimiters that end a piece.
 
