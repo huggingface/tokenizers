@@ -218,18 +218,12 @@ macro_rules! piece_normalizer_schemas {
             /// SentencePiece's whitespace handling: replaces whitespace with `replacement`.
             /// `prepend` says which pieces also get `replacement` in front: `"always"`, `"first"`
             /// (only the piece that starts the input) or `"never"`. `whitespace_match` says what
-            /// counts as whitespace: `"only_space"` or `"any_unicode"`. `collapse_contiguous` writes
-            /// one `replacement` for a run of whitespace and drops the runs at the piece's edges.
-            /// `"any_unicode"` needs `collapse_contiguous=True`.
-            /// `skip_prefix` leaves the prefix out when the piece already starts with whitespace or
-            /// `replacement`. `trim_trailing_delimiters` drops the `replacement`s that end the piece.
+            /// counts as whitespace: `"only_space"` turns each space into `replacement`,
+            /// `"any_unicode"` turns each run of any whitespace into one `replacement`.
             Metaspace {
                 replacement: Char = '▁',
                 prepend: Choice($crate::schemas::PREPEND_SCHEMES) = "always",
                 whitespace_match: Choice($crate::schemas::WHITESPACE_MATCHES) = "only_space",
-                collapse_contiguous: Bool = false,
-                skip_prefix: Bool = true,
-                trim_trailing_delimiters: Bool = false,
             },
             /// Adds a space at the start of each piece that does not start with one, like the
             /// `add_prefix_space` of a GPT-2 style byte-level tokenizer.

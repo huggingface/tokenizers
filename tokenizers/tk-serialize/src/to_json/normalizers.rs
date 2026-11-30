@@ -19,7 +19,7 @@ pub(super) fn prepend_scheme_name(scheme: PrependScheme) -> Result<&'static str>
 
 fn whitespace_match_name(whitespace_match: WhitespaceMatch) -> Result<&'static str> {
     match whitespace_match {
-        WhitespaceMatch::OnlySpace { .. } => Ok("only_space"),
+        WhitespaceMatch::OnlySpace => Ok("only_space"),
         WhitespaceMatch::AnyUnicode => Ok("any_unicode"),
         other => Err(format!("to_json cannot write the whitespace_match {other:?}").into()),
     }
@@ -67,12 +67,6 @@ pub(super) fn write_piece_normalizer(
             out.field_str(
                 "whitespace_match",
                 whitespace_match_name(metaspace.whitespace_match())?,
-            );
-            out.field_bool("collapse_contiguous", metaspace.collapse_contiguous());
-            out.field_bool("skip_prefix", metaspace.skip_prefix());
-            out.field_bool(
-                "trim_trailing_delimiters",
-                metaspace.trim_trailing_delimiters(),
             );
         }
         PieceNormalizer::PrefixSpace(_) => out.type_tag("PrefixSpace"),

@@ -193,8 +193,7 @@ fn a_metaspace_pre_tokenizer_becomes_a_piece_normalizer_and_a_split() {
     assert_eq!(
         v["piece_normalizer"],
         serde_json::json!({"type": "Metaspace", "replacement": "▁", "prepend": "always",
-                           "whitespace_match": "only_space", "collapse_contiguous": false,
-                           "skip_prefix": true, "trim_trailing_delimiters": false})
+                           "whitespace_match": "only_space"})
     );
     assert_eq!(
         v["pre_tokenizer"],
@@ -223,8 +222,7 @@ fn a_metaspace_pre_tokenizer_becomes_a_piece_normalizer_and_a_split() {
     assert_eq!(
         v["piece_normalizer"],
         serde_json::json!({"type": "Metaspace", "replacement": "▁", "prepend": "first",
-                           "whitespace_match": "only_space", "collapse_contiguous": false,
-                           "skip_prefix": true, "trim_trailing_delimiters": false})
+                           "whitespace_match": "only_space"})
     );
     assert_eq!(v["pre_tokenizer"], serde_json::Value::Null);
 
@@ -237,8 +235,7 @@ fn a_metaspace_pre_tokenizer_becomes_a_piece_normalizer_and_a_split() {
     assert_eq!(
         v["piece_normalizer"],
         serde_json::json!({"type": "Metaspace", "replacement": "▁", "prepend": "always",
-                           "whitespace_match": "any_unicode", "collapse_contiguous": true,
-                           "skip_prefix": true, "trim_trailing_delimiters": false})
+                           "whitespace_match": "any_unicode"})
     );
     assert_eq!(v["pre_tokenizer"]["type"], "Split");
 
