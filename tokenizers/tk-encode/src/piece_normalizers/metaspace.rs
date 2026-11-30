@@ -105,8 +105,8 @@ impl Metaspace {
         };
         match self.whitespace_match {
             WhitespaceMatch::OnlySpace => {
-                let delimited = piece.starts_with([' ', self.delimiter]);
-                if add_prefix && !piece.is_empty() && !delimited {
+                let prefixed = piece.starts_with([' ', self.delimiter]);
+                if add_prefix && !piece.is_empty() && !prefixed {
                     out.push(self.delimiter);
                 }
                 for (index, part) in split_at_spaces(piece).enumerate() {
@@ -118,6 +118,7 @@ impl Metaspace {
             }
             WhitespaceMatch::AnyUnicode => {
                 words.clear();
+                // bitcannon split
                 scratch.split_on_bits(
                     piece.as_bytes(),
                     |text, tags, starts, fake, _, out| {
@@ -127,8 +128,8 @@ impl Metaspace {
                 );
                 for (index, word) in words.iter().enumerate() {
                     let word = &piece[word.range()];
-                    let wants_delimiter = index > 0 || add_prefix;
-                    if wants_delimiter && !word.starts_with(self.delimiter) {
+                    let should_prefix = index > 0 || add_prefix;
+                    if should_prefix && !word.starts_with(self.delimiter) {
                         out.push(self.delimiter);
                     }
                     out.push_str(word);
