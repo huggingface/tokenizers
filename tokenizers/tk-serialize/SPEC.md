@@ -116,9 +116,7 @@ WordLevel  { "type", "unk_token":str, "vocab": {token: id} }
 ```text
 { "type", "single": [ Piece, … ], "pair": [ Piece, … ] }
 
-        + "byte_level_trim": [Trim, …]    optional offset trim passes in order
-
-Trim = false | true | "after_bert" | "after_roberta"
+        + "trim_offsets": "all" | "preserve_prefix"    optional offset trimming
 
 Piece = { "seq": "A"|"B"  }               one input sequence
       | { "ids": [int, …] }               a run of special tokens, by id
@@ -128,9 +126,9 @@ Piece = { "seq": "A"|"B"  }               one input sequence
 
 A run carries its own ids, so there is no `special_tokens` table and no placeholder names: the
 strings behind the ids are in the vocabulary already. The `1.0` spelling — a `SpecialToken`
-wrapper naming a table entry — is one more thing tk-convert rewrites. Trimming affects offsets
-only. `true` preserves the first token's single prefix space, while `false` trims it. The string
-forms use the `true` rule after BERT or RoBERTa has prefixed one or both sequences with specials.
+wrapper naming a table entry — is one more thing tk-convert rewrites. `trim_offsets` affects
+offsets only: `"all"` trims leading and trailing whitespace from every token's offsets, and
+`"preserve_prefix"` leaves a single leading space untouched on the first token.
 
 ## AddedToken
 
