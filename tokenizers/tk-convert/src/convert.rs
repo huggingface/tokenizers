@@ -427,7 +427,7 @@ fn kind_of(value: &Value) -> &'static str {
 /// `Sequence[Metaspace]` is equivalent.
 ///
 /// `Sequence[WhitespaceSplit, Metaspace]` (eg, t5 or albert) becomes the same `Metaspace`, set to
-/// treat any Unicode whitespace as a space and to collapse each run of it into one delimiter.
+/// turn each run of any Unicode whitespace into one delimiter.
 ///
 /// `split: false` leaves this slot empty. The reader reads a null `pre_tokenizer` as one span
 /// covering the whole text, which is what not cutting means.
@@ -500,11 +500,6 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
                     .into(),
                 ),
             ),
-            ("collapse_contiguous", Value::Bool(drop_whitespace)),
-            // A 1.0 `Metaspace` left out the prefix when the text already opened with whitespace
-            // or the delimiter, and kept a delimiter that ended the text.
-            ("skip_prefix", Value::Bool(true)),
-            ("trim_trailing_delimiters", Value::Bool(false)),
         ],
     );
     root.insert("piece_normalizer".to_string(), metaspace);

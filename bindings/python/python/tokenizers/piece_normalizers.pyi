@@ -11,34 +11,12 @@ class Metaspace(PieceNormalizer):
     SentencePiece's whitespace handling: replaces whitespace with `replacement`.
     `prepend` says which pieces also get `replacement` in front: `"always"`, `"first"`
     (only the piece that starts the input) or `"never"`. `whitespace_match` says what
-    counts as whitespace: `"only_space"` or `"any_unicode"`. `collapse_contiguous` writes
-    one `replacement` for a run of whitespace and drops the runs at the piece's edges.
-    `"any_unicode"` needs `collapse_contiguous=True`.
-    `skip_prefix` leaves the prefix out when the piece already starts with whitespace or
-    `replacement`. `trim_trailing_delimiters` drops the `replacement`s that end the piece.
+    counts as whitespace: `"only_space"` turns each space into `replacement`,
+    `"any_unicode"` turns each run of any whitespace into one `replacement`.
     """
     def __new__(
-        cls,
-        /,
-        replacement: str = "▁",
-        prepend: str = "always",
-        whitespace_match: str = "only_space",
-        collapse_contiguous: bool = False,
-        skip_prefix: bool = True,
-        trim_trailing_delimiters: bool = False,
+        cls, /, replacement: str = "▁", prepend: str = "always", whitespace_match: str = "only_space"
     ) -> Metaspace: ...
-    @property
-    def collapse_contiguous(self, /) -> bool: ...
-    @collapse_contiguous.setter
-    def collapse_contiguous(self, /, collapse_contiguous: bool) -> None: ...
-    @staticmethod
-    def from_sentencepiece(
-        *, add_dummy_prefix: bool = True, remove_extra_whitespaces: bool = True, escape_whitespaces: bool = True
-    ) -> Metaspace:
-        """
-        Builds the `Metaspace` that rewrites whitespace like SentencePiece, from the
-        flags in a `.model` file's `normalizer_spec`. The defaults are SentencePiece's.
-        """
     @property
     def prepend(self, /) -> str: ...
     @prepend.setter
@@ -47,14 +25,6 @@ class Metaspace(PieceNormalizer):
     def replacement(self, /) -> str: ...
     @replacement.setter
     def replacement(self, /, replacement: str) -> None: ...
-    @property
-    def skip_prefix(self, /) -> bool: ...
-    @skip_prefix.setter
-    def skip_prefix(self, /, skip_prefix: bool) -> None: ...
-    @property
-    def trim_trailing_delimiters(self, /) -> bool: ...
-    @trim_trailing_delimiters.setter
-    def trim_trailing_delimiters(self, /, trim_trailing_delimiters: bool) -> None: ...
     @property
     def whitespace_match(self, /) -> str: ...
     @whitespace_match.setter
