@@ -336,11 +336,11 @@ impl Tokenizer {
     /// The piece normalizer, which rewrites the text between added tokens, or `None`.
     ///
     /// It runs on each piece of text between added tokens , after the normalizer.
-    /// 
+    ///
     /// For example, with `<s>` as an added token and the `Metaspace` piece-normalizer,
     /// `"Hi<s>there"` is transformed to `"▁Hi"`, `<s>`, `"▁there"`
     /// The piece normalizer is the part that rewrites `"Hi"` to `"▁Hi"` and `"there"` to  `"▁there"`.
-    /// 
+    ///
     /// Returns an editable view of the tokenizer's piece normalizer.
     #[getter]
     fn piece_normalizer(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PieceNormalizer>>> {
