@@ -419,18 +419,13 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
-/// A `Metaspace` pre-tokenizer is two components, so it does not survive as itself.
+/// Transform the Metaspace pre-tokenizer to two components of the new pipeline:
+/// - A `piece_normalizer` that normalizes text after special tokens are matched and split
+/// - a `Split` pre-tokenizer on the metaspace delimiter
 ///
-/// It becomes a `Metaspace` in `piece_normalizer` (which rewrites each piece of text between added
-/// tokens) plus a `Split` on the delimiter here (which cuts it).
-///
-/// `Sequence[Metaspace]` is equivalent.
-///
-/// `Sequence[WhitespaceSplit, Metaspace]` (eg, t5 or albert) becomes the same `Metaspace`, set to
-/// turn each run of any Unicode whitespace into one delimiter.
-///
-/// `split: false` leaves this slot empty. The reader reads a null `pre_tokenizer` as one span
-/// covering the whole text, which is what not cutting means.
+/// `Sequence[Metaspace]` is equivalent to a single, root-level `Metaspace`.
+/// `Sequence[WhitespaceSplit, Metaspace]` (eg, t5 or albert) additionally set a flag on the piece normalizer
+/// to collapse contiguous runs of whitespaces
 fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), ConvertError> {
     let Some(pretokenizer) = root.get("pre_tokenizer") else {
         return Ok(());
@@ -477,7 +472,7 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
         return Err(ConvertError::MetaspaceDropWhitespaceNoSplit);
     }
 
-    let replacement = metaspace
+    let delimiter = metaspace
         .get("replacement")
         .and_then(Value::as_str)
         .ok_or(ConvertError::MetaspaceNoReplacement)?
@@ -486,7 +481,7 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
     let metaspace = tagged(
         "Metaspace",
         &[
-            ("replacement", Value::String(replacement.clone())),
+            ("replacement", Value::String(delimiter.clone())),
             ("prepend", Value::String(prepend)),
             // The `WhitespaceSplit` in front dropped any whitespace and gave each word a prefix.
             (
@@ -508,7 +503,7 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
         tagged(
             "Split",
             &[
-                ("pattern", serde_json::json!({ "String": replacement })),
+                ("pattern", serde_json::json!({ "String": delimiter })),
                 ("behavior", Value::String("MergedWithNext".to_string())),
                 ("invert", Value::Bool(false)),
             ],

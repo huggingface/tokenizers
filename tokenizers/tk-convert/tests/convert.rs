@@ -510,16 +510,11 @@ fn is_idempotent() {
 /// the file. `tk_serialize` is a dev-dependency with every component feature on, so this cannot
 /// silently drop to "read nothing and pass".
 ///
-/// The contract is absolute -- every fixture converts and reads, or is named in `UNCONVERTIBLE`.
+/// The contract is absolute -- every fixture converts and reads.
 /// Comparing the reader's verdict before and after would say nothing now: the reader refuses every
 /// raw `1.0` file, so "before" is the same version error every time.
 #[test]
 fn every_fixture_canonicalises_into_something_the_canonical_reader_accepts() {
-    /// Fixtures with no canonical form, each with a substring its refusal must contain. Every
-    /// entry is a limit of what the pipeline can *build*, not a gap in this pass; listing them
-    /// makes adding one a diff a reviewer sees. Checked both ways, so a stale entry fails too.
-    const UNCONVERTIBLE: &[(&str, &str)] = &[];
-
     let Ok(entries) = std::fs::read_dir(std::path::Path::new(DATA)) else {
         eprintln!("skipping: no fixtures at {DATA} (populated by `make data models`)");
         return;
@@ -530,7 +525,7 @@ fn every_fixture_canonicalises_into_something_the_canonical_reader_accepts() {
         .collect();
     files.sort();
 
-    let (mut read, mut unconvertible, mut skipped) = (0usize, 0usize, 0usize);
+    let (mut read, mut skipped) = (0usize, 0usize);
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let text = std::fs::read_to_string(path).unwrap();
@@ -542,35 +537,15 @@ fn every_fixture_canonicalises_into_something_the_canonical_reader_accepts() {
             skipped += 1;
             continue;
         }
-        let listed = UNCONVERTIBLE.iter().find(|(n, _)| *n == name);
-        let canonical = match canonicalize_file(path) {
-            Err(e) => {
-                let (_, why) = listed
-                    .unwrap_or_else(|| panic!("{name}: this pass refuses to convert it: {e}"));
-                assert!(
-                    e.to_string().contains(why),
-                    "{name}: not the listed reason: {e}"
-                );
-                unconvertible += 1;
-                continue;
-            }
-            Ok(c) => {
-                assert!(
-                    listed.is_none(),
-                    "{name}: listed as unconvertible, but it converted"
-                );
-                c
-            }
-        };
+        let canonical = canonicalize_file(path)
+            .unwrap_or_else(|e| panic!("{name}: this pass refuses to convert it: {e}"));
         assert_no_legacy_residue(&serde_json::from_str(&canonical).unwrap(), &name);
         if let Err(e) = tk_serialize::from_json(&canonical) {
             panic!("{name}: canonicalised, but the canonical reader still refuses it: {e}");
         }
         read += 1;
     }
-    eprintln!(
-        "{read} converted and read; {unconvertible} with no canonical form; {skipped} not configs"
-    );
+    eprintln!("{read} converted and read; {skipped} not configs");
     assert!(read > 0, "no fixture was actually read");
 }
 
