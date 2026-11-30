@@ -19,7 +19,7 @@ pub(super) fn prepend_scheme_name(scheme: PrependScheme) -> Result<&'static str>
 
 fn whitespace_match_name(whitespace_match: WhitespaceMatch) -> Result<&'static str> {
     match whitespace_match {
-        WhitespaceMatch::OnlySpace => Ok("only_space"),
+        WhitespaceMatch::OnlySpace { .. } => Ok("only_space"),
         WhitespaceMatch::AnyUnicode => Ok("any_unicode"),
         other => Err(format!("to_json cannot write the whitespace_match {other:?}").into()),
     }

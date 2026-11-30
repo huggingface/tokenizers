@@ -818,9 +818,12 @@ impl Tokenizer {
                                         let opens_sequence =
                                             offset == 0 && input_offset == 0 && piece_offset == 0;
                                         normalized_piece.clear();
+                                        // The pre-tokenizer's buffers are free until it runs on the result.
                                         piece_normalizer.normalize_into(
                                             piece,
                                             opens_sequence,
+                                            pre_tokenizer_scratch,
+                                            pre_tokens,
                                             normalized_piece,
                                         );
                                         normalized_piece.as_str()

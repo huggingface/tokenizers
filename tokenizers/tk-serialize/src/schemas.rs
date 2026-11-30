@@ -220,6 +220,7 @@ macro_rules! piece_normalizer_schemas {
             /// (only the piece that starts the input) or `"never"`. `whitespace_match` says what
             /// counts as whitespace: `"only_space"` or `"any_unicode"`. `collapse_contiguous` writes
             /// one `replacement` for a run of whitespace and drops the runs at the piece's edges.
+            /// `"any_unicode"` needs `collapse_contiguous=True`.
             /// `skip_prefix` leaves the prefix out when the piece already starts with whitespace or
             /// `replacement`. `trim_trailing_delimiters` drops the `replacement`s that end the piece.
             Metaspace {

@@ -7,6 +7,7 @@
 //! [`Tokenizer::encode`]: super::Tokenizer::encode
 
 use crate::piece_normalizers::{Metaspace, PrefixSpace};
+use crate::pipeline::{PreTokenizerScratch, Span};
 
 /// Rewrites each piece of text between added tokens, after they are cut.
 #[derive(Debug)]
@@ -18,10 +19,19 @@ pub enum PieceNormalizer {
 
 impl PieceNormalizer {
     /// Appends the rewritten `piece` to `out`. `opens_sequence` says whether `piece` starts its
-    /// sequence.
-    pub fn normalize_into(&self, piece: &str, opens_sequence: bool, out: &mut String) {
+    /// sequence. `scratch` and `words` are working buffers, whatever they hold is overwritten.
+    pub fn normalize_into(
+        &self,
+        piece: &str,
+        opens_sequence: bool,
+        scratch: &mut PreTokenizerScratch,
+        words: &mut Vec<Span>,
+        out: &mut String,
+    ) {
         match self {
-            Self::Metaspace(metaspace) => metaspace.normalize_into(piece, opens_sequence, out),
+            Self::Metaspace(metaspace) => {
+                metaspace.normalize_into(piece, opens_sequence, scratch, words, out)
+            }
             Self::PrefixSpace(prefix_space) => prefix_space.normalize_into(piece, out),
         }
     }

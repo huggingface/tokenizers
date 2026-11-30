@@ -46,7 +46,6 @@ pub(super) fn read_piece_normalizer(cfg: Option<&Json<'_>>) -> Result<Option<Pie
             super::pre_tokenizers::read_char(cfg, "replacement")?,
             read_prepend_scheme(cfg, &owner, "prepend")?,
             read_whitespace_match(cfg, &owner)?,
-            cfg.need(&owner, "collapse_contiguous", Json::as_bool)?,
             cfg.need(&owner, "skip_prefix", Json::as_bool)?,
             cfg.need(&owner, "trim_trailing_delimiters", Json::as_bool)?,
         )),
@@ -65,10 +64,19 @@ pub(super) fn read_prepend_scheme(cfg: &Json<'_>, owner: &str, key: &str) -> Res
     }
 }
 
+/// Reads `whitespace_match` and `collapse_contiguous`, the two keys that make a [`WhitespaceMatch`].
 fn read_whitespace_match(cfg: &Json<'_>, owner: &str) -> Result<WhitespaceMatch> {
+    let collapse_contiguous = cfg.need(owner, "collapse_contiguous", Json::as_bool)?;
     match cfg.need(owner, "whitespace_match", Json::as_str)? {
-        "only_space" => Ok(WhitespaceMatch::OnlySpace),
-        "any_unicode" => Ok(WhitespaceMatch::AnyUnicode),
+        "only_space" => Ok(WhitespaceMatch::OnlySpace {
+            collapse_contiguous,
+        }),
+        "any_unicode" if collapse_contiguous => Ok(WhitespaceMatch::AnyUnicode),
+        "any_unicode" => Err(format!(
+            "{owner}: `whitespace_match: \"any_unicode\"` needs `collapse_contiguous: true`, \
+             every run of whitespace it matches is written as one delimiter"
+        )
+        .into()),
         other => Err(format!("unknown metaspace whitespace_match {other:?}").into()),
     }
 }

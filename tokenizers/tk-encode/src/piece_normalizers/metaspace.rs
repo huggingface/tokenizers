@@ -17,6 +17,11 @@
 
 use std::iter;
 
+use bitcannon::classes::class_runs_into;
+use bitcannon::classify::mask;
+
+use crate::pipeline::{PreTokenizerScratch, Span};
+
 /// Whether a `Metaspace` writes the delimiter at the start of a piece that has no leading space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -29,13 +34,16 @@ pub enum PrependScheme {
     Never,
 }
 
-/// What is matched as a whitespace in the Metaspace piece normalizer
+/// What is matched as a whitespace in the Metaspace piece normalizer, and whether a run of it is
+/// written as one delimiter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WhitespaceMatch {
     /// Only the ASCII space (`U+0020`) is matched as a whitespace
-    OnlySpace,
-    /// Any unicode whitespace is matched as a whitespace
+    OnlySpace { collapse_contiguous: bool },
+    /// Any unicode whitespace is matched as a whitespace, and a run of it always collapses
+    // The only config shape that matches any whitespace is a `WhitespaceSplit` in front of a
+    // 1.0 `Metaspace`, and that `WhitespaceSplit` drops every run.
     AnyUnicode,
 }
 
@@ -55,13 +63,14 @@ pub struct Metaspace {
     ///   example: `mistralai/Mistral-7B-v0.1`
     /// - [`WhitespaceMatch::AnyUnicode`]: All unicode whitespace characters. `"Hey\tyou all"` becomes `"▁Hey▁you▁all"`.
     ///   example: `google-t5/t5-base`
-    whitespace_match: WhitespaceMatch,
+    ///
     /// Whether a run of multiple consecutive whitespaces is turned to a single delimiter.
     /// Example:
-    ///     When false, `"Hey     you "` --> `"▁Hey▁▁▁▁▁you"`
+    ///     When false, `"Hey     you "` --> `"▁Hey▁▁▁▁▁you▁"`
     ///     When true,  `"Hey     you "` --> `"▁Hey▁you"`
+    /// `OnlySpace` carries it as `collapse_contiguous`. `AnyUnicode` always collapses:
     /// `google-t5/t5-base` and `albert/albert-base-v1` collapse contiguous whitespaces.
-    collapse_contiguous: bool,
+    whitespace_match: WhitespaceMatch,
     /// Whether the prefix is left out when the piece already starts with whitespace or the delimiter.
     /// Example:
     ///     When false, `"▁Hey"` becomes `"▁▁Hey"`
@@ -76,7 +85,6 @@ impl Metaspace {
         delimiter: char,
         prepend: PrependScheme,
         whitespace_match: WhitespaceMatch,
-        collapse_contiguous: bool,
         skip_prefix: bool,
         trim_trailing_delimiters: bool,
     ) -> Self {
@@ -84,7 +92,6 @@ impl Metaspace {
             delimiter,
             prepend,
             whitespace_match,
-            collapse_contiguous,
             skip_prefix,
             trim_trailing_delimiters,
         }
@@ -106,8 +113,9 @@ impl Metaspace {
             } else {
                 PrependScheme::Never
             },
-            whitespace_match: WhitespaceMatch::OnlySpace,
-            collapse_contiguous: remove_extra_whitespaces,
+            whitespace_match: WhitespaceMatch::OnlySpace {
+                collapse_contiguous: remove_extra_whitespaces,
+            },
             skip_prefix: false,
             trim_trailing_delimiters: remove_extra_whitespaces,
         }
@@ -125,14 +133,19 @@ impl Metaspace {
         self.prepend
     }
 
-    /// Which characters are rewritten as the delimiter.
+    /// Which characters are rewritten as the delimiter, and whether a run of them is written as one.
     pub fn whitespace_match(&self) -> WhitespaceMatch {
         self.whitespace_match
     }
 
     /// Whether a run of whitespace becomes one delimiter, with the runs at the piece's edges dropped.
     pub fn collapse_contiguous(&self) -> bool {
-        self.collapse_contiguous
+        match self.whitespace_match {
+            WhitespaceMatch::OnlySpace {
+                collapse_contiguous,
+            } => collapse_contiguous,
+            WhitespaceMatch::AnyUnicode => true,
+        }
     }
 
     /// Whether the prefix is left out when the piece already starts with whitespace or the delimiter.
@@ -149,7 +162,7 @@ impl Metaspace {
 impl Metaspace {
     fn is_whitespace(&self, ch: char) -> bool {
         match self.whitespace_match {
-            WhitespaceMatch::OnlySpace => ch == ' ',
+            WhitespaceMatch::OnlySpace { .. } => ch == ' ',
             WhitespaceMatch::AnyUnicode => ch.is_whitespace(),
         }
     }
@@ -161,7 +174,16 @@ impl Metaspace {
 
     /// Appends the rewritten `piece` to `out`. `opens_sequence` says whether `piece` starts its
     /// sequence, which is what [`PrependScheme::First`] acts on.
-    pub fn normalize_into(&self, piece: &str, opens_sequence: bool, out: &mut String) {
+    ///
+    /// `scratch` and `words` are working buffers, whatever they hold is overwritten.
+    pub fn normalize_into(
+        &self,
+        piece: &str,
+        opens_sequence: bool,
+        scratch: &mut PreTokenizerScratch,
+        words: &mut Vec<Span>,
+        out: &mut String,
+    ) {
         let add_prefix = match self.prepend {
             PrependScheme::Always => true,
             PrependScheme::First => opens_sequence,
@@ -169,11 +191,21 @@ impl Metaspace {
         };
         let piece_start = out.len();
         match self.whitespace_match {
-            WhitespaceMatch::OnlySpace => {
+            WhitespaceMatch::OnlySpace { .. } => {
                 self.replace_whitespace(piece, split_at_spaces(piece), add_prefix, out)
             }
+            // The runs between whitespace are enough, because every run collapses.
             WhitespaceMatch::AnyUnicode => {
-                self.replace_whitespace(piece, piece.split(char::is_whitespace), add_prefix, out)
+                words.clear();
+                scratch.split_on_bits(
+                    piece.as_bytes(),
+                    |text, tags, starts, fake, _, out| {
+                        class_runs_into::<{ mask::WS }, 0, 0>(text, tags, starts, fake, out)
+                    },
+                    words,
+                );
+                let words = words.iter().map(|word| &piece[word.range()]);
+                self.replace_whitespace(piece, words, add_prefix, out)
             }
         }
         if self.trim_trailing_delimiters {
@@ -192,7 +224,7 @@ impl Metaspace {
         add_prefix: bool,
         out: &mut String,
     ) {
-        if self.collapse_contiguous {
+        if self.collapse_contiguous() {
             let words = parts.filter(|part| !part.is_empty());
             for (index, word) in words.enumerate() {
                 let after_whitespace = index > 0;
@@ -233,6 +265,33 @@ fn split_at_spaces(piece: &str) -> impl Iterator<Item = &str> {
 mod tests {
     use super::*;
 
+    /// `AnyUnicode` finds whitespace with bitcannon's atom classes, which must cut on exactly the
+    /// characters released 0.23 cut on: `char::is_whitespace`.
+    #[test]
+    fn any_unicode_cuts_on_every_unicode_whitespace() {
+        let metaspace = Metaspace::new(
+            '▁',
+            PrependScheme::Never,
+            WhitespaceMatch::AnyUnicode,
+            true,
+            false,
+        );
+        let mut scratch = PreTokenizerScratch::default();
+        let mut words = Vec::new();
+        let mut out = String::new();
+        for ch in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            let piece = format!("a{ch}b");
+            out.clear();
+            metaspace.normalize_into(&piece, true, &mut scratch, &mut words, &mut out);
+            let expected = if ch.is_whitespace() {
+                "a▁b"
+            } else {
+                piece.as_str()
+            };
+            assert_eq!(out, expected, "{ch:?}");
+        }
+    }
+
     /// `(prepend, drop_whitespace, opens_sequence, input, output)`, every expectation read off
     /// released `tokenizers` 0.23.1. `drop_whitespace` is a `WhitespaceSplit` in front of the
     /// `Metaspace`, which the Hub only ships with `prepend: always`.
@@ -261,18 +320,19 @@ mod tests {
             let whitespace_match = if *drop_whitespace {
                 WhitespaceMatch::AnyUnicode
             } else {
-                WhitespaceMatch::OnlySpace
+                WhitespaceMatch::OnlySpace {
+                    collapse_contiguous: false,
+                }
             };
-            let normalizer = Metaspace::new(
-                '▁',
-                *prepend,
-                whitespace_match,
-                *drop_whitespace,
-                true,
-                false,
-            );
+            let normalizer = Metaspace::new('▁', *prepend, whitespace_match, true, false);
             let mut out = String::new();
-            normalizer.normalize_into(input, *opens_sequence, &mut out);
+            normalizer.normalize_into(
+                input,
+                *opens_sequence,
+                &mut PreTokenizerScratch::default(),
+                &mut Vec::new(),
+                &mut out,
+            );
             assert_eq!(
                 out, *expected,
                 "{prepend:?} drop_whitespace={drop_whitespace} opens_sequence={opens_sequence} {input:?}"
@@ -327,7 +387,13 @@ mod tests {
         for (dummy, escape, remove_extra, input, expected) in SENTENCEPIECE_CASES {
             let normalizer = Metaspace::from_sentencepiece(*dummy, *remove_extra, *escape);
             let mut out = String::new();
-            normalizer.normalize_into(input, true, &mut out);
+            normalizer.normalize_into(
+                input,
+                true,
+                &mut PreTokenizerScratch::default(),
+                &mut Vec::new(),
+                &mut out,
+            );
             assert_eq!(
                 out, *expected,
                 "add_dummy_prefix={dummy} escape_whitespaces={escape} \
