@@ -24,7 +24,7 @@ impl StripAccents {
         }
     }
 
-    fn is_combining_mark(&self, c: char) -> bool {
+    pub(crate) fn is_combining_mark(&self, c: char) -> bool {
         if is_combining_mark(c) {
             // Keep backwards compatibility with Unicode 9:
             // Don't strip combining marks that were not combining in
@@ -36,9 +36,6 @@ impl StripAccents {
             // Unicode 9 but are not in Unicode 17
             MARKS_ONLY_IN_UNICODE_9.contains(&c)
         }
-    }
-    pub(crate) fn map_char(&self, c: char) -> Option<char> {
-        (!self.is_combining_mark(c)).then_some(c)
     }
 }
 
@@ -52,7 +49,10 @@ impl pipeline::Normalize for StripAccents {
     fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
         if input.chars().any(|c| self.is_combining_mark(c)) {
             Ok(Cow::Owned(
-                input.chars().filter_map(|c| self.map_char(c)).collect(),
+                input
+                    .chars()
+                    .filter(|&c| !self.is_combining_mark(c))
+                    .collect(),
             ))
         } else {
             Ok(Cow::Borrowed(input))
