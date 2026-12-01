@@ -115,21 +115,6 @@ const TEXTS: &[&str] = &[
     "的件",
 ];
 
-/// The (model, text) pairs whose ids differ from the release on purpose. Each must still differ, so
-/// a stale entry fails too.
-const DEVIATIONS: &[(&str, &str)] = &[
-    // tk-convert rewrites the `Precompiled` charsmap as a `SentencePieceNormalizer`. Its NFKC moves
-    // U+0323 (combining class 220) before U+0307 (230), and the charsmap kept the order typed.
-    ("t5-base", "i\u{307}\u{323}"),
-    ("google/siglip-base-patch16-224", "i\u{307}\u{323}"),
-    ("nvidia/parakeet-tdt-0.6b-v3", "i\u{307}\u{323}"),
-    // `Nmt` turns U+200D into a space. The charsmap of SentencePiece 0.1.96 and later keeps it.
-    (
-        "nvidia/parakeet-tdt-0.6b-v3",
-        "👨\u{200d}👩\u{200d}👧\u{200d}👦 café",
-    ),
-];
-
 /// [`TEXTS`] plus inputs long enough for the parallel encoder and the hot/cold queue to take over.
 ///
 /// Both halves clear `PARALLEL_MIN_BYTES`, so the planner splits the sequence at the added token
@@ -284,14 +269,6 @@ fn assert_matches_released(repo: &str, file: &str) {
             let encodings = pipeline.encode(text, &options).wait().unwrap();
             let encoding = &encodings[0];
             let got: Vec<u32> = encoding.ids().iter().map(|t| t.id()).collect();
-            if DEVIATIONS.contains(&(repo, text)) {
-                if ids == got {
-                    diverged.push(format!(
-                        "listed in DEVIATIONS, but matches {cell:?} {text:?}"
-                    ));
-                }
-                continue;
-            }
             if ids != got {
                 diverged.push(format!("encode {cell:?} {text:?}"));
                 continue; // decoding ids we already disagree about says nothing
