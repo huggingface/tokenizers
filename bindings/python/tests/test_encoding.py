@@ -59,6 +59,12 @@ def test_equality_compares_tokens(bert):
 
 
 def test_alignment_maps_original_characters_in_a_pair(bert):
+    default = bert.encode(("Café tokenizers", "World"))
+    assert default.offsets is None
+    assert default.word_ids is None
+    assert default.sequence_ids is None
+    assert default.char_to_token(0) is None
+
     padding = Padding(length=10, pad_id=bert.token_to_id("[PAD]"))
     encoding = bert.encode_batch([("Café tokenizers", "World")], return_offsets=True, padding=padding)[0]
 
@@ -68,6 +74,14 @@ def test_alignment_maps_original_characters_in_a_pair(bert):
     assert encoding.sequence_ids == [None, 0, 0, 0, 0, 0, None, 1, None, None]
     assert encoding.char_to_token(5) == 2
     assert encoding.char_to_token(1, sequence_index=1) == 7
+    assert encoding.char_to_word(5) == 1
+    assert encoding.char_to_word(1, sequence_index=1) == 0
     assert encoding.token_to_chars(7) == (0, 5)
     assert encoding.token_to_chars(9) is None
+    assert encoding.token_to_word(2) == 1
+    assert encoding.token_to_word(0) is None
+    assert encoding.token_to_sequence(7) == 1
+    assert encoding.token_to_sequence(9) is None
     assert encoding.word_to_tokens(1) == (2, 6)
+    assert encoding.word_to_chars(1) == (5, 15)
+    assert encoding.word_to_chars(0, sequence_index=1) == (0, 5)
