@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 
 use crate::models::bpe::At;
-use crate::models::bpe::convert::Affixes;
+use crate::models::bpe::convert::{AFFIX_BUF, Affixes, UTF8_LEN};
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
 use crate::models::bpe::merge_multipass::merge_multipass;
-use crate::models::bpe::tables::BpeTables;
+use crate::models::bpe::tables::{BpeTables, NO_SYMBOL};
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
@@ -107,11 +107,187 @@ impl BPE {
             return Ok(());
         }
 
-        // Cached IDs do not retain which source bytes each symbol consumed.
-        let symbols = &mut scratch.symbols;
-        self.merge_word_multipass::<true>(sequence, symbols, offsets);
-        self.push_tokens(symbols, output);
+        let token_start = output.len();
+        pipeline::Tokenize::tokenize(self, sequence, scratch, output)?;
+        let emitted = &output[token_start..];
+        if emitted.is_empty() {
+            return Ok(());
+        }
+
+        // Byte-level models without affixes partition `sequence` directly by each
+        // emitted token's decoded byte length whenever no byte was skipped.
+        if self.affixes.is_none() && matches!(self.atoms, Atoms::Bytes) {
+            let offset_start = offsets.len();
+            let mut cursor = 0usize;
+            for &token in emitted {
+                let len = self.id_to_token_bytes(token.id()).map_or(0, <[u8]>::len);
+                offsets.push((cursor, cursor + len));
+                cursor += len;
+            }
+            if cursor == sequence.len() {
+                return Ok(());
+            }
+            offsets.truncate(offset_start);
+        }
+
+        self.align_emitted_tokens(sequence, emitted, offsets);
         Ok(())
+    }
+
+    fn symbol_byte_len(&self, symbol: u32) -> usize {
+        self.id_to_token_bytes(self.tables.unmap.at(symbol as usize))
+            .map_or(0, <[u8]>::len)
+    }
+
+    /// Reconstructs exact source byte ranges for `emitted` in O(sequence.len()) time.
+    ///
+    /// Every BPE merge forms `a + b.strip_prefix(prefix)`, so each emitted token's
+    /// vocabulary byte length equals the sum of its constituent atoms' byte lengths
+    /// minus one `prefix` per merge step.
+    fn align_emitted_tokens(
+        &self,
+        sequence: &str,
+        emitted: &[Token],
+        offsets: &mut Vec<(usize, usize)>,
+    ) {
+        let mut atoms: Vec<(usize, (usize, usize))> = Vec::with_capacity(sequence.len());
+        let bytes = sequence.as_bytes();
+        let push_unknown = |atoms: &mut Vec<(usize, (usize, usize))>,
+                            in_unk_run: &mut bool,
+                            atom: &[u8],
+                            start: usize| match &self.atoms {
+            Atoms::Bytes => {
+                for (offset, &byte) in atom.iter().enumerate() {
+                    if self.tables.byte_internal.at(byte as usize) != NO_SYMBOL {
+                        atoms.push((1, (start + offset, start + offset + 1)));
+                    }
+                }
+            }
+            Atoms::Chars {
+                byte_fallback,
+                unk_token,
+                fuse_unk,
+            } => {
+                if let Some(fallback) = byte_fallback {
+                    for (offset, &byte) in atom.iter().enumerate() {
+                        let sym = fallback.at(byte as usize);
+                        if sym != NO_SYMBOL {
+                            atoms.push((
+                                self.symbol_byte_len(sym),
+                                (start + offset, start + offset + 1),
+                            ));
+                        }
+                    }
+                    *in_unk_run = false;
+                } else if let Some(unk) = unk_token {
+                    let end = start + atom.len();
+                    if *fuse_unk && *in_unk_run {
+                        if let Some(last) = atoms.last_mut() {
+                            last.1.1 = end;
+                        }
+                    } else {
+                        atoms.push((self.symbol_byte_len(*unk), (start, end)));
+                    }
+                    *in_unk_run = true;
+                }
+            }
+        };
+
+        if let Some(affixes) = &self.affixes {
+            let mut buffer = [0u8; AFFIX_BUF];
+            let mut in_unk_run = false;
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let atom_len = match self.atoms {
+                    Atoms::Bytes => 1,
+                    Atoms::Chars { .. } => UTF8_LEN[bytes[pos] as usize] as usize,
+                };
+                let start = pos;
+                let atom = &bytes[start..start + atom_len];
+                let mut len = 0;
+                if pos > 0 {
+                    len = affixes.prefix.len();
+                    buffer[..len].copy_from_slice(&affixes.prefix);
+                }
+                buffer[len..len + atom_len].copy_from_slice(atom);
+                len += atom_len;
+                pos += atom_len;
+                if pos == bytes.len() {
+                    let suffix = &affixes.suffix;
+                    buffer[len..len + suffix.len()].copy_from_slice(suffix);
+                    len += suffix.len();
+                }
+                let known = self
+                    .vocab
+                    .get_bytes(&buffer[..len])
+                    .and_then(|external| affixes.to_internal.get(external as usize).copied())
+                    .is_some_and(|symbol| symbol != NO_SYMBOL);
+                if known {
+                    in_unk_run = false;
+                    atoms.push((len, (start, pos)));
+                } else {
+                    push_unknown(&mut atoms, &mut in_unk_run, atom, start);
+                }
+            }
+        } else {
+            match &self.atoms {
+                Atoms::Bytes => {
+                    let mut pos = 0;
+                    while pos < bytes.len() {
+                        let byte = bytes[pos];
+                        if byte < 0x80 {
+                            if self.tables.fold.get_ascii(byte) != NO_SYMBOL {
+                                atoms.push((1, (pos, pos + 1)));
+                            }
+                            pos += 1;
+                            continue;
+                        }
+                        let char_len = UTF8_LEN[byte as usize] as usize;
+                        if self.tables.fold.get_bytes(bytes, pos, byte, char_len) != NO_SYMBOL {
+                            atoms.push((char_len, (pos, pos + char_len)));
+                        } else {
+                            for offset in 0..char_len {
+                                let b = bytes[pos + offset] as usize;
+                                if self.tables.byte_internal.at(b) != NO_SYMBOL {
+                                    atoms.push((1, (pos + offset, pos + offset + 1)));
+                                }
+                            }
+                        }
+                        pos += char_len;
+                    }
+                }
+                Atoms::Chars { .. } => {
+                    let mut in_unk_run = false;
+                    for (start, ch) in sequence.char_indices() {
+                        let end = start + ch.len_utf8();
+                        if self.tables.fold.get_char(ch) != NO_SYMBOL {
+                            in_unk_run = false;
+                            atoms.push((ch.len_utf8(), (start, end)));
+                        } else {
+                            push_unknown(&mut atoms, &mut in_unk_run, &bytes[start..end], start);
+                        }
+                    }
+                }
+            }
+        }
+
+        let prefix_len = self.affixes.as_ref().map_or(0, |a| a.prefix.len());
+        let mut atom_index = 0;
+        for &token in emitted {
+            let target_len = self.id_to_token_bytes(token.id()).map_or(0, <[u8]>::len);
+            let (first_len, (tok_start, mut tok_end)) = atoms[atom_index];
+            atom_index += 1;
+            let mut covered = first_len;
+            while covered < target_len && atom_index < atoms.len() {
+                let (next_len, (_, next_end)) = atoms[atom_index];
+                atom_index += 1;
+                covered += next_len.saturating_sub(prefix_len);
+                tok_end = next_end;
+            }
+            debug_assert_eq!(covered, target_len);
+            offsets.push((tok_start, tok_end));
+        }
+        debug_assert_eq!(atom_index, atoms.len());
     }
 
     /// The string representation of a token, with printable markers of unprintable bytes
@@ -213,27 +389,9 @@ impl BPE {
             self.convert_queue(sequence, symbols, queue_scratch);
             merge_with_queue(&self.tables, symbols, queue_scratch);
         } else {
-            self.merge_word_multipass::<false>(sequence, symbols, &mut Vec::new());
-        }
-    }
-
-    #[inline]
-    fn merge_word_multipass<const OFFSETS: bool>(
-        &self,
-        sequence: &str,
-        symbols: &mut Vec<u32>,
-        offsets: &mut Vec<(usize, usize)>,
-    ) {
-        let first = if OFFSETS { offsets.len() } else { 0 };
-        let first_merge = self.convert_multipass::<OFFSETS>(sequence, symbols, offsets);
-        let ranges = if OFFSETS {
-            &mut offsets[first..]
-        } else {
-            &mut []
-        };
-        merge_multipass::<OFFSETS>(&self.tables, symbols, first_merge, ranges);
-        if OFFSETS {
-            offsets.truncate(first + symbols.len());
+            // multipass reads a flat symbol array; conversion also finds the first merge to apply
+            let first_merge = self.convert_multipass(sequence, symbols);
+            merge_multipass(&self.tables, symbols, first_merge);
         }
     }
 
