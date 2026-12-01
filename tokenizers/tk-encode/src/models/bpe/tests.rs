@@ -164,6 +164,25 @@ fn unk_replaces_unknown_chars() {
 }
 
 #[test]
+fn merged_unknown_atom_keeps_its_source_offset() {
+    // The unknown atom is also the continuation prefix. The merge reuses the ID of "a".
+    let model = BPE::from_config(BpeConfig {
+        vocab: v(&[("a", 0), ("##", 1)]),
+        merges: m(&[("a", "##")]),
+        unk_token: Some("##".into()),
+        continuing_subword_prefix: Some("##".into()),
+        ..BpeConfig::default()
+    })
+    .unwrap();
+    let (mut ids, mut offsets) = (Vec::new(), Vec::new());
+    model
+        .tokenize_with_offsets("ax", &mut model.init_scratch(), &mut ids, &mut offsets)
+        .unwrap();
+    assert_eq!(pipeline::Token::cast_slice(&ids), [0]);
+    assert_eq!(offsets, [(0, 2)]);
+}
+
+#[test]
 fn fused_unk_collapses_runs() {
     let mut vocab = v(HELLO_VOCAB);
     vocab.insert("<unk>".into(), 8);
@@ -636,6 +655,13 @@ fn byte_level_merges_across_a_dropped_byte() {
     let pipeline = byte_level_bpe_without(b"-", &[("a", "b")]).unwrap();
     let ab = pipeline.vocab.token_to_id("ab").unwrap();
     assert_eq!(pipeline_ids(&pipeline, "a-b"), vec![ab]);
+
+    let (mut ids, mut offsets) = (Vec::new(), Vec::new());
+    pipeline
+        .tokenize_with_offsets("a-b", &mut pipeline.init_scratch(), &mut ids, &mut offsets)
+        .unwrap();
+    assert_eq!(pipeline::Token::cast_slice(&ids), [ab]);
+    assert_eq!(offsets, [(0, 3)]);
 }
 
 #[test]
