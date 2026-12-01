@@ -121,29 +121,24 @@ pub struct SentencePieceNormalizer;
 impl pipeline::Normalize for SentencePieceNormalizer {
     fn normalize<'a>(&self, input: &'a str, offset: usize) -> Result<Cow<'a, str>> {
         let nmt = Nmt.normalize(input, offset)?;
-        if !nmt.contains(FULLWIDTH_TILDE) {
-            return Ok(match NFKC.normalize(&nmt, offset)? {
-                Cow::Borrowed(_) => nmt,
-                Cow::Owned(normalized) => Cow::Owned(normalized),
-            });
-        }
         // NFKC turns U+FF5E into `~`, which composes with nothing on either side. So NFKC of
         // the text is NFKC of each piece between the tildes.
-        let pieces = nmt.split(FULLWIDTH_TILDE);
-        if pieces
-            .clone()
-            .all(|piece| matches!(is_nfkc_quick(piece.chars()), IsNormalized::Yes))
-        {
-            return Ok(nmt);
-        }
-        let mut normalized = String::with_capacity(nmt.len());
-        for (i, piece) in pieces.enumerate() {
-            if i > 0 {
-                normalized.push(FULLWIDTH_TILDE);
+        let mut normalized: Option<String> = None;
+        let mut start = 0;
+        for piece in nmt.split(FULLWIDTH_TILDE) {
+            if let Some(out) = &mut normalized {
+                out.push(FULLWIDTH_TILDE);
+                out.extend(piece.nfkc());
+            } else if !matches!(is_nfkc_quick(piece.chars()), IsNormalized::Yes) {
+                // The first piece NFKC changes. Everything before it is already NFKC.
+                let mut out = String::with_capacity(nmt.len());
+                out.push_str(&nmt[..start]);
+                out.extend(piece.nfkc());
+                normalized = Some(out);
             }
-            normalized.push_str(&NFKC.normalize(piece, offset)?);
+            start += piece.len() + FULLWIDTH_TILDE.len_utf8();
         }
-        Ok(Cow::Owned(normalized))
+        Ok(normalized.map_or(nmt, Cow::Owned))
     }
 }
 
