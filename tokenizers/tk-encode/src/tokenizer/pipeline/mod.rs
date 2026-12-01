@@ -40,7 +40,7 @@ mod post_processor;
 mod pre_tokenizer;
 
 pub use normalizer::{Normalize, Normalizer, NormalizerChain, normalize_all};
-pub use post_processor::{ByteLevelTrim, PostProcessor, Template};
+pub use post_processor::{PostProcessor, Template, TrimOffsets};
 pub use pre_tokenizer::{PreTokenize, PreTokenizer, PreTokenizerScratch, PreTokens};
 pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
 
@@ -523,6 +523,58 @@ impl Alignment {
         insert(&mut self.word_ids, None, count, left);
         insert(&mut self.sequence_ids, None, count, left);
     }
+
+    /// Find the first token covering `pos` within `sequence_index`.
+    pub fn char_to_token(&self, pos: usize, sequence_index: usize) -> Option<usize> {
+        self.offsets
+            .iter()
+            .zip(&self.sequence_ids)
+            .position(|(&(start, end), &seq)| {
+                seq == Some(sequence_index) && (start..end).contains(&pos)
+            })
+    }
+
+    /// Find the word covering `pos` within `sequence_index`.
+    pub fn char_to_word(&self, pos: usize, sequence_index: usize) -> Option<u32> {
+        self.token_to_word(self.char_to_token(pos, sequence_index)?)
+    }
+
+    /// Return the source offset range for `token_index`, or `None` for special/padding tokens.
+    pub fn token_to_chars(&self, token_index: usize) -> Option<(usize, usize)> {
+        self.token_to_sequence(token_index)?;
+        self.offsets.get(token_index).copied()
+    }
+
+    /// Return the originating sequence index for `token_index`.
+    pub fn token_to_sequence(&self, token_index: usize) -> Option<usize> {
+        self.sequence_ids.get(token_index).copied().flatten()
+    }
+
+    /// Return the originating word index within its sequence for `token_index`.
+    pub fn token_to_word(&self, token_index: usize) -> Option<u32> {
+        self.word_ids.get(token_index).copied().flatten()
+    }
+
+    /// Return the half-open token range covering `word_index` in `sequence_index`.
+    pub fn word_to_tokens(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
+        let mut indices = self
+            .word_ids
+            .iter()
+            .zip(&self.sequence_ids)
+            .enumerate()
+            .filter_map(|(index, (&word, &seq))| {
+                (word == Some(word_index) && seq == Some(sequence_index)).then_some(index)
+            });
+        let first = indices.next()?;
+        let last = indices.next_back().unwrap_or(first);
+        Some((first, last + 1))
+    }
+
+    /// Return the source offset range covering `word_index` in `sequence_index`.
+    pub fn word_to_chars(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.word_to_tokens(word_index, sequence_index)?;
+        Some((self.offsets[start].0, self.offsets[end - 1].1))
+    }
 }
 
 struct AlignedToken {
@@ -550,46 +602,20 @@ impl TrimWhitespace {
     }
 }
 
-type AddedTokenAlignment = ((usize, usize), Option<TrimWhitespace>);
-
-fn push_added_token<const ALIGNED: bool>(
-    id: u32,
-    ids: &mut Vec<Token>,
-    tokens: &mut Vec<AlignedToken>,
-    word: &mut u32,
-    alignment: impl FnOnce() -> AddedTokenAlignment,
-) {
-    if ALIGNED {
-        let (offsets, matched_whitespace) = alignment();
-        tokens.push(AlignedToken {
-            id: id.into(),
-            offsets,
-            word: *word,
-            matched_whitespace,
-        });
-        *word += 1;
-    } else {
-        ids.push(id.into());
-    }
-}
-
 /// The segment iterator advances its cursor through a match before yielding the preceding
-/// text. With alignment enabled, track the end of the last yielded segment to recover the range.
+/// text; track the end of the last yielded segment to recover each segment's byte range.
 #[inline]
 fn segments_with_ranges<'a, 'b, M: PatternMatcher>(
     mut segments: SpecialSegmentIterator<'a, 'b, M>,
-    with_offsets: bool,
 ) -> impl Iterator<Item = (Segment<'a>, std::ops::Range<usize>)> + use<'a, 'b, M> {
     let mut end = 0;
     std::iter::from_fn(move || {
         let segment = segments.next()?;
         let start = end;
-        if with_offsets {
-            end = match &segment {
-                Segment::Text { text, input_offset } => input_offset + text.len(),
-                Segment::SpecialToken(_) => segments.offset,
-            };
-        }
+        end = match &segment {
+            Segment::Text { text, input_offset } => input_offset + text.len(),
+            Segment::SpecialToken(_) => segments.offset,
+        };
         Some((segment, start..end))
     })
 }
@@ -640,11 +666,24 @@ impl Encoding {
         self.attention_mask.as_deref()
     }
 
-    /// Take the alignment arrays, leaving this encoding without alignment metadata.
-    ///
-    /// A language binding can translate the detached offsets without retaining the byte ranges.
-    pub fn take_alignment(&mut self) -> Option<Box<Alignment>> {
-        self.alignment.take()
+    /// Attach alignment metadata to this encoding.
+    #[must_use]
+    pub fn with_alignment(mut self, alignment: Alignment) -> Self {
+        debug_assert_eq!(alignment.offsets.len(), self.ids.len());
+        debug_assert_eq!(alignment.word_ids.len(), self.ids.len());
+        debug_assert_eq!(alignment.sequence_ids.len(), self.ids.len());
+        self.alignment = Some(Box::new(alignment));
+        self
+    }
+
+    /// Alignment metadata, if requested at encode time.
+    pub fn alignment(&self) -> Option<&Alignment> {
+        self.alignment.as_deref()
+    }
+
+    /// Mutable access to alignment metadata, e.g. for a binding translating byte offsets to char indices.
+    pub fn alignment_mut(&mut self) -> Option<&mut Alignment> {
+        self.alignment.as_deref_mut()
     }
 
     /// Half-open byte ranges in the original input, if requested at encode time.
@@ -670,6 +709,45 @@ impl Encoding {
         self.alignment
             .as_ref()
             .map(|alignment| alignment.sequence_ids.as_slice())
+    }
+
+    /// Find the first token covering byte position `pos` within `sequence_index`.
+    pub fn char_to_token(&self, pos: usize, sequence_index: usize) -> Option<usize> {
+        self.alignment.as_ref()?.char_to_token(pos, sequence_index)
+    }
+
+    /// Find the word covering byte position `pos` within `sequence_index`.
+    pub fn char_to_word(&self, pos: usize, sequence_index: usize) -> Option<u32> {
+        self.alignment.as_ref()?.char_to_word(pos, sequence_index)
+    }
+
+    /// Return the source byte range for `token_index`, or `None` for special/padding tokens.
+    pub fn token_to_chars(&self, token_index: usize) -> Option<(usize, usize)> {
+        self.alignment.as_ref()?.token_to_chars(token_index)
+    }
+
+    /// Return the originating sequence index for `token_index`.
+    pub fn token_to_sequence(&self, token_index: usize) -> Option<usize> {
+        self.alignment.as_ref()?.token_to_sequence(token_index)
+    }
+
+    /// Return the originating word index within its sequence for `token_index`.
+    pub fn token_to_word(&self, token_index: usize) -> Option<u32> {
+        self.alignment.as_ref()?.token_to_word(token_index)
+    }
+
+    /// Return the half-open token range covering `word_index` in `sequence_index`.
+    pub fn word_to_tokens(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
+        self.alignment
+            .as_ref()?
+            .word_to_tokens(word_index, sequence_index)
+    }
+
+    /// Return the source byte range covering `word_index` in `sequence_index`.
+    pub fn word_to_chars(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
+        self.alignment
+            .as_ref()?
+            .word_to_chars(word_index, sequence_index)
     }
 }
 /// Iterator yields results in completion order
@@ -858,19 +936,16 @@ impl Tokenizer {
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
     ) -> Result<Encoding> {
-        let mut encode_side = |text| -> Result<Vec<AlignedToken>> {
-            let mut tokens = Vec::new();
-            self.encode_sequence::<true>(text, 0, options, scratch, &mut Vec::new(), &mut tokens)?;
-            Ok(tokens)
-        };
-        let a_tokens = encode_side(a)?;
-        let b_tokens = b.map(encode_side).transpose()?;
+        let a_tokens = self.encode_sequence_aligned(a, 0, options, scratch)?;
+        let b_tokens = b
+            .map(|text| self.encode_sequence_aligned(text, 0, options, scratch))
+            .transpose()?;
         let template = self.template(b_tokens.is_some());
         let (mut a_tokens, mut b_tokens) =
             self.truncate_for_template(template, a_tokens, b_tokens, options)?;
-        self.trim_byte_level_offsets(a, &mut a_tokens, false, options.add_special_tokens);
+        self.trim_byte_level_offsets(a, &mut a_tokens);
         if let Some((text, tokens)) = b.zip(b_tokens.as_mut()) {
-            self.trim_byte_level_offsets(text, tokens, true, options.add_special_tokens);
+            self.trim_byte_level_offsets(text, tokens);
         }
 
         let mut alignment = Alignment::default();
@@ -892,15 +967,9 @@ impl Tokenizer {
         Ok(encoding)
     }
 
-    fn trim_byte_level_offsets(
-        &self,
-        input: &str,
-        tokens: &mut [AlignedToken],
-        second_sequence: bool,
-        add_special_tokens: bool,
-    ) {
-        let passes = self.inner.post_processor.byte_level_trim();
-        if passes.is_empty() {
+    fn trim_byte_level_offsets(&self, input: &str, tokens: &mut [AlignedToken]) {
+        let trim = self.inner.post_processor.trim_offsets();
+        if trim == TrimOffsets::None {
             return;
         }
         for (index, token) in tokens.iter_mut().enumerate() {
@@ -913,25 +982,18 @@ impl Tokenizer {
                 continue;
             };
             let (start, end) = &mut token.offsets;
-            for &trim in passes {
-                let prefixed = add_special_tokens
-                    && match trim {
-                        ByteLevelTrim::AfterBert => !second_sequence,
-                        ByteLevelTrim::AfterRoberta => true,
-                        _ => false,
-                    };
-                let first = (index == 0 && !prefixed) || *start == 0;
-                if leading != 0 && !(first && trim != ByteLevelTrim::All && leading == 1) {
-                    *start = input[*start..*end]
-                        .char_indices()
-                        .nth(leading)
-                        .map_or(*end, |(offset, _)| *start + offset);
-                }
-                if trailing != 0
-                    && let Some((offset, _)) = input[..*end].char_indices().nth_back(trailing - 1)
-                {
-                    *end = offset.max(*start);
-                }
+            let preserve_first =
+                trim == TrimOffsets::PreservePrefix && leading == 1 && (index == 0 || *start == 0);
+            if leading != 0 && !preserve_first {
+                *start = input[*start..*end]
+                    .char_indices()
+                    .nth(leading)
+                    .map_or(*end, |(offset, _)| *start + offset);
+            }
+            if trailing != 0
+                && let Some((offset, _)) = input[..*end].char_indices().nth_back(trailing - 1)
+            {
+                *end = offset.max(*start);
             }
         }
     }
@@ -1000,7 +1062,8 @@ impl Tokenizer {
         }
     }
 
-    /// Encode one sequence, appending tokens to the caller's output.
+    /// Takes the buffer rather than returning one, so a caller that already owns somewhere to put
+    /// the ids -- [`Self::encode_into`] -- pays neither an allocation nor a copy for them.
     ///
     /// `offset` is where `input` starts in its sequence: the parallel encoder hands over slices of
     /// a longer sequence, and `PrependScheme::First` needs to know which slice opens it.
@@ -1010,102 +1073,155 @@ impl Tokenizer {
         offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
-        ids: &mut Vec<Token>,
+        output: &mut Vec<Token>,
     ) -> Result<()> {
-        self.encode_sequence::<false>(input, offset, options, scratch, ids, &mut Vec::new())
+        // First, we extract all special tokens from the non-normalized input
+        for segment in SpecialSegmentIterator::new(
+            input,
+            &self.inner.added_vocabulary,
+            false,
+            options.encode_special_tokens,
+        ) {
+            match segment {
+                Segment::SpecialToken(token) => {
+                    output.push(Token::from(token));
+                }
+                Segment::Text {
+                    text: chunk,
+                    input_offset,
+                } => {
+                    let normalized =
+                        normalize_all(&self.inner.normalizers, chunk, offset + input_offset)?;
+
+                    // Extract special tokens from the normalized input
+                    for segment in SpecialSegmentIterator::new(
+                        &normalized,
+                        &self.inner.added_vocabulary,
+                        true,
+                        options.encode_special_tokens,
+                    ) {
+                        match segment {
+                            Segment::SpecialToken(token) => {
+                                output.push(Token::from(token));
+                            }
+                            Segment::Text {
+                                text: normalized_chunk,
+                                ..
+                            } => {
+                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
+                                // so the length limit of `pre_tokens` applies to the normalized chunk.
+                                let EncodeScratch {
+                                    model: model_scratch,
+                                    pre_tokens,
+                                    split: pre_tokenizer_scratch,
+                                } = &mut *scratch;
+                                let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
+                                    normalized_chunk,
+                                    pre_tokenizer_scratch,
+                                    pre_tokens,
+                                )?;
+                                output.reserve(pre_tokens.spans().len());
+                                self.inner.model.tokenize_spans(
+                                    pre_tokens,
+                                    model_scratch,
+                                    output,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            };
+        }
+        Ok(())
     }
 
-    // The ID-only specialization keeps batched model calls and compiles out provenance.
-    fn encode_sequence<const ALIGNED: bool>(
+    fn encode_sequence_aligned(
         &self,
         input: &str,
         offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
-        ids: &mut Vec<Token>,
-        tokens: &mut Vec<AlignedToken>,
-    ) -> Result<()> {
-        let mut word = 0;
+    ) -> Result<Vec<AlignedToken>> {
+        let mut tokens = Vec::new();
+        let mut ids = Vec::new();
         let mut offsets = Vec::new();
+        let mut word = 0u32;
         let vocab = &self.inner.added_vocabulary;
-        let trim = ALIGNED && !self.inner.post_processor.byte_level_trim().is_empty();
-        for (segment, range) in segments_with_ranges(
-            SpecialSegmentIterator::new(input, vocab, false, options.encode_special_tokens),
-            ALIGNED,
-        ) {
+        let trim = self.inner.post_processor.trim_offsets() != TrimOffsets::None;
+        for (segment, range) in segments_with_ranges(SpecialSegmentIterator::new(
+            input,
+            vocab,
+            false,
+            options.encode_special_tokens,
+        )) {
             let (text, input_offset) = match segment {
                 Segment::SpecialToken(id) => {
-                    push_added_token::<ALIGNED>(id, ids, tokens, &mut word, || {
-                        let offsets = (offset + range.start, offset + range.end);
-                        (offsets, trim.then(|| TrimWhitespace::of(&input[range])))
+                    tokens.push(AlignedToken {
+                        id: id.into(),
+                        offsets: (offset + range.start, offset + range.end),
+                        word,
+                        matched_whitespace: trim.then(|| TrimWhitespace::of(&input[range])),
                     });
+                    word += 1;
                     continue;
                 }
                 Segment::Text { text, input_offset } => (text, offset + input_offset),
             };
-            let normalizers = &self.inner.normalizers;
-            let aligned = if ALIGNED {
-                aligned_normalizer::normalize_aligned(normalizers, text, input_offset)?
-            } else {
-                normalize_all(normalizers, text, input_offset)?.into()
-            };
+            let aligned =
+                aligned_normalizer::normalize_aligned(&self.inner.normalizers, text, input_offset)?;
             let normalized = aligned.text.as_ref();
             let project = |start, end| {
                 let (start, end) = aligned.map_range(start, end);
                 (input_offset + start, input_offset + end)
             };
 
-            for (segment, range) in segments_with_ranges(
-                SpecialSegmentIterator::new(normalized, vocab, true, options.encode_special_tokens),
-                ALIGNED,
-            ) {
+            for (segment, range) in segments_with_ranges(SpecialSegmentIterator::new(
+                normalized,
+                vocab,
+                true,
+                options.encode_special_tokens,
+            )) {
                 match segment {
                     Segment::SpecialToken(id) => {
-                        push_added_token::<ALIGNED>(id, ids, tokens, &mut word, || {
-                            let offsets = project(range.start, range.end);
-                            (
-                                offsets,
-                                trim.then(|| TrimWhitespace::of(&normalized[range])),
-                            )
+                        tokens.push(AlignedToken {
+                            id: id.into(),
+                            offsets: project(range.start, range.end),
+                            word,
+                            matched_whitespace: trim
+                                .then(|| TrimWhitespace::of(&normalized[range])),
                         });
+                        word += 1;
                     }
                     Segment::Text { text, input_offset } => {
-                        // Normalization can grow the text, so pre-token limits apply to this chunk.
                         let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
                             text,
                             &mut scratch.split,
                             &mut scratch.pre_tokens,
                         )?;
-                        let model = &self.inner.model;
-                        if ALIGNED {
-                            for (span, pre_token) in pre_tokens.iter() {
-                                model.tokenize_with_offsets(
-                                    pre_token,
-                                    &mut scratch.model,
-                                    ids,
-                                    &mut offsets,
-                                )?;
-                                debug_assert_eq!(ids.len(), offsets.len());
-                                let base = input_offset + span.start as usize;
-                                for (id, (start, end)) in ids.drain(..).zip(offsets.drain(..)) {
-                                    tokens.push(AlignedToken {
-                                        id,
-                                        offsets: project(base + start, base + end),
-                                        word,
-                                        matched_whitespace: None,
-                                    });
-                                }
-                                word += 1;
+                        for (span, pre_token) in pre_tokens.iter() {
+                            self.inner.model.tokenize_with_offsets(
+                                pre_token,
+                                &mut scratch.model,
+                                &mut ids,
+                                &mut offsets,
+                            )?;
+                            debug_assert_eq!(ids.len(), offsets.len());
+                            let base = input_offset + span.start as usize;
+                            for (id, (start, end)) in ids.drain(..).zip(offsets.drain(..)) {
+                                tokens.push(AlignedToken {
+                                    id,
+                                    offsets: project(base + start, base + end),
+                                    word,
+                                    matched_whitespace: None,
+                                });
                             }
-                        } else {
-                            ids.reserve(pre_tokens.spans().len());
-                            model.tokenize_spans(pre_tokens, &mut scratch.model, ids)?;
+                            word += 1;
                         }
                     }
                 }
             }
         }
-        Ok(())
+        Ok(tokens)
     }
 
     /// [`Self::encode_sequence_into`] into a fresh buffer, for the callers that want one back.
@@ -2277,5 +2393,419 @@ mod tests {
 
     fn hello_pipeline_with_truncation(truncation: TruncationParams) -> Tokenizer {
         hello_pipeline_with(PostProcessor::default(), None, Some(truncation))
+    }
+
+    #[test]
+    fn alignment_helpers_cover_pairs_padding_and_truncation() {
+        use crate::PaddingDirection;
+        use crate::pre_tokenizers::whitespace::WhitespaceSplit;
+
+        let post = PostProcessor::new(
+            Template {
+                prefix: vec![(Token::from(9), 0)].into(),
+                infix: Box::default(),
+                suffix: vec![(Token::from(10), 0)].into(),
+                a_type_id: 0,
+                b_type_id: None,
+            },
+            Template {
+                prefix: vec![(Token::from(9), 0)].into(),
+                infix: vec![(Token::from(10), 0)].into(),
+                suffix: vec![(Token::from(10), 1)].into(),
+                a_type_id: 0,
+                b_type_id: Some(1),
+            },
+        )
+        .unwrap();
+        let pipeline = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            PreTokenizer::WhitespaceSplit(WhitespaceSplit),
+            Model::BPE(hello_bpe()),
+            post,
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let default = pipeline
+            .encode(("hello he", "hel"), &EncodeOptions::default())
+            .wait()
+            .unwrap();
+        assert!(default[0].offsets().is_none());
+        assert!(default[0].char_to_token(0, 0).is_none());
+
+        let mut options = EncodeOptions {
+            return_offsets: true,
+            ..EncodeOptions::default()
+        };
+        assert!(
+            pipeline
+                .encode_into("hello", &options, &mut Vec::new())
+                .is_err()
+        );
+
+        options.padding = Override::With(PaddingParams {
+            strategy: PaddingStrategy::Fixed(7),
+            direction: PaddingDirection::Left,
+            pad_id: 0,
+            pad_type_id: 0,
+            pad_token: String::new(),
+            pad_to_multiple_of: None,
+        });
+        let encoding = &pipeline
+            .encode(("hello he", "hel"), &options)
+            .wait()
+            .unwrap()[0];
+        // [PAD] [CLS] hello he [SEP] hel [SEP]
+        assert_eq!(
+            encoding.offsets(),
+            Some([(0, 0), (0, 0), (0, 5), (6, 8), (0, 0), (0, 3), (0, 0)].as_slice())
+        );
+        assert_eq!(
+            encoding.word_ids(),
+            Some([None, None, Some(0), Some(1), None, Some(0), None].as_slice())
+        );
+        assert_eq!(
+            encoding.sequence_ids(),
+            Some([None, None, Some(0), Some(0), None, Some(1), None].as_slice())
+        );
+        assert_eq!(encoding.char_to_token(6, 0), Some(3));
+        assert_eq!(encoding.char_to_word(6, 0), Some(1));
+        assert_eq!(encoding.char_to_token(2, 1), Some(5));
+        assert_eq!(encoding.token_to_chars(0), None);
+        assert_eq!(encoding.token_to_chars(2), Some((0, 5)));
+        assert_eq!(encoding.token_to_word(3), Some(1));
+        assert_eq!(encoding.token_to_sequence(5), Some(1));
+        assert_eq!(encoding.word_to_tokens(1, 0), Some((3, 4)));
+        assert_eq!(encoding.word_to_chars(1, 0), Some((6, 8)));
+
+        // Right truncation on sequence B keeps only its first word (`[CLS] hello [SEP] he [SEP]`).
+        options.padding = Override::Off;
+        options.truncation = Override::With(TruncationParams {
+            max_length: 5,
+            strategy: TruncationStrategy::OnlySecond,
+            direction: TruncationDirection::Right,
+            stride: 0,
+        });
+        let truncated = &pipeline
+            .encode(("hello", "he hel"), &options)
+            .wait()
+            .unwrap()[0];
+        assert_eq!(
+            truncated.offsets(),
+            Some([(0, 0), (0, 5), (0, 0), (0, 2), (0, 0)].as_slice())
+        );
+    }
+
+    #[test]
+    fn trim_offsets_trims_whitespace_and_lstrip_added_tokens() {
+        use crate::models::bpe::{BpeConfig, Vocab};
+        use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
+        use crate::vocab::bucket_added_vocabulary::AddedToken;
+
+        let mut vocab: Vocab = (0..=255u8)
+            .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
+            .collect();
+        vocab.insert("Ġh".to_string(), 256);
+        vocab.insert("Ġhi".to_string(), 257);
+        let bpe = BPE::from_config(BpeConfig {
+            vocab,
+            merges: vec![
+                ("Ġ".to_string(), "h".to_string()),
+                ("Ġh".to_string(), "i".to_string()),
+            ],
+            byte_level: true,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        let mut mask = AddedToken::from("<mask>", false);
+        mask.lstrip = true;
+        added
+            .add_tokens([mask], 258, |_| None, None::<&Normalizer>)
+            .unwrap();
+
+        let make = |trim| {
+            Tokenizer::from_parts(
+                added.clone(),
+                Vec::new(),
+                PreTokenizer::None,
+                Model::BPE(BPE::from_config(bpe.to_config().unwrap()).unwrap()),
+                PostProcessor::default().with_trim_offsets(trim),
+                None,
+                Default::default(),
+                None,
+                None,
+            )
+        };
+        let options = EncodeOptions {
+            return_offsets: true,
+            ..EncodeOptions::default()
+        };
+
+        // `All` trims the leading space on the first token and the space absorbed by `lstrip`.
+        let all = make(TrimOffsets::All);
+        let enc = &all.encode(" hi <mask>", &options).wait().unwrap()[0];
+        assert_eq!(enc.offsets(), Some([(1, 3), (4, 10)].as_slice()));
+
+        // `PreservePrefix` keeps a single leading space at offset 0.
+        let preserve = make(TrimOffsets::PreservePrefix);
+        let enc = &preserve.encode(" hi <mask>", &options).wait().unwrap()[0];
+        assert_eq!(enc.offsets(), Some([(0, 3), (4, 10)].as_slice()));
+    }
+
+    #[test]
+    fn bpe_offsets_cover_long_words_unk_affixes_and_skipped_bytes() {
+        use crate::models::bpe::{BpeConfig, Merges, Vocab};
+
+        let options = EncodeOptions {
+            return_offsets: true,
+            ..EncodeOptions::default()
+        };
+
+        // Long word (> 24 bytes) exercises the hot/cold queue and word cache.
+        let byte_atoms: Vocab = (0..=255u8)
+            .map(|b| {
+                (
+                    crate::utils::byte_level::BYTES_CHAR_LOOKUP[b as usize].to_string(),
+                    u32::from(b),
+                )
+            })
+            .chain([("aa".to_string(), 256), ("aaaa".to_string(), 257)])
+            .collect();
+        let long_bpe = BPE::from_config(BpeConfig {
+            vocab: byte_atoms,
+            merges: vec![
+                ("a".to_string(), "a".to_string()),
+                ("aa".to_string(), "aa".to_string()),
+            ],
+            byte_level: true,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let tok = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            PreTokenizer::None,
+            Model::BPE(long_bpe),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+        let long = "a".repeat(40);
+        let expected: Vec<(usize, usize)> = (0..10).map(|i| (i * 4, (i + 1) * 4)).collect();
+        for _ in 0..2 {
+            let enc = &tok.encode(long.as_str(), &options).wait().unwrap()[0];
+            assert_eq!(enc.offsets(), Some(expected.as_slice()));
+        }
+
+        // Character BPE with fuse_unk, merged unk, and affixes.
+        let vocab: Vocab = [
+            ("<unk>", 0u32),
+            ("a", 1),
+            ("##b", 2),
+            ("##c</w>", 3),
+            ("ab", 4),
+            ("a</w>", 5),
+        ]
+        .into_iter()
+        .map(|(s, i)| (s.to_string(), i))
+        .collect();
+        let merges: Merges = vec![("a".to_string(), "##b".to_string())];
+        let affixed = BPE::from_config(BpeConfig {
+            vocab,
+            merges,
+            unk_token: Some("<unk>".to_string()),
+            continuing_subword_prefix: Some("##".to_string()),
+            end_of_word_suffix: Some("</w>".to_string()),
+            fuse_unk: true,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let tok = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            PreTokenizer::None,
+            Model::BPE(affixed),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+        let enc = &tok.encode("abc", &options).wait().unwrap()[0];
+        assert_eq!(enc.offsets(), Some([(0, 2), (2, 3)].as_slice()));
+        let enc = &tok.encode("a~~c", &options).wait().unwrap()[0];
+        assert_eq!(enc.offsets(), Some([(0, 1), (1, 3), (3, 4)].as_slice()));
+
+        // Byte-level BPE with missing byte 0x04 skipped inside a merge ("a\x04b" -> "ab").
+        let sparse: Vocab = [("a", 0u32), ("b", 1), ("ab", 2)]
+            .into_iter()
+            .map(|(s, i)| (s.to_string(), i))
+            .collect();
+        let skipped = BPE::from_config(BpeConfig {
+            vocab: sparse,
+            merges: vec![("a".to_string(), "b".to_string())],
+            byte_level: true,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let tok = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            PreTokenizer::None,
+            Model::BPE(skipped),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+        let enc = &tok.encode("a\u{4}b", &options).wait().unwrap()[0];
+        assert_eq!(enc.offsets(), Some([(0, 3)].as_slice()));
+    }
+
+    #[cfg(feature = "wordpiece")]
+    #[test]
+    fn wordpiece_offsets_cover_subwords_unk_and_cache() {
+        use crate::models::wordpiece::{WordPiece, WordPieceConfig};
+        use crate::pre_tokenizers::whitespace::WhitespaceSplit;
+
+        let vocab = [("[UNK]", 0u32), ("un", 1), ("##bel", 2), ("##ieve", 3)]
+            .into_iter()
+            .map(|(s, i)| (s.to_string(), i))
+            .collect();
+        let wp = WordPiece::from_config(WordPieceConfig {
+            vocab,
+            unk_token: "[UNK]".to_string(),
+            continuing_subword_prefix: "##".to_string(),
+            max_input_chars_per_word: 100,
+        })
+        .unwrap();
+        let tok = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            PreTokenizer::WhitespaceSplit(WhitespaceSplit),
+            Model::WordPiece(wp),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+        let options = EncodeOptions {
+            return_offsets: true,
+            ..EncodeOptions::default()
+        };
+        // Repeating the same word exercises the word cache on the offset path.
+        let enc = &tok
+            .encode("unbelieve xyz unbelieve", &options)
+            .wait()
+            .unwrap()[0];
+        assert_eq!(
+            enc.offsets(),
+            Some(
+                [
+                    (0, 2),
+                    (2, 5),
+                    (5, 9),
+                    (10, 13),
+                    (14, 16),
+                    (16, 19),
+                    (19, 23)
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            enc.word_ids(),
+            Some(
+                [
+                    Some(0),
+                    Some(0),
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(2),
+                    Some(2)
+                ]
+                .as_slice()
+            )
+        );
+    }
+
+    #[cfg(feature = "unigram")]
+    #[test]
+    fn unigram_offsets_cover_byte_fallback_and_unk() {
+        use crate::models::unigram::Unigram;
+
+        let mut vocab = vec![
+            ("<unk>".to_string(), 0.0),
+            ("a".to_string(), -1.0),
+            ("b".to_string(), -1.0),
+        ];
+        for b in 0..=255u8 {
+            vocab.push((format!("<0x{b:02X}>"), -10.0));
+        }
+        let unigram = Unigram::from(vocab, Some(0), true).unwrap();
+        let tok = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            PreTokenizer::None,
+            Model::Unigram(unigram),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+        let options = EncodeOptions {
+            return_offsets: true,
+            ..EncodeOptions::default()
+        };
+        let enc = &tok.encode("a~#b", &options).wait().unwrap()[0];
+        assert_eq!(
+            enc.offsets(),
+            Some([(0, 1), (1, 3), (1, 3), (3, 4)].as_slice())
+        );
+    }
+
+    #[cfg(feature = "wordlevel")]
+    #[test]
+    fn wordlevel_offsets_cover_words() {
+        use crate::models::wordlevel::WordLevel;
+        use crate::pre_tokenizers::whitespace::WhitespaceSplit;
+
+        let vocab = [("<unk>", 0u32), ("hello", 1)]
+            .into_iter()
+            .map(|(s, i)| (s.to_string(), i))
+            .collect();
+        let wl = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("<unk>".to_string())
+            .build()
+            .unwrap();
+        let tok = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            PreTokenizer::WhitespaceSplit(WhitespaceSplit),
+            Model::WordLevel(wl),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+        let options = EncodeOptions {
+            return_offsets: true,
+            ..EncodeOptions::default()
+        };
+        let enc = &tok.encode("hello world", &options).wait().unwrap()[0];
+        assert_eq!(enc.offsets(), Some([(0, 5), (6, 11)].as_slice()));
+        assert_eq!(enc.word_ids(), Some([Some(0), Some(1)].as_slice()));
     }
 }
