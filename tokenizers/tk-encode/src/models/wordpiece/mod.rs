@@ -143,18 +143,23 @@ impl WordPiece {
     /// longest entry the rest of it starts with once the continuing-subword prefix
     /// is put in front, and so on. A piece with no entry at all anywhere in the
     /// word makes the whole word one unk token.
-    fn tokenize_word(
+    fn tokenize_word<const OFFSETS: bool>(
         &self,
         sequence: &str,
         candidate: &mut Vec<u8>,
         output: &mut Vec<Token>,
+        offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
         let checkpoint = output.len();
+        let offsets_checkpoint = offsets.len();
 
         let char_len = sequence.chars().count();
         if char_len > self.max_input_chars_per_word {
             let unk_id = self.unk_token.ok_or(Error::MissingUnkToken)?;
             output.push(Token::from(unk_id));
+            if OFFSETS {
+                offsets.push((0, sequence.len()));
+            }
             return Ok(());
         }
 
@@ -183,10 +188,18 @@ impl WordPiece {
                 let unk_id = self.unk_token.ok_or(Error::MissingUnkToken)?;
                 output.truncate(checkpoint);
                 output.push(Token::from(unk_id));
+                if OFFSETS {
+                    offsets.truncate(offsets_checkpoint);
+                    offsets.push((0, sequence.len()));
+                }
                 return Ok(());
             };
             output.push(Token::from(token_id));
-            start += match_len - prefix_len;
+            let end = start + (match_len - prefix_len);
+            if OFFSETS {
+                offsets.push((start, end));
+            }
+            start = end;
         }
         Ok(())
     }
@@ -198,32 +211,8 @@ impl WordPiece {
         output: &mut Vec<Token>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
-        let start = output.len();
-        pipeline::Tokenize::tokenize(self, sequence, scratch, output)?;
-        let emitted = &output[start..];
-        match emitted.len() {
-            0 => {}
-            1 => offsets.push((0, sequence.len())),
-            _ => {
-                let prefix_len = self.continuing_subword_prefix.len();
-                let mut cursor = 0;
-                for (i, &token) in emitted.iter().enumerate() {
-                    let token_len = self
-                        .vocab_r
-                        .get(token.id() as usize)
-                        .and_then(Option::as_deref)
-                        .map_or(0, str::len);
-                    let len = if i > 0 {
-                        token_len - prefix_len
-                    } else {
-                        token_len
-                    };
-                    offsets.push((cursor, cursor + len));
-                    cursor += len;
-                }
-            }
-        }
-        Ok(())
+        // The cache stores IDs only, so keep the byte positions from the matching pass.
+        self.tokenize_word::<true>(sequence, &mut scratch.candidate, output, offsets)
     }
 
     pub(crate) fn id_to_token(&self, id: u32) -> Option<String> {
@@ -308,7 +297,7 @@ impl pipeline::Tokenize for WordPiece {
         };
 
         let start = output.len();
-        self.tokenize_word(sequence, candidate, output)?;
+        self.tokenize_word::<false>(sequence, candidate, output, &mut Vec::new())?;
 
         word_cache.insert(placement, output[start..].iter().map(|token| token.id()));
         Ok(())
@@ -350,6 +339,27 @@ mod tests {
         let mut output = vec![];
         pipeline::Tokenize::tokenize(model, sequence, scratch, &mut output).unwrap();
         output.iter().map(|token| token.id()).collect()
+    }
+
+    #[test]
+    fn offsets_follow_matches_when_spellings_share_an_id() {
+        let model = WordPiece::from_config(WordPieceConfig {
+            vocab: [("[UNK]", 0), ("a", 1), ("aaaa", 1), ("##b", 2)]
+                .into_iter()
+                .map(|(token, id)| (token.to_string(), id))
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut scratch = pipeline::Tokenize::init_scratch(&model);
+        for (input, split) in [("ab", 1), ("aaaab", 4)] {
+            let (mut ids, mut offsets) = (Vec::new(), Vec::new());
+            model
+                .tokenize_with_offsets(input, &mut scratch, &mut ids, &mut offsets)
+                .unwrap();
+            assert_eq!(Token::cast_slice(&ids), [1, 2]);
+            assert_eq!(offsets, [(0, split), (split, input.len())]);
+        }
     }
 
     #[test]
