@@ -1,12 +1,12 @@
 //! The `post_processor` object, written back out of the two `Template`s it was lowered into.
 use super::writer::Out;
-use tk_encode::pipeline::{PostProcessor, Template, Token, TrimOffsets};
+use tk_encode::pipeline::{ByteLevelTrim, PostProcessor, Template, Token};
 use tk_encode::tokenizer::Result;
 
 pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor) -> Result<()> {
     let (single, pair) = (post_processor.single(), post_processor.pair());
-    let trim = post_processor.trim_offsets();
-    if is_default(single, pair) && trim == TrimOffsets::None {
+    let trim = post_processor.byte_level_trim();
+    if is_default(single, pair) && trim.is_empty() {
         out.null();
         return Ok(());
     }
@@ -15,13 +15,23 @@ pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor
     out.type_tag("TemplateProcessing");
     write_pieces(out, "single", single);
     write_pieces(out, "pair", pair);
-    if trim != TrimOffsets::None {
-        out.key("trim_offsets");
-        match trim {
-            TrimOffsets::All => out.str("all"),
-            TrimOffsets::PreservePrefix => out.str("preserve_prefix"),
-            TrimOffsets::None => unreachable!(),
-            other => return Err(format!("unknown trim_offsets mode: {other:?}").into()),
+    match trim {
+        [] => {}
+        [ByteLevelTrim::All] => out.field_str("trim_offsets", "all"),
+        [ByteLevelTrim::PreservePrefix] => out.field_str("trim_offsets", "preserve_prefix"),
+        _ => {
+            out.key("byte_level_trim");
+            out.arr_open();
+            for pass in trim {
+                match pass {
+                    ByteLevelTrim::All => out.bool(false),
+                    ByteLevelTrim::PreservePrefix => out.bool(true),
+                    ByteLevelTrim::AfterBert => out.str("after_bert"),
+                    ByteLevelTrim::AfterRoberta => out.str("after_roberta"),
+                    other => return Err(format!("unknown ByteLevel trim pass: {other:?}").into()),
+                }
+            }
+            out.arr_close();
         }
     }
     out.obj_close();
