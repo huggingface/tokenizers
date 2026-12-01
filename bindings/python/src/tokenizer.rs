@@ -67,8 +67,8 @@ use serde_json::Value;
 use tk::pipeline;
 use tk::vocab::bucket_added_vocabulary::AddedToken;
 use tk::{
-    PaddingParams, Result, TruncationParams, canonicalize_str, canonicalize_value, from_json,
-    padding_from_json, padding_to_json, truncation_from_json, truncation_to_json,
+    PaddingParams, Result, TruncationParams, canonicalize_value, from_json, padding_from_json,
+    padding_to_json, truncation_from_json, truncation_to_json,
 };
 
 use crate::JsonObject;
@@ -538,9 +538,7 @@ impl TokenizerSpec {
 
     /// Builds a new [`pipeline::Tokenizer`] from the current spec, padding and truncation included.
     pub(crate) fn compile(&self) -> Result<pipeline::Tokenizer> {
-        // A component built in Python can be one only tk-convert reads, such as transformers'
-        // `Precompiled`, so the spec goes through tk-convert like a file does.
-        from_json(&canonicalize_str(&self.to_json()?)?)
+        from_json(&self.to_json()?)
     }
 
     /// Adds `tokens`, or updates the flags of those with the same content, and returns how many
