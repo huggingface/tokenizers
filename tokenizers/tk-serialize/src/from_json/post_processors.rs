@@ -2,7 +2,7 @@
 
 use super::unsupported;
 use crate::json::Json;
-use tk_encode::pipeline::{PostProcessor, Template, Token, TrimOffsets};
+use tk_encode::pipeline::{ByteLevelTrim, PostProcessor, Template, Token};
 use tk_encode::tokenizer::Result;
 
 pub(super) fn read_post_processor(cfg: Option<&Json<'_>>) -> Result<PostProcessor> {
@@ -71,17 +71,32 @@ fn read_template(cfg: &Json<'_>) -> Result<PostProcessor> {
     };
 
     let post_processor = PostProcessor::new(template_for("single")?, template_for("pair")?)?;
-    let Some(trim) = cfg.field("trim_offsets") else {
+    let passes = if let Some(passes) = cfg.field("byte_level_trim") {
+        passes
+            .as_array()
+            .ok_or("post_processor.byte_level_trim must be an array")?
+            .iter()
+            .map(|pass| match (pass.as_bool(), pass.as_str()) {
+                (Some(false), _) => Ok(ByteLevelTrim::All),
+                (Some(true), _) => Ok(ByteLevelTrim::PreservePrefix),
+                (_, Some("after_bert")) => Ok(ByteLevelTrim::AfterBert),
+                (_, Some("after_roberta")) => Ok(ByteLevelTrim::AfterRoberta),
+                _ => Err("invalid post_processor.byte_level_trim pass"),
+            })
+            .collect::<std::result::Result<Box<[_]>, _>>()?
+    } else if let Some(trim) = cfg.field("trim_offsets") {
+        let pass = match trim.as_str() {
+            Some("all") => ByteLevelTrim::All,
+            Some("preserve_prefix") => ByteLevelTrim::PreservePrefix,
+            _ => {
+                return Err(
+                    "post_processor.trim_offsets must be \"all\" or \"preserve_prefix\"".into(),
+                );
+            }
+        };
+        Box::new([pass])
+    } else {
         return Ok(post_processor);
     };
-    let trim = match trim.as_str() {
-        Some("all") => TrimOffsets::All,
-        Some("preserve_prefix") => TrimOffsets::PreservePrefix,
-        _ => {
-            return Err(
-                "post_processor.trim_offsets must be \"all\" or \"preserve_prefix\"".into(),
-            );
-        }
-    };
-    Ok(post_processor.with_trim_offsets(trim))
+    Ok(post_processor.with_byte_level_trim(passes))
 }
