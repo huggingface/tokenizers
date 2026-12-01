@@ -12,7 +12,6 @@ pub struct Encoding {
     inner: pipeline::Encoding,
     type_ids: OnceLock<Vec<u32>>,
     attention_mask: OnceLock<Vec<u32>>,
-    alignment: Option<Box<Alignment>>,
 }
 
 impl From<pipeline::Encoding> for Encoding {
@@ -21,7 +20,6 @@ impl From<pipeline::Encoding> for Encoding {
             inner: encoding,
             type_ids: OnceLock::new(),
             attention_mask: OnceLock::new(),
-            alignment: None,
         }
     }
 }
@@ -63,18 +61,14 @@ impl Encoding {
         mut encoding: pipeline::Encoding,
         positions: CharacterPositions,
     ) -> Self {
-        let mut alignment = encoding.take_alignment();
-        if let Some(alignment) = &mut alignment {
+        if let Some(alignment) = encoding.alignment_mut() {
             for (offset, &sequence) in alignment.offsets.iter_mut().zip(&alignment.sequence_ids) {
                 *offset = sequence.map_or((0, 0), |sequence| {
                     positions.character_range(sequence, *offset)
                 });
             }
         }
-        Self {
-            alignment,
-            ..Self::from(encoding)
-        }
+        Self::from(encoding)
     }
 
     pub(crate) fn get_ids(&self) -> &[u32] {
@@ -89,7 +83,7 @@ impl PartialEq for Encoding {
         self.ids() == other.ids()
             && self.type_ids() == other.type_ids()
             && self.attention_mask() == other.attention_mask()
-            && self.alignment == other.alignment
+            && self.inner.alignment() == other.inner.alignment()
     }
 }
 
@@ -131,85 +125,58 @@ impl Encoding {
     /// Half-open character ranges in the original input, if requested.
     #[getter]
     fn offsets(&self) -> Option<&[(usize, usize)]> {
-        self.alignment
-            .as_ref()
-            .map(|alignment| alignment.offsets.as_slice())
+        self.inner.offsets()
     }
 
     /// The originating word index within each input sequence, if requested.
     #[getter]
     fn word_ids(&self) -> Option<&[Option<u32>]> {
-        self.alignment
-            .as_ref()
-            .map(|alignment| alignment.word_ids.as_slice())
+        self.inner.word_ids()
     }
 
     /// The originating input sequence for each token, if requested.
     #[getter]
     fn sequence_ids(&self) -> Option<&[Option<usize>]> {
-        self.alignment
-            .as_ref()
-            .map(|alignment| alignment.sequence_ids.as_slice())
+        self.inner.sequence_ids()
     }
 
     /// Find the first token covering a character position within an input sequence.
     #[pyo3(signature = (char_pos, sequence_index = 0))]
     fn char_to_token(&self, char_pos: usize, sequence_index: usize) -> Option<usize> {
-        let alignment = self.alignment.as_ref()?;
-        alignment
-            .offsets
-            .iter()
-            .zip(&alignment.sequence_ids)
-            .position(|(&(start, end), &seq)| {
-                seq == Some(sequence_index) && (start..end).contains(&char_pos)
-            })
+        self.inner.char_to_token(char_pos, sequence_index)
     }
 
     /// Return the original character range for a token.
     fn token_to_chars(&self, token_index: usize) -> Option<(usize, usize)> {
-        self.token_to_sequence(token_index)?;
-        self.offsets()?.get(token_index).copied()
+        self.inner.token_to_chars(token_index)
     }
 
     /// Return the originating input sequence for a token.
     fn token_to_sequence(&self, token_index: usize) -> Option<usize> {
-        self.sequence_ids()?.get(token_index).copied().flatten()
+        self.inner.token_to_sequence(token_index)
     }
 
     /// Return the originating word within the token's input sequence.
     fn token_to_word(&self, token_index: usize) -> Option<u32> {
-        self.word_ids()?.get(token_index).copied().flatten()
+        self.inner.token_to_word(token_index)
     }
 
     /// Return the half-open token range for a word in one input sequence.
     #[pyo3(signature = (word_index, sequence_index = 0))]
     fn word_to_tokens(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
-        let alignment = self.alignment.as_ref()?;
-        let mut indices = alignment
-            .word_ids
-            .iter()
-            .zip(&alignment.sequence_ids)
-            .enumerate()
-            .filter_map(|(index, (&word, &seq))| {
-                (word == Some(word_index) && seq == Some(sequence_index)).then_some(index)
-            });
-        let first = indices.next()?;
-        let last = indices.next_back().unwrap_or(first);
-        Some((first, last + 1))
+        self.inner.word_to_tokens(word_index, sequence_index)
     }
 
     /// Return the original character range for a word in one input sequence.
     #[pyo3(signature = (word_index, sequence_index = 0))]
     fn word_to_chars(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
-        let (start, end) = self.word_to_tokens(word_index, sequence_index)?;
-        let offsets = self.offsets()?;
-        Some((offsets[start].0, offsets[end - 1].1))
+        self.inner.word_to_chars(word_index, sequence_index)
     }
 
     /// Find the word covering a character position within an input sequence.
     #[pyo3(signature = (char_pos, sequence_index = 0))]
     fn char_to_word(&self, char_pos: usize, sequence_index: usize) -> Option<u32> {
-        self.token_to_word(self.char_to_token(char_pos, sequence_index)?)
+        self.inner.char_to_word(char_pos, sequence_index)
     }
 
     /// The id of each token, for `torch.tensor` and `numpy.from_dlpack` to read as `int64`.
@@ -242,7 +209,7 @@ impl Encoding {
             self.ids().to_vec(),
             self.type_ids().to_vec(),
             self.attention_mask().to_vec(),
-            self.alignment.as_ref().map(|alignment| {
+            self.inner.alignment().map(|alignment| {
                 (
                     alignment.offsets.clone(),
                     alignment.word_ids.clone(),
@@ -263,29 +230,24 @@ impl Encoding {
         alignment: Option<PickledAlignment>,
     ) -> PyResult<Self> {
         let length = ids.len();
-        let alignment = alignment
-            .map(|(offsets, words, sequences)| {
-                if offsets.len() != length || words.len() != length || sequences.len() != length {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "encoding alignment must have one entry per token",
-                    ));
-                }
-                Ok(Box::new(Alignment {
-                    offsets,
-                    word_ids: words,
-                    sequence_ids: sequences,
-                }))
-            })
-            .transpose()?;
-        let inner = pipeline::Encoding::new(
+        let mut inner = pipeline::Encoding::new(
             ids.into_iter().map(Token::from).collect(),
             Some(type_ids),
             Some(attention_mask),
         );
-        Ok(Self {
-            alignment,
-            ..Self::from(inner)
-        })
+        if let Some((offsets, word_ids, sequence_ids)) = alignment {
+            if offsets.len() != length || word_ids.len() != length || sequence_ids.len() != length {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "encoding alignment must have one entry per token",
+                ));
+            }
+            inner = inner.with_alignment(Alignment {
+                offsets,
+                word_ids,
+                sequence_ids,
+            });
+        }
+        Ok(Self::from(inner))
     }
 
     fn __repr__(&self) -> String {
