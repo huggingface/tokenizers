@@ -1,4 +1,4 @@
-use std::{borrow::Cow, ops::Range};
+use std::borrow::Cow;
 
 use crate::pipeline;
 use crate::utils::search::Search;
@@ -52,7 +52,11 @@ impl Replace {
         &self.pattern
     }
 
-    fn for_each_match(&self, input: &str, mut visit: impl FnMut(usize, usize)) -> Result<()> {
+    pub(crate) fn for_each_match(
+        &self,
+        input: &str,
+        mut visit: impl FnMut(usize, usize),
+    ) -> Result<()> {
         match &self.search {
             Search::Literal(literal) => {
                 let width = literal.pattern().len();
@@ -70,35 +74,25 @@ impl Replace {
         }
         Ok(())
     }
-
-    /// Emit the unchanged spans and replacements, keeping the consumed range of each match.
-    pub(crate) fn rewrite(
-        &self,
-        input: &str,
-        mut emit: impl FnMut(Range<usize>, Option<&str>),
-    ) -> Result<bool> {
-        let mut previous = None;
-        self.for_each_match(input, |start, end| {
-            emit(previous.unwrap_or(0)..start, None);
-            emit(start..end, Some(&self.content));
-            previous = Some(end);
-        })?;
-        if let Some(end) = previous {
-            emit(end..input.len(), None);
-        }
-        Ok(previous.is_some())
-    }
 }
 
 impl pipeline::Normalize for Replace {
     fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
-        let mut output = None;
-        self.rewrite(input, |range, replacement| {
-            output
-                .get_or_insert_with(|| String::with_capacity(input.len()))
-                .push_str(replacement.unwrap_or_else(|| &input[range]));
+        let mut replaced: Option<String> = None;
+        let mut last_end = 0;
+        self.for_each_match(input, |start, end| {
+            let output = replaced.get_or_insert_with(|| String::with_capacity(input.len()));
+            output.push_str(&input[last_end..start]);
+            output.push_str(&self.content);
+            last_end = end;
         })?;
-        Ok(output.map_or(Cow::Borrowed(input), Cow::Owned))
+        Ok(match replaced {
+            Some(mut output) => {
+                output.push_str(&input[last_end..]);
+                Cow::Owned(output)
+            }
+            None => Cow::Borrowed(input),
+        })
     }
 }
 
