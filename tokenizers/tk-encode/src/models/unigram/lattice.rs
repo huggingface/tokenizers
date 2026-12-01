@@ -69,6 +69,8 @@ pub struct Lattice<'a> {
     begin_nodes_off: Vec<u32>,
     end_nodes_data: Vec<u32>,
     end_nodes_off: Vec<u32>,
+    begin_fill: Vec<u32>,
+    end_fill: Vec<u32>,
     /// Viterbi-only state, kept out of [`Node`] so the E-step touches 24 bytes per node.
     prev: Vec<u32>,
     backtrace_score: Vec<f64>,
@@ -171,6 +173,8 @@ impl<'a> Lattice<'a> {
             begin_nodes_off: Vec::new(),
             end_nodes_data: Vec::new(),
             end_nodes_off: Vec::new(),
+            begin_fill: Vec::new(),
+            end_fill: Vec::new(),
             prev: Vec::new(),
             backtrace_score: Vec::new(),
             alpha: Vec::new(),
@@ -184,14 +188,8 @@ impl<'a> Lattice<'a> {
 
     pub fn set_sentence(&mut self, sentence: &'a str) {
         self.nodes.clear();
-        self.begin_nodes_data.clear();
         self.begin_nodes_off.clear();
-        self.end_nodes_data.clear();
         self.end_nodes_off.clear();
-        self.prev.clear();
-        self.backtrace_score.clear();
-        self.alpha.clear();
-        self.beta.clear();
 
         self.sentence = sentence;
         self.len = sentence.len();
@@ -204,8 +202,10 @@ impl<'a> Lattice<'a> {
     pub(crate) fn insert(&mut self, pos: usize, length: usize, score: f64, id: usize) {
         self.nodes
             .push(Node::new(id, pos as u32, length as u32, score));
-        self.begin_nodes_off.clear();
-        self.end_nodes_off.clear();
+        if !self.begin_nodes_off.is_empty() {
+            self.begin_nodes_off.clear();
+            self.end_nodes_off.clear();
+        }
     }
 
     pub(super) fn ensure_nodes(&mut self) {
@@ -213,43 +213,50 @@ impl<'a> Lattice<'a> {
         if self.begin_nodes_off.len() == slots + 1 && self.end_nodes_off.len() == slots + 1 {
             return;
         }
-        let mut bcount = vec![0u32; slots];
-        let mut ecount = vec![0u32; slots];
-        for (i, node) in self.nodes.iter().enumerate() {
-            if i != 0 {
-                bcount[node.pos as usize] += 1;
-            }
-            if i != 1 {
-                ecount[node.pos as usize + node.length as usize] += 1;
-            }
-        }
+
         self.begin_nodes_off.clear();
         self.begin_nodes_off.resize(slots + 1, 0);
         self.end_nodes_off.clear();
         self.end_nodes_off.resize(slots + 1, 0);
-        for i in 0..slots {
-            self.begin_nodes_off[i + 1] = self.begin_nodes_off[i] + bcount[i];
-            self.end_nodes_off[i + 1] = self.end_nodes_off[i] + ecount[i];
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            if i != 0 {
+                self.begin_nodes_off[node.pos as usize + 1] += 1;
+            }
+            if i != 1 {
+                self.end_nodes_off[node.pos as usize + node.length as usize + 1] += 1;
+            }
         }
+        for i in 0..slots {
+            self.begin_nodes_off[i + 1] += self.begin_nodes_off[i];
+            self.end_nodes_off[i + 1] += self.end_nodes_off[i];
+        }
+
         let btotal = self.begin_nodes_off[slots] as usize;
         let etotal = self.end_nodes_off[slots] as usize;
         self.begin_nodes_data.resize(btotal, 0);
         self.end_nodes_data.resize(etotal, 0);
-        let mut bfill = self.begin_nodes_off[..slots].to_vec();
-        let mut efill = self.end_nodes_off[..slots].to_vec();
+
+        self.begin_fill.clear();
+        self.begin_fill
+            .extend_from_slice(&self.begin_nodes_off[..slots]);
+        self.end_fill.clear();
+        self.end_fill
+            .extend_from_slice(&self.end_nodes_off[..slots]);
+
         for (i, node) in self.nodes.iter().enumerate() {
             let idx = i as u32;
             if i != 0 {
                 let p = node.pos as usize;
-                let dst = bfill[p] as usize;
+                let dst = self.begin_fill[p] as usize;
                 self.begin_nodes_data[dst] = idx;
-                bfill[p] += 1;
+                self.begin_fill[p] += 1;
             }
             if i != 1 {
                 let p = node.pos as usize + node.length as usize;
-                let dst = efill[p] as usize;
+                let dst = self.end_fill[p] as usize;
                 self.end_nodes_data[dst] = idx;
-                efill[p] += 1;
+                self.end_fill[p] += 1;
             }
         }
     }
@@ -454,15 +461,22 @@ impl<'a> Lattice<'a> {
             } else {
                 let first = self.end_nodes_data[es] as usize;
                 let node = &self.nodes[first];
-                let mut alpha = log_sum_exp(0.0, node.score + self.alpha[node.pos as usize], true);
+                let mut alpha = node.score + self.alpha[node.pos as usize];
                 for ei in (es + 1)..ee {
                     let lnode_id = self.end_nodes_data[ei] as usize;
                     let node = &self.nodes[lnode_id];
-                    alpha = log_sum_exp(alpha, node.score + self.alpha[node.pos as usize], false);
+                    let y = node.score + self.alpha[node.pos as usize];
+                    let (vmin, vmax) = if alpha > y { (y, alpha) } else { (alpha, y) };
+                    alpha = if vmax > vmin + 50.0 {
+                        vmax
+                    } else {
+                        vmax + ((vmin - vmax).exp() + 1.0).ln()
+                    };
                 }
                 self.alpha[pos] = alpha;
             }
         }
+        let z = self.alpha[len];
         for pos in (0..=len).rev() {
             let bs = self.begin_nodes_off[pos] as usize;
             let be = self.begin_nodes_off[pos + 1] as usize;
@@ -471,31 +485,29 @@ impl<'a> Lattice<'a> {
             } else {
                 let first = self.begin_nodes_data[bs] as usize;
                 let node = &self.nodes[first];
-                let mut beta =
-                    log_sum_exp(0.0, node.score + self.beta[node.end()], true);
+                let mut beta = node.score + self.beta[node.end()];
+                if pos < len {
+                    let a = self.alpha[pos];
+                    let total = a + node.score + self.beta[node.end()] - z;
+                    expected[node.id] += freq * total.exp();
+                }
                 for bi in (bs + 1)..be {
                     let rnode_id = self.begin_nodes_data[bi] as usize;
                     let node = &self.nodes[rnode_id];
-                    beta = log_sum_exp(
-                        beta,
-                        node.score + self.beta[node.end()],
-                        false,
-                    );
+                    let y = node.score + self.beta[node.end()];
+                    let (vmin, vmax) = if beta > y { (y, beta) } else { (beta, y) };
+                    beta = if vmax > vmin + 50.0 {
+                        vmax
+                    } else {
+                        vmax + ((vmin - vmax).exp() + 1.0).ln()
+                    };
+                    if pos < len {
+                        let a = self.alpha[pos];
+                        let total = a + node.score + self.beta[node.end()] - z;
+                        expected[node.id] += freq * total.exp();
+                    }
                 }
                 self.beta[pos] = beta;
-            }
-        }
-
-        let z = self.alpha[len];
-        for pos in 0..len {
-            let a = self.alpha[pos];
-            let bs = self.begin_nodes_off[pos] as usize;
-            let be = self.begin_nodes_off[pos + 1] as usize;
-            for bi in bs..be {
-                let node = &self.nodes[self.begin_nodes_data[bi] as usize];
-                let total = a + node.score + self.beta[node.end()] - z;
-                let update = freq * total.exp();
-                expected[node.id] += update;
             }
         }
         freq * z
