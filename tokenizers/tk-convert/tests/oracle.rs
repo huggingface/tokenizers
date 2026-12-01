@@ -303,17 +303,19 @@ fn assert_matches_released(repo: &str, file: &str) -> (Tokenizer, Released) {
 }
 
 fn assert_alignment_matches_released(current: &Tokenizer, legacy: &Released, input: &str) {
-    let expected = legacy.encode(input, false).unwrap();
-    let mut options = EncodeOptions::no_specials();
-    let default = current.encode(input, &options).wait().unwrap();
-    assert_eq!(default[0].offsets(), None);
-
-    options.return_offsets = true;
-    let encoded = current.encode(input, &options).wait().unwrap();
-    assert_eq!(encoded[0].ids(), default[0].ids());
-    assert_eq!(encoded[0].ids(), expected.get_ids());
-    assert_eq!(encoded[0].offsets(), Some(expected.get_offsets()));
-    assert_eq!(encoded[0].word_ids(), Some(expected.get_word_ids()));
+    for add_special_tokens in [false, true] {
+        let expected = legacy.encode(input, add_special_tokens).unwrap();
+        let mut options = if add_special_tokens {
+            EncodeOptions::default()
+        } else {
+            EncodeOptions::no_specials()
+        };
+        options.return_offsets = true;
+        let encoded = current.encode(input, &options).wait().unwrap();
+        assert_eq!(encoded[0].ids(), expected.get_ids());
+        assert_eq!(encoded[0].offsets(), Some(expected.get_offsets()));
+        assert_eq!(encoded[0].word_ids(), Some(expected.get_word_ids()));
+    }
 }
 
 #[test]
@@ -321,6 +323,29 @@ fn gpt2() {
     let (current, legacy) = assert_matches_released("gpt2", "gpt2.json");
     // Each byte-level token for the arrow must map to the whole UTF-8 character.
     assert_alignment_matches_released(&current, &legacy, "i⭢j");
+
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{DATA}/gpt2.json")).unwrap())
+            .unwrap();
+    let trim = |add_prefix_space| {
+        serde_json::json!({
+            "type": "ByteLevel", "trim_offsets": true, "add_prefix_space": add_prefix_space,
+            "use_regex": true
+        })
+    };
+    let roberta = serde_json::json!({"type": "Sequence", "processors": [
+        {"type": "RobertaProcessing", "cls": ["<|endoftext|>", 50256],
+         "sep": ["<|endoftext|>", 50256], "trim_offsets": true, "add_prefix_space": false}
+    ]});
+    for processors in [[trim(false), trim(false)], [roberta, trim(true)]] {
+        config["post_processor"] =
+            serde_json::json!({"type": "Sequence", "processors": processors});
+        let json = config.to_string();
+        let legacy = Released::from_bytes(json.as_bytes()).unwrap();
+        let current =
+            tk_serialize::from_json(&tk_convert::canonicalize_str(&json).unwrap()).unwrap();
+        assert_alignment_matches_released(&current, &legacy, " hello");
+    }
 }
 
 #[test]
