@@ -81,7 +81,14 @@ How many times the tokenizer gets compiled per method:
 | `CompiledTokenizer` in `initargs` | once, in the parent | once in the parent, then once per worker |
 | `CompiledTokenizer` as a task argument | once per chunk of tasks | once per chunk of tasks |
 
+Run this example as a Python script with a local `tokenizer.json`. The `__main__` guard prevents spawned workers from starting their own pools when they import the script.
+
 ```python
+import multiprocessing
+
+from tokenizers import Tokenizer
+
+
 def compile_tokenizer(tokenizer):
     global compiled
     compiled = tokenizer.compile()
@@ -91,8 +98,14 @@ def encode(text):
     return compiled.encode(text)
 
 
-with multiprocessing.get_context("spawn").Pool(4, initializer=compile_tokenizer, initargs=(tokenizer,)) as pool:
-    encoded = list(pool.imap(encode, texts, chunksize=32))
+if __name__ == "__main__":
+    tokenizer = Tokenizer.from_file("tokenizer.json")
+    texts = ["Hello", "A second text"]
+    with multiprocessing.get_context("spawn").Pool(
+        4, initializer=compile_tokenizer, initargs=(tokenizer,)
+    ) as pool:
+        encoded = list(pool.imap(encode, texts, chunksize=32))
+    print([encoding.ids for encoding in encoded])
 ```
 
 ## Developers
