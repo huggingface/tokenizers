@@ -151,23 +151,25 @@ impl Rewrite<'_, '_> {
                 });
             }
             Normalizer::Replace(replace) => {
-                return replace.rewrite(text, |range, replacement| {
-                    if let Some(replacement) = replacement {
-                        // The legacy replacement uses the last consumed character,
-                        // or the preceding character for a zero-width match.
-                        let source = range
-                            .end
-                            .checked_sub(1)
-                            .map_or((0, 0), |position| input.source_byte(position));
-                        self.replacement(replacement, source);
-                    } else {
-                        self.copy(range.start, range.end);
-                    }
-                });
+                let mut previous = None;
+                replace.for_each_match(text, |start, end| {
+                    self.copy(previous.unwrap_or(0), start);
+                    // Legacy replacement maps to the last consumed byte, or the
+                    // preceding byte for a zero-width match.
+                    let source = end
+                        .checked_sub(1)
+                        .map_or((0, 0), |position| input.source_byte(position));
+                    self.replacement(&replace.content, source);
+                    previous = Some(end);
+                })?;
+                let Some(end) = previous else {
+                    return Ok(false);
+                };
+                self.copy(end, text.len());
             }
             #[cfg(feature = "normalizers")]
             Normalizer::StripAccents(strip) => {
-                return Ok(self.map_characters(|c| strip.map_char(c)));
+                return Ok(self.map_characters(|c| (!strip.is_combining_mark(c)).then_some(c)));
             }
             #[cfg(feature = "normalizers")]
             Normalizer::Nmt(_) => {
