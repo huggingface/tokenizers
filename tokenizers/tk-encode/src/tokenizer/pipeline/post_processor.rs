@@ -13,16 +13,16 @@ fn push_type_ids(run: &[(Token, u8)], out: &mut Vec<u8>) {
     out.extend(run.iter().map(|&(_, id)| id));
 }
 
-/// How the post-processor trims whitespace from token offsets.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Whether a ByteLevel trim pass exempts the first token's prefix space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum TrimOffsets {
-    #[default]
-    None,
-    /// Trim leading and trailing whitespace from every token's offsets.
+pub enum ByteLevelTrim {
     All,
-    /// Trim whitespace, except a single leading space on a token starting at byte 0.
     PreservePrefix,
+    /// BERT has already inserted a prefix token in A.
+    AfterBert,
+    /// RoBERTa has already inserted a prefix token in both sequences.
+    AfterRoberta,
 }
 
 /// The templates to wrap around one sequence and around a pair.
@@ -30,7 +30,7 @@ pub enum TrimOffsets {
 pub struct PostProcessor {
     single: Template,
     pair: Template,
-    trim_offsets: TrimOffsets,
+    byte_level_trim: Box<[ByteLevelTrim]>,
 }
 
 impl PostProcessor {
@@ -53,7 +53,7 @@ impl PostProcessor {
             Ok(Self {
                 single,
                 pair,
-                trim_offsets: TrimOffsets::None,
+                byte_level_trim: Box::default(),
             })
         } else {
             Err(problems.join("; ").into())
@@ -70,14 +70,14 @@ impl PostProcessor {
         &self.pair
     }
 
-    /// How whitespace is trimmed from token offsets.
-    pub fn trim_offsets(&self) -> TrimOffsets {
-        self.trim_offsets
+    /// ByteLevel trim passes in execution order.
+    pub fn byte_level_trim(&self) -> &[ByteLevelTrim] {
+        &self.byte_level_trim
     }
 
     #[must_use]
-    pub fn with_trim_offsets(mut self, trim_offsets: TrimOffsets) -> Self {
-        self.trim_offsets = trim_offsets;
+    pub fn with_byte_level_trim(mut self, passes: Box<[ByteLevelTrim]>) -> Self {
+        self.byte_level_trim = passes;
         self
     }
 }
@@ -90,7 +90,7 @@ impl Default for PostProcessor {
                 b_type_id: Some(1),
                 ..Template::default()
             },
-            trim_offsets: TrimOffsets::None,
+            byte_level_trim: Box::default(),
         }
     }
 }
