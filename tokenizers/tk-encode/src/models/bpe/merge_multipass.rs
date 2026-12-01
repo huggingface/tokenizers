@@ -108,14 +108,8 @@ use std::cmp;
 
 const NOT_LEGAL: u64 = u64::MAX;
 
-/// Iteratively merges a pretoken, keeping each merged symbol's source range when requested.
-pub(super) fn merge_multipass<const OFFSETS: bool>(
-    tables: &BpeTables,
-    symbols: &mut Vec<u32>,
-    mut target_merge: u64,
-    offsets: &mut [(usize, usize)],
-) {
-    debug_assert!(!OFFSETS || symbols.len() == offsets.len());
+/// Iteratively merges a word in place until it has no legal merge left
+pub(super) fn merge_multipass(tables: &BpeTables, symbols: &mut Vec<u32>, mut target_merge: u64) {
     let mut len = symbols.len();
     if len < 2 || target_merge == NOT_LEGAL {
         return;
@@ -124,13 +118,12 @@ pub(super) fn merge_multipass<const OFFSETS: bool>(
         let MergeOnceOutput {
             next_merge,
             merged_length,
-        } = merge_once::<OFFSETS>(
+        } = merge_once(
             tables,
             symbols,
             len,
             target_merge,
             batch_merging_is_safe(tables, target_merge),
-            offsets,
         );
         len = merged_length;
         if next_merge == NOT_LEGAL {
@@ -186,11 +179,10 @@ impl MergeState {
     /// instead: it writes a product id that no pair has been looked up against yet, so the
     /// next write has to pay for its own lookup.
     #[inline(always)]
-    fn step<const OFFSETS: bool>(
+    fn step(
         &mut self,
         tables: &BpeTables,
         symbols: &mut [u32],
-        offsets: &mut [(usize, usize)],
         cached_pair_value: Option<u64>,
     ) -> Option<u64> {
         let (left_symbol, right_symbol) =
@@ -198,19 +190,12 @@ impl MergeState {
         let pair_value = tables.get_value(&left_symbol, &right_symbol);
         let should_merge = pair_value == self.target_merge && (self.batched || !self.was_merged);
         if should_merge {
-            if OFFSETS {
-                offsets[self.write_cursor] =
-                    (offsets[self.read_cursor].0, offsets[self.read_cursor + 1].1);
-            }
             self.was_merged = true;
             self.read_cursor += 2;
             let merged_symbol = (pair_value & ID_MASK) as u32;
             self.write(tables, symbols, merged_symbol, None);
             None
         } else {
-            if OFFSETS {
-                offsets[self.write_cursor] = offsets[self.read_cursor];
-            }
             self.read_cursor += 1;
             self.write(tables, symbols, left_symbol, cached_pair_value);
             Some(pair_value)
@@ -248,13 +233,12 @@ struct MergeOnceOutput {
 ///
 /// Returns the next pass's target (`u64::MAX` when no pair in the rewritten word merges), and the number of symbols written.
 /// Symbols past `len` are leftovers of earlier passes and should be truncated.
-fn merge_once<const OFFSETS: bool>(
+fn merge_once(
     tables: &BpeTables,
     symbols: &mut [u32],
     len: usize,
     target_merge: u64,
     batched: bool,
-    offsets: &mut [(usize, usize)],
 ) -> MergeOnceOutput {
     // Resliced so the loop bound and the slice length are the same value. Without this the
     // compiler cannot connect `len` to the length of `symbols` and keeps a bounds check on
@@ -263,14 +247,11 @@ fn merge_once<const OFFSETS: bool>(
     let mut state = MergeState::new(target_merge, batched);
     let mut cached_pair_value = None;
     while state.read_cursor + 1 < len {
-        cached_pair_value = state.step::<OFFSETS>(tables, symbols, offsets, cached_pair_value);
+        cached_pair_value = state.step(tables, symbols, cached_pair_value);
     }
     if state.read_cursor < len {
         // The sweep's final symbol has no right neighbour to pair with, so it is copied as is.
         let last_symbol = symbols[state.read_cursor];
-        if OFFSETS {
-            offsets[state.write_cursor] = offsets[state.read_cursor];
-        }
         state.write(tables, symbols, last_symbol, cached_pair_value);
     }
     MergeOnceOutput {
