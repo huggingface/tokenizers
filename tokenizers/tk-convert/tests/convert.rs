@@ -454,6 +454,46 @@ fn bert_and_roberta_processing_lower_to_the_frame_they_name() {
     assert!(msg.contains("[token, id] pair"), "{msg}");
 }
 
+// ---- the normalizer --------------------------------------------------------------------------
+
+#[test]
+fn an_nmt_nfkc_charsmap_becomes_nmt_then_nfkc() {
+    // t5-base ships the table of SentencePiece 0.1.95 and earlier, parakeet the one of 0.1.96.
+    for file in ["t5-base.json", "fixtures/models/parakeet-tdt-0.6b-v3.json"] {
+        let canonical = canonicalize_file(format!("{DATA}/{file}")).expect("the fixture converts");
+        let canonical: Value = serde_json::from_str(&canonical).unwrap();
+        let mut types: Vec<String> = Vec::new();
+        walk(&canonical["normalizer"], &mut |o| {
+            types.extend(o.get("type").and_then(Value::as_str).map(str::to_string));
+        });
+        assert!(
+            types.windows(2).any(|pair| pair == ["Nmt", "NFKC"]),
+            "{file}: no Nmt then NFKC in {types:?}"
+        );
+        assert!(
+            !types.iter().any(|t| t == "Precompiled"),
+            "{file}: a Precompiled survives in {types:?}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_charsmap_it_cannot_rebuild() {
+    // SentencePiece builds a custom table from a user's rule file. No chain of our normalizers
+    // reproduces an arbitrary table.
+    let custom = err(
+        UNIGRAM,
+        r#", "normalizer": {"type": "Precompiled", "precompiled_charsmap": "AAAA"}"#,
+    );
+    assert!(custom.contains("nmt_nfkc"), "{custom}");
+    // The opus-mt ports for transformers.js write a null charsmap.
+    let null = err(
+        UNIGRAM,
+        r#", "normalizer": {"type": "Precompiled", "precompiled_charsmap": null}"#,
+    );
+    assert!(null.contains("found null"), "{null}");
+}
+
 #[test]
 fn data_objects_are_not_mistaken_for_components() {
     // No `replacement`, so if the component walk reached this it would be

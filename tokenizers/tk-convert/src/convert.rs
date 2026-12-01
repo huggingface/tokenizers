@@ -96,6 +96,15 @@ pub enum ConvertError {
     #[error("the template names the special token {name:?}, which its `special_tokens` does not")]
     UnknownTemplateSpecial { name: String },
 
+    #[error("a `Precompiled` normalizer's `precompiled_charsmap` must be a string, found {found}")]
+    PrecompiledCharsmapNotString { found: &'static str },
+
+    #[error(
+        "a `Precompiled` normalizer is only supported with SentencePiece's `nmt_nfkc` charsmap, \
+         which becomes `Nmt` then `NFKC`"
+    )]
+    PrecompiledCustomCharsmap,
+
     #[error("`added_tokens` must be an array, found {found}")]
     AddedTokensNotArray { found: &'static str },
 
@@ -329,6 +338,9 @@ const SEQUENCE_CHILDREN: [&str; 4] = ["normalizers", "pretokenizers", "decoders"
 /// Only `Sequence` children are descended into: a blind walk would eventually meet a data object
 /// with a `"type"` key (a post-processor's `special_tokens`) and rewrite it.
 fn canonicalize_component(node: &mut Value) -> Result<(), ConvertError> {
+    if component_type(node) == Some("Precompiled") {
+        return rebuild_precompiled(node);
+    }
     let is_metaspace = component_type(node) == Some("Metaspace");
     match node {
         Value::Object(obj) => {
@@ -406,6 +418,52 @@ fn canonicalize_metaspace(obj: &mut Map<String, Value>) -> Result<String, Conver
     // decoder, which the canonical writer spells as `{type, replacement, prepend_scheme}`.
     obj.remove("split");
     Ok(scheme)
+}
+
+/// FNV-1a hashes of the base64 text of SentencePiece's `nmt_nfkc` charsmap. Each SentencePiece
+/// release that moved to a newer ICU produced a different table.
+const NMT_NFKC_CHARSMAP_HASHES: [u64; 3] = [
+    0x5102_ef15_99f1_7473, // SentencePiece 0.1.95 and earlier: t5, xlm-roberta, albert
+    0xb016_f987_39a0_67de, // SentencePiece 0.1.96 to 0.2.0: NeMo parakeet and canary
+    0x77ec_9d00_7d41_cfe8, // SentencePiece 0.2.1
+];
+
+/// A `Precompiled` normalizer holding SentencePiece's `nmt_nfkc` charsmap becomes `Nmt` then
+/// `NFKC`. Any other charsmap is refused.
+///
+/// The chain is close to the charsmap, not equal to it. The charsmap maps one character at a time,
+/// so it never reorders a run of combining marks or composes a letter with a following mark.
+/// `NFKC` does both.
+fn rebuild_precompiled(node: &mut Value) -> Result<(), ConvertError> {
+    let charsmap = match node.get("precompiled_charsmap") {
+        Some(Value::String(charsmap)) => charsmap,
+        other => {
+            return Err(ConvertError::PrecompiledCharsmapNotString {
+                found: other.map_or("nothing", kind_of),
+            });
+        }
+    };
+    if !NMT_NFKC_CHARSMAP_HASHES.contains(&fnv1a(charsmap.as_bytes())) {
+        return Err(ConvertError::PrecompiledCustomCharsmap);
+    }
+    *node = tagged(
+        "Sequence",
+        &[(
+            "normalizers",
+            serde_json::json!([{ "type": "Nmt" }, { "type": "NFKC" }]),
+        )],
+    );
+    Ok(())
+}
+
+/// The 64-bit FNV-1a hash. Unlike `std`'s hasher, its output is fixed, so the constants in
+/// [`NMT_NFKC_CHARSMAP_HASHES`] hold across Rust releases.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 fn canonicalize_added_tokens(node: &mut Value) -> Result<(), ConvertError> {
