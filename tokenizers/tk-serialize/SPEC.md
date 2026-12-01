@@ -117,6 +117,9 @@ WordLevel  { "type", "unk_token":str, "vocab": {token: id} }
 { "type", "single": [ Piece, … ], "pair": [ Piece, … ] }
 
         + "trim_offsets": "all" | "preserve_prefix"    optional offset trimming
+        | "byte_level_trim": [Trim, …]                 ordered passes if one mode cannot express them
+
+Trim = false | true | "after_bert" | "after_roberta"
 
 Piece = { "seq": "A"|"B"  }               one input sequence
       | { "ids": [int, …] }               a run of special tokens, by id
@@ -127,8 +130,10 @@ Piece = { "seq": "A"|"B"  }               one input sequence
 A run carries its own ids, so there is no `special_tokens` table and no placeholder names: the
 strings behind the ids are in the vocabulary already. The `1.0` spelling — a `SpecialToken`
 wrapper naming a table entry — is one more thing tk-convert rewrites. `trim_offsets` affects
-offsets only: `"all"` trims leading and trailing whitespace from every token's offsets, and
-`"preserve_prefix"` leaves a single leading space untouched on the first token.
+offsets only: `"all"` (`false`) trims leading and trailing whitespace. `"preserve_prefix"` (`true`)
+keeps a single leading space on the first token or on a token starting at byte 0. The string
+passes use that same exemption after BERT or RoBERTa has inserted a special before the content
+of sequence A or both sequences, respectively.
 
 ## AddedToken
 
