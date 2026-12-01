@@ -226,6 +226,7 @@ const IDEMPOTENT: &[(&str, &str)] = &[
     ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}]}"#),
     ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}], "trim_offsets": "all"}"#),
     ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"ids": [0]}, {"seq": "A"}, {"seq": "B"}], "trim_offsets": "preserve_prefix"}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"ids": [0]}, {"seq": "A"}, {"ids": [0]}, {"seq": "B"}], "byte_level_trim": [false, "after_roberta"]}"#),
 ];
 
 /// `(slot, in, out)`: what the pipeline folded or dropped. An empty `Sequence` disappears, a nested
