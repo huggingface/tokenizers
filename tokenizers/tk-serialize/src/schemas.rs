@@ -173,6 +173,8 @@ macro_rules! normalizer_schemas {
             /// Replaces every match of `pattern` with `content`. A string pattern is a literal.
             Replace { pattern: Pattern, content: String },
             /// SentencePiece's normalization rules, compiled into a charsmap (T5, ALBERT, XLM-R).
+            /// The reader never sees it: tk-convert rewrites SentencePiece's `nmt_nfkc` charsmap
+            /// as a `SentencePieceNormalizer` and refuses any other.
             Precompiled { precompiled_charsmap: Base64Bytes },
             /// BERT's normalization: control characters removed, spaces around CJK characters,
             /// accents stripped and the text lowercased, each optional. `strip_accents` unset strips

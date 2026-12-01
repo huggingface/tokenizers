@@ -148,6 +148,8 @@ fn missing_fields_read_as_their_default() {
 
 fn all_entries() -> Vec<Entry> {
     let mut entries = crate::normalizer_schemas!(entries! { "normalizer" });
+    // tk-convert rewrites `Precompiled` before the reader runs, so the reader cannot read it back.
+    entries.retain(|entry| entry.json_type != "Precompiled");
     entries.extend(crate::pre_tokenizer_schemas!(entries! { "pre_tokenizer" }));
     entries.extend(crate::decoder_schemas!(entries! { "decoder" }));
     entries

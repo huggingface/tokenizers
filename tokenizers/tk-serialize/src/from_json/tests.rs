@@ -259,20 +259,6 @@ fn padding_fixed_reads_back() {
     assert_eq!(params.pad_token, "<pad>");
 }
 
-/// `crate::BASE64` is a spelled-out engine rather than `STANDARD`, purely so that decoding stays
-/// indifferent to padding the way `spm_precompiled`'s `base64` 0.13 was. That is the only decision
-/// left here -- swap the engine for `STANDARD` and this fails.
-#[cfg(feature = "normalizers")]
-#[test]
-fn a_charsmap_decodes_padded_or_not() {
-    use base64::Engine as _;
-
-    assert_eq!(crate::BASE64.decode("Zm9v").unwrap(), b"foo");
-    assert_eq!(crate::BASE64.decode("Zg==").unwrap(), b"f");
-    assert_eq!(crate::BASE64.decode("Zg").unwrap(), b"f", "unpadded");
-    assert!(crate::BASE64.decode("Zm9v!").is_err(), "illegal character");
-}
-
 #[test]
 fn flattens_a_normalizer_sequence_and_drops_an_empty_one() {
     let seq = config(&[(

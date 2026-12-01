@@ -6,7 +6,6 @@ use std::borrow::Cow;
 #[cfg(feature = "normalizers")]
 use crate::normalizers::{
     bert::BertNormalizer,
-    precompiled::PrecompiledNormalizer,
     strip_accents::StripAccents,
     unicode::{NFC, NFD, NFKC, NFKD, Nmt, SentencePieceNormalizer},
 };
@@ -50,8 +49,6 @@ pub enum Normalizer {
     Nmt(Nmt),
     #[cfg(feature = "normalizers")]
     SentencePiece(SentencePieceNormalizer),
-    #[cfg(feature = "normalizers")]
-    Precompiled(PrecompiledNormalizer),
 }
 
 // This replaces the previous normalizer sequence.
@@ -123,8 +120,6 @@ impl Normalize for Normalizer {
             Self::Nmt(normalizer) => normalizer.normalize(input, offset),
             #[cfg(feature = "normalizers")]
             Self::SentencePiece(normalizer) => normalizer.normalize(input, offset),
-            #[cfg(feature = "normalizers")]
-            Self::Precompiled(normalizer) => normalizer.normalize(input, offset),
         }
     }
 }

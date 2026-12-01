@@ -140,14 +140,14 @@ impl<'py> IntoPyObject<'py> for Base64Bytes {
 
 impl Serialize for Base64Bytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&tk::BASE64.encode(&self.0))
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.0))
     }
 }
 
 impl<'de> Deserialize<'de> for Base64Bytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let encoded = String::deserialize(deserializer)?;
-        tk::BASE64
+        base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map(Self)
             .map_err(D::Error::custom)
