@@ -382,17 +382,18 @@ fn a_sequence_post_processor_collapses_to_the_member_that_adds_tokens() {
         serde_json::json!([{"ids": [1], "type_id": 0}, {"seq": "A", "type_id": 0}])
     );
 
-    // Nothing adds tokens, so ByteLevel lowers to the default frame when it trims offsets.
+    // Nothing adds tokens, but both trim passes still apply in order.
     let v = done(
         BPE,
         r#", "post_processor": {"type": "Sequence", "processors": [
-             {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true}]}"#,
+             {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+             {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}]}"#,
     );
     assert_eq!(
         v["post_processor"],
         serde_json::json!({"type": "TemplateProcessing",
             "single": [{"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}],
-            "trim_offsets": "preserve_prefix"})
+            "byte_level_trim": [true, false]})
     );
 
     // Two members that both add tokens: there is no one canonical answer.
