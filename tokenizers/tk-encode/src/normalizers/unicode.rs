@@ -107,6 +107,46 @@ impl pipeline::Normalize for Nmt {
     }
 }
 
+/// U+FF5E FULLWIDTH TILDE, which SentencePiece's `nmt_nfkc` rule leaves alone.
+const FULLWIDTH_TILDE: char = '\u{ff5e}';
+
+/// SentencePiece's `nmt_nfkc` normalization: [`Nmt`], then [`NFKC`] on everything except U+FF5E
+/// FULLWIDTH TILDE.
+///
+/// SentencePiece keeps U+FF5E because Japanese text uses it as a wave dash, where NFKC would turn
+/// it into an ASCII `~`.
+#[derive(Default, Copy, Clone, Debug)]
+pub struct SentencePieceNormalizer;
+
+impl pipeline::Normalize for SentencePieceNormalizer {
+    fn normalize<'a>(&self, input: &'a str, offset: usize) -> Result<Cow<'a, str>> {
+        let nmt = Nmt.normalize(input, offset)?;
+        if !nmt.contains(FULLWIDTH_TILDE) {
+            return Ok(match NFKC.normalize(&nmt, offset)? {
+                Cow::Borrowed(_) => nmt,
+                Cow::Owned(normalized) => Cow::Owned(normalized),
+            });
+        }
+        // NFKC turns U+FF5E into `~`, which composes with nothing on either side. So NFKC of
+        // the text is NFKC of each piece between the tildes.
+        let pieces = nmt.split(FULLWIDTH_TILDE);
+        if pieces
+            .clone()
+            .all(|piece| matches!(is_nfkc_quick(piece.chars()), IsNormalized::Yes))
+        {
+            return Ok(nmt);
+        }
+        let mut normalized = String::with_capacity(nmt.len());
+        for (i, piece) in pieces.enumerate() {
+            if i > 0 {
+                normalized.push(FULLWIDTH_TILDE);
+            }
+            normalized.push_str(&NFKC.normalize(piece, offset)?);
+        }
+        Ok(Cow::Owned(normalized))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +248,65 @@ mod tests {
                 &*pipeline::Normalize::normalize(&n, input, 0).unwrap(),
                 expected,
                 "input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sentencepiece_keeps_the_fullwidth_tilde_and_applies_nmt_then_nfkc() {
+        for (input, expected) in [
+            ("10\u{ff5e}20", "10\u{ff5e}20"),
+            ("\u{ff48}\u{ff49}\t\u{ff5e}", "hi \u{ff5e}"),
+            ("e\u{301}\u{ff5e}e\u{301}", "\u{e9}\u{ff5e}\u{e9}"),
+            ("c\u{7}d", "cd"),
+            ("abc", "abc"),
+        ] {
+            assert_eq!(
+                &*pipeline::Normalize::normalize(&SentencePieceNormalizer, input, 0).unwrap(),
+                expected,
+                "input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sentencepiece_borrows_text_it_does_not_change() {
+        for input in ["10\u{ff5e}20", "\u{ff5e}", "abc", "\u{e9}\u{ff5e}\u{e9}"] {
+            let normalized =
+                pipeline::Normalize::normalize(&SentencePieceNormalizer, input, 0).unwrap();
+            assert!(
+                matches!(normalized, Cow::Borrowed(_)),
+                "input={input:?} was copied"
+            );
+        }
+    }
+
+    /// Normalizing the text between the tildes one piece at a time must give what NFKC gives
+    /// for the whole text. U+E000 has no decomposition, so it holds the tildes' places.
+    #[test]
+    fn sentencepiece_split_at_the_tilde_matches_whole_text_nfkc() {
+        const ALPHABET: [char; 10] = [
+            '\u{ff5e}', 'e', '\u{301}', '\u{323}', '\u{307}', '\u{ff76}', '\u{ff9e}', '\u{3099}',
+            '\u{1100}', '\u{1161}',
+        ];
+        let mut texts = vec![String::new()];
+        for _ in 0..4 {
+            let longer: Vec<String> = texts
+                .iter()
+                .flat_map(|text| ALPHABET.map(|c| format!("{text}{c}")))
+                .collect();
+            texts.extend(longer);
+        }
+        for text in &texts {
+            let expected: String = text
+                .replace('\u{ff5e}', "\u{e000}")
+                .nfkc()
+                .collect::<String>()
+                .replace('\u{e000}', "\u{ff5e}");
+            assert_eq!(
+                &*pipeline::Normalize::normalize(&SentencePieceNormalizer, text, 0).unwrap(),
+                expected,
+                "input={text:?}"
             );
         }
     }

@@ -101,7 +101,7 @@ pub enum ConvertError {
 
     #[error(
         "a `Precompiled` normalizer is only supported with SentencePiece's `nmt_nfkc` charsmap, \
-         which becomes `Nmt` then `NFKC`"
+         which becomes a `SentencePieceNormalizer`"
     )]
     PrecompiledCustomCharsmap,
 
@@ -428,12 +428,11 @@ const NMT_NFKC_CHARSMAP_HASHES: [u64; 3] = [
     0x77ec_9d00_7d41_cfe8, // SentencePiece 0.2.1
 ];
 
-/// A `Precompiled` normalizer holding SentencePiece's `nmt_nfkc` charsmap becomes `Nmt` then
-/// `NFKC`. Any other charsmap is refused.
+/// A `Precompiled` normalizer holding SentencePiece's `nmt_nfkc` charsmap becomes a
+/// `SentencePieceNormalizer`. Any other charsmap is refused.
 ///
-/// The chain is close to the charsmap, not equal to it. The charsmap maps one character at a time,
-/// so it never reorders a run of combining marks or composes a letter with a following mark.
-/// `NFKC` does both.
+/// The two are close, not equal. The charsmap maps one character at a time, so it never reorders
+/// a run of combining marks or composes a letter with a following mark. NFKC does both.
 fn rebuild_precompiled(node: &mut Value) -> Result<(), ConvertError> {
     let charsmap = match node.get("precompiled_charsmap") {
         Some(Value::String(charsmap)) => charsmap,
@@ -446,13 +445,7 @@ fn rebuild_precompiled(node: &mut Value) -> Result<(), ConvertError> {
     if !NMT_NFKC_CHARSMAP_HASHES.contains(&fnv1a(charsmap.as_bytes())) {
         return Err(ConvertError::PrecompiledCustomCharsmap);
     }
-    *node = tagged(
-        "Sequence",
-        &[(
-            "normalizers",
-            serde_json::json!([{ "type": "Nmt" }, { "type": "NFKC" }]),
-        )],
-    );
+    *node = tagged("SentencePieceNormalizer", &[]);
     Ok(())
 }
 

@@ -457,7 +457,7 @@ fn bert_and_roberta_processing_lower_to_the_frame_they_name() {
 // ---- the normalizer --------------------------------------------------------------------------
 
 #[test]
-fn an_nmt_nfkc_charsmap_becomes_nmt_then_nfkc() {
+fn an_nmt_nfkc_charsmap_becomes_a_sentencepiece_normalizer() {
     // t5-base ships the table of SentencePiece 0.1.95 and earlier, parakeet the one of 0.1.96.
     for file in ["t5-base.json", "fixtures/models/parakeet-tdt-0.6b-v3.json"] {
         let canonical = canonicalize_file(format!("{DATA}/{file}")).expect("the fixture converts");
@@ -467,8 +467,8 @@ fn an_nmt_nfkc_charsmap_becomes_nmt_then_nfkc() {
             types.extend(o.get("type").and_then(Value::as_str).map(str::to_string));
         });
         assert!(
-            types.windows(2).any(|pair| pair == ["Nmt", "NFKC"]),
-            "{file}: no Nmt then NFKC in {types:?}"
+            types.iter().any(|t| t == "SentencePieceNormalizer"),
+            "{file}: no SentencePieceNormalizer in {types:?}"
         );
         assert!(
             !types.iter().any(|t| t == "Precompiled"),

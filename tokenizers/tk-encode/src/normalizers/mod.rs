@@ -23,5 +23,5 @@ pub use crate::normalizers::strip::Strip;
 #[cfg(feature = "normalizers")]
 pub use crate::normalizers::strip_accents::StripAccents;
 #[cfg(feature = "normalizers")]
-pub use crate::normalizers::unicode::{NFC, NFD, NFKC, NFKD, Nmt};
+pub use crate::normalizers::unicode::{NFC, NFD, NFKC, NFKD, Nmt, SentencePieceNormalizer};
 pub use crate::normalizers::utils::Lowercase;

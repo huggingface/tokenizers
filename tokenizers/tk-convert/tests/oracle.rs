@@ -98,6 +98,7 @@ const TEXTS: &[&str] = &[
     "cafe\u{301}",
     "👨\u{200d}👩\u{200d}👧\u{200d}👦 café",
     "\u{feff}bom",
+    "10\u{ff5e}20", // a fullwidth tilde, which NFKC would turn into `~`
     "\u{301}",
     "i\u{307}\u{323}",
     // Some byte-level vocabularies have no token for 0x04, 0x0B, or the 0xF1 that starts U+40000.
@@ -117,8 +118,8 @@ const TEXTS: &[&str] = &[
 /// The (model, text) pairs whose ids differ from the release on purpose. Each must still differ, so
 /// a stale entry fails too.
 const DEVIATIONS: &[(&str, &str)] = &[
-    // tk-convert rewrites the `Precompiled` charsmap as `Nmt` then `NFKC`. `NFKC` moves U+0323
-    // (combining class 220) before U+0307 (230), and the charsmap kept the order typed.
+    // tk-convert rewrites the `Precompiled` charsmap as a `SentencePieceNormalizer`. Its NFKC moves
+    // U+0323 (combining class 220) before U+0307 (230), and the charsmap kept the order typed.
     ("t5-base", "i\u{307}\u{323}"),
     ("google/siglip-base-patch16-224", "i\u{307}\u{323}"),
     ("nvidia/parakeet-tdt-0.6b-v3", "i\u{307}\u{323}"),

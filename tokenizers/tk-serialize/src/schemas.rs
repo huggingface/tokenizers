@@ -167,6 +167,9 @@ macro_rules! normalizer_schemas {
             /// Removes control characters and replaces line breaks, tabs and some invisible
             /// characters with a space, like the Google NMT pipeline.
             Nmt,
+            /// SentencePiece's `nmt_nfkc` normalization: `Nmt`, then NFKC on everything except
+            /// U+FF5E FULLWIDTH TILDE, which Japanese text uses as a wave dash.
+            SentencePieceNormalizer,
             /// Replaces every match of `pattern` with `content`. A string pattern is a literal.
             Replace { pattern: Pattern, content: String },
             /// SentencePiece's normalization rules, compiled into a charsmap (T5, ALBERT, XLM-R).

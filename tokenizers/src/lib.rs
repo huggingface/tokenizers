@@ -51,7 +51,7 @@
 //! | `unigram` | yes | The Unigram model. |
 //! | `wordpiece` | yes | The WordPiece model. |
 //! | `wordlevel` | yes | The WordLevel model. |
-//! | `normalizers` | yes | The normalizers that need Unicode tables: `NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `BertNormalizer`, `Precompiled` and `StripAccents`. The others are always built. |
+//! | `normalizers` | yes | The normalizers that need Unicode tables: `NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `SentencePieceNormalizer`, `BertNormalizer`, `Precompiled` and `StripAccents`. The others are always built. |
 //! | `unicode-scripts` | yes | The `UnicodeScripts` pre-tokenizer. |
 //! | `parallelism` | yes | Batch encoding across threads, with rayon. |
 //! | `serialize` | yes | Writing a tokenizer back out as `tokenizer.json` (`to_json`). Reading is always built. |

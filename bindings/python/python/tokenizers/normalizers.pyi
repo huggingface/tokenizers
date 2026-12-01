@@ -161,6 +161,14 @@ class Replace(Normalizer):
     def pattern(self, /, pattern: str | Regex) -> None: ...
 
 @final
+class SentencePieceNormalizer(Normalizer):
+    """
+    SentencePiece's `nmt_nfkc` normalization: `Nmt`, then NFKC on everything except
+    U+FF5E FULLWIDTH TILDE, which Japanese text uses as a wave dash.
+    """
+    def __new__(cls, /) -> SentencePieceNormalizer: ...
+
+@final
 class Sequence(Normalizer):
     """
     Applies each `Normalizer` in turn.

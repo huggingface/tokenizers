@@ -20,7 +20,7 @@ use tk_encode::normalizers::{
     bert::BertNormalizer,
     precompiled::PrecompiledNormalizer,
     strip_accents::StripAccents,
-    unicode::{NFC, NFD, NFKC, NFKD, Nmt},
+    unicode::{NFC, NFD, NFKC, NFKD, Nmt, SentencePieceNormalizer},
 };
 
 pub(super) fn read_normalizers(cfg: Option<&Json<'_>>) -> Result<Vec<Normalizer>> {
@@ -102,6 +102,8 @@ fn push_normalizer(cfg: &Json<'_>, out: &mut Vec<Normalizer>) -> Result<()> {
         #[cfg(feature = "normalizers")]
         "Nmt" => out.push(Normalizer::Nmt(Nmt)),
         #[cfg(feature = "normalizers")]
+        "SentencePieceNormalizer" => out.push(Normalizer::SentencePiece(SentencePieceNormalizer)),
+        #[cfg(feature = "normalizers")]
         "Precompiled" => {
             let charsmap = cfg
                 .field("precompiled_charsmap")
@@ -121,7 +123,14 @@ fn push_normalizer(cfg: &Json<'_>, out: &mut Vec<Normalizer>) -> Result<()> {
             ));
         }
         #[cfg(not(feature = "normalizers"))]
-        "BertNormalizer" | "StripAccents" | "NFC" | "NFD" | "NFKC" | "NFKD" | "Nmt"
+        "BertNormalizer"
+        | "StripAccents"
+        | "NFC"
+        | "NFD"
+        | "NFKC"
+        | "NFKD"
+        | "Nmt"
+        | "SentencePieceNormalizer"
         | "Precompiled" => {
             return Err(needs_feature(
                 &format!("the `{kind}` normalizer"),

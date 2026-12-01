@@ -8,7 +8,7 @@ use crate::normalizers::{
     bert::BertNormalizer,
     precompiled::PrecompiledNormalizer,
     strip_accents::StripAccents,
-    unicode::{NFC, NFD, NFKC, NFKD, Nmt},
+    unicode::{NFC, NFD, NFKC, NFKD, Nmt, SentencePieceNormalizer},
 };
 use crate::normalizers::{
     byte_level::ByteLevel as ByteLevelNormalizer, metaspace::MetaspaceNormalizer, prepend::Prepend,
@@ -48,6 +48,8 @@ pub enum Normalizer {
     NFKD(NFKD),
     #[cfg(feature = "normalizers")]
     Nmt(Nmt),
+    #[cfg(feature = "normalizers")]
+    SentencePiece(SentencePieceNormalizer),
     #[cfg(feature = "normalizers")]
     Precompiled(PrecompiledNormalizer),
 }
@@ -119,6 +121,8 @@ impl Normalize for Normalizer {
             Self::NFKD(normalizer) => normalizer.normalize(input, offset),
             #[cfg(feature = "normalizers")]
             Self::Nmt(normalizer) => normalizer.normalize(input, offset),
+            #[cfg(feature = "normalizers")]
+            Self::SentencePiece(normalizer) => normalizer.normalize(input, offset),
             #[cfg(feature = "normalizers")]
             Self::Precompiled(normalizer) => normalizer.normalize(input, offset),
         }

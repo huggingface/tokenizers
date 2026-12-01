@@ -102,6 +102,8 @@ fn write_one(out: &mut Out, normalizer: &Normalizer) -> Result<()> {
         #[cfg(feature = "normalizers")]
         Normalizer::Nmt(_) => bare(out, "Nmt"),
         #[cfg(feature = "normalizers")]
+        Normalizer::SentencePiece(_) => bare(out, "SentencePieceNormalizer"),
+        #[cfg(feature = "normalizers")]
         Normalizer::Precompiled(precompiled) => {
             // TODO: this will be fixed for v1!
             // The one normalizer whose configuration is a binary blob, and the one place the
