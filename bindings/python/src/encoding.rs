@@ -1,9 +1,10 @@
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
-use tk::pipeline::{self, Alignment, Token};
+use tk::pipeline::{self, Token};
 
 use crate::dlpack::{DLPackExporter, Field};
+use crate::error::err;
 use crate::input::PyInput;
 
 /// Text encoded to token ids by a tokenizer.
@@ -61,13 +62,7 @@ impl Encoding {
         mut encoding: pipeline::Encoding,
         positions: CharacterPositions,
     ) -> Self {
-        if let Some(alignment) = encoding.alignment_mut() {
-            for (offset, &sequence) in alignment.offsets.iter_mut().zip(&alignment.sequence_ids) {
-                *offset = sequence.map_or((0, 0), |sequence| {
-                    positions.character_range(sequence, *offset)
-                });
-            }
-        }
+        encoding.map_offsets(|sequence, offset| positions.character_range(sequence, offset));
         Self::from(encoding)
     }
 
@@ -83,7 +78,9 @@ impl PartialEq for Encoding {
         self.ids() == other.ids()
             && self.type_ids() == other.type_ids()
             && self.attention_mask() == other.attention_mask()
-            && self.inner.alignment() == other.inner.alignment()
+            && self.offsets() == other.offsets()
+            && self.word_ids() == other.word_ids()
+            && self.sequence_ids() == other.sequence_ids()
     }
 }
 
@@ -205,17 +202,18 @@ impl Encoding {
 
     /// Pickle rebuilds an `Encoding` by calling `_unpickle` with these arguments.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, UnpickleArguments)> {
+        let alignment = self
+            .offsets()
+            .zip(self.word_ids())
+            .zip(self.sequence_ids())
+            .map(|((offsets, words), sequences)| {
+                (offsets.to_vec(), words.to_vec(), sequences.to_vec())
+            });
         let arguments = (
             self.ids().to_vec(),
             self.type_ids().to_vec(),
             self.attention_mask().to_vec(),
-            self.inner.alignment().map(|alignment| {
-                (
-                    alignment.offsets.clone(),
-                    alignment.word_ids.clone(),
-                    alignment.sequence_ids.clone(),
-                )
-            }),
+            alignment,
         );
         Ok((py.get_type::<Self>().getattr("_unpickle")?, arguments))
     }
@@ -229,23 +227,15 @@ impl Encoding {
         attention_mask: Vec<u8>,
         alignment: Option<PickledAlignment>,
     ) -> PyResult<Self> {
-        let length = ids.len();
         let mut inner = pipeline::Encoding::new(
             ids.into_iter().map(Token::from).collect(),
             Some(type_ids),
             Some(attention_mask),
         );
         if let Some((offsets, word_ids, sequence_ids)) = alignment {
-            if offsets.len() != length || word_ids.len() != length || sequence_ids.len() != length {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "encoding alignment must have one entry per token",
-                ));
-            }
-            inner = inner.with_alignment(Alignment {
-                offsets,
-                word_ids,
-                sequence_ids,
-            });
+            inner = inner
+                .with_alignment(offsets, word_ids, sequence_ids)
+                .map_err(err)?;
         }
         Ok(Self::from(inner))
     }
