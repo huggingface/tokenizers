@@ -57,15 +57,20 @@ impl std::fmt::Debug for Unigram {
 static K_UNK_PENALTY: f64 = 10.0;
 
 /// One row of the optimized Viterbi table.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct BestPathNode {
     /// The vocab id. (maybe UNK)
-    id: usize,
+    id: u32,
+    /// The starting position (in utf-8) of this node, or u32::MAX for none.
+    starts_at: u32,
     /// The total score of the best path ending at this node.
     best_path_score: f64,
-    /// The starting position (in utf-8) of this node. The entire best
-    /// path can be constructed by backtracking along this link.
-    starts_at: Option<usize>,
+}
+
+impl Default for BestPathNode {
+    fn default() -> Self {
+        Self { id: 0, starts_at: u32::MAX, best_path_score: 0.0 }
+    }
 }
 
 /// One piece of the best path, and the id the path gave it.
@@ -169,6 +174,55 @@ impl Unigram {
             fuse_unk,
             is_optimized,
             byte_fallback,
+            alpha: None,
+            nbest_size: None,
+        })
+    }
+
+    /// Build a model for training loops. Skips the token-to-id store, which is
+    /// not needed for populate_nodes/E-step/M-step, saving a significant part of
+    /// rebuild cost.
+    pub fn from_for_training(
+        vocab: Vec<(String, f64)>,
+        unk_id: Option<usize>,
+    ) -> Result<Self> {
+        let n = vocab.len();
+        let mut builder = TrieBuilder::default();
+
+        if let Some(unk_id) = unk_id {
+            if vocab.is_empty() {
+                return Err(Box::new(UnigramError::EmptyVocabulary));
+            }
+            if unk_id >= vocab.len() {
+                return Err(Box::new(UnigramError::UnkIdNotInVocabulary));
+            }
+        }
+        let bos_id = n + 1;
+        let eos_id = n + 2;
+
+        let mut min_score = f64::INFINITY;
+        let mut scores = Vec::with_capacity(n);
+        for (id, (token, score)) in vocab.iter().enumerate() {
+            builder.push_with_value(token.as_bytes(), id as u32);
+            scores.push(*score);
+            if *score < min_score {
+                min_score = *score;
+            }
+        }
+        let trie = builder.build();
+
+        Ok(Self {
+            vocab,
+            scores,
+            token_to_ids: BucketVocabStore::new(),
+            trie,
+            min_score,
+            bos_id,
+            eos_id,
+            unk_id,
+            fuse_unk: true,
+            is_optimized: true,
+            byte_fallback: false,
             alpha: None,
             nbest_size: None,
         })
@@ -279,12 +333,12 @@ impl Unigram {
                 let target_node = &mut best_path[key_pos];
                 let score = self.scores[id as usize];
                 let candidate_best_path_score = score + best_path_score_till_here;
-                if target_node.starts_at.is_none()
+                if target_node.starts_at == u32::MAX
                     || candidate_best_path_score > target_node.best_path_score
                 {
                     target_node.best_path_score = candidate_best_path_score;
-                    target_node.starts_at = Some(starts_at);
-                    target_node.id = id as usize;
+                    target_node.starts_at = starts_at as u32;
+                    target_node.id = id;
                 }
                 if !has_single_node && length == mblen {
                     has_single_node = true;
@@ -293,14 +347,14 @@ impl Unigram {
             if !has_single_node {
                 let target_node = &mut best_path[starts_at + mblen];
                 let candidate_best_path_score = unk_score + best_path_score_till_here;
-                if target_node.starts_at.is_none()
+                if target_node.starts_at == u32::MAX
                     || candidate_best_path_score > target_node.best_path_score
                 {
                     target_node.best_path_score = candidate_best_path_score;
-                    target_node.starts_at = Some(starts_at);
+                    target_node.starts_at = starts_at as u32;
                     // A model declared without an unknown id still encodes text its
                     // vocabulary covers, so this is the one place that error belongs.
-                    target_node.id = self.unk_id.ok_or(UnigramError::MissingUnkId)?;
+                    target_node.id = self.unk_id.ok_or(UnigramError::MissingUnkId)? as u32;
                 }
             }
             starts_at += mblen;
@@ -518,8 +572,8 @@ fn backtrack(best_path: &[BestPathNode], path: &mut Vec<(usize, usize, usize)>) 
     let mut ends_at = best_path.len() - 1;
     while ends_at > 0 {
         let node = &best_path[ends_at];
-        let starts_at = node.starts_at.unwrap();
-        path.push((starts_at, ends_at, node.id));
+        let starts_at = node.starts_at as usize;
+        path.push((starts_at, ends_at, node.id as usize));
         ends_at = starts_at;
     }
 }

@@ -27,13 +27,14 @@ fn test_populate_nodes_unk() {
 
     let mut lattice = Lattice::from("abc", model.bos_id, model.eos_id);
     model.populate_nodes(&mut lattice);
+    lattice.ensure_nodes();
 
-    assert_eq!(lattice.begin_nodes[0].len(), 1);
-    assert_eq!(lattice.begin_nodes[1].len(), 1);
-    assert_eq!(lattice.begin_nodes[2].len(), 1);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[0][0]].id, 0);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[1][0]].id, 0);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[2][0]].id, 0);
+    assert_eq!(lattice.begin_nodes_at(0).len(), 1);
+    assert_eq!(lattice.begin_nodes_at(1).len(), 1);
+    assert_eq!(lattice.begin_nodes_at(2).len(), 1);
+    assert_eq!(lattice.nodes[lattice.begin_nodes_at(0)[0] as usize].id, 0);
+    assert_eq!(lattice.nodes[lattice.begin_nodes_at(1)[0] as usize].id, 0);
+    assert_eq!(lattice.nodes[lattice.begin_nodes_at(2)[0] as usize].id, 0);
 }
 
 #[test]
@@ -68,18 +69,19 @@ fn test_populate_nodes() {
 
     let mut lattice = Lattice::from("abc", model.bos_id, model.eos_id);
     model.populate_nodes(&mut lattice);
+    lattice.ensure_nodes();
 
-    assert_eq!(lattice.begin_nodes[0].len(), 2); // a, ab
-    assert_eq!(lattice.begin_nodes[1].len(), 2); // b, bc
-    assert_eq!(lattice.begin_nodes[2].len(), 1); // c(unk)
+    assert_eq!(lattice.begin_nodes_at(0).len(), 2); // a, ab
+    assert_eq!(lattice.begin_nodes_at(1).len(), 2); // b, bc
+    assert_eq!(lattice.begin_nodes_at(2).len(), 1); // c(unk)
 
     // Id is the vocabulary id from Unigram model
     // node_id is simply the rank of the given node in the lattice.
-    assert_eq!(lattice.nodes[lattice.begin_nodes[0][0]].id, 1);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[0][1]].id, 3);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[1][0]].id, 2);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[1][1]].id, 4);
-    assert_eq!(lattice.nodes[lattice.begin_nodes[2][0]].id, 0);
+    assert_eq!(lattice.nodes[lattice.begin_nodes_at(0)[0] as usize].id, 1);
+    assert_eq!(lattice.nodes[lattice.begin_nodes_at(0)[1] as usize].id, 3);
+    assert_eq!(lattice.nodes[lattice.begin_nodes_at(1)[0] as usize].id, 2);
+    assert_eq!(lattice.nodes[lattice.begin_nodes_at(1)[1] as usize].id, 4);
+    assert_eq!(lattice.nodes[lattice.begin_nodes_at(2)[0] as usize].id, 0);
 }
 
 #[test]

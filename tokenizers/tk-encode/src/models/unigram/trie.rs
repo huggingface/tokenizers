@@ -4,7 +4,7 @@
 //! therefore one load and one label compare, with no child list to scan -- which is what the
 //! Viterbi's per-position search pays for on every word the word cache misses.
 
-use std::collections::VecDeque;
+
 
 /// Set on the unit that holds a value, so a value cell can never pass for a label.
 const VALUE: u32 = 1 << 31;
@@ -85,10 +85,12 @@ impl<Label: Copy + Eq> TrieBuilder<Label> {
         let mut next = 1usize;
 
         // Breadth first, so a node is placed before its children need slots.
-        let mut queue = VecDeque::from([(0usize, 0usize, 0usize)]);
-        while let Some((index, slot, label)) = queue.pop_front() {
-            let node = &nodes[index];
-            let mut children: Vec<(usize, usize)> = node
+        let mut queue: Vec<(usize, usize, usize)> = vec![(0usize, 0usize, 0usize)];
+        let mut qhead = 0usize;
+        while qhead < queue.len() {
+            let (index, slot, label) = queue[qhead];
+            qhead += 1;
+            let mut children: Vec<(usize, usize)> = nodes[index]
                 .children
                 .iter()
                 .map(|&(child_label, child)| (child_label.into(), child))
@@ -103,10 +105,11 @@ impl<Label: Copy + Eq> TrieBuilder<Label> {
             // child -- are free. A base belongs to one node: a slot and the label it was reached
             // by determine the base, so two nodes sharing one would each answer for the other's
             // labels.
+            let value = nodes[index].value;
             let mut base = next;
             loop {
                 let free = !is_used(&bases, base)
-                    && (node.value.is_none() || !is_used(&used, base))
+                    && (value.is_none() || !is_used(&used, base))
                     && children
                         .iter()
                         .all(|&(child, _)| !is_used(&used, base ^ child));
@@ -120,8 +123,8 @@ impl<Label: Copy + Eq> TrieBuilder<Label> {
             grow(&mut units, &mut used, base + 1);
             grow_bases(&mut bases, base + 1);
             bases[base] = true;
-            units[slot] = Unit::new(label, node.value.is_some(), slot ^ base);
-            if let Some(value) = node.value {
+            units[slot] = Unit::new(label, value.is_some(), slot ^ base);
+            if let Some(value) = value {
                 units[base] = Unit(value | VALUE);
                 used[base] = true;
             }
@@ -129,7 +132,7 @@ impl<Label: Copy + Eq> TrieBuilder<Label> {
                 let child_slot = base ^ child_label;
                 grow(&mut units, &mut used, child_slot + 1);
                 used[child_slot] = true;
-                queue.push_back((child, child_slot, child_label));
+                queue.push((child, child_slot, child_label));
             }
         }
 
@@ -602,3 +605,5 @@ mod tests {
         }
     }
 }
+
+

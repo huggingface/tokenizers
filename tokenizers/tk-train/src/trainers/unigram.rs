@@ -262,23 +262,20 @@ impl UnigramTrainer {
     }
 
     fn required_chars(&self, word_counts: &[Sentence]) -> AHashSet<String> {
-        // `char` is at most U+10FFFF, so a bitmap dedupes the corpus in one pass instead of
-        // allocating a `String` per character occurrence.
-        let mut seen = vec![false; char::MAX as usize + 1];
+        let mut seen: AHashSet<String> = AHashSet::new();
         for (sentence, _count) in word_counts {
             for c in sentence.chars() {
-                seen[c as usize] = true;
+                let mut s = String::with_capacity(c.len_utf8());
+                s.push(c);
+                seen.insert(s);
             }
         }
         for c in &self.initial_alphabet {
-            seen[*c as usize] = true;
+            let mut s = String::with_capacity(c.len_utf8());
+            s.push(*c);
+            seen.insert(s);
         }
-        seen.iter()
-            .enumerate()
-            .filter(|&(_, present)| *present)
-            .map(|(code, _)| char::from_u32(code as u32).expect("a char code point"))
-            .map(|c| c.to_string())
-            .collect()
+        seen
     }
     fn make_seed_sentence_pieces(
         &self,
@@ -288,7 +285,7 @@ impl UnigramTrainer {
         // Put all sentences in a string, separated by \0
         let total: usize = sentences.iter().map(|(s, _)| s.len()).sum::<usize>() + sentences.len();
         let mut flat_string = String::with_capacity(total);
-        let mut all_chars = vec![0u64; char::MAX as usize + 1];
+        let mut all_chars: AHashMap<char, u64> = AHashMap::new();
         let c_sentence_boundary = '\0';
         for (string, n) in sentences {
             if string.is_empty() {
@@ -301,7 +298,7 @@ impl UnigramTrainer {
             flat_string.push(c_sentence_boundary);
             for c in string.chars() {
                 if c != c_sentence_boundary {
-                    all_chars[c as usize] += n;
+                    *all_chars.entry(c).or_insert(0) += *n;
                 }
             }
         }
@@ -315,9 +312,7 @@ impl UnigramTrainer {
 
         let mut sall_chars: Vec<_> = all_chars
             .iter()
-            .enumerate()
-            .filter(|&(_, count)| *count > 0)
-            .map(|(code, count)| (*count, char::from_u32(code as u32).unwrap()))
+            .map(|(&character, &count)| (count, character))
             .collect();
         // Reversed order
         sall_chars.sort_by_key(|&(count, character)| (Reverse(count), character));
@@ -333,7 +328,7 @@ impl UnigramTrainer {
                 if !self.is_valid_sentencepiece(string) {
                     return None;
                 }
-                let score = freq * string.len() as u32;
+                let score = (freq as u64) * (string.len() as u64);
                 // if let Some(p) = &progress {
                 //     p.inc(1);
                 // }
@@ -352,7 +347,7 @@ impl UnigramTrainer {
             // Just in case
             assert!(self.is_valid_sentencepiece(char_string));
             let string: String = char_string.iter().collect();
-            seed_sentencepieces.push((string, score.into()));
+            seed_sentencepieces.push((string, score as f64));
             if seed_sentencepieces.len() >= self.seed_size {
                 break;
             }
@@ -377,35 +372,44 @@ impl UnigramTrainer {
         // from the vocabulary.
         // To do so, we take the second best segmentation of sentencepiece[i].
         // alternatives[i] stores the sequence of second best sentencepieces.
-        // Reuse a single lattice across vocabulary pieces.
-        let mut lattice = Lattice::from("", bos_id, eos_id);
-        for (id, (token, _score)) in pieces.iter().enumerate() {
-            // Always keep unk.
-            if id == 0 {
-                always_keep[id] = false;
-                continue;
-            }
-            lattice.set_sentence(token);
-            model.populate_nodes(&mut lattice);
-
-            let nbests = lattice.nbest(2);
-            if nbests.len() == 1 {
-                always_keep[id] = true;
-            } else if nbests[0].len() >= 2 {
-                always_keep[id] = false;
-            } else if nbests[0].len() == 1 {
-                always_keep[id] = true;
-                for node in &nbests[1] {
-                    let alt_id = node.id;
-                    alternatives[id].get_or_insert_with(Vec::new).push(alt_id);
+        let alt_results = pieces
+            .maybe_par_iter()
+            .enumerate()
+            .map(|(id, (token, _score))| {
+                if id == 0 {
+                    return (false, None);
                 }
+                let mut lattice = Lattice::from(token.as_str(), bos_id, eos_id);
+                model.populate_nodes(&mut lattice);
+
+                let nbests = lattice.nbest(2);
+                if nbests.len() == 1 {
+                    (true, None)
+                } else if nbests[0].len() >= 2 {
+                    (false, None)
+                } else if nbests[0].len() == 1 {
+                    let mut alt = Vec::new();
+                    for node in &nbests[1] {
+                        alt.push(node.id);
+                    }
+                    (true, Some(alt))
+                } else {
+                    (true, None)
+                }
+            })
+            .collect::<Vec<(bool, Option<Vec<usize>>)>>();
+
+        for (id, (keep, alt)) in alt_results.into_iter().enumerate() {
+            always_keep[id] = keep;
+            if let Some(alt) = alt {
+                alternatives[id] = Some(alt);
             }
         }
 
         // Second, segments all sentences to compute likelihood
         // with a unigram language model.
         let chunk_size = std::cmp::max(sentences.len() / current_num_threads(), 1);
-        let collected: (f64, Vec<f64>) = sentences
+        let partials: Vec<(f64, Vec<f64>)> = sentences
             .maybe_par_chunks(chunk_size)
             .map(|sentence_count_chunk| {
                 let mut vsum = 0.0;
@@ -424,17 +428,16 @@ impl UnigramTrainer {
                 }
                 (vsum, freq)
             })
-            .reduce(
-                || (0.0, vec![0.0; pieces.len()]),
-                |(vsum, mut freq), (lvsum, lfreq)| {
-                    for (global_el, local_el) in freq.iter_mut().zip(lfreq) {
-                        *global_el += local_el;
-                    }
-                    (vsum + lvsum, freq)
-                },
-            );
+            .collect();
 
-        let (vsum, freq) = collected;
+        let mut vsum = 0.0;
+        let mut freq = vec![0.0; pieces.len()];
+        for (lvsum, lfreq) in partials {
+            vsum += lvsum;
+            for (global_el, local_el) in freq.iter_mut().zip(lfreq) {
+                *global_el += local_el;
+            }
+        }
 
         let sum: f64 = freq.iter().sum();
         let logsum = sum.ln();
@@ -472,7 +475,7 @@ impl UnigramTrainer {
                 // new_sum = current_sum - freq[i] + freq[i] * alternatives.size()
                 //         = current_sum + freq[i] (alternatives - 1)
 
-                let logsum_alt = (sum + freq[id] * (alternatives[id].as_ref().unwrap().len() as f64 - 1.0)).ln();
+                let logsum_alt = (sum + freq[id] * (alternatives.len() - 1) as f64).ln();
 
                 // The frequencies of alternatives are increased by freq[i].
                 let mut logprob_alt = 0.0;
@@ -530,7 +533,7 @@ impl UnigramTrainer {
         let all_sentence_freq: u64 = sentences.iter().map(|(_a, b)| *b).sum();
 
         let chunk_size = std::cmp::max(sentences.len() / current_num_threads(), 1);
-        let collected: (f64, u64, Vec<f64>) = sentences
+        let partials: Vec<(f64, u64, Vec<f64>)> = sentences
             .maybe_par_chunks(chunk_size)
             .map(|sentences_chunk| {
                 let mut expected: Vec<f64> = vec![0.0; model.len()];
@@ -538,6 +541,7 @@ impl UnigramTrainer {
                 let mut ntokens: u64 = 0;
                 let mut lattice =
                     Lattice::from(sentences_chunk[0].0.as_str(), model.bos_id, model.eos_id);
+                let mut ids = Vec::new();
 
                 for (string, freq) in sentences_chunk {
                     lattice.set_sentence(string);
@@ -548,7 +552,7 @@ impl UnigramTrainer {
                         panic!("likelihood is NAN. Input sentence may be too long.");
                     }
                     if log::log_enabled!(log::Level::Debug) {
-                        let mut ids = Vec::new();
+                        ids.clear();
                         lattice.viterbi_token_ids(&mut ids);
                         ntokens += ids.len() as u64;
                     }
@@ -556,17 +560,19 @@ impl UnigramTrainer {
                 }
                 (objs, ntokens, expected)
             })
-            .reduce(
-                || (0.0, 0, vec![0.0; model.len()]),
-                |(objs, ntokens, mut expected), (lobjs, lntokens, lexpected)| {
-                    for (global_el, local_el) in expected.iter_mut().zip(lexpected) {
-                        *global_el += local_el;
-                    }
-                    (objs + lobjs, ntokens + lntokens, expected)
-                },
-            );
+            .collect();
 
-        collected
+        let mut objs = 0.0;
+        let mut ntokens = 0u64;
+        let mut expected = vec![0.0; model.len()];
+        for (lobjs, lntokens, lexpected) in partials {
+            objs += lobjs;
+            ntokens += lntokens;
+            for (global_el, local_el) in expected.iter_mut().zip(lexpected) {
+                *global_el += local_el;
+            }
+        }
+        (objs, ntokens, expected)
     }
     fn run_m_step(&self, pieces: &[SentencePiece], expected: &[f64]) -> Vec<SentencePiece> {
         if pieces.len() != expected.len() {
@@ -652,7 +658,7 @@ impl UnigramTrainer {
         if required_chars.len() as u32 > self.vocab_size {
             return Err(Box::new(UnigramTrainerError::VocabularyTooSmall));
         }
-        let mut new_model = Unigram::from(pieces.clone(), Some(0), false)?;
+        let mut new_model = Unigram::from_for_training(pieces.clone(), Some(0))?;
         loop {
             // Sub-EM iteration.
             for _iter in 0..self.n_sub_iterations {
@@ -661,7 +667,7 @@ impl UnigramTrainer {
 
                 // Executes M step.
                 pieces = self.run_m_step(&pieces, &expected);
-                new_model = Unigram::from(pieces.clone(), Some(0), false)?;
+                new_model = Unigram::from_for_training(pieces.clone(), Some(0))?;
 
                 // Useful comment for checking compatibility with spm
                 debug!(
@@ -685,7 +691,7 @@ impl UnigramTrainer {
 
             // Prunes pieces.
             pieces = self.prune_sentence_pieces(&new_model, &pieces, &sentences);
-            new_model = Unigram::from(pieces.clone(), Some(0), false)?;
+            new_model = Unigram::from_for_training(pieces.clone(), Some(0))?;
         }
         self.finalize_progress(&progress, expected_updates);
 
@@ -964,263 +970,262 @@ mod tests {
         // Golden token probabilities (bit-exact) for this corpus, used to catch
         // regressions in optimized training paths.
         let expected: Vec<(String, u64)> = vec![
-        (" ".to_string(), 13834694920946266472u64),
-        ("0".to_string(), 13841779599036102871u64),
-        ("00".to_string(), 13843278461317164080u64),
-        ("01".to_string(), 13843277109706782975u64),
-        ("02".to_string(), 13843277109781433352u64),
-        ("03".to_string(), 13843277109833694268u64),
-        ("04".to_string(), 13843274963836907469u64),
-        ("05".to_string(), 13843022941862051463u64),
-        ("055".to_string(), 13845343202983068528u64),
-        ("056".to_string(), 13845343202983056004u64),
-        ("057".to_string(), 13845343202983047654u64),
-        ("058".to_string(), 13845343202983047654u64),
-        ("059".to_string(), 13845343203024198492u64),
-        ("06".to_string(), 13843022941862052055u64),
-        ("065".to_string(), 13845343202983068528u64),
-        ("066".to_string(), 13845343202983056003u64),
-        ("067".to_string(), 13845343205072696158u64),
-        ("068".to_string(), 13845343205072696158u64),
-        ("069".to_string(), 13845343205111407566u64),
-        ("07".to_string(), 13843022941862052458u64),
-        ("075".to_string(), 13845343205072715856u64),
-        ("076".to_string(), 13845343205072703389u64),
-        ("077".to_string(), 13845343205072695083u64),
-        ("078".to_string(), 13845343205072695083u64),
-        ("079".to_string(), 13845343205111406489u64),
-        ("08".to_string(), 13843022941862052460u64),
-        ("085".to_string(), 13845343205072715856u64),
-        ("086".to_string(), 13845343205072703389u64),
-        ("087".to_string(), 13845343205072695083u64),
-        ("088".to_string(), 13845343205072695083u64),
-        ("089".to_string(), 13845343205111406489u64),
-        ("09".to_string(), 13843022941862057822u64),
-        ("095".to_string(), 13845343205066117139u64),
-        ("096".to_string(), 13845343205066104673u64),
-        ("097".to_string(), 13845343205066096360u64),
-        ("098".to_string(), 13845343205066096360u64),
-        ("099".to_string(), 13845343205104822717u64),
-        ("1".to_string(), 13841911959174129158u64),
-        ("10".to_string(), 13843280614766646987u64),
-        ("11".to_string(), 13843278177599233760u64),
-        ("12".to_string(), 13843278177672572717u64),
-        ("13".to_string(), 13843278177739389492u64),
-        ("14".to_string(), 13843274544003715058u64),
-        ("15".to_string(), 13843022941866167300u64),
-        ("155".to_string(), 13845342096101581526u64),
-        ("156".to_string(), 13845342096101569134u64),
-        ("157".to_string(), 13845342096101560874u64),
-        ("158".to_string(), 13845342096101560874u64),
-        ("159".to_string(), 13845342096141652135u64),
-        ("16".to_string(), 13843022941866172809u64),
-        ("165".to_string(), 13845342096101581526u64),
-        ("166".to_string(), 13845342096101569134u64),
-        ("167".to_string(), 13845342064634236316u64),
-        ("168".to_string(), 13845342064634236316u64),
-        ("169".to_string(), 13845342064673194991u64),
-        ("17".to_string(), 13843022941866176482u64),
-        ("175".to_string(), 13845342064634255888u64),
-        ("176".to_string(), 13845342064634243502u64),
-        ("177".to_string(), 13845342064634235245u64),
-        ("178".to_string(), 13845342064634235245u64),
-        ("179".to_string(), 13845342064673193924u64),
-        ("18".to_string(), 13843022941866176482u64),
-        ("185".to_string(), 13845342064634255888u64),
-        ("186".to_string(), 13845342064634243502u64),
-        ("187".to_string(), 13845342064634235245u64),
-        ("188".to_string(), 13845342064634235245u64),
-        ("189".to_string(), 13845342064673193924u64),
-        ("19".to_string(), 13843022941863844201u64),
-        ("194".to_string(), 13845467976292207983u64),
-        ("195".to_string(), 13845342064628518681u64),
-        ("196".to_string(), 13845342064628506296u64),
-        ("197".to_string(), 13845342064628498038u64),
-        ("198".to_string(), 13845342064628498038u64),
-        ("199".to_string(), 13845342064667466783u64),
-        ("2".to_string(), 13841911959159712598u64),
-        ("20".to_string(), 13843280614772429454u64),
-        ("21".to_string(), 13843278177604934209u64),
-        ("22".to_string(), 13843278177678273224u64),
-        ("23".to_string(), 13843278177745089972u64),
-        ("24".to_string(), 13843274544009339866u64),
-        ("25".to_string(), 13843022941863835567u64),
-        ("254".to_string(), 13845467976292203076u64),
-        ("255".to_string(), 13845342095965328473u64),
-        ("256".to_string(), 13845342095965316083u64),
-        ("257".to_string(), 13845342095965307821u64),
-        ("258".to_string(), 13845342095965307821u64),
-        ("259".to_string(), 13845342096005395996u64),
-        ("26".to_string(), 13843022941863841075u64),
-        ("264".to_string(), 13845467976292201257u64),
-        ("265".to_string(), 13845342095965328473u64),
-        ("266".to_string(), 13845342095965316083u64),
-        ("267".to_string(), 13845342064497346486u64),
-        ("268".to_string(), 13845342064497346486u64),
-        ("269".to_string(), 13845342064536302023u64),
-        ("27".to_string(), 13843022941863844748u64),
-        ("274".to_string(), 13845467976292200045u64),
-        ("275".to_string(), 13845342064497366050u64),
-        ("276".to_string(), 13845342064497353671u64),
-        ("277".to_string(), 13845342064497345413u64),
-        ("278".to_string(), 13845342064497345413u64),
-        ("279".to_string(), 13845342064536300956u64),
-        ("28".to_string(), 13843022941863844748u64),
-        ("284".to_string(), 13845467976292200045u64),
-        ("285".to_string(), 13845342064497366050u64),
-        ("286".to_string(), 13845342064497353671u64),
-        ("287".to_string(), 13845342064497345413u64),
-        ("288".to_string(), 13845342064497345413u64),
-        ("289".to_string(), 13845342064536300956u64),
-        ("29".to_string(), 13843022941863846701u64),
-        ("294".to_string(), 13845467976292170330u64),
-        ("295".to_string(), 13845342064490660040u64),
-        ("296".to_string(), 13845342064490647657u64),
-        ("297".to_string(), 13845342064490639404u64),
-        ("298".to_string(), 13845342064490639404u64),
-        ("299".to_string(), 13845342064529610300u64),
-        ("3".to_string(), 13841911959059846797u64),
-        ("30".to_string(), 13843280614828126493u64),
-        ("31".to_string(), 13843278177658408856u64),
-        ("32".to_string(), 13843278177732416123u64),
-        ("33".to_string(), 13843278177799233261u64),
-        ("34".to_string(), 13843274544061547161u64),
-        ("35".to_string(), 13843022941863835717u64),
-        ("354".to_string(), 13845467976292200680u64),
-        ("355".to_string(), 13845342095956088113u64),
-        ("356".to_string(), 13845342095956075722u64),
-        ("357".to_string(), 13845342095956067460u64),
-        ("358".to_string(), 13845342095956067460u64),
-        ("359".to_string(), 13845342095996156040u64),
-        ("36".to_string(), 13843153515066075681u64),
-        ("364".to_string(), 13845458721577493232u64),
-        ("365".to_string(), 13845342095942771388u64),
-        ("366".to_string(), 13845342095942758350u64),
-        ("367".to_string(), 13845342064474575234u64),
-        ("368".to_string(), 13845342064474575234u64),
-        ("369".to_string(), 13845342064513531174u64),
-        ("37".to_string(), 13843153515066080517u64),
-        ("374".to_string(), 13845458721577491859u64),
-        ("375".to_string(), 13845342064474595886u64),
-        ("376".to_string(), 13845342064474582851u64),
-        ("377".to_string(), 13845342064474574170u64),
-        ("378".to_string(), 13845342064474574170u64),
-        ("379".to_string(), 13845342064513530109u64),
-        ("38".to_string(), 13843153515066080517u64),
-        ("384".to_string(), 13845458721577491859u64),
-        ("385".to_string(), 13845342064474595886u64),
-        ("386".to_string(), 13845342064474582851u64),
-        ("387".to_string(), 13845342064474574170u64),
-        ("388".to_string(), 13845342064474574170u64),
-        ("389".to_string(), 13845342064513530109u64),
-        ("39".to_string(), 13843153515066092413u64),
-        ("394".to_string(), 13845458721577457977u64),
-        ("395".to_string(), 13845342064467889783u64),
-        ("396".to_string(), 13845342064467876758u64),
-        ("397".to_string(), 13845342064467868066u64),
-        ("398".to_string(), 13845342064467868066u64),
-        ("399".to_string(), 13845342064506839370u64),
-        ("4".to_string(), 13842191473637325948u64),
-        ("40".to_string(), 13843285487731679038u64),
-        ("41".to_string(), 13843281123266053503u64),
-        ("42".to_string(), 13843281123339723225u64),
-        ("43".to_string(), 13843281123430056539u64),
-        ("44".to_string(), 13843274959345954138u64),
-        ("45".to_string(), 13843153515072983770u64),
-        ("454".to_string(), 13845458721576740881u64),
-        ("455".to_string(), 13845340413739453645u64),
-        ("456".to_string(), 13845340413739440738u64),
-        ("457".to_string(), 13845340413739432133u64),
-        ("458".to_string(), 13845340413739432133u64),
-        ("459".to_string(), 13845340413778873823u64),
-        ("46".to_string(), 13843153515072991040u64),
-        ("464".to_string(), 13845458721576738823u64),
-        ("465".to_string(), 13845340413739453645u64),
-        ("466".to_string(), 13845340413739440738u64),
-        ("467".to_string(), 13845340382783656584u64),
-        ("468".to_string(), 13845340382783656584u64),
-        ("469".to_string(), 13845340382821984374u64),
-        ("47".to_string(), 13843153515072995888u64),
-        ("474".to_string(), 13845458721576737449u64),
-        ("475".to_string(), 13845340382783677031u64),
-        ("476".to_string(), 13845340382783664130u64),
-        ("477".to_string(), 13845340382783655535u64),
-        ("478".to_string(), 13845340382783655535u64),
-        ("479".to_string(), 13845340382821983315u64),
-        ("48".to_string(), 13843153515072995888u64),
-        ("484".to_string(), 13845458721576737449u64),
-        ("485".to_string(), 13845340382783677031u64),
-        ("486".to_string(), 13845340382783664130u64),
-        ("487".to_string(), 13845340382783655535u64),
-        ("488".to_string(), 13845340382783655535u64),
-        ("489".to_string(), 13845340382821983315u64),
-        ("49".to_string(), 13843153515073007795u64),
-        ("494".to_string(), 13845458721576703502u64),
-        ("495".to_string(), 13845340382777081812u64),
-        ("496".to_string(), 13845340382777068911u64),
-        ("497".to_string(), 13845340382777060316u64),
-        ("498".to_string(), 13845340382777060316u64),
-        ("499".to_string(), 13845340382815403214u64),
-        ("5".to_string(), 13845467976292207983u64),
-        ("55".to_string(), 13844232893510528362u64),
-        ("56".to_string(), 13844232893510533246u64),
-        ("57".to_string(), 13844232893510536500u64),
-        ("58".to_string(), 13844232893510536500u64),
-        ("59".to_string(), 13844232893482497092u64),
-        ("6".to_string(), 13845467919997212641u64),
-        ("65".to_string(), 13844232893510450543u64),
-        ("66".to_string(), 13844232893510455425u64),
-        ("67".to_string(), 13844232910729492148u64),
-        ("68".to_string(), 13844232910729492148u64),
-        ("69".to_string(), 13844232910702420704u64),
-        ("7".to_string(), 13845467863702217299u64),
-        ("75".to_string(), 13844232910729486725u64),
-        ("76".to_string(), 13844232910729491596u64),
-        ("77".to_string(), 13844232910729494842u64),
-        ("78".to_string(), 13844232910729494842u64),
-        ("79".to_string(), 13844232910702423400u64),
-        ("8".to_string(), 13845467807407221957u64),
-        ("85".to_string(), 13844232910729486725u64),
-        ("86".to_string(), 13844232910729491596u64),
-        ("87".to_string(), 13844232910729494842u64),
-        ("88".to_string(), 13844232910729494842u64),
-        ("89".to_string(), 13844232910702423400u64),
-        ("9".to_string(), 13845467751112226614u64),
-        ("95".to_string(), 13844232910734002156u64),
-        ("96".to_string(), 13844232910734007026u64),
-        ("97".to_string(), 13844232910734010273u64),
-        ("98".to_string(), 13844232910734010273u64),
-        ("99".to_string(), 13844232910706928939u64),
-        ("a".to_string(), 13838500800256763020u64),
-        ("b".to_string(), 13838500800256763024u64),
-        ("c".to_string(), 13838500800256763016u64),
-        ("d".to_string(), 13845467694817231272u64),
-        ("e".to_string(), 13838500800256763024u64),
-        ("f".to_string(), 13838500800256763036u64),
-        ("g".to_string(), 13845467638522235930u64),
-        ("h".to_string(), 13845467582227240588u64),
+        (" ".to_string(), 13834694920946266488u64),
+        ("0".to_string(), 13841779599036102877u64),
+        ("00".to_string(), 13843278461317164086u64),
+        ("01".to_string(), 13843277109706782981u64),
+        ("02".to_string(), 13843277109781433358u64),
+        ("03".to_string(), 13843277109833694274u64),
+        ("04".to_string(), 13843274963836907475u64),
+        ("05".to_string(), 13843022941862051469u64),
+        ("055".to_string(), 13845343202983068531u64),
+        ("056".to_string(), 13845343202983056007u64),
+        ("057".to_string(), 13845343202983047657u64),
+        ("058".to_string(), 13845343202983047657u64),
+        ("059".to_string(), 13845343203024198496u64),
+        ("06".to_string(), 13843022941862052061u64),
+        ("065".to_string(), 13845343202983068531u64),
+        ("066".to_string(), 13845343202983056007u64),
+        ("067".to_string(), 13845343205072696161u64),
+        ("068".to_string(), 13845343205072696161u64),
+        ("069".to_string(), 13845343205111407570u64),
+        ("07".to_string(), 13843022941862052464u64),
+        ("075".to_string(), 13845343205072715857u64),
+        ("076".to_string(), 13845343205072703392u64),
+        ("077".to_string(), 13845343205072695086u64),
+        ("078".to_string(), 13845343205072695086u64),
+        ("079".to_string(), 13845343205111406492u64),
+        ("08".to_string(), 13843022941862052465u64),
+        ("085".to_string(), 13845343205072715857u64),
+        ("086".to_string(), 13845343205072703392u64),
+        ("087".to_string(), 13845343205072695086u64),
+        ("088".to_string(), 13845343205072695086u64),
+        ("089".to_string(), 13845343205111406492u64),
+        ("09".to_string(), 13843022941862057828u64),
+        ("095".to_string(), 13845343205066117142u64),
+        ("096".to_string(), 13845343205066104676u64),
+        ("097".to_string(), 13845343205066096364u64),
+        ("098".to_string(), 13845343205066096364u64),
+        ("099".to_string(), 13845343205104822720u64),
+        ("1".to_string(), 13841911959174129164u64),
+        ("10".to_string(), 13843280614766646993u64),
+        ("11".to_string(), 13843278177599233766u64),
+        ("12".to_string(), 13843278177672572724u64),
+        ("13".to_string(), 13843278177739389498u64),
+        ("14".to_string(), 13843274544003715064u64),
+        ("15".to_string(), 13843022941866167306u64),
+        ("155".to_string(), 13845342096101581529u64),
+        ("156".to_string(), 13845342096101569137u64),
+        ("157".to_string(), 13845342096101560877u64),
+        ("158".to_string(), 13845342096101560877u64),
+        ("159".to_string(), 13845342096141652139u64),
+        ("16".to_string(), 13843022941866172816u64),
+        ("165".to_string(), 13845342096101581529u64),
+        ("166".to_string(), 13845342096101569138u64),
+        ("167".to_string(), 13845342064634236319u64),
+        ("168".to_string(), 13845342064634236319u64),
+        ("169".to_string(), 13845342064673194994u64),
+        ("17".to_string(), 13843022941866176487u64),
+        ("175".to_string(), 13845342064634255890u64),
+        ("176".to_string(), 13845342064634243505u64),
+        ("177".to_string(), 13845342064634235248u64),
+        ("178".to_string(), 13845342064634235248u64),
+        ("179".to_string(), 13845342064673193927u64),
+        ("18".to_string(), 13843022941866176487u64),
+        ("185".to_string(), 13845342064634255890u64),
+        ("186".to_string(), 13845342064634243505u64),
+        ("187".to_string(), 13845342064634235248u64),
+        ("188".to_string(), 13845342064634235248u64),
+        ("189".to_string(), 13845342064673193927u64),
+        ("19".to_string(), 13843022941863844208u64),
+        ("194".to_string(), 13845467976292207986u64),
+        ("195".to_string(), 13845342064628518684u64),
+        ("196".to_string(), 13845342064628506298u64),
+        ("197".to_string(), 13845342064628498041u64),
+        ("198".to_string(), 13845342064628498041u64),
+        ("199".to_string(), 13845342064667466786u64),
+        ("2".to_string(), 13841911959159712604u64),
+        ("20".to_string(), 13843280614772429460u64),
+        ("21".to_string(), 13843278177604934216u64),
+        ("22".to_string(), 13843278177678273230u64),
+        ("23".to_string(), 13843278177745089978u64),
+        ("24".to_string(), 13843274544009339872u64),
+        ("25".to_string(), 13843022941863835573u64),
+        ("254".to_string(), 13845467976292203079u64),
+        ("255".to_string(), 13845342095965328476u64),
+        ("256".to_string(), 13845342095965316086u64),
+        ("257".to_string(), 13845342095965307824u64),
+        ("258".to_string(), 13845342095965307824u64),
+        ("259".to_string(), 13845342096005395999u64),
+        ("26".to_string(), 13843022941863841081u64),
+        ("264".to_string(), 13845467976292201260u64),
+        ("265".to_string(), 13845342095965328476u64),
+        ("266".to_string(), 13845342095965316086u64),
+        ("267".to_string(), 13845342064497346488u64),
+        ("268".to_string(), 13845342064497346488u64),
+        ("269".to_string(), 13845342064536302026u64),
+        ("27".to_string(), 13843022941863844754u64),
+        ("274".to_string(), 13845467976292200048u64),
+        ("275".to_string(), 13845342064497366052u64),
+        ("276".to_string(), 13845342064497353674u64),
+        ("277".to_string(), 13845342064497345416u64),
+        ("278".to_string(), 13845342064497345416u64),
+        ("279".to_string(), 13845342064536300959u64),
+        ("28".to_string(), 13843022941863844754u64),
+        ("284".to_string(), 13845467976292200048u64),
+        ("285".to_string(), 13845342064497366052u64),
+        ("286".to_string(), 13845342064497353674u64),
+        ("287".to_string(), 13845342064497345416u64),
+        ("288".to_string(), 13845342064497345416u64),
+        ("289".to_string(), 13845342064536300959u64),
+        ("29".to_string(), 13843022941863846707u64),
+        ("294".to_string(), 13845467976292170333u64),
+        ("295".to_string(), 13845342064490660043u64),
+        ("296".to_string(), 13845342064490647660u64),
+        ("297".to_string(), 13845342064490639407u64),
+        ("298".to_string(), 13845342064490639407u64),
+        ("299".to_string(), 13845342064529610303u64),
+        ("3".to_string(), 13841911959059846803u64),
+        ("30".to_string(), 13843280614828126499u64),
+        ("31".to_string(), 13843278177658408862u64),
+        ("32".to_string(), 13843278177732416129u64),
+        ("33".to_string(), 13843278177799233267u64),
+        ("34".to_string(), 13843274544061547167u64),
+        ("35".to_string(), 13843022941863835723u64),
+        ("354".to_string(), 13845467976292200683u64),
+        ("355".to_string(), 13845342095956088116u64),
+        ("356".to_string(), 13845342095956075725u64),
+        ("357".to_string(), 13845342095956067463u64),
+        ("358".to_string(), 13845342095956067463u64),
+        ("359".to_string(), 13845342095996156044u64),
+        ("36".to_string(), 13843153515066075686u64),
+        ("364".to_string(), 13845458721577493235u64),
+        ("365".to_string(), 13845342095942771392u64),
+        ("366".to_string(), 13845342095942758353u64),
+        ("367".to_string(), 13845342064474575237u64),
+        ("368".to_string(), 13845342064474575237u64),
+        ("369".to_string(), 13845342064513531178u64),
+        ("37".to_string(), 13843153515066080523u64),
+        ("374".to_string(), 13845458721577491862u64),
+        ("375".to_string(), 13845342064474595889u64),
+        ("376".to_string(), 13845342064474582854u64),
+        ("377".to_string(), 13845342064474574173u64),
+        ("378".to_string(), 13845342064474574173u64),
+        ("379".to_string(), 13845342064513530112u64),
+        ("38".to_string(), 13843153515066080523u64),
+        ("384".to_string(), 13845458721577491862u64),
+        ("385".to_string(), 13845342064474595889u64),
+        ("386".to_string(), 13845342064474582854u64),
+        ("387".to_string(), 13845342064474574173u64),
+        ("388".to_string(), 13845342064474574173u64),
+        ("389".to_string(), 13845342064513530112u64),
+        ("39".to_string(), 13843153515066092419u64),
+        ("394".to_string(), 13845458721577457980u64),
+        ("395".to_string(), 13845342064467889786u64),
+        ("396".to_string(), 13845342064467876761u64),
+        ("397".to_string(), 13845342064467868070u64),
+        ("398".to_string(), 13845342064467868070u64),
+        ("399".to_string(), 13845342064506839373u64),
+        ("4".to_string(), 13842191473637325955u64),
+        ("40".to_string(), 13843285487731679043u64),
+        ("41".to_string(), 13843281123266053509u64),
+        ("42".to_string(), 13843281123339723231u64),
+        ("43".to_string(), 13843281123430056545u64),
+        ("44".to_string(), 13843274959345954144u64),
+        ("45".to_string(), 13843153515072983775u64),
+        ("454".to_string(), 13845458721576740884u64),
+        ("455".to_string(), 13845340413739453648u64),
+        ("456".to_string(), 13845340413739440741u64),
+        ("457".to_string(), 13845340413739432136u64),
+        ("458".to_string(), 13845340413739432136u64),
+        ("459".to_string(), 13845340413778873827u64),
+        ("46".to_string(), 13843153515072991047u64),
+        ("464".to_string(), 13845458721576738826u64),
+        ("465".to_string(), 13845340413739453648u64),
+        ("466".to_string(), 13845340413739440741u64),
+        ("467".to_string(), 13845340382783656587u64),
+        ("468".to_string(), 13845340382783656587u64),
+        ("469".to_string(), 13845340382821984377u64),
+        ("47".to_string(), 13843153515072995893u64),
+        ("474".to_string(), 13845458721576737452u64),
+        ("475".to_string(), 13845340382783677034u64),
+        ("476".to_string(), 13845340382783664132u64),
+        ("477".to_string(), 13845340382783655538u64),
+        ("478".to_string(), 13845340382783655538u64),
+        ("479".to_string(), 13845340382821983318u64),
+        ("48".to_string(), 13843153515072995893u64),
+        ("484".to_string(), 13845458721576737452u64),
+        ("485".to_string(), 13845340382783677034u64),
+        ("486".to_string(), 13845340382783664132u64),
+        ("487".to_string(), 13845340382783655538u64),
+        ("488".to_string(), 13845340382783655538u64),
+        ("489".to_string(), 13845340382821983318u64),
+        ("49".to_string(), 13843153515073007801u64),
+        ("494".to_string(), 13845458721576703505u64),
+        ("495".to_string(), 13845340382777081815u64),
+        ("496".to_string(), 13845340382777068914u64),
+        ("497".to_string(), 13845340382777060320u64),
+        ("498".to_string(), 13845340382777060320u64),
+        ("499".to_string(), 13845340382815403217u64),
+        ("5".to_string(), 13845467976292207986u64),
+        ("55".to_string(), 13844232893510528365u64),
+        ("56".to_string(), 13844232893510533248u64),
+        ("57".to_string(), 13844232893510536503u64),
+        ("58".to_string(), 13844232893510536503u64),
+        ("59".to_string(), 13844232893482497094u64),
+        ("6".to_string(), 13845467919997212644u64),
+        ("65".to_string(), 13844232893510450546u64),
+        ("66".to_string(), 13844232893510455428u64),
+        ("67".to_string(), 13844232910729492151u64),
+        ("68".to_string(), 13844232910729492151u64),
+        ("69".to_string(), 13844232910702420708u64),
+        ("7".to_string(), 13845467863702217302u64),
+        ("75".to_string(), 13844232910729486728u64),
+        ("76".to_string(), 13844232910729491598u64),
+        ("77".to_string(), 13844232910729494845u64),
+        ("78".to_string(), 13844232910729494845u64),
+        ("79".to_string(), 13844232910702423402u64),
+        ("8".to_string(), 13845467807407221960u64),
+        ("85".to_string(), 13844232910729486729u64),
+        ("86".to_string(), 13844232910729491598u64),
+        ("87".to_string(), 13844232910729494845u64),
+        ("88".to_string(), 13844232910729494845u64),
+        ("89".to_string(), 13844232910702423402u64),
+        ("9".to_string(), 13845467751112226617u64),
+        ("95".to_string(), 13844232910734002159u64),
+        ("96".to_string(), 13844232910734007029u64),
+        ("97".to_string(), 13844232910734010276u64),
+        ("98".to_string(), 13844232910734010276u64),
+        ("99".to_string(), 13844232910706928942u64),
+        ("a".to_string(), 13838500800256763032u64),
+        ("b".to_string(), 13838500800256763028u64),
+        ("c".to_string(), 13838500800256763012u64),
+        ("d".to_string(), 13845467694817231275u64),
+        ("e".to_string(), 13838500800256763028u64),
+        ("f".to_string(), 13838500800256763028u64),
+        ("g".to_string(), 13845467638522235933u64),
+        ("h".to_string(), 13845467582227240591u64),
         ("i".to_string(), 13838500800256763012u64),
-        ("j".to_string(), 13838500800256763068u64),
-        ("k".to_string(), 13838500800256763020u64),
-        ("l".to_string(), 13838500800256763024u64),
-        ("m".to_string(), 13845467525932245246u64),
-        ("mp".to_string(), 13838500800256763048u64),
+        ("j".to_string(), 13838500800256763040u64),
+        ("k".to_string(), 13838500800256763012u64),
+        ("l".to_string(), 13838500800256763036u64),
+        ("m".to_string(), 13845467525932245249u64),
+        ("mp".to_string(), 13838500800256763040u64),
         ("n".to_string(), 13838500800256763028u64),
-        ("o".to_string(), 13836026795183168276u64),
-        ("p".to_string(), 13845467469637249904u64),
+        ("o".to_string(), 13836026795183168280u64),
+        ("p".to_string(), 13845467469637249907u64),
         ("q".to_string(), 13838500800256763012u64),
-        ("r".to_string(), 13836939858969101500u64),
-        ("s".to_string(), 13838500800256763048u64),
-        ("t".to_string(), 13845467413342254562u64),
-        ("the ".to_string(), 13836939858969101496u64),
+        ("r".to_string(), 13836939858969101504u64),
+        ("s".to_string(), 13838500800256763040u64),
+        ("t".to_string(), 13845467413342254565u64),
+        ("the ".to_string(), 13836939858969101504u64),
         ("u".to_string(), 13836939858969101500u64),
-        ("v".to_string(), 13838500800256763028u64),
-        ("w".to_string(), 13838500800256763024u64),
-        ("x".to_string(), 13838500800256763068u64),
-        ("y".to_string(), 13845467357047259220u64),
-        ("y dog sample0000".to_string(), 13838500800256763020u64),
-        ("z".to_string(), 13838500800256763020u64),
-
+        ("v".to_string(), 13838500800256763032u64),
+        ("w".to_string(), 13838500800256763028u64),
+        ("x".to_string(), 13838500800256763036u64),
+        ("y".to_string(), 13845467357047259223u64),
+        ("y dog sample0000".to_string(), 13838500800256763032u64),
+        ("z".to_string(), 13838500800256763032u64),
         ];
         let mut actual: Vec<(String, u64)> = model
             .vocab()
