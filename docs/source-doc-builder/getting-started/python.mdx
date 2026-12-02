@@ -1,0 +1,165 @@
+# Getting started with Python
+
+This guide walks you through installing `tokenizers`, loading a tokenizer from the Hugging Face Hub, turning text into token IDs, and turning token IDs back into text.
+
+## Installation
+
+`tokenizers` supports **Python 3.11+**. Install the v1 release candidate with `pip` or `uv`:
+
+```bash
+pip install --pre tokenizers
+```
+
+```bash
+uv add --prerelease=allow tokenizers
+```
+
+<details>
+<summary>Building from source</summary>
+
+To build from source, you need the [Rust toolchain](https://www.rust-lang.org/learn/get-started) and `maturin`:
+
+```bash
+git clone https://github.com/huggingface/tokenizers
+cd tokenizers/bindings/python
+pip install maturin
+maturin develop --release
+```
+
+</details>
+
+## Load a tokenizer
+
+Working with a tokenizer has two clear steps:
+
+1. **`Tokenizer`** holds the tokenizer's configuration (from `tokenizer.json`). You can inspect it, change settings like padding or truncation, edit components, or save it back to disk.
+2. **`Tokenizer.compile()`** builds an optimized, read-only **`CompiledTokenizer`** in Rust. This is the object you use to encode and decode text. Because it is immutable, you can safely share it across threads.
+
+Load any tokenizer that has a `tokenizer.json` on the Hugging Face Hub with [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained):
+
+```python
+from tokenizers import Tokenizer
+
+# Download and cache tokenizer.json from the Hugging Face Hub
+tokenizer = Tokenizer.from_pretrained("openai-community/gpt2")
+
+# Compile the configuration into a fast, read-only tokenizer
+compiled = tokenizer.compile()
+```
+
+You can also load a `tokenizer.json` from a local file or a JSON string:
+
+```python
+tokenizer = Tokenizer.from_file("tokenizer.json")
+compiled = tokenizer.compile()
+```
+
+<Tip>
+
+To load a private or gated model, log in with `hf auth login` and pass `token=True` (or pass a token string directly). You can also pin a specific commit, branch, or tag with `revision=...`, or stay offline with `local_files_only=True`.
+
+</Tip>
+
+## Encoding text to tokens
+
+Call [`CompiledTokenizer.encode`](../api/python/tokenizer#tokenizers.CompiledTokenizer.encode) to turn a string into an [`Encoding`](../api/python/tokenizer#tokenizers.Encoding):
+
+```python
+encoding = compiled.encode("Hello, world!")
+
+print(encoding.ids)             # [15496, 11, 995, 0]
+print(encoding.type_ids)        # [0, 0, 0, 0]
+print(encoding.attention_mask)  # [1, 1, 1, 1]
+```
+
+Here is what each field means:
+
+- **`ids`**: The token ID numbers your AI model takes as input.
+- **`type_ids`**: Identifies which sentence each token belongs to when encoding a pair of texts (`0` for the first text, `1` for the second).
+- **`attention_mask`**: `1` for real tokens and `0` for padding tokens added to equalize sequence lengths in a batch.
+
+### Pairs, batches, and token strings
+
+Pass a tuple `(first, second)` to encode a pair of texts, or pass a list to [`CompiledTokenizer.encode_batch`](../api/python/tokenizer#tokenizers.CompiledTokenizer.encode_batch) to encode many texts in parallel across CPU cores:
+
+```python
+# Encode a pair of texts
+pair = compiled.encode(("What is a tokenizer?", "It turns text into numbers."))
+
+# Encode a batch in parallel
+batch = compiled.encode_batch([
+    "First sentence.",
+    "Second sentence, slightly longer.",
+])
+
+# If you only want the human-readable token strings
+tokens = compiled.tokenize("Hello, world!")
+print(tokens)  # ['Hello', ',', 'Ġworld', '!']
+```
+
+### Direct PyTorch, NumPy, and JAX interop (DLPack)
+
+Every `Encoding` exposes `ids_dlpack`, `type_ids_dlpack`, and `attention_mask_dlpack`. These let array and deep learning libraries read token data directly as `int64` tensors without creating slow Python `list[int]` objects:
+
+```python
+import numpy as np
+import torch
+
+encoding = compiled.encode("Hello, world!")
+
+# PyTorch (2.6+)
+input_ids = torch.tensor(encoding.ids_dlpack)
+attention_mask = torch.tensor(encoding.attention_mask_dlpack)
+
+# NumPy
+ids_np = np.from_dlpack(encoding.ids_dlpack)
+```
+
+See [Encoding, padding, and truncation](../guides/encoding) for padding, truncation, and more DLPack examples.
+
+## Decoding tokens to text
+
+Call [`CompiledTokenizer.decode`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode) to turn token IDs back into readable text:
+
+```python
+text = compiled.decode(encoding.ids)
+print(text)  # "Hello, world!"
+```
+
+By default, `decode` skips special tokens (such as `[CLS]`, `[SEP]`, or `<|endoftext|>`). Pass `skip_special_tokens=False` to keep them in the output:
+
+```python
+text_with_specials = compiled.decode(encoding.ids, skip_special_tokens=False)
+```
+
+If you want the raw vocabulary string for each token ID without running the decoder, use [`CompiledTokenizer.decode_tokens`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode_tokens):
+
+```python
+print(compiled.decode_tokens(encoding.ids))  # ['Hello', ',', 'Ġworld', '!']
+```
+
+See [Decoding and streaming](../guides/decoding) for token-by-token streaming output with `DecodeStream`.
+
+## Usage with 🤗 Transformers
+
+<Tip>
+
+**Coming soon.** Integration between Tokenizers v1 and 🤗 Transformers is not live yet. Until it lands, `transformers` continues to use Tokenizers `0.x`.
+
+</Tip>
+
+## Training a tokenizer
+
+<Tip>
+
+**Coming soon.** Training a tokenizer is not available in Python yet. See [Building and training a tokenizer](../guides/training) for updates and what is planned.
+
+</Tip>
+
+## Next steps
+
+- Learn how text flows through a tokenizer in [The tokenization pipeline](../guides/pipeline).
+- Configure padding, truncation, and DLPack in [Encoding, padding, and truncation](../guides/encoding).
+- Decode LLM output token by token in [Decoding and streaming](../guides/decoding).
+- Tune threading and multiprocessing in [Parallelism and multiprocessing](../guides/parallelism).
+- Browse the full [Python API Reference](../api/python/tokenizer).
