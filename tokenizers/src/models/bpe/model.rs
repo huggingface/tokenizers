@@ -574,15 +574,19 @@ impl BPE {
         Ok(word)
     }
 
-    // An escape hatch for malformed vocabs, such as Inkling-2's. They hold tokens that merging
-    // never builds from their own characters, so plain BPE can never emit them.
+    /// An escape hatch for malformed vocabs, such as Inkling-2's.
+    /// Such vocabularies hold tokens that merging can't builds from their own characters,
+    /// so plain BPE can never emit them.
     fn build_prefix_atoms(&self) -> Result<Option<DoubleArrayAhoCorasick<u32>>> {
         let mut atoms: Vec<(&str, u32)> = vec![];
         for (token, &id) in &self.vocab {
             if token.chars().nth(1).is_none() {
                 continue;
             }
+            // Merge the token's chars
             let word = self.merge_word(token)?;
+            // If the model did not reconstruct the token from its chars:
+            // it is unreachable through merges, add it to the prefix atoms trie.
             if !word.get_chars_iter().eq([id]) {
                 atoms.push((token, id));
             }
