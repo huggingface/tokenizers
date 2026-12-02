@@ -57,10 +57,6 @@ umbrella crate re-exports behind its `train` feature.
 
 ## Features
 
-- **http**: This feature enables downloading the tokenizer via HTTP. It is disabled by default.
-  It compiles `utils::from_pretrained`, the download half; the `from_pretrained` *constructor*
-  that used to sit on top of it went with the config layer (`REQUIRED_FOR_V1.md` §5).
-
 - **bpe** / **unigram** / **wordpiece** / **wordlevel**: one per model. Only `bpe` is on by
   default, because none of the current SOTA models use anything else. A `tokenizer.json` naming
   a model whose feature is off is refused at load rather than mis-read.

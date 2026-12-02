@@ -87,7 +87,7 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 ## Rust crate changes
 
 - **Modular workspace**: The engine is split into `tk-encode` (inference), `tk-serialize` (serde-free canonical `2.0` JSON reader/writer), `tk-convert` (`1.0 → 2.0` JSON upgrade), and `bitcannon` (SIMD pre-tokenization). The `tokenizers` umbrella crate re-exports the inference, serialization, and conversion APIs.
-- **Read-only pipeline**: `tokenizers::pipeline::Tokenizer` is immutable after loading. Load a `tokenizer.json` via `canonicalize_file` + `from_json` (or `from_json_file` for canonical `2.0` files).
+- **Read-only pipeline**: `tokenizers::Tokenizer` (`pipeline::Tokenizer`) is immutable after loading. Load a `tokenizer.json` via `tokenizers::from_file`, `tokenizers::from_str`, or `tokenizers::from_pretrained` (behind `http`), which automatically upgrade legacy `1.0` files — or use `from_json_file` directly for canonical `2.0` files.
 - **Opt-in features**: Downloading from the Hub (`http`) and fallback regex matching (`regex`) are opt-in Cargo features. See [Performance and binary footprint](guides/deployment).
 - **Parallelism**: Thread count is controlled programmatically via `tokenizers::parallelism::set_max_threads` and `max_threads` (replacing `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits) rather than via `TOKENIZERS_PARALLELISM` or `RAYON_RS_NUM_THREADS`.
 - **Training**: Training is not re-exported by the `tokenizers` v1 crate yet. A separate `tk-train` (`0.x`) crate exists, but its API is still unstable and expected to break before stable v1 integration.

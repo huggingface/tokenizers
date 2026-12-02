@@ -32,7 +32,8 @@ If you compile out a model or component (for example, `wordpiece` or `normalizer
 | `unicode-scripts` | Yes | The `UnicodeScripts` pre-tokenizer. |
 | `parallelism` | Yes | Multi-threaded batch encoding with Rayon. |
 | `serialize` | Yes | Writing a tokenizer back out as JSON (`to_json`). Reading canonical JSON is always built. |
-| `http` | No | Downloading `tokenizer.json` from the Hugging Face Hub (`utils::from_pretrained`). |
+| `convert` | Yes | Automatic legacy `1.0 → 2.0` upgrade via `tk-convert` (`serde_json`). Disable (`default-features = false`) for a slim, serde-free build that only loads canonical `2.0` files. |
+| `http` | No | Downloading and loading `tokenizer.json` from the Hugging Face Hub (`tokenizers::from_pretrained`). |
 | `regex` | No | Fallback regex engine (`fancy-regex`) for custom regex patterns in `Split` and `Replace` that are not covered by `bitcannon`'s built-in grammars. Plain literal patterns work without it. |
 
 ### Minimal release builds
@@ -57,8 +58,8 @@ On `x86_64`, CPU features are detected at runtime (`is_x86_feature_detected!`), 
 Tokenizers uses a strict, clean **canonical `2.0`** `tokenizer.json` format read by `tk-serialize`. Older files written by `0.x` releases use version `1.0` (which carried legacy spellings like `Metaspace` or `ByteLevel` pre-tokenizers, string-encoded merges `"a b"`, and `BertProcessing`/`RobertaProcessing`).
 
 - **In Python, Node.js, and WebAssembly**: Legacy `1.0` files are automatically upgraded in memory on load, so you do not need to do anything.
-- **In Rust**: Call `tokenizers::canonicalize_file(&path)` or `tokenizers::canonicalize_str(&json)` (from `tk-convert`) before `from_json`.
-- **On-device / smallest builds**: If you pre-convert your `tokenizer.json` to canonical `2.0` once at build time, your edge binary can depend directly on `tk-encode` + `tk-serialize` and drop `tk-convert` (and `serde_json`) altogether.
+- **In Rust**: With default features (`convert` enabled), `tokenizers::from_file`, `tokenizers::from_str`, and `tokenizers::from_pretrained` automatically upgrade legacy `1.0` files in memory via `tk-convert`.
+- **On-device / smallest builds**: If you pre-convert your `tokenizer.json` to canonical `2.0` once at build time, disable `convert` (`tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }`) — or depend directly on `tk-encode` + `tk-serialize` — to drop `tk-convert` and `serde_json` from your binary altogether. The same `from_file` / `from_str` / `from_pretrained` calls then read canonical `2.0` directly.
 
 ## WebAssembly deployment
 

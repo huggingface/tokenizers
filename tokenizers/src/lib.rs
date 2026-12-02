@@ -10,12 +10,16 @@
 //! - [`tk_encode`] — inference: the model engines and the full pipeline components
 //!   ([`Normalizer`], [`PreTokenizer`], [`Model`], [`PostProcessor`], [`Decoder`]).
 //! - `tk_serialize` — the reader: `from_json_file` turns a canonical `tokenizer.json` into a
-//!   [`pipeline::Tokenizer`], with no serde anywhere.
-//! - [`tk_convert`] — the upgrade pass: [`canonicalize_file`] rewrites a `tokenizer.json` written by
-//!   an older version into the canonical form that reader accepts.
+//!   [`Tokenizer`], with no serde anywhere.
+//! - `tk_convert` — the upgrade pass (behind the default `convert` feature): `canonicalize_file`
+//!   rewrites a `tokenizer.json` written by an older version into the canonical form that reader
+//!   accepts.
 //!
 //! This `tokenizers` crate is a thin umbrella that re-exports them so existing `tokenizers::…`
-//! paths keep working.
+//! paths keep working, and provides single-step loading helpers ([`from_file`], [`from_str`],
+//! [`from_bytes`], and `from_pretrained` behind `http`) that upgrade legacy `1.0` configs
+//! automatically when `convert` is enabled, or read canonical `2.0` configs directly when it is
+//! turned off for a slim, serde-free build.
 //!
 //! ## Using the rust crate
 //!
@@ -55,21 +59,32 @@
 //! | `unicode-scripts` | yes | The `UnicodeScripts` pre-tokenizer. |
 //! | `parallelism` | yes | Batch encoding across threads, with rayon. |
 //! | `serialize` | yes | Writing a tokenizer back out as `tokenizer.json` (`to_json`). Reading is always built. |
-//! | `http` | no | `utils::from_pretrained`, which downloads a `tokenizer.json` from the Hugging Face Hub. |
+//! | `convert` | yes | Automatic legacy `1.0 → 2.0` upgrade via `tk-convert` (`serde_json`). Turn off for a slim, serde-free build that only loads canonical `2.0` files. |
+//! | `http` | no | `from_pretrained`, which downloads and loads a `tokenizer.json` from the Hugging Face Hub. |
 //! | `regex` | no | A regex engine (`fancy-regex`) for `Split` and `Replace` regex patterns that the built-in pre-tokenizer does not cover. Without it, those configs fail at load. Plain-string patterns work either way. |
 //!
 //! ## What rc0 does not have
 //!
-//! The `Tokenizer` object model — `Tokenizer::new`, the component setters, `add_tokens`,
-//! `save`, `from_pretrained`, truncation and padding — is **not** in this release.
-//! [`pipeline::Tokenizer`] is read-only: it encodes and decodes what a `tokenizer.json`
-//! describes and has no way to be built up or written back out. See
+//! The mutable authoring surface — `Tokenizer::new`, the component setters, `add_tokens`, and
+//! `save` — is **not** in this release. [`Tokenizer`] is read-only once loaded: it encodes and
+//! decodes what a `tokenizer.json` describes (and can be serialized back out with `to_json`). See
 //! `REQUIRED_FOR_V1.md` at the repository root for the full list and why each one is deferred.
 //!
 //! ## Tokenization example
 //!
-//! Read a config and encode with it. The example lives in `tk-serialize`, which is the only crate
-//! that can compile it.
+//! ```no_run
+//! use tokenizers::{EncodeOptions, Token};
+//!
+//! let tokenizer = tokenizers::from_file("./tokenizer.json")?;
+//! let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+//! let text = tokenizer.decode(Token::cast_slice(encodings[0].ids()), true)?;
+//! # Ok::<(), tokenizers::Error>(())
+//! ```
+
+use std::path::Path;
+
+#[cfg(feature = "http")]
+mod from_pretrained;
 
 // ---------------------------------------------------------------------------
 // Inference — re-exported from `tk-encode`.
@@ -79,12 +94,12 @@ pub use tk_encode::{
 };
 
 // Mirror the v1 top-level re-exports (`pub use tokenizer::*;` etc.).
+pub use tk_encode::pipeline::{
+    DecodeStream, EncodeOptions, Encoding, Input, Inputs, Override, Token, Tokenizer,
+};
 pub use tk_encode::tokenizer::*;
 #[cfg(feature = "parallelism")]
 pub use tk_encode::utils::parallelism;
-
-#[cfg(feature = "http")]
-pub use tk_encode::FromPretrainedParameters;
 
 // ---------------------------------------------------------------------------
 // The reader and the writer — re-exported from `tk-serialize`.
@@ -104,7 +119,180 @@ pub use tk_serialize::{
 // ---------------------------------------------------------------------------
 // The legacy-config upgrade pass — all that is left of the config layer.
 // ---------------------------------------------------------------------------
+#[cfg(feature = "convert")]
+#[cfg_attr(docsrs, doc(cfg(feature = "convert")))]
 pub use tk_convert::{
     ConvertError, canonicalize_file, canonicalize_post_processor, canonicalize_str,
     canonicalize_value, convert,
 };
+
+// ---------------------------------------------------------------------------
+// Single-step loaders (auto-canonicalizing legacy 1.0 -> 2.0 when `convert` is on).
+// ---------------------------------------------------------------------------
+
+/// Load a [`Tokenizer`] from a `tokenizer.json` file on disk.
+///
+/// With the default `convert` feature enabled, legacy `1.0` configs are automatically
+/// canonicalized to `2.0` before loading. With `convert` disabled (for slim, serde-free builds),
+/// this reads canonical `2.0` files directly via [`from_json_file`].
+pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
+    #[cfg(feature = "convert")]
+    {
+        let canonical = canonicalize_file(path)?;
+        from_json(&canonical)
+    }
+    #[cfg(not(feature = "convert"))]
+    {
+        from_json_file(path)
+    }
+}
+
+/// Load a [`Tokenizer`] from a `tokenizer.json` JSON string.
+///
+/// With the default `convert` feature enabled, legacy `1.0` configs are automatically
+/// canonicalized to `2.0` before loading. With `convert` disabled (for slim, serde-free builds),
+/// this reads canonical `2.0` configs directly via [`from_json`].
+pub fn from_str(json: &str) -> Result<Tokenizer> {
+    #[cfg(feature = "convert")]
+    {
+        let canonical = canonicalize_str(json)?;
+        from_json(&canonical)
+    }
+    #[cfg(not(feature = "convert"))]
+    {
+        from_json(json)
+    }
+}
+
+/// Load a [`Tokenizer`] from the UTF-8 bytes of a `tokenizer.json` file.
+///
+/// With the default `convert` feature enabled, legacy `1.0` configs are automatically
+/// canonicalized to `2.0` before loading. With `convert` disabled, only canonical `2.0` configs
+/// are accepted.
+pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Result<Tokenizer> {
+    let json = std::str::from_utf8(bytes.as_ref())?;
+    from_str(json)
+}
+
+#[cfg(feature = "http")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+pub use from_pretrained::{FromPretrainedParameters, from_pretrained};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY_V1_JSON: &str = r#"{
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": {"h": 0, "e": 1, "l": 2, "o": 3, "he": 4, "hel": 5, "hell": 6, "hello": 7},
+            "merges": ["h e", "he l", "hel l", "hell o"]
+        }
+    }"#;
+
+    const CANONICAL_V2_JSON: &str = r#"{
+        "version": "2.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "byte_level": false,
+            "ignore_merges": false,
+            "vocab": {"h": 0, "e": 1, "l": 2, "o": 3, "he": 4, "hel": 5, "hell": 6, "hello": 7},
+            "merges": [["h", "e"], ["he", "l"], ["hel", "l"], ["hell", "o"]]
+        }
+    }"#;
+
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn encode_ids(tok: &Tokenizer, text: &str) -> Vec<u32> {
+        let encodings = tok.encode(text, &EncodeOptions::default()).wait().unwrap();
+        Token::cast_slice(encodings[0].ids()).to_vec()
+    }
+
+    #[test]
+    fn from_str_and_from_bytes_load_canonical_v2() {
+        let tok = from_str(CANONICAL_V2_JSON).unwrap();
+        let tok_bytes = from_bytes(CANONICAL_V2_JSON.as_bytes()).unwrap();
+
+        for tok in [&tok, &tok_bytes] {
+            assert_eq!(encode_ids(tok, "hhello"), [0, 7]);
+        }
+    }
+
+    #[cfg(feature = "convert")]
+    #[test]
+    fn loaders_auto_canonicalize_legacy_v1() {
+        // Slim reader remains strictly 2.0-only.
+        assert!(from_json(LEGACY_V1_JSON).is_err());
+
+        let path = TempFile(std::env::temp_dir().join(format!(
+            "tokenizers-umbrella-v1-{}.json",
+            std::process::id()
+        )));
+        std::fs::write(&path.0, LEGACY_V1_JSON).unwrap();
+        assert!(from_json_file(&path.0).is_err());
+
+        let tok_str = from_str(LEGACY_V1_JSON).unwrap();
+        let tok_bytes = from_bytes(LEGACY_V1_JSON.as_bytes()).unwrap();
+        let tok_file = from_file(&path.0).unwrap();
+        for tok in [&tok_str, &tok_bytes, &tok_file] {
+            assert_eq!(encode_ids(tok, "hhello"), [0, 7]);
+        }
+    }
+
+    #[cfg(not(feature = "convert"))]
+    #[test]
+    fn without_convert_feature_legacy_v1_is_rejected() {
+        assert!(from_str(LEGACY_V1_JSON).is_err());
+        assert!(from_bytes(LEGACY_V1_JSON.as_bytes()).is_err());
+
+        let path = TempFile(std::env::temp_dir().join(format!(
+            "tokenizers-umbrella-v1-reject-{}.json",
+            std::process::id()
+        )));
+        std::fs::write(&path.0, LEGACY_V1_JSON).unwrap();
+        assert!(from_file(&path.0).is_err());
+    }
+
+    #[cfg(feature = "serialize")]
+    #[test]
+    fn round_trip_with_to_json() {
+        let tok = from_str(CANONICAL_V2_JSON).unwrap();
+        let written = to_json(&tok).unwrap();
+        // Output is canonical 2.0, so the slim reader accepts it directly.
+        let reloaded = from_json(&written).unwrap();
+        assert_eq!(encode_ids(&reloaded, "hello"), [7]);
+    }
+}

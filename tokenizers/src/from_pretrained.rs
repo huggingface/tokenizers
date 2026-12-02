@@ -1,9 +1,10 @@
-use crate::Result;
-use hf_hub::{HFClientBuilder, split_id};
 use std::collections::HashMap;
-use std::path::PathBuf;
 
-/// Defines the additional parameters available for the `from_pretrained` function
+use hf_hub::{HFClientBuilder, split_id};
+
+use crate::{Result, Tokenizer, from_file};
+
+/// Additional parameters for [`from_pretrained`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct FromPretrainedParameters {
@@ -22,12 +23,32 @@ impl Default for FromPretrainedParameters {
     }
 }
 
-/// Downloads and cache the identified tokenizer if it exists on
-/// the Hugging Face Hub, and returns a local path to the file
+impl FromPretrainedParameters {
+    pub fn with_revision(mut self, revision: impl Into<String>) -> Self {
+        self.revision = revision.into();
+        self
+    }
+
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
+    pub fn with_user_agent(mut self, user_agent: HashMap<String, String>) -> Self {
+        self.user_agent = user_agent;
+        self
+    }
+}
+
+/// Download and cache `tokenizer.json` from the Hugging Face Hub and load it.
+///
+/// With the default `convert` feature enabled, legacy `1.0` configs are automatically
+/// canonicalized to `2.0` before loading. With `convert` disabled, only canonical `2.0` configs
+/// are accepted.
 pub fn from_pretrained<S: AsRef<str>>(
     identifier: S,
     params: Option<FromPretrainedParameters>,
-) -> Result<PathBuf> {
+) -> Result<Tokenizer> {
     let identifier: String = identifier.as_ref().to_string();
 
     let valid_chars = ['-', '_', '.', '/'];
@@ -70,33 +91,45 @@ pub fn from_pretrained<S: AsRef<str>>(
     // hf-hub 1.x addresses a repo as owner + name rather than one string. `split_id` yields an
     // empty owner for a short-form id like `gpt2`, which the repo handle accepts as-is.
     let (owner, name) = split_id(&identifier);
-    Ok(client
+    let path = client
         .model(owner, name)
         .download_file()
         .filename("tokenizer.json")
         .revision(params.revision)
-        .send()?)
+        .send()?;
+
+    from_file(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Salvaged from the umbrella crate's `tests/from_pretrained.rs`, which `autotests = false`
-    /// meant was never compiled. Neither case reaches the network: both are refused by the
-    /// character checks above, before a client is ever built.
+    /// Neither case reaches the network: both are refused by the character checks above, before a
+    /// client is ever built.
     #[test]
     fn invalid_characters_are_refused_before_any_request() {
         assert!(from_pretrained("docs?", None).is_err());
         assert!(
             from_pretrained(
                 "bert-base-cased",
-                Some(FromPretrainedParameters {
-                    revision: "gpt?".to_string(),
-                    ..Default::default()
-                }),
+                Some(FromPretrainedParameters::default().with_revision("gpt?")),
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fluent_builders_set_all_fields() {
+        let mut ua = HashMap::new();
+        ua.insert("app".to_string(), "test".to_string());
+        let params = FromPretrainedParameters::default()
+            .with_revision("v1.0")
+            .with_token("hf_secret")
+            .with_user_agent(ua.clone());
+
+        assert_eq!(params.revision, "v1.0");
+        assert_eq!(params.token.as_deref(), Some("hf_secret"));
+        assert_eq!(params.user_agent, ua);
     }
 }

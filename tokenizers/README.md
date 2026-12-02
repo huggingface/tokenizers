@@ -68,18 +68,23 @@ tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
 | `unicode-scripts` | yes | The `UnicodeScripts` pre-tokenizer. |
 | `parallelism` | yes | Batch encoding across threads, with rayon. |
 | `serialize` | yes | Writing a tokenizer back out as `tokenizer.json` (`to_json`). Reading is always built. |
-| `http` | no | `utils::from_pretrained`, which downloads a `tokenizer.json` from the Hugging Face Hub. |
+| `convert` | yes | Automatic legacy `1.0 → 2.0` upgrade via `tk-convert` (`serde_json`). Turn off for a slim, serde-free build that only loads canonical `2.0` files. |
+| `http` | no | `from_pretrained`, which downloads and loads a `tokenizer.json` from the Hugging Face Hub. |
 | `regex` | no | A regex engine (`fancy-regex`) for `Split` and `Replace` regex patterns that the built-in pre-tokenizer does not cover. Without it, those configs fail at load. Plain-string patterns work either way. |
 
 ### What rc0 does not have
 
-The `Tokenizer` object model — `Tokenizer::new`, the component setters, `add_tokens`,
-`save`, `from_pretrained`, truncation and padding — is **not** in this release.
-[`pipeline::Tokenizer`] is read-only: it encodes and decodes what a `tokenizer.json`
-describes and has no way to be built up or written back out. See
+The mutable authoring surface — `Tokenizer::new`, the component setters, `add_tokens`, and
+`save` — is **not** in this release. `Tokenizer` is read-only once loaded: it encodes and
+decodes what a `tokenizer.json` describes (and can be serialized back out with `to_json`). See
 `REQUIRED_FOR_V1.md` at the repository root for the full list and why each one is deferred.
 
 ### Tokenization example
 
-Read a config and encode with it. The example lives in `tk-serialize`, which is the only crate
-that can compile it.
+```rust
+use tokenizers::{EncodeOptions, Token};
+
+let tokenizer = tokenizers::from_file("./tokenizer.json")?;
+let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+let text = tokenizer.decode(Token::cast_slice(encodings[0].ids()), true)?;
+```

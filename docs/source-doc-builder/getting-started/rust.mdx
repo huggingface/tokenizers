@@ -25,34 +25,28 @@ By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `w
 
 ## Load a tokenizer from the HF Hub
 
-With the `http` feature enabled, download and cache a model's `tokenizer.json` from the Hugging Face Hub with `from_pretrained`, upgrade any legacy `1.0` config to the canonical `2.0` format with `canonicalize_file`, and load it with `from_json`:
+With the `http` feature enabled, download, cache, and load a model's `tokenizer.json` from the Hugging Face Hub in one step with `from_pretrained` (legacy `1.0` configs are automatically upgraded to canonical `2.0`):
 
 ```rust
-use tokenizers::utils::from_pretrained::from_pretrained;
-use tokenizers::{canonicalize_file, from_json};
-
 fn main() -> tokenizers::Result<()> {
     // Download (or reuse cached) tokenizer.json from the Hugging Face Hub
-    let path = from_pretrained("Qwen/Qwen3-0.6B", None)?;
-
-    // Upgrade legacy 1.0 configs to canonical 2.0, then load the pipeline
-    let json = canonicalize_file(&path)?;
-    let tokenizer = from_json(&json)?;
+    let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
 
     println!("Vocab size: {}", tokenizer.get_vocab_size(true));
     Ok(())
 }
 ```
 
-If you already have a canonical `2.0` `tokenizer.json` file on disk, you can load it directly with `from_json_file`:
+To load a local `tokenizer.json` file or JSON string, use `tokenizers::from_file` or `tokenizers::from_str` (with default features, both upgrade legacy `1.0` configs to `2.0` automatically; with `default-features = false` / `convert` disabled, they read canonical `2.0` directly without `serde_json`):
 
 ```rust
-let tokenizer = tokenizers::from_json_file("tokenizer.json")?;
+// Local file (loads both 1.0 and 2.0 by default; 2.0-only when `convert` feature is off)
+let tokenizer = tokenizers::from_file("tokenizer.json")?;
 ```
 
 <Tip>
 
-For private or gated repositories, pass `Some(FromPretrainedParameters { token: Some("hf_...".into()), ..Default::default() })`, or set the `HF_TOKEN` environment variable.
+For private or gated repositories, pass `Some(FromPretrainedParameters::default().with_token("hf_..."))`, or set the `HF_TOKEN` environment variable.
 
 </Tip>
 
@@ -61,13 +55,10 @@ For private or gated repositories, pass `Some(FromPretrainedParameters { token: 
 Call `tokenizer.encode(inputs, &EncodeOptions::default()).wait()?` to encode a single string, a pair of strings, or a batch:
 
 ```rust
-use tokenizers::pipeline::{EncodeOptions, Token};
-use tokenizers::{canonicalize_file, from_json};
-use tokenizers::utils::from_pretrained::from_pretrained;
+use tokenizers::{EncodeOptions, Token};
 
 fn main() -> tokenizers::Result<()> {
-    let path = from_pretrained("Qwen/Qwen3-0.6B", None)?;
-    let tokenizer = from_json(&canonicalize_file(&path)?)?;
+    let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
 
     // Encode a single text
     let encodings = tokenizer
@@ -106,7 +97,7 @@ let tokens = tokenizer.decode_tokens(ids, false); // false = keep special tokens
 println!("Tokens: {tokens:?}");
 ```
 
-For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizers::pipeline::DecodeStream`. See [Decoding and streaming](../guides/decoding).
+For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizers::DecodeStream`. See [Decoding and streaming](../guides/decoding).
 
 ## Training a tokenizer
 

@@ -24,12 +24,9 @@ print(compiled.decode(encoding.ids)) # "Hello, world!"
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::{EncodeOptions, Token};
-use tokenizers::utils::from_pretrained::from_pretrained;
-use tokenizers::{canonicalize_file, from_json};
+use tokenizers::{EncodeOptions, Token};
 
-let path = from_pretrained("Qwen/Qwen3-0.6B", None)?;
-let tokenizer = from_json(&canonicalize_file(&path)?)?;
+let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
 let enc = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
 let text = tokenizer.decode(Token::cast_slice(enc[0].ids()), true)?;
 ```
