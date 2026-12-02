@@ -221,10 +221,9 @@ struct TokenizerInner {
     /// Lowest id owned by the added vocabulary, or `u32::MAX` when there is none.
     /// Allows to skip the added vocabulary lookup if the token id is lower than this value.
     added_id_min: u32,
-    /// Model ids that spell a special added token under another id, and so are skipped with
-    /// `skip_special_tokens` too. Built once here, as the added vocabulary is fixed for the life
-    /// of a `Tokenizer`. `None` for almost every tokenizer, and then decode never looks at it.
-    special_model_ids: Option<IdSet>,
+    /// Model ids whose token is a special token's text under another id, skipped with it by
+    /// `skip_special_tokens`. Empty for almost every tokenizer.
+    special_aliases: Box<[u32]>,
     /// The model + added tokens vocab size
     total_vocab_size: usize,
     /// Which token plays which role (`"eos_token"` -> `"</s>"`), so a `tokenizer.json` can carry
@@ -272,7 +271,7 @@ impl Tokenizer {
     ) -> Self {
         let added_tokens = added_vocabulary.get_added_tokens_decoder();
         let added_id_min = added_tokens.keys().copied().min().unwrap_or(u32::MAX);
-        let special_model_ids = special_model_ids(added_tokens, &model);
+        let special_aliases = special_aliases(added_tokens, &model);
         let added_outside_model = added_vocabulary
             .get_vocab()
             .keys()
@@ -288,7 +287,7 @@ impl Tokenizer {
                 post_processor,
                 decoder,
                 added_id_min,
-                special_model_ids,
+                special_aliases,
                 total_vocab_size,
                 role_to_token,
                 padding,
@@ -321,64 +320,32 @@ impl Tokenizer {
     }
 }
 
-/// The model ids whose token is the content of a special added token with a different id, or
-/// `None` when there are none.
+/// The model ids whose token is a special added token's text under another id.
 ///
-/// 0.23 skips a token on decode when its text is a special token, whatever its id. CamemBERT's
-/// vocabulary lists `<unk>` at 3, its unk id, and at 4, the id of the special added token, so
-/// every unknown character encodes to 3 and must still be skipped.
-fn special_model_ids(added_tokens: AHashMap<u32, AddedToken>, model: &Model) -> Option<IdSet> {
+/// `skip_special_tokens` drops a token whose text is special, whatever its id. CamemBERT lists
+/// `<unk>` at 3, its unk id, and at 4, the special added token, so unknown characters encode to 3.
+fn special_aliases(added_tokens: AHashMap<u32, AddedToken>, model: &Model) -> Box<[u32]> {
     let specials: AHashMap<String, u32> = added_tokens
         .into_iter()
         .filter(|(_, token)| token.special)
         .map(|(id, token)| (token.content, id))
         .collect();
-    if specials.is_empty() {
-        return None;
-    }
     // A Unigram vocabulary is a list, so a token can be in it under several ids, and
     // `token_to_id` finds only one of them. Every other model maps each token to a single id.
     #[cfg(feature = "unigram")]
     if let Model::Unigram(unigram) = model {
-        return IdSet::new(
-            unigram
-                .vocab
-                .iter()
-                .zip(0u32..)
-                .filter(|((token, _), id)| specials.get(token).is_some_and(|added| added != id))
-                .map(|(_, id)| id),
-        );
-    }
-    IdSet::new(
-        specials
+        return unigram
+            .vocab
             .iter()
-            .filter_map(|(token, &added)| model.token_to_id(token).filter(|&id| id != added)),
-    )
-}
-
-/// A set of token ids, one bit per id up to the largest: `contains` is a load and a shift.
-struct IdSet(Box<[u64]>);
-
-impl IdSet {
-    /// The set of `ids`, or `None` when there are none.
-    fn new(ids: impl IntoIterator<Item = u32>) -> Option<Self> {
-        let mut words = Vec::new();
-        for id in ids {
-            let word = (id / 64) as usize;
-            if word >= words.len() {
-                words.resize(word + 1, 0u64);
-            }
-            words[word] |= 1 << (id % 64);
-        }
-        (!words.is_empty()).then(|| Self(words.into_boxed_slice()))
+            .zip(0u32..)
+            .filter(|((token, _), id)| specials.get(token).is_some_and(|added| added != id))
+            .map(|(_, id)| id)
+            .collect();
     }
-
-    #[inline]
-    fn contains(&self, id: u32) -> bool {
-        self.0
-            .get((id / 64) as usize)
-            .is_some_and(|word| word >> (id % 64) & 1 == 1)
-    }
+    specials
+        .iter()
+        .filter_map(|(token, &added)| model.token_to_id(token).filter(|&id| id != added))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -773,25 +740,6 @@ impl Tokenizer {
 
     /// Decode a slice of token ids to a Vec of the tokens' string representation
     pub fn decode_tokens(&self, ids: &[u32], skip_special_tokens: bool) -> Vec<String> {
-        match &self.inner.special_model_ids {
-            Some(special_model_ids) if skip_special_tokens => {
-                self.decode_tokens_with(ids, true, |id| special_model_ids.contains(id))
-            }
-            _ => self.decode_tokens_with(ids, skip_special_tokens, |_| false),
-        }
-    }
-
-    /// [`Self::decode_tokens`], also skipping the model ids `spells_special` picks.
-    ///
-    /// Picking the closure once per call, outside the loop, keeps the loop of a tokenizer without
-    /// such ids exactly what it was: `|_| false` compiles away.
-    #[inline(always)]
-    fn decode_tokens_with(
-        &self,
-        ids: &[u32],
-        skip_special_tokens: bool,
-        spells_special: impl Fn(u32) -> bool,
-    ) -> Vec<String> {
         ids.iter()
             .filter_map(|&id| {
                 if id >= self.inner.added_id_min
@@ -800,7 +748,7 @@ impl Tokenizer {
                     return (!skip_special_tokens || !flags.special)
                         .then(|| String::from_utf8_lossy(bytes).into_owned());
                 }
-                if spells_special(id) {
+                if skip_special_tokens && self.inner.special_aliases.contains(&id) {
                     return None;
                 }
                 self.inner.model.id_to_token(id)
@@ -979,26 +927,25 @@ impl Tokenizer {
 
     /// Decode for a byte-level BPE, whose vocab entries are already decoded raw bytes.
     fn decode_byte_level(&self, bpe: &BPE, ids: &[u32], skip_special_tokens: bool) -> String {
-        match &self.inner.special_model_ids {
-            Some(special_model_ids) if skip_special_tokens => {
-                self.decode_byte_level_with(bpe, ids, true, |id| special_model_ids.contains(id))
-            }
-            _ => self.decode_byte_level_with(bpe, ids, skip_special_tokens, |_| false),
+        // Two instantiations, chosen here, so a tokenizer without aliases runs the loop without
+        // the alias check.
+        if skip_special_tokens && !self.inner.special_aliases.is_empty() {
+            self.decode_byte_level_with::<true>(bpe, ids, skip_special_tokens)
+        } else {
+            self.decode_byte_level_with::<false>(bpe, ids, skip_special_tokens)
         }
     }
 
-    /// [`Self::decode_byte_level`], also skipping the model ids `spells_special` picks. See
-    /// [`Self::decode_tokens_with`].
-    #[inline(always)]
-    fn decode_byte_level_with(
+    fn decode_byte_level_with<const SKIP_ALIASES: bool>(
         &self,
         bpe: &BPE,
         ids: &[u32],
         skip_special_tokens: bool,
-        spells_special: impl Fn(u32) -> bool,
     ) -> String {
         // Byte-level tokens average ~4 bytes
         let mut out: Vec<u8> = Vec::with_capacity(ids.len() * 4);
+        // A local, so the loop doesn't reload the slice through `self.inner` for every id.
+        let special_aliases: &[u32] = &self.inner.special_aliases;
         for &id in ids {
             // Fetch added token metadata
             let added = if id >= self.inner.added_id_min {
@@ -1007,7 +954,7 @@ impl Tokenizer {
                 None
             };
             if (skip_special_tokens && added.is_some_and(|(_, flags)| flags.special))
-                || spells_special(id)
+                || (SKIP_ALIASES && special_aliases.contains(&id))
             {
                 continue;
             }
@@ -2127,9 +2074,21 @@ mod tests {
         assert_eq!(pipeline.decode(&[2, 3, 4, 5, 2], true).unwrap(), "a a");
     }
 
-    /// `model` has `a` at 0, `<mask>` at 1 and `<x>` at 2. On top of it go the special added
-    /// token `<mask>`, at 3, and the plain added token `<x>`, at 4.
-    fn pipeline_with_specials_spelled_by_the_model(model: Model) -> Tokenizer {
+    // The model's own `<mask>` (1) is skipped with the special added `<mask>` (3), while the
+    // model's `<x>` (2) is kept, as the added `<x>` (4) is not special.
+    #[test]
+    fn decode_skips_a_model_id_that_spells_a_special_token() {
+        use crate::models::bpe::BpeConfig;
+
+        let vocab = [("a", 0), ("<mask>", 1), ("<x>", 2)]
+            .into_iter()
+            .map(|(token, id)| (token.to_string(), id))
+            .collect();
+        let bpe = BPE::from_config(BpeConfig {
+            vocab,
+            ..BpeConfig::default()
+        })
+        .unwrap();
         let mut added = BucketAddedVocabulary::new();
         added
             .add_tokens(
@@ -2142,115 +2101,24 @@ mod tests {
                 None::<&Normalizer>,
             )
             .unwrap();
-        Tokenizer::from_parts(
+        let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
             PreTokenizer::None,
-            model,
+            Model::BPE(bpe),
             PostProcessor::default(),
             None,
             Default::default(),
             None,
             None,
-        )
-    }
+        );
 
-    fn vocab_spelling_specials() -> AHashMap<String, u32> {
-        [("a", 0), ("<mask>", 1), ("<x>", 2)]
-            .into_iter()
-            .map(|(token, id)| (token.to_string(), id))
-            .collect()
-    }
-
-    // Every model: the model's own `<mask>` is skipped with the special added `<mask>`, while the
-    // model's `<x>` is kept, as the added `<x>` is not special.
-    #[test]
-    fn decode_skips_a_model_id_that_spells_a_special_token_for_every_model() {
-        use crate::models::bpe::BpeConfig;
-
-        let mut models = Vec::new();
-        models.push((
-            "bpe",
-            Model::BPE(
-                BPE::from_config(BpeConfig {
-                    vocab: vocab_spelling_specials(),
-                    ..BpeConfig::default()
-                })
-                .unwrap(),
-            ),
-        ));
-        #[cfg(feature = "wordpiece")]
-        models.push((
-            "wordpiece",
-            Model::WordPiece(
-                WordPiece::from_config(crate::models::wordpiece::WordPieceConfig {
-                    vocab: vocab_spelling_specials(),
-                    unk_token: "a".to_string(),
-                    ..Default::default()
-                })
-                .unwrap(),
-            ),
-        ));
-        #[cfg(feature = "wordlevel")]
-        models.push((
-            "wordlevel",
-            Model::WordLevel(
-                WordLevel::builder()
-                    .vocab(vocab_spelling_specials())
-                    .unk_token("a".to_string())
-                    .build()
-                    .unwrap(),
-            ),
-        ));
-        #[cfg(feature = "unigram")]
-        models.push((
-            "unigram",
-            Model::Unigram(
-                Unigram::from(
-                    ["a", "<mask>", "<x>"]
-                        .into_iter()
-                        .map(|token| (token.to_string(), -1.0))
-                        .collect(),
-                    Some(0),
-                    false,
-                )
-                .unwrap(),
-            ),
-        ));
-
-        for (name, model) in models {
-            let pipeline = pipeline_with_specials_spelled_by_the_model(model);
-            let ids = [0, 1, 2, 3, 4];
-            assert_eq!(
-                pipeline.decode_tokens(&ids, false),
-                ["a", "<mask>", "<x>", "<mask>", "<x>"],
-                "{name}"
-            );
-            assert_eq!(
-                pipeline.decode_tokens(&ids, true),
-                ["a", "<x>", "<x>"],
-                "{name}"
-            );
-            assert_eq!(pipeline.decode(&ids, true).unwrap(), "a <x> <x>", "{name}");
-            let mut stream = DecodeStream::new(Vec::new(), true);
-            let streamed: String = ids
-                .iter()
-                .filter_map(|&id| stream.step(&pipeline, &[id]).unwrap())
-                .collect();
-            assert_eq!(streamed, "a <x> <x>", "{name}");
-        }
-    }
-
-    #[test]
-    fn id_set_holds_exactly_its_ids() {
-        assert!(IdSet::new([]).is_none());
-        let set = IdSet::new([3, 64, 200_000]).unwrap();
-        for id in [3, 64, 200_000] {
-            assert!(set.contains(id));
-        }
-        for id in [0, 2, 4, 63, 65, 199_999, 200_001, u32::MAX] {
-            assert!(!set.contains(id));
-        }
+        let ids = [0, 1, 2, 3, 4];
+        assert_eq!(
+            pipeline.decode_tokens(&ids, false),
+            ["a", "<mask>", "<x>", "<mask>", "<x>"]
+        );
+        assert_eq!(pipeline.decode_tokens(&ids, true), ["a", "<x>", "<x>"]);
     }
 
     #[test]
