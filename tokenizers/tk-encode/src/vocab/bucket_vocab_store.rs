@@ -122,6 +122,42 @@ pub(crate) fn key_and_hash(word: &[u8]) -> (u64, u64) {
     (raw | (len as u64) << 56, mix(raw | (len as u64) << 56))
 }
 
+/// Computes the `(key, hash)` of `word` followed immediately by `suffix` without heap allocation
+/// for words up to 64 bytes. Matches `key_and_hash(&[word, suffix].concat())` bit-for-bit.
+#[inline]
+pub(crate) fn key_and_hash_with_suffix(word: &[u8], suffix: &[u8]) -> (u64, u64) {
+    if suffix.is_empty() {
+        return key_and_hash(word);
+    }
+    let total_len = word.len() + suffix.len();
+    if total_len > INLINE_KEY_BYTES {
+        const STACK_BUF: usize = 64;
+        if total_len <= STACK_BUF {
+            let mut buf = [0u8; STACK_BUF];
+            buf[..word.len()].copy_from_slice(word);
+            buf[word.len()..total_len].copy_from_slice(suffix);
+            return key_and_hash_long(&buf[..total_len]);
+        }
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(word);
+        buf.extend_from_slice(suffix);
+        return key_and_hash_long(&buf);
+    }
+    // `total_len <= 7`: pack `word` in the low bytes and `suffix` immediately above it.
+    let mut raw = 0u64;
+    let mut shift = 0u32;
+    for &b in word {
+        raw |= (b as u64) << shift;
+        shift += 8;
+    }
+    for &b in suffix {
+        raw |= (b as u64) << shift;
+        shift += 8;
+    }
+    let key = raw | (total_len as u64) << 56;
+    (key, mix(key))
+}
+
 /// One MPHF slot: sixteen bytes, so a probe is a single load.
 ///
 /// The hash picks the slot and the stored key confirms it. The stored key is the *whole* 64-bit
@@ -783,5 +819,19 @@ mod tests {
             forged > 5,
             "only {forged} aliases derived: the fixture stopped exercising the bug"
         );
+    }
+    #[test]
+    fn key_and_hash_with_suffix_matches_concat() {
+        for word in ["", "a", "hi", "hello", "elephant", "supercalifragilistic"] {
+            for suffix in ["", "</w>", "@@"] {
+                let mut combined = Vec::from(word.as_bytes());
+                combined.extend_from_slice(suffix.as_bytes());
+                assert_eq!(
+                    key_and_hash_with_suffix(word.as_bytes(), suffix.as_bytes()),
+                    key_and_hash(&combined),
+                    "mismatch for word={word:?}, suffix={suffix:?}"
+                );
+            }
+        }
     }
 }

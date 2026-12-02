@@ -13,7 +13,9 @@ use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
-use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
+use crate::vocab::bucket_vocab_store::{
+    BucketVocabStore, key_and_hash, key_and_hash_readable, key_and_hash_with_suffix,
+};
 
 const GATE_MULTI: u16 = 8;
 const GATE_ASCII: u16 = 24;
@@ -134,9 +136,11 @@ impl BPE {
         let mut proven = vec![false; len];
         let mut symbols = Vec::with_capacity(64);
         let mut scratch = QueueScratch::default();
-        // With an `end_of_word_suffix`, a one-character word is looked up as `char + suffix`, so
-        // a bare single-character entry is not its own encoding.
-        let has_suffix = self.affixes.as_ref().is_some_and(|a| !a.suffix.is_empty());
+        let suffix = self
+            .affixes
+            .as_ref()
+            .map(|a| a.suffix.as_ref())
+            .filter(|s| !s.is_empty());
         for id in 0..len as u32 {
             let Some(bytes) = self.vocab.id_to_token_bytes(id) else {
                 continue;
@@ -146,12 +150,30 @@ impl BPE {
             let Ok(text) = std::str::from_utf8(bytes) else {
                 continue;
             };
-            let chars = text.chars().count();
-            let foldable = if chars == 0 || (chars == 1 && !has_suffix) {
+            // With an `end_of_word_suffix`, a folded pretoken `w` looks up `w + suffix`, so only
+            // vocabulary entries ending in `suffix` (with a non-empty stem `w`) can fold.
+            let stem = match suffix {
+                Some(sfx) => {
+                    let Some(stripped) = bytes.strip_suffix(sfx) else {
+                        continue;
+                    };
+                    if stripped.is_empty() {
+                        continue;
+                    }
+                    // `text` and `sfx` are valid UTF-8, so `stripped` is valid UTF-8.
+                    &text[..stripped.len()]
+                }
+                None => text,
+            };
+            let is_single_atom = match self.atoms {
+                Atoms::Bytes => stem.len() <= 1,
+                Atoms::Chars { .. } => stem.chars().nth(1).is_none(),
+            };
+            let foldable = if is_single_atom {
                 // A single atom has no pair to merge and is trivially its own encoding.
                 true
             } else {
-                self.merge_word(text, &mut symbols, &mut scratch);
+                self.merge_word(stem, &mut symbols, &mut scratch);
                 symbols.len() == 1 && self.tables.unmap.at(symbols[0] as usize) == id
             };
             proven[id as usize] = foldable;
@@ -221,6 +243,12 @@ impl pipeline::Tokenize for BPE {
 
         let bytes = sequence.as_bytes();
         let (key, hash) = key_and_hash(bytes);
+        let (fold_key, fold_hash) = match &self.affixes {
+            Some(affixes) if !affixes.suffix.is_empty() => {
+                key_and_hash_with_suffix(bytes, &affixes.suffix)
+            }
+            _ => (key, hash),
+        };
 
         let BpeScratch {
             symbols,
@@ -230,7 +258,7 @@ impl pipeline::Tokenize for BPE {
 
         // Fold before cache. Most words of running text are vocabulary entries, so the cache
         // keeps its slots for the words that need a merge.
-        if let Some(id) = self.fold_id_keyed(key, hash) {
+        if let Some(id) = self.fold_id_keyed(fold_key, fold_hash) {
             output.push(Token::from(id));
             return Ok(());
         }
@@ -300,6 +328,11 @@ impl pipeline::Tokenize for BPE {
         // `as_mut()` re-read its discriminant from memory; holding `Option<&mut WordCache>` in a
         // local keeps that test in a register.
         let mut cache_slot = word_cache.as_mut();
+        let suffix = self
+            .affixes
+            .as_ref()
+            .map(|a| a.suffix.as_ref())
+            .filter(|s| !s.is_empty());
 
         for (span, sequence) in pre_tokens.iter() {
             if sequence.is_empty() {
@@ -318,12 +351,16 @@ impl pipeline::Tokenize for BPE {
 
             // 1. We compute the key and hash of the word through the BucketVocabStore
             // That key indexes both the cache and the model's vocabulary!
-            let (key, hash) =
-                key_and_hash_readable(sequence.as_bytes(), chunk.len() - span.start as usize);
+            let bytes = sequence.as_bytes();
+            let (key, hash) = key_and_hash_readable(bytes, chunk.len() - span.start as usize);
+            let (fold_key, fold_hash) = match suffix {
+                Some(sfx) => key_and_hash_with_suffix(bytes, sfx),
+                None => (key, hash),
+            };
 
             // Fold before cache. Most words of running text are vocabulary entries, so the cache
             // keeps its slots for the words that need a merge.
-            if let Some(id) = self.fold_id_keyed(key, hash) {
+            if let Some(id) = self.fold_id_keyed(fold_key, fold_hash) {
                 // SAFETY: the check above leaves at least `MAX_INLINE_IDS >= 1` slots past `cursor`.
                 unsafe { destination.write(Token::from(id)) };
                 cursor += 1;
