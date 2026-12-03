@@ -1,0 +1,87 @@
+[package]
+name = "tokenizers-c"
+version = "1.0.0-rc.6.dev.0"
+edition = "2024"
+authors = [
+  "Arthur Zucker <arthur@huggingface.co>",
+  "Nicolas Patry <patry.nicolas@protonmail.com>",
+  "Anthony MOI <m.anthony.moi@gmail.com>",
+  "Luc Georges <luc@huggingface.co>",
+  "Simon Brandeis <simon@huggingface.co>",
+]
+description = "C bindings to the Hugging Face tokenizers library."
+homepage = "https://github.com/huggingface/tokenizers/tree/main/bindings/c"
+repository = "https://github.com/huggingface/tokenizers"
+license = "Apache-2.0"
+keywords = ["tokenizer", "huggingface", "ffi", "c", "BPE"]
+publish = false
+
+[lib]
+name = "tokenizers"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+# Depend directly on `tk-encode` and `tk-serialize` (with `tk-convert` optional) so
+# `--no-default-features --features bpe,normalizers` links zero serde, zero HTTP/TLS,
+# and zero rayon.
+tk-encode = { path = "../../tokenizers/tk-encode", default-features = false }
+tk-serialize = { path = "../../tokenizers/tk-serialize", default-features = false, features = [
+  "deserialize",
+] }
+tk-convert = { path = "../../tokenizers/tk-convert", optional = true }
+
+[features]
+default = [
+  "bpe",
+  "unigram",
+  "wordpiece",
+  "wordlevel",
+  "normalizers",
+  "unicode-scripts",
+  "parallelism",
+  "regex",
+  "convert",
+  "http",
+]
+bpe = ["tk-serialize/bpe"]
+unigram = ["tk-serialize/unigram"]
+wordpiece = ["tk-serialize/wordpiece"]
+wordlevel = ["tk-serialize/wordlevel"]
+normalizers = ["tk-serialize/normalizers"]
+unicode-scripts = ["tk-serialize/unicode-scripts"]
+parallelism = ["tk-serialize/parallelism"]
+regex = ["tk-serialize/fancy-regex"]
+convert = ["dep:tk-convert"]
+http = ["tk-encode/http"]
+
+[dev-dependencies]
+# Used by `examples/gen_header.rs` and `tests/header_sync.rs` to generate and verify
+# `include/tokenizers.h`. Not compiled during `cargo build`.
+cbindgen = { version = "0.29", default-features = false }
+
+# Optional `cargo-c` metadata for distro packaging (`cargo cbuild` / `cargo cinstall`),
+# emitting SONAME, install_name, Windows `.def`, and `pkg-config` `Libs.private`.
+[package.metadata.capi.header]
+name = "tokenizers"
+subdirectory = false
+
+[package.metadata.capi.library]
+name = "tokenizers"
+version = "1.0.0"
+
+[package.metadata.capi.pkg_config]
+name = "tokenizers"
+filename = "tokenizers"
+description = "C bindings to the Hugging Face tokenizers library"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[profile.minsize]
+inherits = "release"
+opt-level = "z"
+codegen-units = 1
+panic = "abort"
+lto = "fat"
+strip = true
