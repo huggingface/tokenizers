@@ -4,8 +4,6 @@
 //! therefore one load and one label compare, with no child list to scan -- which is what the
 //! Viterbi's per-position search pays for on every word the word cache misses.
 
-
-
 /// Set on the unit that holds a value, so a value cell can never pass for a label.
 const VALUE: u32 = 1 << 31;
 
@@ -180,6 +178,37 @@ impl<Label> Default for Trie<Label> {
 }
 
 impl<Label: Copy + Ord + Into<usize>> Trie<Label> {
+    #[inline]
+    pub fn for_each_common_prefix_value(
+        &self,
+        labels: &[Label],
+        mut visit: impl FnMut(usize, u32),
+    ) {
+        let root = self.units.first().copied().unwrap_or_default();
+        let mut base = root.offset();
+
+        for (index, label) in labels.iter().copied().enumerate() {
+            let label = label.into();
+            let slot = base ^ label;
+            let Some(unit) = self.units.get(slot).copied() else {
+                break;
+            };
+            if unit.label() != label {
+                break;
+            }
+            base = slot ^ unit.offset();
+            if unit.has_value() {
+                let Some(value) = self.units.get(base).copied() else {
+                    break;
+                };
+                visit(index + 1, value.0 & !VALUE);
+            }
+        }
+    }
+}
+
+impl<Label: Copy + Ord + Into<usize>> Trie<Label> {
+    #[cfg(test)]
     pub fn common_prefix_search_values<T>(&self, iterator: T) -> TrieValueIterator<'_, Label, T>
     where
         T: Iterator<Item = Label>,
@@ -195,6 +224,7 @@ impl<Label: Copy + Ord + Into<usize>> Trie<Label> {
     }
 }
 
+#[cfg(test)]
 pub struct TrieValueIterator<'a, Label, T> {
     trie: &'a Trie<Label>,
     /// The slot the next label XORs from.
@@ -204,6 +234,7 @@ pub struct TrieValueIterator<'a, Label, T> {
     finished: bool,
 }
 
+#[cfg(test)]
 impl<Label, T> Iterator for TrieValueIterator<'_, Label, T>
 where
     Label: Copy + Ord + Into<usize>,
@@ -475,6 +506,26 @@ mod tests {
     }
 
     #[test]
+    fn prefix_value_visitor_matches_iterator() {
+        let mut builder = TrieBuilder::default();
+        builder.push_with_value(b"a", 3);
+        builder.push_with_value(b"ab", 7);
+        builder.push_with_value(b"abc", 11);
+        let trie = builder.build();
+
+        for query in [b"abcd".as_slice(), b"ax", b"x"] {
+            let expected: Vec<_> = trie
+                .common_prefix_search_values(query.iter().copied())
+                .collect();
+            let mut actual = Vec::new();
+            trie.for_each_common_prefix_value(query, |length, value| {
+                actual.push((length, value));
+            });
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn prefix_iterator_stays_finished_after_a_miss() {
         let mut builder = TrieBuilder::default();
         builder.push_with_value(b"a", 1);
@@ -605,5 +656,3 @@ mod tests {
         }
     }
 }
-
-

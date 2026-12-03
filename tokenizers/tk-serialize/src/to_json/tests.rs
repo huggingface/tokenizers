@@ -262,11 +262,16 @@ const REWRITTEN: &[(&str, &str, &str)] = &[
                 r#"{"type": "ByteLevel"}"#),
     ("decoder", r#"{"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": false}"#,
                 r#"{"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first"}"#),
-    // The reader keeps each declared id, and the writer lists the tokens by id.
-    ("added_tokens", r#"[{"id": 5, "content": "<b>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false, "special": true, "control": true},
-        {"id": 4, "content": "<a>", "single_word": true, "lstrip": false, "rstrip": true, "normalized": true, "special": false, "control": false}]"#,
-        r#"[{"id": 4, "content": "<a>", "single_word": true, "lstrip": false, "rstrip": true, "normalized": true, "special": false, "control": false},
-        {"id": 5, "content": "<b>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false, "special": true, "control": true}]"#),
+    // The reader gives ids in the order of the array, not the ids it declares: `<b>` comes first
+    // and takes 4. The writer lists the tokens by id.
+    ("added_tokens", r#"[{"id": 5, "content": "<b>", "single_word": false, "lstrip": true, "rstrip": false,
+        "normalized": false, "special": true, "control": true},
+        {"id": 4, "content": "<a>", "single_word": true, "lstrip": false, "rstrip": true,
+        "normalized": true, "special": false, "control": false}]"#,
+        r#"[{"id": 4, "content": "<b>", "single_word": false, "lstrip": true, "rstrip": false,
+        "normalized": false, "special": true, "control": true},
+        {"id": 5, "content": "<a>", "single_word": true, "lstrip": false, "rstrip": true,
+        "normalized": true, "special": false, "control": false}]"#),
 ];
 
 /// `strip_accents: null` means "decide from `lowercase`", which is why the reader requires the key.

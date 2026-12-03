@@ -2,14 +2,17 @@ use crate::json::Json;
 use tk_encode::tokenizer::Result;
 use tk_encode::vocab::bucket_added_vocabulary::AddedToken as BucketAddedToken;
 
-/// The added tokens of a config, with the IDs they declare, in declared ID order.
-pub(super) fn read_added_tokens(cfg: Option<&Json<'_>>) -> Result<Vec<(u32, BucketAddedToken)>> {
+/// The added tokens of a config, in the order of the config.
+///
+/// That order gives the ids, not the `id` each token declares: `add_tokens` numbers the tokens the
+/// model lacks as they come.
+pub(super) fn read_added_tokens(cfg: Option<&Json<'_>>) -> Result<Vec<BucketAddedToken>> {
     let Some(arr) = cfg.and_then(Json::as_array) else {
         return Ok(Vec::new());
     };
-    let mut out: Vec<(u32, BucketAddedToken)> = Vec::with_capacity(arr.len());
+    let mut out: Vec<BucketAddedToken> = Vec::with_capacity(arr.len());
     for entry in arr {
-        let id = entry
+        entry
             .get("id")
             .and_then(Json::as_u32)
             .ok_or_else(|| -> tk_encode::Error { "an added token has no usable `id`".into() })?;
@@ -27,11 +30,7 @@ pub(super) fn read_added_tokens(cfg: Option<&Json<'_>>) -> Result<Vec<(u32, Buck
         token.normalized = entry.need(&owner, "normalized", Json::as_bool)?;
         token.special = entry.need(&owner, "special", Json::as_bool)?;
         token.control = entry.need(&owner, "control", Json::as_bool)?;
-        out.push((id, token));
-    }
-    out.sort_by_key(|(id, _)| *id);
-    if let Some(pair) = out.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-        return Err(format!("two added tokens declare id {}", pair[0].0).into());
+        out.push(token);
     }
     Ok(out)
 }

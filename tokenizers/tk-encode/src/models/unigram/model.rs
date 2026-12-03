@@ -69,7 +69,11 @@ pub(crate) struct BestPathNode {
 
 impl Default for BestPathNode {
     fn default() -> Self {
-        Self { id: 0, starts_at: u32::MAX, best_path_score: 0.0 }
+        Self {
+            id: 0,
+            starts_at: u32::MAX,
+            best_path_score: 0.0,
+        }
     }
 }
 
@@ -182,10 +186,7 @@ impl Unigram {
     /// Build a model for training loops. Skips the token-to-id store, which is
     /// not needed for populate_nodes/E-step/M-step, saving a significant part of
     /// rebuild cost.
-    pub fn from_for_training(
-        vocab: Vec<(String, f64)>,
-        unk_id: Option<usize>,
-    ) -> Result<Self> {
+    pub fn from_for_training(vocab: Vec<(String, f64)>, unk_id: Option<usize>) -> Result<Self> {
         let n = vocab.len();
         let mut builder = TrieBuilder::default();
 
@@ -256,17 +257,16 @@ impl Unigram {
             let mblen = utf8_char_width(lattice.sentence.as_bytes()[begin_pos]);
             let mut has_single_node = false;
 
-            for bytes in self
-                .trie
-                .common_prefix_search_values(lattice.sentence[begin_pos..].bytes())
-            {
-                let (n, id) = bytes;
-                let score: f64 = self.scores[id as usize];
-                lattice.insert(begin_pos, n, score, id as usize);
-                if !has_single_node && n == mblen {
-                    has_single_node = true;
-                }
-            }
+            self.trie.for_each_common_prefix_value(
+                &lattice.sentence.as_bytes()[begin_pos..],
+                |n, id| {
+                    let score: f64 = self.scores[id as usize];
+                    lattice.insert(begin_pos, n, score, id as usize);
+                    if !has_single_node && n == mblen {
+                        has_single_node = true;
+                    }
+                },
+            );
 
             if !has_single_node && let Some(unk_id) = self.unk_id {
                 lattice.insert(begin_pos, mblen, unk_score, unk_id);
@@ -325,25 +325,25 @@ impl Unigram {
             let best_path_score_till_here = best_path[starts_at].best_path_score;
             let mut has_single_node = false;
             let mblen = utf8_char_width(sentence.as_bytes()[starts_at]);
-            for (length, id) in self
-                .trie
-                .common_prefix_search_values(sentence[starts_at..].bytes())
-            {
-                let key_pos = starts_at + length;
-                let target_node = &mut best_path[key_pos];
-                let score = self.scores[id as usize];
-                let candidate_best_path_score = score + best_path_score_till_here;
-                if target_node.starts_at == u32::MAX
-                    || candidate_best_path_score > target_node.best_path_score
-                {
-                    target_node.best_path_score = candidate_best_path_score;
-                    target_node.starts_at = starts_at as u32;
-                    target_node.id = id;
-                }
-                if !has_single_node && length == mblen {
-                    has_single_node = true;
-                }
-            }
+            self.trie.for_each_common_prefix_value(
+                &sentence.as_bytes()[starts_at..],
+                |length, id| {
+                    let key_pos = starts_at + length;
+                    let target_node = &mut best_path[key_pos];
+                    let score = self.scores[id as usize];
+                    let candidate_best_path_score = score + best_path_score_till_here;
+                    if target_node.starts_at == u32::MAX
+                        || candidate_best_path_score > target_node.best_path_score
+                    {
+                        target_node.best_path_score = candidate_best_path_score;
+                        target_node.starts_at = starts_at as u32;
+                        target_node.id = id;
+                    }
+                    if !has_single_node && length == mblen {
+                        has_single_node = true;
+                    }
+                },
+            );
             if !has_single_node {
                 let target_node = &mut best_path[starts_at + mblen];
                 let candidate_best_path_score = unk_score + best_path_score_till_here;
