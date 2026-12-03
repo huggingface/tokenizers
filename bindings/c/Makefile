@@ -1,4 +1,4 @@
-.PHONY: build build-slim header check-header test test-rust test-c test-cpp test-sanitizers test-slim test-data check-symbols style check-style clean
+.PHONY: build build-slim header check-header test test-rust test-c test-cpp test-sanitizers test-slim examples test-data check-symbols style check-style clean
 
 DATA_DIR = data
 HF_TEST_REPO = hf-internal-testing/tokenizers-test-data
@@ -72,7 +72,36 @@ test-slim:
 	cargo test --no-default-features --features bpe,normalizers --lib $(CARGO_FLAGS)
 	cargo build --release --no-default-features --features bpe,normalizers $(CARGO_FLAGS)
 
-test: check-header test-rust test-c test-cpp test-sanitizers test-slim
+examples: test-data
+	cargo build $(CARGO_FLAGS)
+	mkdir -p target/examples
+	$(CC) $(C_FLAGS) examples/c/basic.c -Ltarget/debug -ltokenizers $(RPATH_FLAG) -o target/examples/c_basic
+	./target/examples/c_basic $(DATA_DIR)/gpt2.json
+	$(CC) $(C_FLAGS) examples/c/batch_and_options.c -Ltarget/debug -ltokenizers $(RPATH_FLAG) -o target/examples/c_batch
+	./target/examples/c_batch $(DATA_DIR)/bert-base-uncased.json
+	$(CC) $(C_FLAGS) examples/c/streaming_decode.c -Ltarget/debug -ltokenizers $(RPATH_FLAG) -o target/examples/c_stream
+	./target/examples/c_stream $(DATA_DIR)/gpt2.json
+	$(CC) $(C_FLAGS) examples/c/multithreaded.c -Ltarget/debug -ltokenizers $(RPATH_FLAG) -lpthread -o target/examples/c_mt
+	./target/examples/c_mt $(DATA_DIR)/gpt2.json
+	$(CXX) $(CXX_FLAGS) examples/cpp/raii.cpp -Ltarget/debug -ltokenizers $(RPATH_FLAG) -o target/examples/cpp_raii
+	./target/examples/cpp_raii $(DATA_DIR)/gpt2.json
+	@if command -v zig >/dev/null 2>&1; then \
+		echo "--- Running Zig example ---"; \
+		(cd examples/zig && zig build run -Dlib_dir=../../target/debug -- ../../$(DATA_DIR)/gpt2.json); \
+	fi
+	@if command -v swiftc >/dev/null 2>&1; then \
+		echo "--- Running Swift example ---"; \
+		swiftc -module-cache-path target/examples/swift_cache -import-objc-header include/tokenizers.h examples/swift/main.swift -Ltarget/debug -Xlinker -rpath -Xlinker $(CURDIR)/target/debug -ltokenizers -o target/examples/swift_example && \
+		./target/examples/swift_example $(DATA_DIR)/gpt2.json; \
+	fi
+	@if command -v cmake >/dev/null 2>&1; then \
+		echo "--- Running CMake example ---"; \
+		cmake -S examples/cmake -B target/examples/cmake_build -DTOKENIZERS_LIB_DIR=$(CURDIR)/target/debug && \
+		cmake --build target/examples/cmake_build && \
+		./target/examples/cmake_build/tokenizers_cmake_example $(DATA_DIR)/gpt2.json; \
+	fi
+
+test: check-header test-rust test-c test-cpp test-sanitizers test-slim examples
 
 check-symbols: build
 	$(NM_EXPORTS) target/release/libtokenizers.$(SHARED_EXT)
