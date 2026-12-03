@@ -7,7 +7,7 @@ You can already build a tokenizer from individual components, edit an existing t
 A `Tokenizer` is an editable specification. You can either load one from a file or the Hub and tweak it, or assemble one from scratch by passing a [`Model`](../api/python/models) and assigning its pipeline components:
 
 ```python
-from tokenizers import AddedToken, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
+from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
 
 # 1. Start from a model
 bpe = models.BPE(
@@ -18,24 +18,30 @@ bpe = models.BPE(
         "u": 3,
         "g": 4,
         "s": 5,
-        "hu": 6,
-        "hug": 7,
-        "hugs": 8,
+        "▁h": 6,
+        "▁hu": 7,
+        "▁hug": 8,
+        "▁hugs": 9,
     },
-    merges=[("h", "u"), ("hu", "g"), ("hug", "s")],
+    merges=[("▁", "h"), ("▁h", "u"), ("▁hu", "g"), ("▁hug", "s")],
     unk_token="[UNK]",
 )
 tokenizer = Tokenizer(bpe)
 
-# 2. Attach pipeline components
-tokenizer.normalizer = normalizers.Sequence([normalizers.Lowercase(), normalizers.Prepend("▁")])
-tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+# 2. Attach pipeline components: lowercase, mark word starts with "▁", split before each "▁"
+tokenizer.normalizer = normalizers.Sequence([
+    normalizers.Lowercase(),
+    normalizers.Replace(" ", "▁"),
+    normalizers.Prepend("▁"),
+])
+tokenizer.pre_tokenizer = pre_tokenizers.Split("▁", behavior="merged_with_next")
 tokenizer.decoder = decoders.Metaspace()
 
 # 3. Compile into a fast, read-only CompiledTokenizer
 compiled = tokenizer.compile()
-encoding = compiled.encode("hugs")
-print(encoding.ids)
+encoding = compiled.encode("Hugs hug")
+print(encoding.ids)                   # [9, 8]
+print(compiled.decode(encoding.ids))  # "hugs hug"
 ```
 
 ### Shared references vs. independent copies
@@ -63,10 +69,10 @@ Register new literal tokens (or special control tokens) with [`Tokenizer.add_tok
 ```python
 from tokenizers import AddedToken, Tokenizer
 
-tokenizer = Tokenizer.from_pretrained("openai-community/gpt2")
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
 
 # Add special tokens (skipped by default in decode())
-tokenizer.add_special_tokens(["<|system|>", "<|user|>", "<|assistant|>"])
+tokenizer.add_special_tokens(["<|doc_start|>", "<|doc_end|>"])
 
 # Add a token with custom matching flags
 tokenizer.add_tokens([

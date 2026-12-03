@@ -12,7 +12,7 @@ Every binding supports encoding a single text, a pair of texts (such as a questi
 ```python
 from tokenizers import Tokenizer
 
-compiled = Tokenizer.from_pretrained("openai-community/gpt2").compile()
+compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
 
 # Single text
 single = compiled.encode("Hello, world!")
@@ -170,12 +170,12 @@ You can configure default padding before compiling (or in `tokenizer.json`), or 
 ```python
 from tokenizers import Padding, Tokenizer
 
-tokenizer = Tokenizer.from_pretrained("openai-community/gpt2")
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
 
 # Option 1: Set default padding on the spec before compiling
 tokenizer.padding = Padding(
     direction="left",          # "right" (default) or "left" (common for causal LLMs)
-    pad_id=50256,
+    pad_id=151643,
     pad_token="<|endoftext|>",
     pad_to_multiple_of=8,      # Helpful for GPU Tensor Core alignment
 )
@@ -185,7 +185,7 @@ compiled = tokenizer.compile()
 padded = compiled.encode_batch(["Short", "A much longer sentence here."])
 
 # Override for one call (replaces the default Padding as a whole)
-fixed = compiled.encode("Hello", padding=Padding(length=16, pad_id=50256))
+fixed = compiled.encode("Hello", padding=Padding(length=16, pad_id=151643))
 
 # Disable padding for one call
 unpadded = compiled.encode("Hello", padding=None)
@@ -201,7 +201,7 @@ use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy};
 // Pad a batch to its longest item (rounded up to a multiple of 8)
 let mut padding = PaddingParams::default();
 padding.direction = PaddingDirection::Left;
-padding.pad_id = 50256;
+padding.pad_id = 151643;
 padding.pad_token = "<|endoftext|>".to_string();
 padding.pad_to_multiple_of = Some(8);
 
@@ -215,7 +215,7 @@ let batch = tokenizer
 // Pad a single sequence to an exact length
 let mut fixed_pad = PaddingParams::default();
 fixed_pad.strategy = PaddingStrategy::Fixed(16);
-fixed_pad.pad_id = 50256;
+fixed_pad.pad_id = 151643;
 
 let mut fixed_opts = EncodeOptions::default();
 fixed_opts.padding = Override::With(fixed_pad);
@@ -237,7 +237,7 @@ const batch = tokenizer.encodeBatch(
   {
     padding: {
       direction: "left",
-      padId: 50256,
+      padId: 151643,
       padToken: "<|endoftext|>",
       padToMultipleOf: 8,
     },
@@ -246,7 +246,7 @@ const batch = tokenizer.encodeBatch(
 
 // Pad a single sequence to an exact length
 const fixed = tokenizer.encode("Hello", {
-  padding: { length: 16, padId: 50256 },
+  padding: { length: 16, padId: 151643 },
 });
 
 // Disable the tokenizer's configured padding for one call
@@ -283,7 +283,7 @@ Most models have a maximum context window. **Truncation** trims sequences that e
 ```python
 from tokenizers import Tokenizer, Truncation
 
-tokenizer = Tokenizer.from_pretrained("openai-community/gpt2")
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
 tokenizer.truncation = Truncation(
     max_length=512,
     strategy="longest_first",  # "longest_first" (default), "only_first", or "only_second"
@@ -394,7 +394,7 @@ When encoding a **pair of texts**, `strategy` chooses which sequence loses token
   </div>
 </div>
 
-## DLPack and zero-copy ML interoperability
+## DLPack interoperability with ML libraries
 
 Converting thousands of token IDs into a Python `list[int]` allocates a separate Python integer object for every single token. Every Python `Encoding` exposes **DLPack** exporters (`ids_dlpack`, `type_ids_dlpack`, `attention_mask_dlpack`) so numerical and deep learning libraries can ingest token buffers directly as `int64` arrays:
 
@@ -403,7 +403,7 @@ import numpy as np
 import torch
 from tokenizers import Tokenizer
 
-compiled = Tokenizer.from_pretrained("openai-community/gpt2").compile()
+compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
 encoding = compiled.encode("Hello, world!")
 
 # PyTorch (2.6+): creates an int64 tensor directly via DLPack

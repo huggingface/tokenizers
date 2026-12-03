@@ -9,16 +9,16 @@ A **tokenizer** translates between human text and model numbers:
 1. **Encoding** splits a sentence into small pieces called **tokens** (words, parts of words, punctuation, or characters) and maps each piece to a number called a **token ID**.
 2. **Decoding** takes a list of token IDs produced by a model and turns them back into readable text.
 
-For example, given `"Hello, world!"`, a GPT-2 tokenizer maps each piece to its token ID and back:
+For example, given `"Hello, world!"`, the Qwen3 tokenizer maps each piece to its token ID and back:
 
 <div class="overview-card-wrapper white p-4 my-5 not-prose space-y-3">
   <div class="text-xs font-medium text-gray-500 dark:text-gray-400">Input text</div>
   <div class="font-mono text-sm text-gray-900 dark:text-gray-100 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-lg px-3 py-2">Hello, world!</div>
-  <div class="text-xs font-medium text-gray-500 dark:text-gray-400">Encoded tokens &amp; IDs (GPT-2)</div>
+  <div class="text-xs font-medium text-gray-500 dark:text-gray-400">Encoded tokens &amp; IDs (Qwen3)</div>
   <div class="flex flex-wrap gap-2 font-mono text-xs">
     <div class="inline-flex flex-col items-center rounded-lg border bg-gray-50 border-gray-200 dark:bg-gray-900 dark:border-gray-700 px-2.5 py-1.5">
       <span class="font-semibold text-gray-900 dark:text-gray-100">Hello</span>
-      <span class="text-gray-500 dark:text-gray-400 text-[11px]">15496</span>
+      <span class="text-gray-500 dark:text-gray-400 text-[11px]">9707</span>
     </div>
     <div class="inline-flex flex-col items-center rounded-lg border bg-gray-50 border-gray-200 dark:bg-gray-900 dark:border-gray-700 px-2.5 py-1.5">
       <span class="font-semibold text-gray-900 dark:text-gray-100">,</span>
@@ -26,7 +26,7 @@ For example, given `"Hello, world!"`, a GPT-2 tokenizer maps each piece to its t
     </div>
     <div class="inline-flex flex-col items-center rounded-lg border bg-gray-50 border-gray-200 dark:bg-gray-900 dark:border-gray-700 px-2.5 py-1.5">
       <span class="font-semibold text-gray-900 dark:text-gray-100">Ġworld</span>
-      <span class="text-gray-500 dark:text-gray-400 text-[11px]">995</span>
+      <span class="text-gray-500 dark:text-gray-400 text-[11px]">1879</span>
     </div>
     <div class="inline-flex flex-col items-center rounded-lg border bg-gray-50 border-gray-200 dark:bg-gray-900 dark:border-gray-700 px-2.5 py-1.5">
       <span class="font-semibold text-gray-900 dark:text-gray-100">!</span>

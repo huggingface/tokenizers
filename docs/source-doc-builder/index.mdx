@@ -14,9 +14,9 @@ Fast, lightweight, state-of-the-art tokenization for AI models, running everywhe
 ```python
 from tokenizers import Tokenizer
 
-compiled = Tokenizer.from_pretrained("openai-community/gpt2").compile()
+compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
 encoding = compiled.encode("Hello, world!")
-print(encoding.ids)                  # [15496, 11, 995, 0]
+print(encoding.ids)                  # [9707, 11, 1879, 0]
 print(compiled.decode(encoding.ids)) # "Hello, world!"
 ```
 
@@ -28,7 +28,7 @@ use tokenizers::pipeline::{EncodeOptions, Token};
 use tokenizers::utils::from_pretrained::from_pretrained;
 use tokenizers::{canonicalize_file, from_json};
 
-let path = from_pretrained("openai-community/gpt2", None)?;
+let path = from_pretrained("Qwen/Qwen3-0.6B", None)?;
 let tokenizer = from_json(&canonicalize_file(&path)?)?;
 let enc = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
 let text = tokenizer.decode(Token::cast_slice(enc[0].ids()), true)?;
@@ -42,7 +42,7 @@ import { Tokenizer } from "tokenizers";
 
 const tokenizer = Tokenizer.fromFile("tokenizer.json");
 const encoding = tokenizer.encode("Hello, world!");
-console.log(encoding.ids);                  // Uint32Array [15496, 11, 995, 0]
+console.log(encoding.ids);                  // Uint32Array [9707, 11, 1879, 0]
 console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
 ```
 
@@ -52,9 +52,9 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
 ```ts
 import { Tokenizer } from "tokenizers-wasm";
 
-using tokenizer = await Tokenizer.fromPretrained("openai-community/gpt2");
+using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
 const encoding = tokenizer.encode("Hello, world!");
-console.log(encoding.ids);                  // Uint32Array [15496, 11, 995, 0]
+console.log(encoding.ids);                  // Uint32Array [9707, 11, 1879, 0]
 console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
 ```
 
@@ -105,7 +105,7 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
       <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Multi-threaded &amp; cross-language</div>
     </div>
     <p class="text-sm text-gray-600 dark:text-gray-400 m-0">
-      Automatically leverages your CPU cores to speed up encoding, with official bindings for Python, Rust, Node.js, and WebAssembly.
+      Automatically leverages your CPU cores to speed up encoding, with official packages for Python, Rust, Node.js, and WebAssembly.
     </p>
   </div>
 </div>

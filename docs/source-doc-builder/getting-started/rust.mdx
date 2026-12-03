@@ -7,14 +7,14 @@
 Add `tokenizers` to your project. Enable the `http` feature if you want to download `tokenizer.json` files directly from the Hugging Face Hub:
 
 ```bash
-cargo add tokenizers --features http
+cargo add tokenizers@1.0.0-rc.5 --features http
 ```
 
 Or in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tokenizers = { version = "1.0.0", features = ["http"] }
+tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
 ```
 
 <Tip>
@@ -33,7 +33,7 @@ use tokenizers::{canonicalize_file, from_json};
 
 fn main() -> tokenizers::Result<()> {
     // Download (or reuse cached) tokenizer.json from the Hugging Face Hub
-    let path = from_pretrained("openai-community/gpt2", None)?;
+    let path = from_pretrained("Qwen/Qwen3-0.6B", None)?;
 
     // Upgrade legacy 1.0 configs to canonical 2.0, then load the pipeline
     let json = canonicalize_file(&path)?;
@@ -66,7 +66,7 @@ use tokenizers::{canonicalize_file, from_json};
 use tokenizers::utils::from_pretrained::from_pretrained;
 
 fn main() -> tokenizers::Result<()> {
-    let path = from_pretrained("openai-community/gpt2", None)?;
+    let path = from_pretrained("Qwen/Qwen3-0.6B", None)?;
     let tokenizer = from_json(&canonicalize_file(&path)?)?;
 
     // Encode a single text

@@ -163,7 +163,7 @@ def encode(text: str) -> Encoding:
 
 
 if __name__ == "__main__":
-    tokenizer = Tokenizer.from_pretrained("openai-community/gpt2")
+    tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
     texts = ["Hello, world!", "Tokenizers runs fast in worker pools."] * 100
 
     with multiprocessing.get_context("spawn").Pool(

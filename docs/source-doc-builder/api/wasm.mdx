@@ -1,6 +1,6 @@
 # JavaScript API Reference (WebAssembly / Browser)
 
-API specification for the WebAssembly package (`npm install tokenizers-wasm`), compiled with WebAssembly SIMD128 for fast in-browser tokenization.
+API specification for the WebAssembly package (`npm install tokenizers-wasm@next`), compiled with WebAssembly SIMD128 for fast in-browser tokenization.
 
 ## Browser requirements
 
@@ -46,7 +46,7 @@ export declare class Tokenizer {
 ### Methods
 
 - **`Tokenizer.fromJson(json)`**: Loads a `tokenizer.json` string (upgrading legacy `1.0` configs to canonical `2.0` automatically).
-- **`Tokenizer.fromPretrained(identifier, options?)`**: Downloads `tokenizer.json` from a Hugging Face Hub repository (e.g., `"openai-community/gpt2"`) and loads it asynchronously.
+- **`Tokenizer.fromPretrained(identifier, options?)`**: Downloads `tokenizer.json` from a Hugging Face Hub repository (e.g., `"Qwen/Qwen3-0.6B"`) and loads it asynchronously.
 - **`encode(input, options?)`**: Encodes a string or pair `[first, second]` into an `Encoding`.
 - **`tokenize(input, options?)`**: Shorthand for `decodeTokens(encode(input, options).ids)`.
 - **`encodeBatch(inputs, options?)`**: Encodes an array of strings and/or pairs, returning `Encoding[]` in input order.

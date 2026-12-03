@@ -11,7 +11,7 @@ By default, the `tokenizers` crate enables every model and inference feature so 
 ```toml
 [dependencies]
 # Minimal BPE-only inference build
-tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
+tokenizers = { version = "1.0.0-rc.5", default-features = false, features = ["bpe"] }
 ```
 
 <Tip>
@@ -81,7 +81,7 @@ Each `Tokenizer` and `Encoding` instance allocates its vocabulary or token buffe
 import { Tokenizer } from "tokenizers-wasm";
 
 {
-  using tokenizer = await Tokenizer.fromPretrained("openai-community/gpt2");
+  using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
   using encoding = tokenizer.encode("Hello, browser!");
   console.log(encoding.ids);
 } // Both tokenizer and encoding are freed immediately here
