@@ -10,7 +10,7 @@ from . import models as models
 from . import normalizers as normalizers
 from . import pre_tokenizers as pre_tokenizers
 from . import processors as processors
-from .decoders import Decoder
+from .decoders import Decoder, DecodeStream
 from .models import Model
 from .normalizers import Normalizer
 from .pre_tokenizers import PreTokenizer
@@ -146,6 +146,22 @@ class CompiledTokenizer:
 
         Returns:
             str
+        """
+    def decode_stream(
+        self, /, ids: Encoding | Sequence[int] | None = None, skip_special_tokens: bool = False
+    ) -> DecodeStream:
+        """
+        Creates a `DecodeStream` bound to this tokenizer.
+
+        Args:
+            ids:
+                The prompt ids that come before the stream. `step` decodes them as context, but
+                never returns their text.
+            skip_special_tokens: bool
+                Whether to leave special tokens out of the text.
+
+        Returns:
+            DecodeStream
         """
     def decode_tokens(self, /, ids: Encoding | Sequence[int], skip_special_tokens: bool = False) -> list[str]:
         """

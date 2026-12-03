@@ -13,6 +13,7 @@ use tk::pipeline::Token;
 use tk::pipeline::Tokenizer;
 
 use crate::added_token::AddedToken;
+use crate::decode_stream::DecodeStream;
 use crate::encoding::Encoding;
 use crate::error::err;
 use crate::input::PyInput;
@@ -260,6 +261,22 @@ impl CompiledTokenizer {
         let ids = ids.as_slice();
         // py.detach releases the GIL while the Rust code runs.
         Ok(py.detach(|| self.pipeline.decode_tokens(ids, skip_special_tokens)))
+    }
+
+    /// Creates a `DecodeStream` bound to this tokenizer.
+    ///
+    /// Args:
+    ///     ids:
+    ///         The prompt ids that come before the stream. `step` decodes them as context, but
+    ///         never returns their text.
+    ///     skip_special_tokens: bool
+    ///         Whether to leave special tokens out of the text.
+    ///
+    /// Returns:
+    ///     DecodeStream
+    #[pyo3(signature = (ids=None, skip_special_tokens=false))]
+    fn decode_stream(&self, ids: Option<TokenIds<'_>>, skip_special_tokens: bool) -> DecodeStream {
+        DecodeStream::from_parts(self.pipeline.clone(), ids, skip_special_tokens)
     }
 
     /// The added tokens, indexed by their token id, in ascending id order.
