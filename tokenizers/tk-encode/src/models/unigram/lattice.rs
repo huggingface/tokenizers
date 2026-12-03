@@ -20,25 +20,78 @@ fn utf8_char_width(lead: u8) -> usize {
 type HypothesisRef = Rc<Hypothesis>;
 type Agenda = QuaternaryHeap<Hypothesis>;
 
+#[derive(Debug, Default)]
+struct ArenaBuffer {
+    data: Vec<u32>,
+    offsets: Vec<u32>,
+    fill: Vec<u32>,
+}
+
+impl ArenaBuffer {
+    fn build(
+        &mut self,
+        slots: usize,
+        node_count: usize,
+        mut position_of: impl FnMut(usize) -> Option<usize>,
+    ) {
+        self.offsets.clear();
+        self.offsets.resize(slots + 1, 0);
+
+        for node_index in 0..node_count {
+            if let Some(position) = position_of(node_index) {
+                self.offsets[position + 1] += 1;
+            }
+        }
+        for slot in 0..slots {
+            self.offsets[slot + 1] += self.offsets[slot];
+        }
+
+        self.data.resize(self.offsets[slots] as usize, 0);
+        self.fill.clear();
+        self.fill.extend_from_slice(&self.offsets[..slots]);
+        for node_index in 0..node_count {
+            if let Some(position) = position_of(node_index) {
+                let destination = self.fill[position] as usize;
+                self.data[destination] = node_index as u32;
+                self.fill[position] += 1;
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.offsets.clear();
+    }
+
+    fn is_built_for(&self, slots: usize) -> bool {
+        self.offsets.len() == slots + 1
+    }
+
+    fn at(&self, position: usize) -> &[u32] {
+        let start = self.offsets[position] as usize;
+        let end = self.offsets[position + 1] as usize;
+        &self.data[start..end]
+    }
+}
+
 struct Hypothesis {
     node_id: usize,
     next: Option<HypothesisRef>,
-    fx: f64,
-    gx: f64,
+    f_score: f64,
+    g_score: f64,
 }
 impl Hypothesis {
-    pub fn new(node_id: usize, next: Option<HypothesisRef>, fx: f64, gx: f64) -> Self {
+    pub fn new(node_id: usize, next: Option<HypothesisRef>, f_score: f64, g_score: f64) -> Self {
         Self {
             node_id,
             next,
-            fx,
-            gx,
+            f_score,
+            g_score,
         }
     }
 }
 impl PartialEq for Hypothesis {
     fn eq(&self, other: &Self) -> bool {
-        self.fx == other.fx
+        self.f_score == other.f_score
     }
 }
 impl Eq for Hypothesis {}
@@ -50,7 +103,7 @@ impl PartialOrd for Hypothesis {
 // TODO Maybe use Ordered Floats (https://docs.rs/ordered-float/1.0.2/ordered_float/)
 impl Ord for Hypothesis {
     fn cmp(&self, other: &Self) -> Ordering {
-        if self.fx < other.fx {
+        if self.f_score < other.f_score {
             Ordering::Less
         } else {
             Ordering::Greater
@@ -65,12 +118,8 @@ pub struct Lattice<'a> {
     pub(super) sentence: &'a str,
     len: usize,
     pub(super) nodes: Vec<Node>,
-    begin_nodes_data: Vec<u32>,
-    begin_nodes_off: Vec<u32>,
-    end_nodes_data: Vec<u32>,
-    end_nodes_off: Vec<u32>,
-    begin_fill: Vec<u32>,
-    end_fill: Vec<u32>,
+    begin_nodes: ArenaBuffer,
+    end_nodes: ArenaBuffer,
     /// Viterbi-only state, kept out of [`Node`] so the E-step touches 24 bytes per node.
     prev: Vec<u32>,
     backtrace_score: Vec<f64>,
@@ -169,12 +218,8 @@ impl<'a> Lattice<'a> {
             sentence,
             len: 0,
             nodes: Vec::with_capacity(k_reserved_node_size),
-            begin_nodes_data: Vec::new(),
-            begin_nodes_off: Vec::new(),
-            end_nodes_data: Vec::new(),
-            end_nodes_off: Vec::new(),
-            begin_fill: Vec::new(),
-            end_fill: Vec::new(),
+            begin_nodes: ArenaBuffer::default(),
+            end_nodes: ArenaBuffer::default(),
             prev: Vec::new(),
             backtrace_score: Vec::new(),
             alpha: Vec::new(),
@@ -188,8 +233,8 @@ impl<'a> Lattice<'a> {
 
     pub fn set_sentence(&mut self, sentence: &'a str) {
         self.nodes.clear();
-        self.begin_nodes_off.clear();
-        self.end_nodes_off.clear();
+        self.begin_nodes.invalidate();
+        self.end_nodes.invalidate();
 
         self.sentence = sentence;
         self.len = sentence.len();
@@ -202,77 +247,35 @@ impl<'a> Lattice<'a> {
     pub(crate) fn insert(&mut self, pos: usize, length: usize, score: f64, id: usize) {
         self.nodes
             .push(Node::new(id, pos as u32, length as u32, score));
-        if !self.begin_nodes_off.is_empty() {
-            self.begin_nodes_off.clear();
-            self.end_nodes_off.clear();
+        if self.begin_nodes.is_built_for(self.len + 1) {
+            self.begin_nodes.invalidate();
+            self.end_nodes.invalidate();
         }
     }
 
     pub(super) fn ensure_nodes(&mut self) {
         let slots = self.len + 1;
-        if self.begin_nodes_off.len() == slots + 1 && self.end_nodes_off.len() == slots + 1 {
+        if self.begin_nodes.is_built_for(slots) && self.end_nodes.is_built_for(slots) {
             return;
         }
 
-        self.begin_nodes_off.clear();
-        self.begin_nodes_off.resize(slots + 1, 0);
-        self.end_nodes_off.clear();
-        self.end_nodes_off.resize(slots + 1, 0);
-
-        for (i, node) in self.nodes.iter().enumerate() {
-            if i != 0 {
-                self.begin_nodes_off[node.pos as usize + 1] += 1;
-            }
-            if i != 1 {
-                self.end_nodes_off[node.pos as usize + node.length as usize + 1] += 1;
-            }
-        }
-        for i in 0..slots {
-            self.begin_nodes_off[i + 1] += self.begin_nodes_off[i];
-            self.end_nodes_off[i + 1] += self.end_nodes_off[i];
-        }
-
-        let btotal = self.begin_nodes_off[slots] as usize;
-        let etotal = self.end_nodes_off[slots] as usize;
-        self.begin_nodes_data.resize(btotal, 0);
-        self.end_nodes_data.resize(etotal, 0);
-
-        self.begin_fill.clear();
-        self.begin_fill
-            .extend_from_slice(&self.begin_nodes_off[..slots]);
-        self.end_fill.clear();
-        self.end_fill
-            .extend_from_slice(&self.end_nodes_off[..slots]);
-
-        for (i, node) in self.nodes.iter().enumerate() {
-            let idx = i as u32;
-            if i != 0 {
-                let p = node.pos as usize;
-                let dst = self.begin_fill[p] as usize;
-                self.begin_nodes_data[dst] = idx;
-                self.begin_fill[p] += 1;
-            }
-            if i != 1 {
-                let p = node.pos as usize + node.length as usize;
-                let dst = self.end_fill[p] as usize;
-                self.end_nodes_data[dst] = idx;
-                self.end_fill[p] += 1;
-            }
-        }
+        let nodes = &self.nodes;
+        self.begin_nodes.build(slots, nodes.len(), |node_index| {
+            (node_index != 0).then(|| nodes[node_index].start())
+        });
+        self.end_nodes.build(slots, nodes.len(), |node_index| {
+            (node_index != 1).then(|| nodes[node_index].end())
+        });
     }
 
     #[inline]
     pub(super) fn begin_nodes_at(&self, pos: usize) -> &[u32] {
-        let start = self.begin_nodes_off[pos] as usize;
-        let end = self.begin_nodes_off[pos + 1] as usize;
-        &self.begin_nodes_data[start..end]
+        self.begin_nodes.at(pos)
     }
 
     #[inline]
     pub(super) fn end_nodes_at(&self, pos: usize) -> &[u32] {
-        let start = self.end_nodes_off[pos] as usize;
-        let end = self.end_nodes_off[pos + 1] as usize;
-        &self.end_nodes_data[start..end]
+        self.end_nodes.at(pos)
     }
 
     pub fn viterbi(&mut self) -> Vec<Node> {
@@ -322,21 +325,19 @@ impl<'a> Lattice<'a> {
         }
         let mut pos = 0;
         while pos <= len {
-            let bs = self.begin_nodes_off[pos] as usize;
-            let be = self.begin_nodes_off[pos + 1] as usize;
-            if bs == be {
+            let beginning_node_ids = self.begin_nodes.at(pos);
+            if beginning_node_ids.is_empty() {
                 return false;
             }
-            let ending_nodes_start = self.end_nodes_off[pos] as usize;
-            let ending_nodes_end = self.end_nodes_off[pos + 1] as usize;
-            for bi in bs..be {
-                let beginning_node_id = self.begin_nodes_data[bi] as usize;
+            let ending_node_ids = self.end_nodes.at(pos);
+            for &beginning_node_id in beginning_node_ids {
+                let beginning_node_id = beginning_node_id as usize;
                 self.prev[beginning_node_id] = u32::MAX;
                 let mut best_score = 0.0;
                 let mut best_node: Option<u32> = None;
                 let beginning_node_score = self.nodes[beginning_node_id].score;
-                for ei in ending_nodes_start..ending_nodes_end {
-                    let ending_node_id = self.end_nodes_data[ei] as usize;
+                for &ending_node_id in ending_node_ids {
+                    let ending_node_id = ending_node_id as usize;
                     let score = self.backtrace_score[ending_node_id] + beginning_node_score;
                     if best_node.is_none() || score > best_score {
                         best_node = Some(ending_node_id as u32);
@@ -358,7 +359,7 @@ impl<'a> Lattice<'a> {
             }
         }
 
-        let root_id = self.begin_nodes_data[self.begin_nodes_off[len] as usize] as usize;
+        let root_id = self.begin_nodes.at(len)[0] as usize;
         self.prev[root_id] != u32::MAX
     }
 
@@ -397,15 +398,17 @@ impl<'a> Lattice<'a> {
                         }
                     } else {
                         let end_pos = self.nodes[node_id].pos as usize;
-                        let ending_nodes_start = self.end_nodes_off[end_pos] as usize;
-                        let ending_nodes_end = self.end_nodes_off[end_pos + 1] as usize;
-                        for ei in ending_nodes_start..ending_nodes_end {
-                            let ending_node_id = self.end_nodes_data[ei] as usize;
-                            let fx = self.backtrace_score[ending_node_id] + top.gx;
-                            let gx = self.nodes[ending_node_id].score + top.gx;
-                            let hyp =
-                                Hypothesis::new(ending_node_id, Some(Rc::clone(&top)), fx, gx);
-                            agenda.push(hyp);
+                        for &ending_node_id in self.end_nodes.at(end_pos) {
+                            let ending_node_id = ending_node_id as usize;
+                            let f_score = self.backtrace_score[ending_node_id] + top.g_score;
+                            let g_score = self.nodes[ending_node_id].score + top.g_score;
+                            let hypothesis = Hypothesis::new(
+                                ending_node_id,
+                                Some(Rc::clone(&top)),
+                                f_score,
+                                g_score,
+                            );
+                            agenda.push(hypothesis);
                         }
                         let k_max_agenda_size = 100_000;
                         let k_min_agenda_size = 512;
@@ -454,19 +457,22 @@ impl<'a> Lattice<'a> {
         self.beta[len] = 0.0;
 
         for pos in 0..=len {
-            let ending_nodes_start = self.end_nodes_off[pos] as usize;
-            let ending_nodes_end = self.end_nodes_off[pos + 1] as usize;
-            if ending_nodes_start == ending_nodes_end {
+            let ending_node_ids = self.end_nodes.at(pos);
+            if ending_node_ids.is_empty() {
                 self.alpha[pos] = 0.0;
             } else {
-                let first = self.end_nodes_data[ending_nodes_start] as usize;
+                let first = ending_node_ids[0] as usize;
                 let node = &self.nodes[first];
                 let mut alpha = node.score + self.alpha[node.pos as usize];
-                for ending_node_index in (ending_nodes_start + 1)..ending_nodes_end {
-                    let ending_node_id = self.end_nodes_data[ending_node_index] as usize;
+                for &ending_node_id in &ending_node_ids[1..] {
+                    let ending_node_id = ending_node_id as usize;
                     let node = &self.nodes[ending_node_id];
-                    let y = node.score + self.alpha[node.pos as usize];
-                    let (vmin, vmax) = if alpha > y { (y, alpha) } else { (alpha, y) };
+                    let candidate_score = node.score + self.alpha[node.pos as usize];
+                    let (vmin, vmax) = if alpha > candidate_score {
+                        (candidate_score, alpha)
+                    } else {
+                        (alpha, candidate_score)
+                    };
                     alpha = if vmax > vmin + 50.0 {
                         vmax
                     } else {
@@ -476,41 +482,46 @@ impl<'a> Lattice<'a> {
                 self.alpha[pos] = alpha;
             }
         }
-        let z = self.alpha[len];
+        let sentence_log_sum = self.alpha[len];
         for pos in (0..=len).rev() {
-            let bs = self.begin_nodes_off[pos] as usize;
-            let be = self.begin_nodes_off[pos + 1] as usize;
-            if bs == be {
+            let beginning_node_ids = self.begin_nodes.at(pos);
+            if beginning_node_ids.is_empty() {
                 self.beta[pos] = 0.0;
             } else {
-                let first = self.begin_nodes_data[bs] as usize;
+                let first = beginning_node_ids[0] as usize;
                 let node = &self.nodes[first];
                 let mut beta = node.score + self.beta[node.end()];
                 if pos < len {
-                    let a = self.alpha[pos];
-                    let total = a + node.score + self.beta[node.end()] - z;
+                    let forward_score = self.alpha[pos];
+                    let total =
+                        forward_score + node.score + self.beta[node.end()] - sentence_log_sum;
                     expected[node.id] += freq * total.exp();
                 }
-                for bi in (bs + 1)..be {
-                    let beginning_node_id = self.begin_nodes_data[bi] as usize;
+                for &beginning_node_id in &beginning_node_ids[1..] {
+                    let beginning_node_id = beginning_node_id as usize;
                     let node = &self.nodes[beginning_node_id];
-                    let y = node.score + self.beta[node.end()];
-                    let (vmin, vmax) = if beta > y { (y, beta) } else { (beta, y) };
+                    let candidate_score = node.score + self.beta[node.end()];
+                    let (vmin, vmax) = if beta > candidate_score {
+                        (candidate_score, beta)
+                    } else {
+                        (beta, candidate_score)
+                    };
                     beta = if vmax > vmin + 50.0 {
                         vmax
                     } else {
                         vmax + ((vmin - vmax).exp() + 1.0).ln()
                     };
                     if pos < len {
-                        let a = self.alpha[pos];
-                        let total = a + node.score + self.beta[node.end()] - z;
+                        let forward_score = self.alpha[pos];
+                        let total =
+                            forward_score + node.score + self.beta[node.end()] - sentence_log_sum;
                         expected[node.id] += freq * total.exp();
                     }
                 }
                 self.beta[pos] = beta;
             }
         }
-        freq * z
+        freq * sentence_log_sum
     }
 
     pub(crate) fn sample(&mut self, theta: f64) -> Vec<Node> {
@@ -521,15 +532,13 @@ impl<'a> Lattice<'a> {
         }
         let mut alpha = vec![0.0; self.nodes.len()];
         for pos in 0..=len {
-            let ending_nodes_start = self.end_nodes_off[pos] as usize;
-            let ending_nodes_end = self.end_nodes_off[pos + 1] as usize;
-            let first_end = self.end_nodes_data[ending_nodes_start] as usize;
-            let bs = self.begin_nodes_off[pos] as usize;
-            let be = self.begin_nodes_off[pos + 1] as usize;
-            for bi in bs..be {
-                let beginning_node_id = self.begin_nodes_data[bi] as usize;
-                for ei in ending_nodes_start..ending_nodes_end {
-                    let ending_node_id = self.end_nodes_data[ei] as usize;
+            let ending_node_ids = self.end_nodes.at(pos);
+            let first_end = ending_node_ids[0] as usize;
+            let beginning_node_ids = self.begin_nodes.at(pos);
+            for &beginning_node_id in beginning_node_ids {
+                let beginning_node_id = beginning_node_id as usize;
+                for &ending_node_id in ending_node_ids {
+                    let ending_node_id = ending_node_id as usize;
                     alpha[beginning_node_id] = log_sum_exp(
                         alpha[beginning_node_id],
                         theta * (self.nodes[ending_node_id].score + alpha[ending_node_id]),
@@ -542,27 +551,28 @@ impl<'a> Lattice<'a> {
         let mut rng = rng();
         let mut results = Vec::new();
         let mut probs: Vec<f64> = vec![];
-        let eos_id = self.begin_nodes_data[self.begin_nodes_off[len] as usize] as usize;
-        let mut z = alpha[eos_id];
+        let eos_id = self.begin_nodes.at(len)[0] as usize;
+        let mut sentence_log_sum = alpha[eos_id];
         let mut node_id = eos_id;
         loop {
             probs.clear();
             let pos = self.nodes[node_id].pos as usize;
-            let ending_nodes_start = self.end_nodes_off[pos] as usize;
-            let ending_nodes_end = self.end_nodes_off[pos + 1] as usize;
-            for ei in ending_nodes_start..ending_nodes_end {
-                let ending_node_id = self.end_nodes_data[ei] as usize;
+            let ending_node_ids = self.end_nodes.at(pos);
+            for &ending_node_id in ending_node_ids {
+                let ending_node_id = ending_node_id as usize;
                 probs.push(
-                    (alpha[ending_node_id] + theta * self.nodes[ending_node_id].score - z).exp(),
+                    (alpha[ending_node_id] + theta * self.nodes[ending_node_id].score
+                        - sentence_log_sum)
+                        .exp(),
                 )
             }
             let dist = WeightedIndex::new(&probs).unwrap();
             let choice = dist.sample(&mut rng);
-            node_id = self.end_nodes_data[ending_nodes_start + choice] as usize;
+            node_id = ending_node_ids[choice] as usize;
             if node_id == 0 {
                 break;
             }
-            z = alpha[node_id];
+            sentence_log_sum = alpha[node_id];
             results.push(self.nodes[node_id].clone());
         }
         results.reverse();
@@ -576,8 +586,8 @@ impl<'a> Lattice<'a> {
         }
 
         let mut probs: Vec<f64> = Vec::with_capacity(nbest_paths.len());
-        for p in &nbest_paths {
-            let path_score: f64 = p.iter().map(|node| node.score).sum();
+        for path in &nbest_paths {
+            let path_score: f64 = path.iter().map(|node| node.score).sum();
             probs.push((theta * path_score).exp());
         }
 
@@ -657,8 +667,8 @@ mod tests {
 
         assert_eq!(lattice.nodes.len(), 2);
         lattice.ensure_nodes();
-        assert_eq!(lattice.begin_nodes_off.len() - 1, 2);
-        assert_eq!(lattice.end_nodes_off.len() - 1, 2);
+        assert_eq!(lattice.begin_nodes.offsets.len() - 1, 2);
+        assert_eq!(lattice.end_nodes.offsets.len() - 1, 2);
         assert_eq!(
             (0..=lattice.len)
                 .map(|p| lattice.begin_nodes_at(p).len())
@@ -921,13 +931,17 @@ mod tests {
     }
     #[test]
     fn test_log_sum_exp() {
-        let mut x = 0.0;
+        let mut accumulated_log_sum = 0.0;
 
-        let v: Vec<f64> = vec![1.0, 2.0, 3.0];
-        for (i, y) in v.iter().enumerate() {
-            x = log_sum_exp(x, *y, i == 0);
+        let values: Vec<f64> = vec![1.0, 2.0, 3.0];
+        for (index, value) in values.iter().enumerate() {
+            accumulated_log_sum = log_sum_exp(accumulated_log_sum, *value, index == 0);
         }
-        assert_approx_eq!(x, v.iter().map(|n| n.exp()).sum::<f64>().ln(), 0.001);
+        assert_approx_eq!(
+            accumulated_log_sum,
+            values.iter().map(|value| value.exp()).sum::<f64>().ln(),
+            0.001
+        );
     }
 
     #[test]
@@ -965,19 +979,19 @@ mod tests {
         let p2 = (3.0_f64 + 2.5).exp();
         let p3 = (1.0_f64 + 4.0).exp();
         let p4 = 2.0_f64.exp();
-        let z = p1 + p2 + p3 + p4;
+        let partition_function = p1 + p2 + p3 + p4;
 
         let log_z = lattice.populate_marginal(1.0, &mut probs);
 
-        assert_approx_eq!(log_z, z.ln(), 0.001);
+        assert_approx_eq!(log_z, partition_function.ln(), 0.001);
         assert_approx_eq!(probs[0], 0.0, 0.001);
         assert_approx_eq!(probs[1], 0.0, 0.001);
         assert_approx_eq!(probs[2], 0.0, 0.001);
-        assert_approx_eq!(probs[3], (p1 + p3) / z, 0.001);
-        assert_approx_eq!(probs[4], (p1) / z, 0.001);
-        assert_approx_eq!(probs[5], (p1 + p2) / z, 0.001);
-        assert_approx_eq!(probs[6], (p2) / z, 0.001);
-        assert_approx_eq!(probs[7], (p3) / z, 0.001);
-        assert_approx_eq!(probs[8], (p4) / z, 0.001);
+        assert_approx_eq!(probs[3], (p1 + p3) / partition_function, 0.001);
+        assert_approx_eq!(probs[4], p1 / partition_function, 0.001);
+        assert_approx_eq!(probs[5], (p1 + p2) / partition_function, 0.001);
+        assert_approx_eq!(probs[6], p2 / partition_function, 0.001);
+        assert_approx_eq!(probs[7], p3 / partition_function, 0.001);
+        assert_approx_eq!(probs[8], p4 / partition_function, 0.001);
     }
 }
