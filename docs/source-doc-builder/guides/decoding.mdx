@@ -119,7 +119,7 @@ Here is how both methods behave on `"Hello, tokenizers!"` across three model fam
 ```python
 from tokenizers import Tokenizer
 
-compiled = Tokenizer.from_pretrained("openai-community/gpt2").compile()
+compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
 encoding = compiled.encode("Hello, world!")
 
 # Clean text for users (special tokens skipped by default)
@@ -187,17 +187,17 @@ When a language model generates text, it emits **one token ID at a time**. Calli
 - As soon as the character is complete, `step` returns only the **newly completed text delta**.
 
 <div class="overview-card-wrapper white p-4 my-5 not-prose space-y-2.5">
-  <div class="font-semibold text-sm text-gray-900 dark:text-gray-100">How <code>DecodeStream</code> handles a multi-byte emoji (<code>"Hi 😁"</code> in GPT-2)</div>
+  <div class="font-semibold text-sm text-gray-900 dark:text-gray-100">How <code>DecodeStream</code> handles a multi-byte emoji (<code>"Hi 😁"</code> in Qwen3)</div>
   <div class="space-y-2 font-mono text-xs">
     <div class="flex flex-wrap items-center gap-2 rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 px-3 py-2">
       <span class="font-sans font-medium text-gray-500 dark:text-gray-400 w-12">Step 1</span>
-      <span class="px-1.5 py-0.5 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700">17250 (Hi)</span>
+      <span class="px-1.5 py-0.5 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700">13048 (Hi)</span>
       <span class="text-gray-400">→</span>
       <code class="text-green-700 dark:text-green-400 font-semibold">"Hi"</code>
     </div>
     <div class="flex flex-wrap items-center gap-2 rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 px-3 py-2">
       <span class="font-sans font-medium text-gray-500 dark:text-gray-400 w-12">Step 2</span>
-      <span class="px-1.5 py-0.5 rounded border border-dashed bg-white dark:bg-gray-950 text-gray-600 dark:text-gray-400 border-gray-300 dark:border-gray-700">30325 (ĠðŁĺ)</span>
+      <span class="px-1.5 py-0.5 rounded border border-dashed bg-white dark:bg-gray-950 text-gray-600 dark:text-gray-400 border-gray-300 dark:border-gray-700">26525 (ĠðŁĺ)</span>
       <span class="text-gray-400">→</span>
       <code class="text-gray-500 dark:text-gray-400">None</code>
       <span class="font-sans text-gray-500 dark:text-gray-400">(incomplete UTF-8 bytes buffered)</span>
@@ -219,7 +219,7 @@ When a language model generates text, it emits **one token ID at a time**. Calli
 from tokenizers import Tokenizer
 from tokenizers.decoders import DecodeStream
 
-compiled = Tokenizer.from_pretrained("openai-community/gpt2").compile()
+compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
 ids = compiled.encode("Hello, streaming world! 😁").ids
 
 stream = DecodeStream(skip_special_tokens=True)
@@ -233,7 +233,7 @@ print()
 You can also pass multiple newly generated IDs to `step` at once (for example, from speculative decoding):
 
 ```python
-chunk = stream.step(compiled, [15496, 11])
+chunk = stream.step(compiled, [9707, 11])
 ```
 
 </hfoption>
@@ -266,6 +266,9 @@ Some decoders (especially SentencePiece `Metaspace` tokenizers) strip a leading 
 ```python
 prompt_ids = compiled.encode("The capital of France is").ids
 stream = DecodeStream(ids=prompt_ids, skip_special_tokens=True)
+
+# Stands in for the IDs your model generates after the prompt
+generated_ids = compiled.encode(" Paris.").ids
 
 # Now feed only the model's newly generated token IDs
 for next_id in generated_ids:

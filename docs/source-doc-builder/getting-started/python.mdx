@@ -41,7 +41,7 @@ Load any tokenizer that has a `tokenizer.json` on the Hugging Face Hub with [`To
 from tokenizers import Tokenizer
 
 # Download and cache tokenizer.json from the Hugging Face Hub
-tokenizer = Tokenizer.from_pretrained("openai-community/gpt2")
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
 
 # Compile the configuration into a fast, read-only tokenizer
 compiled = tokenizer.compile()
@@ -67,7 +67,7 @@ Call [`CompiledTokenizer.encode`](../api/python/tokenizer#tokenizers.CompiledTok
 ```python
 encoding = compiled.encode("Hello, world!")
 
-print(encoding.ids)             # [15496, 11, 995, 0]
+print(encoding.ids)             # [9707, 11, 1879, 0]
 print(encoding.type_ids)        # [0, 0, 0, 0]
 print(encoding.attention_mask)  # [1, 1, 1, 1]
 ```

@@ -19,14 +19,14 @@
 <hfoption id="Node.js">
 
 ```bash
-npm install tokenizers
+npm install tokenizers@next
 ```
 
 </hfoption>
 <hfoption id="WebAssembly (Browser)">
 
 ```bash
-npm install tokenizers-wasm
+npm install tokenizers-wasm@next
 ```
 
 </hfoption>
@@ -60,10 +60,10 @@ Download and load a `tokenizer.json` directly from the Hugging Face Hub with `To
 import { Tokenizer } from "tokenizers-wasm";
 
 // Load directly from the Hugging Face Hub
-const tokenizer = await Tokenizer.fromPretrained("openai-community/gpt2");
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
 
 // Or pin a revision / pass an access token for private or gated repos
-const pinned = await Tokenizer.fromPretrained("openai-community/gpt2", {
+const pinned = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
   revision: "main",
   // token: "hf_...",
 });
@@ -75,7 +75,7 @@ const pinned = await Tokenizer.fromPretrained("openai-community/gpt2", {
 The WebAssembly module initializes automatically on import. Garbage collection frees the tokenizer once it becomes unreachable, or you can release WebAssembly memory immediately with `tokenizer.free()` or a `using` declaration:
 
 ```ts
-using tokenizer = await Tokenizer.fromPretrained("openai-community/gpt2");
+using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
 ```
 
 </hfoption>
@@ -112,7 +112,7 @@ const tokens = tokenizer.tokenize("Hello, world!");
 
 ```ts
 const encoding = tokenizer.encode("Hello, world!");
-console.log(encoding.ids);           // Uint32Array [15496, 11, 995, 0]
+console.log(encoding.ids);           // Uint32Array [9707, 11, 1879, 0]
 console.log(encoding.typeIds);       // Uint32Array [0, 0, 0, 0]
 console.log(encoding.attentionMask); // Uint32Array [1, 1, 1, 1]
 
