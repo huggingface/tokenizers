@@ -8,6 +8,8 @@
     title: Rust
   - local: getting-started/javascript
     title: JavaScript (Node.js & Browser)
+  - local: getting-started/c
+    title: C
   - local: migration
     title: Migrating to v1
 
@@ -49,4 +51,4 @@
   - local: api/wasm
     title: JavaScript (WebAssembly)
   - local: api/c
-    title: C (Coming soon)
+    title: C

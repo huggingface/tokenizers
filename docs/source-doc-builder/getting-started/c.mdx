@@ -1,0 +1,237 @@
+# Getting started with C
+
+The official C bindings (`bindings/c`) expose Tokenizers v1 as a standard C99/C11 library (`libtokenizers` + `tokenizers.h`) with a stable `1.x` ABI, zero-copy encoding views, streaming decode, and optional slim builds. In addition to C and C++, `tokenizers.h` is designed to translate cleanly into systems languages such as **Zig** (`@cImport`), **Go** (`cgo`), and **Swift**.
+
+## Installation
+
+### Build from source with Cargo
+
+You need a Rust toolchain (`rustc` / `cargo`) and a C99 compiler (`clang` or `gcc`). Building `bindings/c` produces both a static library (`libtokenizers.a`) and a shared library (`libtokenizers.so` on Linux, `libtokenizers.dylib` on macOS, `tokenizers.dll` on Windows):
+
+```bash
+cd bindings/c
+cargo build --release
+```
+
+The artifacts land in:
+
+- Header: `bindings/c/include/tokenizers.h`
+- Libraries: `bindings/c/target/release/libtokenizers.{a,so,dylib}`
+
+Compile and link a C99 program against the shared library:
+
+```bash
+# macOS / Linux
+cc -std=c99 main.c \
+  -Ibindings/c/include \
+  -Lbindings/c/target/release \
+  -Wl,-rpath,"$(pwd)/bindings/c/target/release" \
+  -ltokenizers -o main
+```
+
+To link statically against `libtokenizers.a`, include your platform's system libraries (for example `-lpthread -ldl -lm` on Linux, or `-framework Security -framework CoreFoundation -liconv -lpthread -lm` on macOS when the `http` feature is enabled).
+
+### System install with `cargo-c` & `pkg-config`
+
+`bindings/c/Cargo.toml` includes `[package.metadata.capi]` metadata for [`cargo-c`](https://github.com/lu-zero/cargo-c), which installs `tokenizers.h`, versioned shared/static libraries (`SONAME` / `install_name`), and a `tokenizers.pc` file with platform-accurate `Libs.private`:
+
+```bash
+cargo install cargo-c
+cd bindings/c
+cargo cinstall --release --prefix=/usr/local
+```
+
+Then compile with `pkg-config`:
+
+```bash
+cc -std=c99 main.c $(pkg-config --cflags --libs tokenizers) -o main
+```
+
+## Slim builds and builds without HTTP
+
+C does not have a package-level feature system like Cargo, so `bindings/c` uses a **feature-invariant C ABI**:
+
+- `include/tokenizers.h` and the exported symbol table are **identical** regardless of which Cargo features you enable.
+- Calling a function or loading a model whose feature was compiled out returns `HFTOK_ERR_UNSUPPORTED` with an explanatory error message (instead of linker errors or `#ifdef` header divergence).
+
+By default, `libtokenizers` enables every model, normalizer, parallel batching, legacy `1.0` config conversion, and Hugging Face Hub downloads (`http`, backed by `rustls-tls` with no system OpenSSL dependency). When building from source, you can strip features with `--no-default-features --features ...`:
+
+| Feature | Default | What it enables |
+| --- | --- | --- |
+| `bpe` | yes | BPE model |
+| `unigram` | yes | Unigram model |
+| `wordpiece` | yes | WordPiece model |
+| `wordlevel` | yes | WordLevel model |
+| `normalizers` | yes | Unicode table-backed normalizers (`NFC`/`NFD`/`NFKC`/`NFKD`, `Nmt`, `BertNormalizer`, `Precompiled`, `StripAccents`) |
+| `unicode-scripts` | yes | `UnicodeScripts` pre-tokenizer |
+| `parallelism` | yes | Rayon-backed multi-threaded batch encoding |
+| `regex` | yes | `fancy-regex` fallback for `Split` / `Replace` patterns outside `bitcannon` |
+| `convert` | yes | Transparent legacy `1.0` → canonical `2.0` upgrade on load (`tk-convert` + `serde_json`) |
+| `http` | yes | `hftok_tokenizer_from_pretrained` via `hf-hub` (`rustls-tls`) |
+
+### Offline / no-HTTP build
+
+Drop the HTTP/TLS stack (`hf-hub`, `reqwest`, `rustls`) while keeping all models, normalizers, parallelism, and legacy `1.0` config conversion:
+
+```bash
+cd bindings/c
+cargo build --release --no-default-features --features \
+  bpe,unigram,wordpiece,wordlevel,normalizers,unicode-scripts,parallelism,regex,convert
+```
+
+In this build, `hftok_tokenizer_from_file` and `hftok_tokenizer_from_json` work normally, and `hftok_tokenizer_from_pretrained` returns `HFTOK_ERR_UNSUPPORTED`.
+
+### Minimal BPE-only build (edge / embedded / custom runtimes)
+
+For runtimes that manage their own thread pool and ship canonical `2.0` `tokenizer.json` files (for example, Zig / ZML or on-device inference), drop `http`, `convert` (`serde_json`), `parallelism` (`rayon`), and unused models:
+
+```bash
+cd bindings/c
+cargo build --release --no-default-features --features bpe,normalizers
+```
+
+You can also use `--profile minsize` for minimum binary size (`opt-level = "z"`, `strip = true`, `panic = "abort"`).
+
+<Tip warning={true}>
+
+Under the default `release` profile (`panic = "unwind"`), every `hftok_*` entry point catches unexpected Rust panics via `catch_unwind` and returns `HFTOK_ERR_INTERNAL`. Under `--profile minsize` (`panic = "abort"`), an internal panic aborts the process immediately rather than returning an error code (still avoiding FFI undefined behavior).
+
+</Tip>
+
+## Loading a tokenizer
+
+Load from the Hugging Face Hub (with automatic local caching under `HF_HOME` and auth via `HF_TOKEN` or `hf auth login`), from a local file, or from an in-memory buffer:
+
+```c
+#include <tokenizers.h>
+#include <stdio.h>
+
+#define HFTOK_STR(lit) ((hftok_str_t){ (lit), sizeof(lit) - 1 })
+
+int main(void) {
+    hftok_tokenizer_t *tok = NULL;
+    hftok_error_t *err = NULL;
+
+    /* 1. Download (or reuse cached) tokenizer.json from the Hub */
+    hftok_status_t st = hftok_tokenizer_from_pretrained(
+        HFTOK_STR("Qwen/Qwen3-0.6B"), NULL, &tok, &err);
+    if (st != HFTOK_OK) {
+        fprintf(stderr, "load failed (%d): %s\n", st, hftok_error_message(err));
+        hftok_error_free(err);
+        return 1;
+    }
+
+    printf("Vocab size: %zu\n", hftok_tokenizer_vocab_size(tok, true));
+    hftok_tokenizer_free(tok);
+    return 0;
+}
+```
+
+To pin a revision or pass an explicit Hub token, configure an `hftok_pretrained_options_t`:
+
+```c
+hftok_pretrained_options_t *popts = hftok_pretrained_options_new();
+hftok_pretrained_options_set_revision(popts, HFTOK_STR("main"));
+hftok_pretrained_options_set_token(popts, HFTOK_STR("hf_..."));
+hftok_tokenizer_from_pretrained(HFTOK_STR("user/private-model"), popts, &tok, &err);
+hftok_pretrained_options_free(popts);
+```
+
+To load a local file or in-memory buffer (no network access required):
+
+```c
+hftok_tokenizer_from_file(HFTOK_STR("tokenizer.json"), &tok, &err);
+/* or from memory: */
+hftok_tokenizer_from_json(json_slice, &tok, &err);
+```
+
+## Encoding text
+
+`hftok_input_t` represents either a single text (`second = {NULL, 0}`) or a pair of texts (`second.data != NULL`). Pass `NULL` for options to use the tokenizer's defaults, or create a reusable `hftok_encode_options_t` once and share it across calls:
+
+```c
+/* Reusable encode options (safe to share const* across threads) */
+hftok_encode_options_t *opts = hftok_encode_options_new();
+hftok_encode_options_set_truncation(
+    opts, 128, HFTOK_TRUNCATION_LONGEST_FIRST, HFTOK_DIRECTION_RIGHT);
+hftok_encode_options_set_padding(
+    opts, HFTOK_PADDING_BATCH_LONGEST, 0, HFTOK_DIRECTION_RIGHT, 0, 0, 8);
+
+/* Encode a batch of singles and pairs */
+hftok_input_t inputs[2] = {
+    { HFTOK_STR("Hello, world!"), { NULL, 0 } },
+    { HFTOK_STR("What is a tokenizer?"), HFTOK_STR("It turns text into token IDs.") },
+};
+hftok_encoding_batch_t *batch = NULL;
+if (hftok_tokenizer_encode_batch(tok, inputs, 2, opts, &batch, &err) == HFTOK_OK) {
+    for (size_t i = 0; i < hftok_encoding_batch_len(batch); ++i) {
+        const hftok_encoding_t *enc = hftok_encoding_batch_get(batch, i);
+        size_t n = hftok_encoding_len(enc);
+        const uint32_t *ids = hftok_encoding_ids(enc);       /* zero-copy */
+        const uint8_t *mask = hftok_encoding_attention_mask(enc); /* NULL if unpadded */
+        printf("item %zu: %zu tokens (first id=%u, last mask=%u)\n",
+               i, n, ids[0], mask ? mask[n - 1] : 1u);
+    }
+    hftok_encoding_batch_free(batch);
+}
+
+hftok_encode_options_free(opts);
+```
+
+## Decoding and streaming
+
+Use `hftok_tokenizer_decode` for complete sequences, or `hftok_decode_stream_t` to decode token-by-token during LLM generation without corrupting multi-byte UTF-8 characters (such as emojis or accented letters):
+
+```c
+/* Complete decode */
+hftok_string_t text = {0};
+if (hftok_tokenizer_decode(tok, ids, n_ids, true, &text, &err) == HFTOK_OK) {
+    /* text.data is NUL-terminated at text.data[text.len] == '\0' */
+    printf("Decoded: %s\n", text.data);
+    hftok_string_free(&text);
+}
+
+/* Streaming decode (token by token) */
+hftok_decode_stream_t *stream = NULL;
+hftok_decode_stream_new(NULL, 0, true, &stream, &err);
+for (size_t i = 0; i < n_ids; ++i) {
+    hftok_string_t chunk = {0};
+    if (hftok_decode_stream_step(stream, tok, &ids[i], 1, &chunk, &err) == HFTOK_OK && chunk.data) {
+        fwrite(chunk.data, 1, chunk.len, stdout);
+        hftok_string_free(&chunk);
+    }
+}
+hftok_decode_stream_free(stream);
+```
+
+## Using from C++ and Zig
+
+`tokenizers.h` wraps declarations in `extern "C"` for C++ and avoids bitfields or macro-generated signatures so Zig's `b.addTranslateC` / `zig translate-c` consumes it directly:
+
+```zig
+const c = @import("tokenizers"); // via `b.addTranslateC` on `include/tokenizers.h`
+
+pub fn encode(tok: *const c.hftok_tokenizer_t, text: []const u8) !*c.hftok_encoding_t {
+    var enc: ?*c.hftok_encoding_t = null;
+    var err: ?*c.hftok_error_t = null;
+    defer c.hftok_error_free(err);
+
+    const input: c.hftok_input_t = .{
+        .first = .{ .data = text.ptr, .len = text.len },
+        .second = .{ .data = null, .len = 0 },
+    };
+    if (c.hftok_tokenizer_encode(tok, input, null, &enc, &err) != c.HFTOK_OK) {
+        return error.EncodeFailed;
+    }
+    return enc.?;
+}
+```
+
+## Next steps
+
+- Browse complete runnable examples in C99, C++17, Zig, Swift, and CMake under [`bindings/c/examples/`](https://github.com/huggingface/tokenizers/tree/main/bindings/c/examples).
+- Browse every type, function, and lifetime rule in the [C API Reference](../api/c).
+- Understand how tokenization stages work in [The tokenization pipeline](../guides/pipeline).
+- Configure padding and truncation in [Encoding, padding, and truncation](../guides/encoding).
+- Learn about streaming detokenization in [Decoding and streaming](../guides/decoding).
+- Shrink binary size further in [Performance and binary footprint](../guides/deployment).
