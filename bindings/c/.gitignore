@@ -1,0 +1,13 @@
+/target
+/data
+/dist
+*.pc
+*.o
+*.out
+*.dSYM
+test_c_api
+test_cpp_api
+test_c_api_asan
+examples/cmake/build
+examples/zig/.zig-cache
+examples/zig/zig-out

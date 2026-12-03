@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: tokenizers
+Description: C bindings to the Hugging Face tokenizers library
+Version: @VERSION@
+URL: https://github.com/huggingface/tokenizers
+Libs: -L${libdir} -ltokenizers
+Libs.private: @LIBS_PRIVATE@
+Cflags: -I${includedir}
