@@ -99,7 +99,7 @@ impl CompiledTokenizer {
     ///         When omitted, uses the truncation the tokenizer had when compiled.
     ///
     ///     return_offsets: bool
-    ///         Include original character offsets and word/sequence IDs.
+    ///         Include original character offsets and word IDs.
     ///
     /// Returns:
     ///     Encoding
@@ -202,7 +202,7 @@ impl CompiledTokenizer {
     ///         When omitted, uses the truncation the tokenizer had when compiled.
     ///
     ///     return_offsets: bool
-    ///         Include original character offsets and word/sequence IDs in each encoding.
+    ///         Include original character offsets and word IDs in each encoding.
     ///
     /// Returns:
     ///     List[Encoding]

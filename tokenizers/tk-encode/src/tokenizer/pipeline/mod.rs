@@ -641,6 +641,7 @@ impl Encoding {
     }
 
     /// Attach alignment metadata when restoring a serialized encoding.
+    #[doc(hidden)]
     pub fn with_alignment(
         mut self,
         offsets: Vec<(usize, usize)>,
@@ -661,6 +662,7 @@ impl Encoding {
 
     /// Transform token offsets in place, for example to translate bytes to characters.
     /// Special and padding tokens have no source sequence and are left alone.
+    #[doc(hidden)]
     pub fn map_offsets(&mut self, mut map: impl FnMut(usize, (usize, usize)) -> (usize, usize)) {
         if let Some(alignment) = &mut self.alignment {
             for (offset, &sequence) in alignment.offsets.iter_mut().zip(&alignment.sequence_ids) {
@@ -672,7 +674,7 @@ impl Encoding {
     }
 
     /// Half-open ranges in the original input, if requested at encode time.
-    /// Offsets are byte indices unless transformed with [`Self::map_offsets`].
+    /// Rust encodings use byte indices.
     ///
     /// Multiple tokens may cover the same UTF-8 character. Inserted special and padding
     /// tokens use `(0, 0)`.
@@ -690,7 +692,8 @@ impl Encoding {
             .map(|alignment| alignment.word_ids.as_slice())
     }
 
-    /// The origin sequence (0 or 1) for each token, if alignment was requested.
+    /// Access sequence provenance for serializing a paired encoding in the bindings.
+    #[doc(hidden)]
     pub fn sequence_ids(&self) -> Option<&[Option<usize>]> {
         self.alignment
             .as_ref()
@@ -709,25 +712,11 @@ impl Encoding {
             })
     }
 
-    /// Find the word covering source position `pos` within `sequence_index`.
-    pub fn char_to_word(&self, pos: usize, sequence_index: usize) -> Option<u32> {
-        self.token_to_word(self.char_to_token(pos, sequence_index)?)
-    }
-
     /// Return the source range for `token_index`, or `None` for special/padding tokens.
     pub fn token_to_chars(&self, token_index: usize) -> Option<(usize, usize)> {
-        self.token_to_sequence(token_index)?;
-        self.offsets()?.get(token_index).copied()
-    }
-
-    /// Return the originating sequence index for `token_index`.
-    pub fn token_to_sequence(&self, token_index: usize) -> Option<usize> {
-        self.sequence_ids()?.get(token_index).copied().flatten()
-    }
-
-    /// Return the originating word index within its sequence for `token_index`.
-    pub fn token_to_word(&self, token_index: usize) -> Option<u32> {
-        self.word_ids()?.get(token_index).copied().flatten()
+        let alignment = self.alignment.as_ref()?;
+        alignment.sequence_ids.get(token_index).copied().flatten()?;
+        alignment.offsets.get(token_index).copied()
     }
 
     /// Return the half-open token range covering `word_index` in `sequence_index`.
@@ -744,13 +733,6 @@ impl Encoding {
         let first = indices.next()?;
         let last = indices.next_back().unwrap_or(first);
         Some((first, last + 1))
-    }
-
-    /// Return the source range covering `word_index` in `sequence_index`.
-    pub fn word_to_chars(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
-        let (start, end) = self.word_to_tokens(word_index, sequence_index)?;
-        let offsets = self.offsets()?;
-        Some((offsets.get(start)?.0, offsets.get(end - 1)?.1))
     }
 }
 /// Iterator yields results in completion order

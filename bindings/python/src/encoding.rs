@@ -71,8 +71,8 @@ impl Encoding {
     }
 }
 
-// The core stores "all zeros" type ids and an "all ones" mask as `None`, so equality compares
-// the values Python sees, not the core's storage or which caches were filled.
+// Compare type IDs and attention masks by their Python values. The core may store
+// their defaults as `None`. Sequence provenance also affects the alignment lookups.
 impl PartialEq for Encoding {
     fn eq(&self, other: &Self) -> bool {
         self.ids() == other.ids()
@@ -80,7 +80,7 @@ impl PartialEq for Encoding {
             && self.attention_mask() == other.attention_mask()
             && self.offsets() == other.offsets()
             && self.word_ids() == other.word_ids()
-            && self.sequence_ids() == other.sequence_ids()
+            && self.inner.sequence_ids() == other.inner.sequence_ids()
     }
 }
 
@@ -131,12 +131,6 @@ impl Encoding {
         self.inner.word_ids()
     }
 
-    /// The originating input sequence for each token, if requested.
-    #[getter]
-    fn sequence_ids(&self) -> Option<&[Option<usize>]> {
-        self.inner.sequence_ids()
-    }
-
     /// Find the first token covering a character position within an input sequence.
     #[pyo3(signature = (char_pos, sequence_index = 0))]
     fn char_to_token(&self, char_pos: usize, sequence_index: usize) -> Option<usize> {
@@ -148,32 +142,10 @@ impl Encoding {
         self.inner.token_to_chars(token_index)
     }
 
-    /// Return the originating input sequence for a token.
-    fn token_to_sequence(&self, token_index: usize) -> Option<usize> {
-        self.inner.token_to_sequence(token_index)
-    }
-
-    /// Return the originating word within the token's input sequence.
-    fn token_to_word(&self, token_index: usize) -> Option<u32> {
-        self.inner.token_to_word(token_index)
-    }
-
     /// Return the half-open token range for a word in one input sequence.
     #[pyo3(signature = (word_index, sequence_index = 0))]
     fn word_to_tokens(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
         self.inner.word_to_tokens(word_index, sequence_index)
-    }
-
-    /// Return the original character range for a word in one input sequence.
-    #[pyo3(signature = (word_index, sequence_index = 0))]
-    fn word_to_chars(&self, word_index: u32, sequence_index: usize) -> Option<(usize, usize)> {
-        self.inner.word_to_chars(word_index, sequence_index)
-    }
-
-    /// Find the word covering a character position within an input sequence.
-    #[pyo3(signature = (char_pos, sequence_index = 0))]
-    fn char_to_word(&self, char_pos: usize, sequence_index: usize) -> Option<u32> {
-        self.inner.char_to_word(char_pos, sequence_index)
     }
 
     /// The id of each token, for `torch.tensor` and `numpy.from_dlpack` to read as `int64`.
@@ -205,7 +177,7 @@ impl Encoding {
         let alignment = self
             .offsets()
             .zip(self.word_ids())
-            .zip(self.sequence_ids())
+            .zip(self.inner.sequence_ids())
             .map(|((offsets, words), sequences)| {
                 (offsets.to_vec(), words.to_vec(), sequences.to_vec())
             });

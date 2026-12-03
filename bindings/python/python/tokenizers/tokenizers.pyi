@@ -191,7 +191,7 @@ class CompiledTokenizer:
                 When omitted, uses the truncation the tokenizer had when compiled.
 
             return_offsets: bool
-                Include original character offsets and word/sequence IDs.
+                Include original character offsets and word IDs.
 
         Returns:
             Encoding
@@ -228,7 +228,7 @@ class CompiledTokenizer:
                 When omitted, uses the truncation the tokenizer had when compiled.
 
             return_offsets: bool
-                Include original character offsets and word/sequence IDs in each encoding.
+                Include original character offsets and word IDs in each encoding.
 
         Returns:
             List[Encoding]
@@ -412,10 +412,6 @@ class Encoding:
         """
         Find the first token covering a character position within an input sequence.
         """
-    def char_to_word(self, /, char_pos: int, sequence_index: int = 0) -> int | None:
-        """
-        Find the word covering a character position within an input sequence.
-        """
     @property
     def ids(self, /) -> list[int]:
         """
@@ -431,22 +427,9 @@ class Encoding:
         """
         Half-open character ranges in the original input, if requested.
         """
-    @property
-    def sequence_ids(self, /) -> list[int | None] | None:
-        """
-        The originating input sequence for each token, if requested.
-        """
     def token_to_chars(self, /, token_index: int) -> tuple[int, int] | None:
         """
         Return the original character range for a token.
-        """
-    def token_to_sequence(self, /, token_index: int) -> int | None:
-        """
-        Return the originating input sequence for a token.
-        """
-    def token_to_word(self, /, token_index: int) -> int | None:
-        """
-        Return the originating word within the token's input sequence.
         """
     @property
     def type_ids(self, /) -> list[int]:
@@ -462,10 +445,6 @@ class Encoding:
     def word_ids(self, /) -> list[int | None] | None:
         """
         The originating word index within each input sequence, if requested.
-        """
-    def word_to_chars(self, /, word_index: int, sequence_index: int = 0) -> tuple[int, int] | None:
-        """
-        Return the original character range for a word in one input sequence.
         """
     def word_to_tokens(self, /, word_index: int, sequence_index: int = 0) -> tuple[int, int] | None:
         """
