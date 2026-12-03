@@ -1,12 +1,16 @@
 import pytest
 
-from tokenizers.decoders import DecodeStream
+from tokenizers import DecodeStream, decoders
 
 TEXT = "Hello, streaming 世界"
 
 
 def run_stream(decode_stream, ids):
     return "".join(decode_stream.step(id) or "" for id in ids)
+
+
+def test_reexported_from_top_level_and_decoders():
+    assert DecodeStream is decoders.DecodeStream
 
 
 def test_steps_add_up_to_decode(gpt2):
