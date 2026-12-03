@@ -217,14 +217,13 @@ When a language model generates text, it emits **one token ID at a time**. Calli
 
 ```python
 from tokenizers import Tokenizer
-from tokenizers.decoders import DecodeStream
 
 compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
 ids = compiled.encode("Hello, streaming world! 😁").ids
 
-stream = DecodeStream(skip_special_tokens=True)
+stream = compiled.decode_stream(skip_special_tokens=True)
 for token_id in ids:
-    chunk = stream.step(compiled, token_id)
+    chunk = stream.step(token_id)
     if chunk is not None:
         print(chunk, end="", flush=True)
 print()
@@ -233,23 +232,25 @@ print()
 You can also pass multiple newly generated IDs to `step` at once (for example, from speculative decoding):
 
 ```python
-chunk = stream.step(compiled, [9707, 11])
+chunk = stream.step([9707, 11])
 ```
+
+`compiled.decode_stream()` is shorthand for `DecodeStream(compiled, ...)`. Because the stream is bound to `compiled`, `step` takes only the new token ID(s).
 
 </hfoption>
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::{DecodeStream, EncodeOptions, Token};
+use tokenizers::pipeline::{EncodeOptions, Token};
 
 let encodings = tokenizer
     .encode("Hello, streaming world! 😁", &EncodeOptions::default())
     .wait()?;
 let ids = Token::cast_slice(encodings[0].ids());
 
-let mut stream = DecodeStream::new(Vec::new(), true);
+let mut stream = tokenizer.decode_stream(Vec::new(), true);
 for &id in ids {
-    if let Some(chunk) = stream.step(&tokenizer, &[id])? {
+    if let Some(chunk) = stream.step(&[id])? {
         print!("{chunk}");
     }
 }
@@ -265,14 +266,14 @@ Some decoders (especially SentencePiece `Metaspace` tokenizers) strip a leading 
 
 ```python
 prompt_ids = compiled.encode("The capital of France is").ids
-stream = DecodeStream(ids=prompt_ids, skip_special_tokens=True)
+stream = compiled.decode_stream(ids=prompt_ids, skip_special_tokens=True)
 
 # Stands in for the IDs your model generates after the prompt
 generated_ids = compiled.encode(" Paris.").ids
 
 # Now feed only the model's newly generated token IDs
 for next_id in generated_ids:
-    chunk = stream.step(compiled, next_id)
+    chunk = stream.step(next_id)
     if chunk is not None:
         print(chunk, end="", flush=True)
 ```
