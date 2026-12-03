@@ -58,7 +58,7 @@ libc = { version = "0.2", optional = true }
 [features]
 default = ["bpe"]
 bpe = []
-unigram = ["dep:dary_heap"]
+unigram = ["dep:dary_heap", "dep:yada"]
 wordpiece = ["dep:yada"]
 wordlevel = []
 normalizers = [

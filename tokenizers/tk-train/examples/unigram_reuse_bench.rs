@@ -11,7 +11,7 @@ fn argument(index: usize, default: usize) -> Result<usize, Box<dyn Error + Send 
 }
 
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let sentence_count = argument(1, 5_000)?;
+    let sentence_count = argument(1, 300_000)?;
     let run_count = argument(2, 3)?;
     if sentence_count == 0 || run_count == 0 {
         return Err("sentence count and run count must be greater than zero".into());

@@ -22,7 +22,7 @@ pub struct Unigram {
     // `vocab` stores `(String, f64)` pairs, so reading a score through it strides
     // 16+ bytes and chases a heap allocation; this array is 8 bytes per entry.
     scores: Vec<f64>,
-    trie: Trie<u8>,
+    trie: Trie,
     pub min_score: f64,
     pub(super) unk_id: Option<usize>,
     pub bos_id: usize,
