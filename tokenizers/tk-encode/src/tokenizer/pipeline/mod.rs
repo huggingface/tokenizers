@@ -1932,6 +1932,22 @@ mod tests {
         assert_eq!(pipeline.decode(&[7, 4], false).unwrap(), "hello he");
     }
 
+    #[test]
+    fn fluent_options_reach_truncation_and_padding() {
+        let pipeline = hello_pipeline();
+
+        let encodings = pipeline
+            .encode(
+                SIX_TOKENS,
+                &EncodeOptions::no_specials()
+                    .with_truncation(TruncationParams::new(2))
+                    .with_padding(PaddingParams::fixed(5).with_pad_id(PAD)),
+            )
+            .wait()
+            .unwrap();
+        assert_eq!(ids(&encodings[0]), [0, 0, PAD, PAD, PAD]);
+    }
+
     fn hello_bpe() -> BPE {
         use crate::models::bpe::{BpeConfig, Merges, Vocab};
 
