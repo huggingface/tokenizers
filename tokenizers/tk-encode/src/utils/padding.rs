@@ -41,6 +41,51 @@ impl Default for PaddingParams {
     }
 }
 
+impl PaddingParams {
+    /// Pad every encoding to `length` tokens (`PaddingStrategy::Fixed(length)`).
+    pub fn fixed(length: usize) -> Self {
+        Self {
+            strategy: PaddingStrategy::Fixed(length),
+            ..Self::default()
+        }
+    }
+
+    /// Pad every encoding in a batch to the length of the longest one (`PaddingStrategy::BatchLongest`).
+    pub fn batch_longest() -> Self {
+        Self::default()
+    }
+
+    pub fn with_strategy(mut self, strategy: PaddingStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    pub fn with_direction(mut self, direction: PaddingDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    pub fn with_pad_to_multiple_of(mut self, multiple: impl Into<Option<usize>>) -> Self {
+        self.pad_to_multiple_of = multiple.into();
+        self
+    }
+
+    pub fn with_pad_id(mut self, pad_id: u32) -> Self {
+        self.pad_id = pad_id;
+        self
+    }
+
+    pub fn with_pad_type_id(mut self, pad_type_id: u32) -> Self {
+        self.pad_type_id = pad_type_id;
+        self
+    }
+
+    pub fn with_pad_token(mut self, pad_token: impl Into<String>) -> Self {
+        self.pad_token = pad_token.into();
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PaddingStrategy {
@@ -254,5 +299,29 @@ mod tests {
         pad_encodings(&mut encodings, &params).unwrap();
 
         assert_eq!(encodings[0].type_ids().unwrap(), [0, 0, 0, 7, 7]);
+    }
+
+    #[test]
+    fn fluent_builders_set_all_fields() {
+        let params = PaddingParams::fixed(4)
+            .with_direction(PaddingDirection::Left)
+            .with_pad_to_multiple_of(8)
+            .with_pad_id(42)
+            .with_pad_type_id(3)
+            .with_pad_token("<pad>");
+
+        assert_eq!(params.strategy, PaddingStrategy::Fixed(4));
+        assert_eq!(params.direction, PaddingDirection::Left);
+        assert_eq!(params.pad_to_multiple_of, Some(8));
+        assert_eq!(params.pad_id, 42);
+        assert_eq!(params.pad_type_id, 3);
+        assert_eq!(params.pad_token, "<pad>");
+
+        let batch = PaddingParams::batch_longest()
+            .with_pad_to_multiple_of(Some(16))
+            .with_pad_to_multiple_of(None)
+            .with_strategy(PaddingStrategy::Fixed(10));
+        assert_eq!(batch.strategy, PaddingStrategy::Fixed(10));
+        assert_eq!(batch.pad_to_multiple_of, None);
     }
 }

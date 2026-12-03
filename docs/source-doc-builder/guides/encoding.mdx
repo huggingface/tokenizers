@@ -196,14 +196,14 @@ unpadded = compiled.encode("Hello", padding=None)
 
 ```rust
 use tokenizers::pipeline::{EncodeOptions, Override};
-use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy};
+use tokenizers::{PaddingDirection, PaddingParams};
 
 // Pad a batch to its longest item (rounded up to a multiple of 8)
-let mut padding = PaddingParams::default();
-padding.direction = PaddingDirection::Left;
-padding.pad_id = 151643;
-padding.pad_token = "<|endoftext|>".to_string();
-padding.pad_to_multiple_of = Some(8);
+let padding = PaddingParams::batch_longest()
+    .with_direction(PaddingDirection::Left)
+    .with_pad_id(151643)
+    .with_pad_token("<|endoftext|>")
+    .with_pad_to_multiple_of(8);
 
 let mut options = EncodeOptions::default();
 options.padding = Override::With(padding);
@@ -213,12 +213,8 @@ let batch = tokenizer
     .wait()?;
 
 // Pad a single sequence to an exact length
-let mut fixed_pad = PaddingParams::default();
-fixed_pad.strategy = PaddingStrategy::Fixed(16);
-fixed_pad.pad_id = 151643;
-
 let mut fixed_opts = EncodeOptions::default();
-fixed_opts.padding = Override::With(fixed_pad);
+fixed_opts.padding = Override::With(PaddingParams::fixed(16).with_pad_id(151643));
 let fixed = tokenizer.encode("Hello", &fixed_opts).wait()?;
 
 // Disable the tokenizer's configured padding for one call
