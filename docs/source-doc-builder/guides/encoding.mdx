@@ -299,10 +299,9 @@ full = compiled.encode("A very long document...", truncation=None)
 use tokenizers::pipeline::{EncodeOptions, Override};
 use tokenizers::{TruncationDirection, TruncationParams, TruncationStrategy};
 
-let mut truncation = TruncationParams::default();
-truncation.max_length = 32;
-truncation.strategy = TruncationStrategy::LongestFirst;
-truncation.direction = TruncationDirection::Right;
+let truncation = TruncationParams::new(32)
+    .with_strategy(TruncationStrategy::LongestFirst)
+    .with_direction(TruncationDirection::Right);
 
 let mut options = EncodeOptions::default();
 options.truncation = Override::With(truncation);
