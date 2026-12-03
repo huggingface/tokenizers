@@ -15,11 +15,10 @@
 //!   rewrites a `tokenizer.json` written by an older version into the canonical form that reader
 //!   accepts.
 //!
-//! This `tokenizers` crate is a thin umbrella that re-exports them so existing `tokenizers::…`
-//! paths keep working, and provides single-step loading helpers ([`from_file`], [`from_str`],
-//! [`from_bytes`], and `from_pretrained` behind `http`) that upgrade legacy `1.0` configs
-//! automatically when `convert` is enabled, or read canonical `2.0` configs directly when it is
-//! turned off for a slim, serde-free build.
+//! This `tokenizers` crate re-exports them under `tokenizers::…` and adds single-step loaders:
+//! [`from_file`], [`from_str`], [`from_bytes`], and (with `http`) `from_pretrained`. By default
+//! they accept both legacy `1.0` and canonical `2.0` files; disable `convert` for a smaller,
+//! serde-free build that only reads `2.0`.
 //!
 //! ## Using the rust crate
 //!
@@ -30,8 +29,9 @@
 //! tokenizers = "1.0.0"
 //! ```
 //!
-//! The default features cover inference: every model, normalizer and pre-tokenizer, batch encoding
-//! across threads, and writing a tokenizer back out as JSON.
+//! The default features cover inference: every model, normalizer and pre-tokenizer,
+//! multi-threaded batch encoding, automatic `1.0 → 2.0` config upgrades, and writing a tokenizer
+//! back out as JSON.
 //!
 //! Downloading from the Hugging Face Hub is opt-in:
 //!
@@ -59,8 +59,8 @@
 //! | `unicode-scripts` | yes | The `UnicodeScripts` pre-tokenizer. |
 //! | `parallelism` | yes | Batch encoding across threads, with rayon. |
 //! | `serialize` | yes | Writing a tokenizer back out as `tokenizer.json` (`to_json`). Reading is always built. |
-//! | `convert` | yes | Automatic legacy `1.0 → 2.0` upgrade via `tk-convert` (`serde_json`). Turn off for a slim, serde-free build that only loads canonical `2.0` files. |
-//! | `http` | no | `from_pretrained`, which downloads and loads a `tokenizer.json` from the Hugging Face Hub. |
+//! | `convert` | yes | Loads older `1.0` `tokenizer.json` files by upgrading them in memory (pulls in `tk-convert` and `serde_json`). Turn off for a smaller, serde-free build that only reads `2.0` files. |
+//! | `http` | no | Loads `tokenizer.json` directly from the Hugging Face Hub (`from_pretrained`). |
 //! | `regex` | no | A regex engine (`fancy-regex`) for `Split` and `Replace` regex patterns that the built-in pre-tokenizer does not cover. Without it, those configs fail at load. Plain-string patterns work either way. |
 //!
 //! ## What rc0 does not have
@@ -130,11 +130,10 @@ pub use tk_convert::{
 // Single-step loaders (auto-canonicalizing legacy 1.0 -> 2.0 when `convert` is on).
 // ---------------------------------------------------------------------------
 
-/// Load a [`Tokenizer`] from a `tokenizer.json` file on disk.
+/// Load a [`Tokenizer`] from a `tokenizer.json` file.
 ///
-/// With the default `convert` feature enabled, legacy `1.0` configs are automatically
-/// canonicalized to `2.0` before loading. With `convert` disabled (for slim, serde-free builds),
-/// this reads canonical `2.0` files directly via [`from_json_file`].
+/// Upgrades legacy `1.0` configs automatically when the `convert` feature is enabled (default);
+/// otherwise reads canonical `2.0` files directly via [`from_json_file`].
 pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
     #[cfg(feature = "convert")]
     {
@@ -147,11 +146,10 @@ pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
     }
 }
 
-/// Load a [`Tokenizer`] from a `tokenizer.json` JSON string.
+/// Load a [`Tokenizer`] from a `tokenizer.json` string.
 ///
-/// With the default `convert` feature enabled, legacy `1.0` configs are automatically
-/// canonicalized to `2.0` before loading. With `convert` disabled (for slim, serde-free builds),
-/// this reads canonical `2.0` configs directly via [`from_json`].
+/// Upgrades legacy `1.0` configs automatically when the `convert` feature is enabled (default);
+/// otherwise reads canonical `2.0` JSON directly via [`from_json`].
 pub fn from_str(json: &str) -> Result<Tokenizer> {
     #[cfg(feature = "convert")]
     {
@@ -166,9 +164,8 @@ pub fn from_str(json: &str) -> Result<Tokenizer> {
 
 /// Load a [`Tokenizer`] from the UTF-8 bytes of a `tokenizer.json` file.
 ///
-/// With the default `convert` feature enabled, legacy `1.0` configs are automatically
-/// canonicalized to `2.0` before loading. With `convert` disabled, only canonical `2.0` configs
-/// are accepted.
+/// Upgrades legacy `1.0` configs automatically when the `convert` feature is enabled (default);
+/// otherwise only canonical `2.0` configs are accepted.
 pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Result<Tokenizer> {
     let json = std::str::from_utf8(bytes.as_ref())?;
     from_str(json)

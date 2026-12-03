@@ -23,12 +23,15 @@ The implementation is split across crates (each built on internal engines — `t
 - [`tk_encode`] — inference: the model engines and the full pipeline components
   ([`Normalizer`], [`PreTokenizer`], [`Model`], [`PostProcessor`], [`Decoder`]).
 - `tk_serialize` — the reader: `from_json_file` turns a canonical `tokenizer.json` into a
-  [`pipeline::Tokenizer`], with no serde anywhere.
-- [`tk_convert`] — the upgrade pass: [`canonicalize_file`] rewrites a `tokenizer.json` written by
-  an older version into the canonical form that reader accepts.
+  [`Tokenizer`], with no serde anywhere.
+- `tk_convert` — the upgrade pass (behind the default `convert` feature): `canonicalize_file`
+  rewrites a `tokenizer.json` written by an older version into the canonical form that reader
+  accepts.
 
-This `tokenizers` crate is a thin umbrella that re-exports them so existing `tokenizers::…`
-paths keep working.
+This `tokenizers` crate re-exports them under `tokenizers::…` and adds single-step loaders:
+[`from_file`], [`from_str`], [`from_bytes`], and (with `http`) `from_pretrained`. By default
+they accept both legacy `1.0` and canonical `2.0` files; disable `convert` for a smaller,
+serde-free build that only reads `2.0`.
 
 ### Using the rust crate
 
@@ -39,8 +42,9 @@ Add it to your `Cargo.toml`:
 tokenizers = "1.0.0"
 ```
 
-The default features cover inference: every model, normalizer and pre-tokenizer, batch encoding
-across threads, and writing a tokenizer back out as JSON.
+The default features cover inference: every model, normalizer and pre-tokenizer,
+multi-threaded batch encoding, automatic `1.0 → 2.0` config upgrades, and writing a tokenizer
+back out as JSON.
 
 Downloading from the Hugging Face Hub is opt-in:
 
@@ -68,14 +72,14 @@ tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
 | `unicode-scripts` | yes | The `UnicodeScripts` pre-tokenizer. |
 | `parallelism` | yes | Batch encoding across threads, with rayon. |
 | `serialize` | yes | Writing a tokenizer back out as `tokenizer.json` (`to_json`). Reading is always built. |
-| `convert` | yes | Automatic legacy `1.0 → 2.0` upgrade via `tk-convert` (`serde_json`). Turn off for a slim, serde-free build that only loads canonical `2.0` files. |
-| `http` | no | `from_pretrained`, which downloads and loads a `tokenizer.json` from the Hugging Face Hub. |
+| `convert` | yes | Loads older `1.0` `tokenizer.json` files by upgrading them in memory (pulls in `tk-convert` and `serde_json`). Turn off for a smaller, serde-free build that only reads `2.0` files. |
+| `http` | no | Loads `tokenizer.json` directly from the Hugging Face Hub (`from_pretrained`). |
 | `regex` | no | A regex engine (`fancy-regex`) for `Split` and `Replace` regex patterns that the built-in pre-tokenizer does not cover. Without it, those configs fail at load. Plain-string patterns work either way. |
 
 ### What rc0 does not have
 
 The mutable authoring surface — `Tokenizer::new`, the component setters, `add_tokens`, and
-`save` — is **not** in this release. `Tokenizer` is read-only once loaded: it encodes and
+`save` — is **not** in this release. [`Tokenizer`] is read-only once loaded: it encodes and
 decodes what a `tokenizer.json` describes (and can be serialized back out with `to_json`). See
 `REQUIRED_FOR_V1.md` at the repository root for the full list and why each one is deferred.
 

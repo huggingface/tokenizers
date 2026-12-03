@@ -10,7 +10,7 @@ The Rust implementation is split into focused crates so you can depend on the um
 
 | Crate | docs.rs | Purpose |
 | --- | --- | --- |
-| **`tokenizers`** | [docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/) | Umbrella crate providing single-step loaders (`from_file`, `from_str`, `from_pretrained`) and re-exporting inference (`tk-encode`), canonical JSON reading/writing (`tk-serialize`), and legacy `1.0 → 2.0` conversion (`tk-convert`). Start here unless you know you need less. |
+| **`tokenizers`** | [docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/) | Umbrella crate with one-line loaders (`from_file`, `from_str`, `from_bytes`, `from_pretrained`) and re-exports of `tk-encode`, `tk-serialize`, and `tk-convert`. Start here unless you need a narrower dependency. |
 | **`tk-encode`** | [docs.rs/tk-encode](https://docs.rs/tk-encode/latest/tk_encode/) | Core inference engine: `pipeline::Tokenizer`, models (`BPE`, `WordPiece`, `Unigram`, `WordLevel`), normalizers, pre-tokenizers, post-processors, decoders, `DecodeStream`, and parallel batching. |
 | **`tk-serialize`** | [docs.rs/tk-serialize](https://docs.rs/tk-serialize/latest/tk_serialize/) | Serde-free reader and writer for the canonical `2.0` `tokenizer.json` format (`from_json`, `from_json_file`, `to_json`). |
 | **`tk-convert`** | [docs.rs/tk-convert](https://docs.rs/tk-convert/latest/tk_convert/) | Pure JSON-to-JSON upgrade pass (`canonicalize_file`, `canonicalize_str`) converting legacy `1.0` `tokenizer.json` files to canonical `2.0`. |

@@ -19,13 +19,13 @@ tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
 
 <Tip>
 
-By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Performance and binary footprint](../guides/deployment).
+By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Performance and binary footprint](../guides/deployment).
 
 </Tip>
 
 ## Load a tokenizer from the HF Hub
 
-With the `http` feature enabled, download, cache, and load a model's `tokenizer.json` from the Hugging Face Hub in one step with `from_pretrained` (legacy `1.0` configs are automatically upgraded to canonical `2.0`):
+With the `http` feature enabled, `from_pretrained` downloads, caches, and loads a model's `tokenizer.json` from the Hugging Face Hub:
 
 ```rust
 fn main() -> tokenizers::Result<()> {
@@ -37,16 +37,17 @@ fn main() -> tokenizers::Result<()> {
 }
 ```
 
-To load a local `tokenizer.json` file or JSON string, use `tokenizers::from_file` or `tokenizers::from_str` (with default features, both upgrade legacy `1.0` configs to `2.0` automatically; with `default-features = false` / `convert` disabled, they read canonical `2.0` directly without `serde_json`):
+To load from a local file, string, or bytes, use `from_file`, `from_str`, or `from_bytes`:
 
 ```rust
-// Local file (loads both 1.0 and 2.0 by default; 2.0-only when `convert` feature is off)
 let tokenizer = tokenizers::from_file("tokenizer.json")?;
 ```
 
+Older `1.0` `tokenizer.json` files are upgraded automatically on load. If you disable the `convert` feature for a smaller build, only `2.0` files are accepted.
+
 <Tip>
 
-For private or gated repositories, pass `Some(FromPretrainedParameters::default().with_token("hf_..."))`, or set the `HF_TOKEN` environment variable.
+For private or gated repositories, pass `Some(tokenizers::FromPretrainedParameters::default().with_token("hf_..."))`, or set the `HF_TOKEN` environment variable.
 
 </Tip>
 

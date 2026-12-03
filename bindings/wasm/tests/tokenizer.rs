@@ -27,8 +27,7 @@ fn unwrap<T>(result: Result<T, impl Into<JsValue>>) -> T {
 }
 
 fn core_encode() -> Vec<u32> {
-    let tokenizer: pipeline::Tokenizer =
-        tokenizers::from_json(&tokenizers::canonicalize_str(BERT).unwrap()).unwrap();
+    let tokenizer: pipeline::Tokenizer = tokenizers::from_str(BERT).unwrap();
     let encodings = tokenizer
         .encode(TEXT, &EncodeOptions::default())
         .wait()

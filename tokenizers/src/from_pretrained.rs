@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use hf_hub::{HFClientBuilder, split_id};
+use hf_hub::{HFClient, split_id};
 
 use crate::{Result, Tokenizer, from_file};
 
@@ -40,11 +41,10 @@ impl FromPretrainedParameters {
     }
 }
 
-/// Download and cache `tokenizer.json` from the Hugging Face Hub and load it.
+/// Download, cache, and load `tokenizer.json` from the Hugging Face Hub.
 ///
-/// With the default `convert` feature enabled, legacy `1.0` configs are automatically
-/// canonicalized to `2.0` before loading. With `convert` disabled, only canonical `2.0` configs
-/// are accepted.
+/// Upgrades legacy `1.0` configs automatically when the `convert` feature is enabled (default);
+/// otherwise only canonical `2.0` configs are accepted.
 pub fn from_pretrained<S: AsRef<str>>(
     identifier: S,
     params: Option<FromPretrainedParameters>,
@@ -79,10 +79,10 @@ pub fn from_pretrained<S: AsRef<str>>(
         .into());
     }
 
-    // `HFClientBuilder::new()` is the `ApiBuilder::from_env()` of hf-hub 1.x: endpoint, cache dir
+    // `HFClient::builder()` is the `ApiBuilder::from_env()` of hf-hub 1.x: endpoint, cache dir
     // and token all fall back to the environment (`HF_ENDPOINT`, `HF_HOME`, `HF_TOKEN`) and to the
     // token file `huggingface-cli login` writes, and only at `build` time.
-    let mut builder = HFClientBuilder::new();
+    let mut builder = HFClient::builder().user_agent(format_user_agent(&params.user_agent));
     if let Some(token) = params.token {
         builder = builder.token(token);
     }
@@ -99,6 +99,30 @@ pub fn from_pretrained<S: AsRef<str>>(
         .send()?;
 
     from_file(path)
+}
+
+fn sanitize_user_agent(item: &str) -> Cow<'_, str> {
+    if item.contains(['/', ';']) {
+        Cow::Owned(item.replace(['/', ';'], "-"))
+    } else {
+        Cow::Borrowed(item)
+    }
+}
+
+fn format_user_agent(entries: &HashMap<String, String>) -> String {
+    let mut parts = vec![format!("tokenizers/{}", env!("CARGO_PKG_VERSION"))];
+    if let Ok(origin) = std::env::var("HF_HUB_USER_AGENT_ORIGIN")
+        && !origin.is_empty()
+    {
+        parts.push(origin);
+    }
+    let mut extra: Vec<String> = entries
+        .iter()
+        .map(|(k, v)| format!("{}/{}", sanitize_user_agent(k), sanitize_user_agent(v)))
+        .collect();
+    extra.sort();
+    parts.extend(extra);
+    parts.join("; ")
 }
 
 #[cfg(test)]
@@ -131,5 +155,16 @@ mod tests {
         assert_eq!(params.revision, "v1.0");
         assert_eq!(params.token.as_deref(), Some("hf_secret"));
         assert_eq!(params.user_agent, ua);
+    }
+
+    #[test]
+    fn format_user_agent_includes_crate_version_and_sanitized_entries() {
+        let mut ua = HashMap::new();
+        ua.insert("app/name".to_string(), "1.0;beta".to_string());
+        ua.insert("framework".to_string(), "candle".to_string());
+
+        let formatted = format_user_agent(&ua);
+        assert!(formatted.starts_with(&format!("tokenizers/{}", env!("CARGO_PKG_VERSION"))));
+        assert!(formatted.contains("app-name/1.0-beta; framework/candle"));
     }
 }
