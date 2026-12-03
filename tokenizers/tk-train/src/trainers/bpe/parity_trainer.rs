@@ -593,32 +593,20 @@ impl ParityBpeTrainer {
             counts.push(*count);
 
             for (is_first, is_last, c) in word.chars().with_first_and_last() {
-                let mut char_buf = [0; 4];
-                let char_key = CompactString::from(&*c.encode_utf8(&mut char_buf));
-                if w2id.contains_key(&char_key) {
-                    let prefix = (!is_first)
-                        .then_some(self.continuing_subword_prefix.as_deref())
-                        .flatten()
-                        .unwrap_or_default();
-                    let suffix = is_last
-                        .then_some(self.end_of_word_suffix.as_deref())
-                        .flatten()
-                        .unwrap_or_default();
-                    let mut token =
-                        CompactString::with_capacity(prefix.len() + c.len_utf8() + suffix.len());
-                    token.push_str(prefix);
-                    token.push(c);
-                    token.push_str(suffix);
+                let mut s = c.to_string();
+                if w2id.contains_key(&CompactString::from(&s)) {
+                    if !is_first && let Some(prefix) = &self.continuing_subword_prefix {
+                        s.insert_str(0, prefix);
+                    }
+                    if is_last && let Some(suffix) = &self.end_of_word_suffix {
+                        s.push_str(suffix);
+                    }
 
-                    let token_id = if let Some(&token_id) = w2id.get(&token) {
-                        token_id
-                    } else {
-                        let token_id = id2w.len() as u32;
-                        id2w.push(token.clone());
-                        w2id.insert(token, token_id);
-                        token_id
-                    };
-                    current_word.add(token_id, 1);
+                    if !w2id.contains_key(&CompactString::from(&s)) {
+                        id2w.push(CompactString::from(&s));
+                        w2id.insert(CompactString::from(&s), (id2w.len() - 1) as u32);
+                    }
+                    current_word.add(w2id[&CompactString::from(&s)], 1);
                 }
             }
             words.push(current_word);
@@ -640,18 +628,10 @@ impl ParityBpeTrainer {
                 let mut pair_counts: AHashMap<Pair, i64> = AHashMap::new();
                 let mut where_to_update: AHashMap<Pair, AHashSet<usize>> = AHashMap::new();
 
-                let mut chars = word.get_chars_iter();
-                let mut prev = match chars.next() {
-                    Some(c) => c,
-                    None => {
-                        return (pair_counts, where_to_update);
-                    }
-                };
-                for cur in chars {
-                    let cur_pair: Pair = (prev, cur);
+                for window in word.get_chars().windows(2) {
+                    let cur_pair: Pair = (window[0], window[1]);
                     *pair_counts.entry(cur_pair).or_default() += counts[i] as i64;
                     where_to_update.entry(cur_pair).or_default().insert(i);
-                    prev = cur;
                 }
 
                 (pair_counts, where_to_update)
@@ -1355,17 +1335,15 @@ impl ParityBpeTrainer {
             {
                 part_b = rest;
             }
-            let mut new_token = CompactString::with_capacity(part_a.len() + part_b.len());
-            new_token.push_str(part_a);
-            new_token.push_str(part_b);
-            let new_token_id = if let Some(&new_token_id) = word_to_id.get(&new_token) {
-                new_token_id
-            } else {
-                let new_token_id = id_to_word.len() as u32;
-                id_to_word.push(new_token.clone());
-                word_to_id.insert(new_token, new_token_id);
-                new_token_id
-            };
+            let new_token = format!("{part_a}{part_b}");
+            let new_token_id = word_to_id
+                .get(&CompactString::from(&new_token))
+                .copied()
+                .unwrap_or(id_to_word.len() as u32);
+            if !word_to_id.contains_key(&CompactString::from(&new_token)) {
+                id_to_word.push(CompactString::from(&new_token));
+                word_to_id.insert(CompactString::from(&new_token), new_token_id);
+            }
             merges.push((best_pair, new_token_id));
 
             if want_global {
@@ -1514,7 +1492,7 @@ impl ParityBpeTrainer {
         let word_start = WordPtr(words.as_mut_ptr());
 
         #[allow(clippy::type_complexity)]
-        let changes: Vec<(Vec<(Pair, i64)>, usize, i64)> = positions
+        let changes: Vec<(Vec<(Pair, i32)>, usize, i64)> = positions
             .maybe_par_iter()
             .map(|&i| unsafe {
                 // Edition ≥2021 closures capture the `.0` field (a non-Sync raw
@@ -1536,7 +1514,7 @@ impl ParityBpeTrainer {
         for (merge_changes, iw, reduction) in changes {
             length_reduction += reduction;
             for (change_pair, change) in merge_changes {
-                let count = change * counts[iw] as i64;
+                let count = change as i64 * counts[iw] as i64;
                 *pair_counts.entry(change_pair).or_default() += count;
                 if change > 0 {
                     where_to_update.entry(change_pair).or_default().insert(iw);

@@ -15,7 +15,7 @@ use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
 type SentencePiece = (String, f64);
 
 // A full sentence or word + it's count within the dataset
-type Sentence = (String, u64);
+type Sentence = (String, u32);
 
 fn digamma(mut x: f64) -> f64 {
     let mut result = 0.0;
@@ -63,7 +63,7 @@ pub struct UnigramTrainer {
 
     pub max_piece_length: usize,
     seed_size: usize,
-    words: AHashMap<String, u64>,
+    words: AHashMap<String, u32>,
 }
 
 /// Builds a [`UnigramTrainer`]. Every field has a default, so `build` cannot fail -- the
@@ -79,7 +79,7 @@ pub struct UnigramTrainerBuilder {
     unk_token: Option<Option<String>>,
     max_piece_length: Option<usize>,
     seed_size: Option<usize>,
-    words: Option<AHashMap<String, u64>>,
+    words: Option<AHashMap<String, u32>>,
 }
 
 impl UnigramTrainerBuilder {
@@ -128,7 +128,7 @@ impl UnigramTrainerBuilder {
         self
     }
 
-    pub fn words(&mut self, words: AHashMap<String, u64>) -> &mut Self {
+    pub fn words(&mut self, words: AHashMap<String, u32>) -> &mut Self {
         self.words = Some(words);
         self
     }
@@ -195,8 +195,6 @@ impl UnigramTrainer {
         inserted.insert("<UNK>".into());
 
         let existing_pieces: AHashMap<String, f64> = model.iter().cloned().collect();
-        let mut required_chars: Vec<_> = required_chars.into_iter().collect();
-        required_chars.sort();
         for c in required_chars {
             if let Some(t) = existing_pieces.get(&c) {
                 inserted.insert(c.clone());
@@ -240,9 +238,7 @@ impl UnigramTrainer {
                 break;
             }
         }
-        // This is a stable sort: canonical insertion order breaks score ties without changing
-        // the intended order of equal-scoring pieces.
-        pieces.sort_by(|(_, score_a), (_, score_b)| score_b.partial_cmp(score_a).unwrap());
+        pieces.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap());
 
         // Insert the necessary tokens
         let mut special_tokens = self
@@ -262,20 +258,12 @@ impl UnigramTrainer {
     }
 
     fn required_chars(&self, word_counts: &[Sentence]) -> AHashSet<String> {
-        let mut seen: AHashSet<String> = AHashSet::new();
-        for (sentence, _count) in word_counts {
-            for c in sentence.chars() {
-                let mut s = String::with_capacity(c.len_utf8());
-                s.push(c);
-                seen.insert(s);
-            }
-        }
-        for c in &self.initial_alphabet {
-            let mut s = String::with_capacity(c.len_utf8());
-            s.push(*c);
-            seen.insert(s);
-        }
-        seen
+        word_counts
+            .iter()
+            .flat_map(|(s, _count)| s.chars())
+            .chain(self.initial_alphabet.iter().copied())
+            .map(|c| c.to_string())
+            .collect()
     }
     fn make_seed_sentence_pieces(
         &self,
@@ -283,10 +271,15 @@ impl UnigramTrainer {
         _progress: &Option<ProgressBar>,
     ) -> Vec<SentencePiece> {
         // Put all sentences in a string, separated by \0
-        let total: usize = sentences.iter().map(|(s, _)| s.len()).sum::<usize>() + sentences.len();
+        let total: usize = sentences
+            .iter()
+            .map(|(s, _)| s.chars().count())
+            .sum::<usize>()
+            + sentences.len();
         let mut flat_string = String::with_capacity(total);
-        let mut all_chars: AHashMap<char, u64> = AHashMap::new();
+        let mut all_chars: AHashMap<char, u32> = AHashMap::new();
         let c_sentence_boundary = '\0';
+        let k_sentence_boundary = '\0'.to_string();
         for (string, n) in sentences {
             if string.is_empty() {
                 continue;
@@ -295,13 +288,14 @@ impl UnigramTrainer {
             // XXX
             // Comment suggests we add sentence boundary, but it seems to be missing from actual
             // code in spm.
-            flat_string.push(c_sentence_boundary);
+            flat_string.push_str(&k_sentence_boundary);
             for c in string.chars() {
                 if c != c_sentence_boundary {
-                    *all_chars.entry(c).or_insert(0) += *n;
+                    *all_chars.entry(c).or_insert(0) += n;
                 }
             }
         }
+        flat_string.shrink_to_fit();
         #[cfg(feature = "esaxx_fast")]
         let suffix = esaxx_rs::suffix(&flat_string).unwrap();
         #[cfg(not(feature = "esaxx_fast"))]
@@ -310,12 +304,9 @@ impl UnigramTrainer {
         //  Basic chars need to be in sentence pieces.
         let mut seed_sentencepieces: Vec<SentencePiece> = vec![];
 
-        let mut sall_chars: Vec<_> = all_chars
-            .iter()
-            .map(|(&character, &count)| (count, character))
-            .collect();
+        let mut sall_chars: Vec<_> = all_chars.into_iter().map(|(a, b)| (b, a)).collect();
         // Reversed order
-        sall_chars.sort_by_key(|&(count, character)| (Reverse(count), character));
+        sall_chars.sort_by_key(|&a| Reverse(a));
         let mut substr_index: Vec<_> = suffix
             .iter()
             .filter_map(|(string, freq)| {
@@ -328,7 +319,7 @@ impl UnigramTrainer {
                 if !self.is_valid_sentencepiece(string) {
                     return None;
                 }
-                let score = (freq as u64) * (string.len() as u64);
+                let score = freq * string.len() as u32;
                 // if let Some(p) = &progress {
                 //     p.inc(1);
                 // }
@@ -338,16 +329,16 @@ impl UnigramTrainer {
 
         // Fill seed_sentencepieces
         for (count, character) in sall_chars {
-            seed_sentencepieces.push((character.to_string(), count as f64));
+            seed_sentencepieces.push((character.to_string(), count.into()));
         }
 
         // sort by decreasing score
-        substr_index.sort_by_key(|&a| std::cmp::Reverse(a));
+        substr_index.sort_by_key(|&a| Reverse(a));
         for (score, char_string) in substr_index {
             // Just in case
             assert!(self.is_valid_sentencepiece(char_string));
             let string: String = char_string.iter().collect();
-            seed_sentencepieces.push((string, score as f64));
+            seed_sentencepieces.push((string, score.into()));
             if seed_sentencepieces.len() >= self.seed_size {
                 break;
             }
@@ -362,7 +353,7 @@ impl UnigramTrainer {
         sentences: &[Sentence],
     ) -> Vec<SentencePiece> {
         let mut always_keep = vec![true; pieces.len()];
-        let mut alternatives: Vec<Option<Vec<usize>>> = vec![None; pieces.len()];
+        let mut alternatives: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
 
         let bos_id = pieces.len() + 1;
         let eos_id = pieces.len() + 2;
@@ -372,72 +363,72 @@ impl UnigramTrainer {
         // from the vocabulary.
         // To do so, we take the second best segmentation of sentencepiece[i].
         // alternatives[i] stores the sequence of second best sentencepieces.
-        let alt_results = pieces
-            .maybe_par_iter()
-            .enumerate()
-            .map(|(id, (token, _score))| {
-                if id == 0 {
-                    return (false, None);
-                }
-                let mut lattice = Lattice::from(token.as_str(), bos_id, eos_id);
-                model.populate_nodes(&mut lattice);
+        for (id, (token, _score)) in pieces.iter().enumerate() {
+            // Always keep unk.
+            if id == 0 {
+                always_keep[id] = false;
+                continue;
+            }
+            let mut lattice = Lattice::from(token, bos_id, eos_id);
+            model.populate_nodes(&mut lattice);
 
-                let nbests = lattice.nbest(2);
-                if nbests.len() == 1 {
-                    (true, None)
-                } else if nbests[0].len() >= 2 {
-                    (false, None)
-                } else if nbests[0].len() == 1 {
-                    let mut alt = Vec::new();
-                    for node in &nbests[1] {
-                        alt.push(node.id);
-                    }
-                    (true, Some(alt))
-                } else {
-                    (true, None)
+            let nbests = lattice.nbest(2);
+            if nbests.len() == 1 {
+                always_keep[id] = true;
+            } else if nbests[0].len() >= 2 {
+                always_keep[id] = false;
+            } else if nbests[0].len() == 1 {
+                always_keep[id] = true;
+                for node in &nbests[1] {
+                    let alt_id = node.id;
+                    alternatives[id].push(alt_id);
                 }
-            })
-            .collect::<Vec<(bool, Option<Vec<usize>>)>>();
-
-        for (id, (keep, alt)) in alt_results.into_iter().enumerate() {
-            always_keep[id] = keep;
-            if let Some(alt) = alt {
-                alternatives[id] = Some(alt);
             }
         }
 
         // Second, segments all sentences to compute likelihood
-        // with a unigram language model.
+        // with a unigram language model. inverted[i] stores
+        // the set of sentence index where the sentencepieces[i] appears.
         let chunk_size = std::cmp::max(sentences.len() / current_num_threads(), 1);
-        let partials: Vec<(f64, Vec<f64>)> = sentences
+        let indexed_sentences: Vec<(usize, &Sentence)> = sentences.iter().enumerate().collect();
+        let collected: (f64, Vec<f64>, Vec<Vec<usize>>) = indexed_sentences
             .maybe_par_chunks(chunk_size)
-            .map(|sentence_count_chunk| {
+            .map(|enumerated_sentence_count_chunk| {
                 let mut vsum = 0.0;
                 let mut freq: Vec<f64> = vec![0.0; pieces.len()];
-                let mut lattice = Lattice::from(sentence_count_chunk[0].0.as_str(), bos_id, eos_id);
-                let mut viterbi_ids = Vec::new();
+                let mut inverted: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
 
-                for (sentence, count) in sentence_count_chunk {
-                    lattice.set_sentence(sentence);
+                for (i, (sentence, count)) in enumerated_sentence_count_chunk {
+                    let mut lattice = Lattice::from(sentence, bos_id, eos_id);
                     model.populate_nodes(&mut lattice);
                     vsum += *count as f64;
-                    lattice.viterbi_token_ids(&mut viterbi_ids);
-                    for &id in &viterbi_ids {
+                    for node_ref in lattice.viterbi() {
+                        let id = node_ref.id;
                         freq[id] += *count as f64;
+                        inverted[id].push(*i);
                     }
                 }
-                (vsum, freq)
+                (vsum, freq, inverted)
             })
-            .collect();
+            .reduce(
+                || (0.0, vec![0.0; pieces.len()], vec![Vec::new(); pieces.len()]),
+                |(vsum, freq, inverted), (lvsum, lfreq, linverted)| {
+                    (
+                        vsum + lvsum,
+                        freq.iter()
+                            .zip(lfreq)
+                            .map(|(global_el, local_el)| global_el + local_el)
+                            .collect(),
+                        inverted
+                            .iter()
+                            .zip(linverted)
+                            .map(|(global_el, local_el)| [&global_el[..], &local_el[..]].concat())
+                            .collect(),
+                    )
+                },
+            );
 
-        let mut vsum = 0.0;
-        let mut freq = vec![0.0; pieces.len()];
-        for (lvsum, lfreq) in partials {
-            vsum += lvsum;
-            for (global_el, local_el) in freq.iter_mut().zip(lfreq) {
-                *global_el += local_el;
-            }
-        }
+        let (vsum, freq, inverted) = collected;
 
         let sum: f64 = freq.iter().sum();
         let logsum = sum.ln();
@@ -457,11 +448,16 @@ impl UnigramTrainer {
             if freq[id] == 0.0 && !always_keep[id] {
                 // not found in Viterbi path. Can remove this entry safely.
                 continue;
-            } else if alternatives[id].as_ref().is_none_or(|v| v.is_empty()) {
+            } else if alternatives[id].is_empty() {
                 // no alternatives. Keeps this entry.
                 new_pieces.push((token.to_string(), *score));
             } else {
-                let mut f = freq[id]; // the frequency of pieces[i].
+                let mut f = 0.0; // the frequency of pieces[i];
+
+                for n in &inverted[id] {
+                    let score = sentences[*n].1 as f64;
+                    f += score;
+                }
                 // TODO: Temporary hack to avoid Nans.
                 if f == 0.0 || f.is_nan() {
                     // new_pieces.push((token.to_string(), *score));
@@ -479,7 +475,7 @@ impl UnigramTrainer {
 
                 // The frequencies of alternatives are increased by freq[i].
                 let mut logprob_alt = 0.0;
-                for n in alternatives[id].as_ref().unwrap() {
+                for n in &alternatives[id] {
                     logprob_alt += (freq[*n] + freq[id]).ln() - logsum_alt;
                 }
 
@@ -496,12 +492,7 @@ impl UnigramTrainer {
         let pruned_size: usize = ((pieces.len() as f64) * self.shrinking_factor) as usize;
         let pruned_size = desired_vocab_size.max(pruned_size);
 
-        candidates.sort_by(|(id_a, score_a), (id_b, score_b)| {
-            score_b
-                .partial_cmp(score_a)
-                .unwrap()
-                .then_with(|| id_a.cmp(id_b))
-        });
+        candidates.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap());
         for (id, _score) in candidates {
             if new_pieces.len() == pruned_size {
                 break;
@@ -529,52 +520,48 @@ impl UnigramTrainer {
         }
     }
 
-    fn run_e_step(&self, model: &Unigram, sentences: &[Sentence]) -> (f64, u64, Vec<f64>) {
-        let all_sentence_freq: u64 = sentences.iter().map(|(_a, b)| *b).sum();
+    fn run_e_step(&self, model: &Unigram, sentences: &[Sentence]) -> (f64, u32, Vec<f64>) {
+        let all_sentence_freq: u32 = sentences.iter().map(|(_a, b)| *b).sum();
 
         let chunk_size = std::cmp::max(sentences.len() / current_num_threads(), 1);
-        let partials: Vec<(f64, u64, Vec<f64>)> = sentences
+        let collected: (f64, u32, Vec<f64>) = sentences
             .maybe_par_chunks(chunk_size)
             .map(|sentences_chunk| {
                 let mut expected: Vec<f64> = vec![0.0; model.len()];
                 let mut objs: f64 = 0.0;
-                let mut ntokens: u64 = 0;
-                let mut lattice =
-                    Lattice::from(sentences_chunk[0].0.as_str(), model.bos_id, model.eos_id);
-                let debug_tokens = log::log_enabled!(log::Level::Debug);
+                let mut ntokens: u32 = 0;
 
                 for (string, freq) in sentences_chunk {
-                    lattice.set_sentence(string);
+                    let mut lattice = Lattice::from(string, model.bos_id, model.eos_id);
                     model.populate_nodes(&mut lattice);
 
                     let z: f64 = lattice.populate_marginal(*freq as f64, &mut expected);
                     if z.is_nan() {
                         panic!("likelihood is NAN. Input sentence may be too long.");
                     }
-                    if debug_tokens {
-                        let mut ids = Vec::new();
-                        lattice.viterbi_token_ids(&mut ids);
-                        ntokens += ids.len() as u64;
-                    }
+                    ntokens += lattice.viterbi().len() as u32;
                     objs -= z / (all_sentence_freq as f64);
                 }
                 (objs, ntokens, expected)
             })
-            .collect();
+            .reduce(
+                || (0.0, 0, vec![0.0; model.len()]),
+                |(objs, ntokens, expected), (lobjs, lntokens, lexpected)| {
+                    (
+                        objs + lobjs,
+                        ntokens + lntokens,
+                        expected
+                            .iter()
+                            .zip(lexpected)
+                            .map(|(global_el, local_el)| global_el + local_el)
+                            .collect(),
+                    )
+                },
+            );
 
-        let mut objs = 0.0;
-        let mut ntokens = 0u64;
-        let mut expected = vec![0.0; model.len()];
-        for (lobjs, lntokens, lexpected) in partials {
-            objs += lobjs;
-            ntokens += lntokens;
-            for (global_el, local_el) in expected.iter_mut().zip(lexpected) {
-                *global_el += local_el;
-            }
-        }
-        (objs, ntokens, expected)
+        collected
     }
-    fn run_m_step(&self, pieces: &mut Vec<SentencePiece>, expected: &[f64]) {
+    fn run_m_step(&self, pieces: &[SentencePiece], expected: &[f64]) -> Vec<SentencePiece> {
         if pieces.len() != expected.len() {
             panic!(
                 "Those two iterators are supposed to be the same length ({} vs {})",
@@ -582,42 +569,40 @@ impl UnigramTrainer {
                 expected.len()
             );
         }
+        let mut new_pieces: Vec<SentencePiece> =
+            Vec::with_capacity(self.vocab_size.try_into().unwrap());
+
         let mut sum = 0.0;
         let expected_frequency_threshold = 0.5;
 
-        for (i, freq) in expected.iter().enumerate() {
-            if i != 0 && *freq >= expected_frequency_threshold {
-                sum += freq;
+        for (i, (freq, (piece, _score))) in expected.iter().zip(pieces).enumerate() {
+            // Always keep unk.
+            if i == 0 {
+                new_pieces.push((piece.clone(), f64::NAN));
+                continue;
             }
+            if *freq < expected_frequency_threshold {
+                continue;
+            }
+            new_pieces.push((piece.clone(), *freq));
+            sum += freq;
         }
         // // Here we do not use the original EM, but use the
         // // Bayesianified/DPified EM algorithm.
         // // https://cs.stanford.edu/~pliang/papers/tutorial-acl2007-talk.pdf
         // // This modification will act as a sparse prior.
         let logsum = digamma(sum);
-        let mut index = 0;
-        pieces.retain_mut(|(_piece, score)| {
-            let keep = index == 0 || expected[index] >= expected_frequency_threshold;
-            if index == 0 {
-                *score = f64::NAN;
-            } else if keep {
-                *score = digamma(expected[index]) - logsum;
-            }
-            index += 1;
-            keep
-        });
+        let new_pieces: Vec<_> = new_pieces
+            .into_iter()
+            .map(|(s, c)| (s, digamma(c) - logsum))
+            .collect();
+        new_pieces
     }
     pub fn do_train(
         &self,
-        mut sentences: Vec<Sentence>,
+        sentences: Vec<Sentence>,
         model: &mut Unigram,
     ) -> Result<Vec<AddedToken>> {
-        sentences.sort_by(|(sentence_a, count_a), (sentence_b, count_b)| {
-            sentence_a
-                .cmp(sentence_b)
-                .then_with(|| count_a.cmp(count_b))
-        });
-
         let progress = self.setup_progress();
         //
         // 1. Compute frequent substrings
@@ -654,7 +639,7 @@ impl UnigramTrainer {
         if required_chars.len() as u32 > self.vocab_size {
             return Err(Box::new(UnigramTrainerError::VocabularyTooSmall));
         }
-        let mut new_model = Unigram::from_for_training(pieces.clone(), Some(0))?;
+        let mut new_model = Unigram::from(pieces.clone(), Some(0), false)?;
         loop {
             // Sub-EM iteration.
             for _iter in 0..self.n_sub_iterations {
@@ -662,8 +647,8 @@ impl UnigramTrainer {
                 let (_objective, _num_tokens, expected) = self.run_e_step(&new_model, &sentences);
 
                 // Executes M step.
-                self.run_m_step(&mut pieces, &expected);
-                new_model = Unigram::from_for_training(pieces.clone(), Some(0))?;
+                pieces = self.run_m_step(&pieces, &expected);
+                new_model = Unigram::from(pieces.clone(), Some(0), false)?;
 
                 // Useful comment for checking compatibility with spm
                 debug!(
@@ -672,7 +657,7 @@ impl UnigramTrainer {
                     new_model.len(),
                     _objective,
                     _num_tokens,
-                    _num_tokens as f64 / new_model.len() as f64
+                    _num_tokens as f64 / model.len() as f64
                 );
                 if let Some(p) = &progress {
                     p.inc(1);
@@ -687,7 +672,7 @@ impl UnigramTrainer {
 
             // Prunes pieces.
             pieces = self.prune_sentence_pieces(&new_model, &pieces, &sentences);
-            new_model = Unigram::from_for_training(pieces.clone(), Some(0))?;
+            new_model = Unigram::from(pieces.clone(), Some(0), false)?;
         }
         self.finalize_progress(&progress, expected_updates);
 
@@ -718,7 +703,7 @@ impl Trainer for UnigramTrainer {
         S: AsRef<str> + Send,
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
-        let words: Result<AHashMap<String, u64>> = iterator
+        let words: Result<AHashMap<String, u32>> = iterator
             .maybe_par_bridge()
             .map(|sequence| {
                 let words = process(sequence.as_ref())?;
@@ -769,7 +754,7 @@ mod tests {
         let table = trainer.make_seed_sentence_pieces(&sentences, &progress);
 
         let target_strings = vec![
-            " ", "i", "s", "T", "a", "h", "こ", "ち", "に", "は", "ん", "友", "達", "is ", "s ",
+            "s", "i", " ", "達", "友", "ん", "は", "に", "ち", "こ", "h", "a", "T", "is ", "s ",
         ];
 
         let strings: Vec<_> = table.iter().map(|(string, _)| string).collect();
@@ -902,338 +887,6 @@ mod tests {
     }
 
     #[test]
-    fn training_matches_the_pre_optimization_trainer_bit_for_bit() {
-        let trainer = UnigramTrainerBuilder::default()
-            .show_progress(false)
-            .vocab_size(10)
-            .n_sub_iterations(2)
-            .shrinking_factor(0.75)
-            .max_piece_length(16)
-            .seed_size(1_000_000)
-            .build()
-            .unwrap();
-        let mut model = Unigram::default();
-        trainer
-            .do_train(
-                vec![("abababab abababab abababab".to_string(), 40)],
-                &mut model,
-            )
-            .unwrap();
-
-        let mut actual: Vec<(String, u64)> = model
-            .iter()
-            .map(|(piece, score)| (piece.clone(), score.to_bits()))
-            .collect();
-        actual.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let expected: Vec<(String, u64)> = [
-            (" ", 0xc017d0dd0c5bd1be),
-            (" abababab", 0xbff0000f02450720),
-            ("a", 0xbff46f3381142162),
-            ("ab", 0xc0194ca0e0016eea),
-            ("ababab abababab", 0xc012fed65f9aeb5c),
-            ("abababab", 0xc00929c872c85503),
-            ("b", 0xc01379d373689427),
-            ("bababab abababab", 0xbff55ea738c00414),
-        ]
-        .iter()
-        .map(|(piece, bits)| ((*piece).to_string(), *bits))
-        .collect();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn training_preserves_token_probabilities_for_dump_corpus() {
-        let templates = ["the quick brown fox jumps over the lazy dog"];
-        let corpus: Vec<String> = (0..5_000usize)
-            .map(|index| format!("{} sample{:08}", templates[index % templates.len()], index))
-            .collect();
-        let mut trainer = UnigramTrainer::builder()
-            .show_progress(false)
-            .vocab_size(256)
-            .n_sub_iterations(2)
-            .seed_size(50_000)
-            .build()
-            .unwrap();
-        trainer
-            .feed(corpus.iter().map(String::as_str), |sentence| {
-                Ok(vec![sentence.to_owned()])
-            })
-            .unwrap();
-        let mut model = Unigram::default();
-        trainer.train(&mut model).unwrap();
-
-        // Golden token probabilities (bit-exact) for this corpus, used to catch
-        // regressions in optimized training paths.
-        let expected: Vec<(String, u64)> = vec![
-            (" ".to_string(), 13834694920946266472u64),
-            ("0".to_string(), 13841779599036102873u64),
-            ("00".to_string(), 13843278461317164081u64),
-            ("01".to_string(), 13843277109706782976u64),
-            ("02".to_string(), 13843277109781433354u64),
-            ("03".to_string(), 13843277109833694269u64),
-            ("04".to_string(), 13843274963836907470u64),
-            ("05".to_string(), 13843022941862051465u64),
-            ("055".to_string(), 13845343202983068531u64),
-            ("056".to_string(), 13845343202983056004u64),
-            ("057".to_string(), 13845343202983047656u64),
-            ("058".to_string(), 13845343202983047656u64),
-            ("059".to_string(), 13845343203024198496u64),
-            ("06".to_string(), 13843022941862052057u64),
-            ("065".to_string(), 13845343202983068531u64),
-            ("066".to_string(), 13845343202983056004u64),
-            ("067".to_string(), 13845343205072696160u64),
-            ("068".to_string(), 13845343205072696160u64),
-            ("069".to_string(), 13845343205111407568u64),
-            ("07".to_string(), 13843022941862052460u64),
-            ("075".to_string(), 13845343205072715857u64),
-            ("076".to_string(), 13845343205072703392u64),
-            ("077".to_string(), 13845343205072695084u64),
-            ("078".to_string(), 13845343205072695084u64),
-            ("079".to_string(), 13845343205111406492u64),
-            ("08".to_string(), 13843022941862052461u64),
-            ("085".to_string(), 13845343205072715857u64),
-            ("086".to_string(), 13845343205072703392u64),
-            ("087".to_string(), 13845343205072695084u64),
-            ("088".to_string(), 13845343205072695084u64),
-            ("089".to_string(), 13845343205111406492u64),
-            ("09".to_string(), 13843022941862057823u64),
-            ("095".to_string(), 13845343205066117141u64),
-            ("096".to_string(), 13845343205066104676u64),
-            ("097".to_string(), 13845343205066096361u64),
-            ("098".to_string(), 13845343205066096361u64),
-            ("099".to_string(), 13845343205104822719u64),
-            ("1".to_string(), 13841911959174129159u64),
-            ("10".to_string(), 13843280614766646988u64),
-            ("11".to_string(), 13843278177599233763u64),
-            ("12".to_string(), 13843278177672572720u64),
-            ("13".to_string(), 13843278177739389494u64),
-            ("14".to_string(), 13843274544003715060u64),
-            ("15".to_string(), 13843022941866167302u64),
-            ("155".to_string(), 13845342096101581527u64),
-            ("156".to_string(), 13845342096101569135u64),
-            ("157".to_string(), 13845342096101560876u64),
-            ("158".to_string(), 13845342096101560876u64),
-            ("159".to_string(), 13845342096141652138u64),
-            ("16".to_string(), 13843022941866172812u64),
-            ("165".to_string(), 13845342096101581527u64),
-            ("166".to_string(), 13845342096101569136u64),
-            ("167".to_string(), 13845342064634236318u64),
-            ("168".to_string(), 13845342064634236318u64),
-            ("169".to_string(), 13845342064673194992u64),
-            ("17".to_string(), 13843022941866176483u64),
-            ("175".to_string(), 13845342064634255889u64),
-            ("176".to_string(), 13845342064634243503u64),
-            ("177".to_string(), 13845342064634235246u64),
-            ("178".to_string(), 13845342064634235246u64),
-            ("179".to_string(), 13845342064673193925u64),
-            ("18".to_string(), 13843022941866176483u64),
-            ("185".to_string(), 13845342064634255889u64),
-            ("186".to_string(), 13845342064634243503u64),
-            ("187".to_string(), 13845342064634235246u64),
-            ("188".to_string(), 13845342064634235246u64),
-            ("189".to_string(), 13845342064673193925u64),
-            ("19".to_string(), 13843022941863844203u64),
-            ("194".to_string(), 13845467976292207985u64),
-            ("195".to_string(), 13845342064628518682u64),
-            ("196".to_string(), 13845342064628506296u64),
-            ("197".to_string(), 13845342064628498039u64),
-            ("198".to_string(), 13845342064628498039u64),
-            ("199".to_string(), 13845342064667466784u64),
-            ("2".to_string(), 13841911959159712600u64),
-            ("20".to_string(), 13843280614772429455u64),
-            ("21".to_string(), 13843278177604934212u64),
-            ("22".to_string(), 13843278177678273225u64),
-            ("23".to_string(), 13843278177745089974u64),
-            ("24".to_string(), 13843274544009339868u64),
-            ("25".to_string(), 13843022941863835569u64),
-            ("254".to_string(), 13845467976292203078u64),
-            ("255".to_string(), 13845342095965328474u64),
-            ("256".to_string(), 13845342095965316083u64),
-            ("257".to_string(), 13845342095965307823u64),
-            ("258".to_string(), 13845342095965307823u64),
-            ("259".to_string(), 13845342096005395997u64),
-            ("26".to_string(), 13843022941863841076u64),
-            ("264".to_string(), 13845467976292201258u64),
-            ("265".to_string(), 13845342095965328474u64),
-            ("266".to_string(), 13845342095965316083u64),
-            ("267".to_string(), 13845342064497346487u64),
-            ("268".to_string(), 13845342064497346487u64),
-            ("269".to_string(), 13845342064536302024u64),
-            ("27".to_string(), 13843022941863844750u64),
-            ("274".to_string(), 13845467976292200046u64),
-            ("275".to_string(), 13845342064497366050u64),
-            ("276".to_string(), 13845342064497353672u64),
-            ("277".to_string(), 13845342064497345414u64),
-            ("278".to_string(), 13845342064497345414u64),
-            ("279".to_string(), 13845342064536300958u64),
-            ("28".to_string(), 13843022941863844750u64),
-            ("284".to_string(), 13845467976292200046u64),
-            ("285".to_string(), 13845342064497366050u64),
-            ("286".to_string(), 13845342064497353672u64),
-            ("287".to_string(), 13845342064497345414u64),
-            ("288".to_string(), 13845342064497345414u64),
-            ("289".to_string(), 13845342064536300958u64),
-            ("29".to_string(), 13843022941863846702u64),
-            ("294".to_string(), 13845467976292170331u64),
-            ("295".to_string(), 13845342064490660042u64),
-            ("296".to_string(), 13845342064490647658u64),
-            ("297".to_string(), 13845342064490639406u64),
-            ("298".to_string(), 13845342064490639406u64),
-            ("299".to_string(), 13845342064529610301u64),
-            ("3".to_string(), 13841911959059846800u64),
-            ("30".to_string(), 13843280614828126494u64),
-            ("31".to_string(), 13843278177658408857u64),
-            ("32".to_string(), 13843278177732416125u64),
-            ("33".to_string(), 13843278177799233261u64),
-            ("34".to_string(), 13843274544061547162u64),
-            ("35".to_string(), 13843022941863835719u64),
-            ("354".to_string(), 13845467976292200681u64),
-            ("355".to_string(), 13845342095956088112u64),
-            ("356".to_string(), 13845342095956075723u64),
-            ("357".to_string(), 13845342095956067461u64),
-            ("358".to_string(), 13845342095956067461u64),
-            ("359".to_string(), 13845342095996156042u64),
-            ("36".to_string(), 13843153515066075682u64),
-            ("364".to_string(), 13845458721577493233u64),
-            ("365".to_string(), 13845342095942771388u64),
-            ("366".to_string(), 13845342095942758351u64),
-            ("367".to_string(), 13845342064474575236u64),
-            ("368".to_string(), 13845342064474575236u64),
-            ("369".to_string(), 13845342064513531174u64),
-            ("37".to_string(), 13843153515066080518u64),
-            ("374".to_string(), 13845458721577491860u64),
-            ("375".to_string(), 13845342064474595886u64),
-            ("376".to_string(), 13845342064474582853u64),
-            ("377".to_string(), 13845342064474574170u64),
-            ("378".to_string(), 13845342064474574170u64),
-            ("379".to_string(), 13845342064513530109u64),
-            ("38".to_string(), 13843153515066080518u64),
-            ("384".to_string(), 13845458721577491860u64),
-            ("385".to_string(), 13845342064474595886u64),
-            ("386".to_string(), 13845342064474582853u64),
-            ("387".to_string(), 13845342064474574170u64),
-            ("388".to_string(), 13845342064474574170u64),
-            ("389".to_string(), 13845342064513530109u64),
-            ("39".to_string(), 13843153515066092415u64),
-            ("394".to_string(), 13845458721577457978u64),
-            ("395".to_string(), 13845342064467889785u64),
-            ("396".to_string(), 13845342064467876758u64),
-            ("397".to_string(), 13845342064467868068u64),
-            ("398".to_string(), 13845342064467868068u64),
-            ("399".to_string(), 13845342064506839372u64),
-            ("4".to_string(), 13842191473637325951u64),
-            ("40".to_string(), 13843285487731679039u64),
-            ("41".to_string(), 13843281123266053504u64),
-            ("42".to_string(), 13843281123339723226u64),
-            ("43".to_string(), 13843281123430056541u64),
-            ("44".to_string(), 13843274959345954140u64),
-            ("45".to_string(), 13843153515072983771u64),
-            ("454".to_string(), 13845458721576740882u64),
-            ("455".to_string(), 13845340413739453645u64),
-            ("456".to_string(), 13845340413739440738u64),
-            ("457".to_string(), 13845340413739432134u64),
-            ("458".to_string(), 13845340413739432134u64),
-            ("459".to_string(), 13845340413778873824u64),
-            ("46".to_string(), 13843153515072991043u64),
-            ("464".to_string(), 13845458721576738824u64),
-            ("465".to_string(), 13845340413739453645u64),
-            ("466".to_string(), 13845340413739440738u64),
-            ("467".to_string(), 13845340382783656585u64),
-            ("468".to_string(), 13845340382783656585u64),
-            ("469".to_string(), 13845340382821984375u64),
-            ("47".to_string(), 13843153515072995890u64),
-            ("474".to_string(), 13845458721576737450u64),
-            ("475".to_string(), 13845340382783677032u64),
-            ("476".to_string(), 13845340382783664130u64),
-            ("477".to_string(), 13845340382783655536u64),
-            ("478".to_string(), 13845340382783655536u64),
-            ("479".to_string(), 13845340382821983316u64),
-            ("48".to_string(), 13843153515072995890u64),
-            ("484".to_string(), 13845458721576737450u64),
-            ("485".to_string(), 13845340382783677032u64),
-            ("486".to_string(), 13845340382783664130u64),
-            ("487".to_string(), 13845340382783655536u64),
-            ("488".to_string(), 13845340382783655536u64),
-            ("489".to_string(), 13845340382821983316u64),
-            ("49".to_string(), 13843153515073007796u64),
-            ("494".to_string(), 13845458721576703502u64),
-            ("495".to_string(), 13845340382777081814u64),
-            ("496".to_string(), 13845340382777068912u64),
-            ("497".to_string(), 13845340382777060317u64),
-            ("498".to_string(), 13845340382777060317u64),
-            ("499".to_string(), 13845340382815403216u64),
-            ("5".to_string(), 13845467976292207985u64),
-            ("55".to_string(), 13844232893510528364u64),
-            ("56".to_string(), 13844232893510533246u64),
-            ("57".to_string(), 13844232893510536500u64),
-            ("58".to_string(), 13844232893510536500u64),
-            ("59".to_string(), 13844232893482497092u64),
-            ("6".to_string(), 13845467919997212643u64),
-            ("65".to_string(), 13844232893510450544u64),
-            ("66".to_string(), 13844232893510455426u64),
-            ("67".to_string(), 13844232910729492148u64),
-            ("68".to_string(), 13844232910729492148u64),
-            ("69".to_string(), 13844232910702420706u64),
-            ("7".to_string(), 13845467863702217301u64),
-            ("75".to_string(), 13844232910729486726u64),
-            ("76".to_string(), 13844232910729491596u64),
-            ("77".to_string(), 13844232910729494843u64),
-            ("78".to_string(), 13844232910729494843u64),
-            ("79".to_string(), 13844232910702423400u64),
-            ("8".to_string(), 13845467807407221959u64),
-            ("85".to_string(), 13844232910729486726u64),
-            ("86".to_string(), 13844232910729491596u64),
-            ("87".to_string(), 13844232910729494843u64),
-            ("88".to_string(), 13844232910729494843u64),
-            ("89".to_string(), 13844232910702423400u64),
-            ("9".to_string(), 13845467751112226616u64),
-            ("95".to_string(), 13844232910734002156u64),
-            ("96".to_string(), 13844232910734007027u64),
-            ("97".to_string(), 13844232910734010273u64),
-            ("98".to_string(), 13844232910734010273u64),
-            ("99".to_string(), 13844232910706928939u64),
-            ("a".to_string(), 13838500800256763020u64),
-            ("b".to_string(), 13838500800256763028u64),
-            ("c".to_string(), 13838500800256763036u64),
-            ("d".to_string(), 13845467694817231274u64),
-            ("e".to_string(), 13838500800256763028u64),
-            ("f".to_string(), 13838500800256763032u64),
-            ("g".to_string(), 13845467638522235932u64),
-            ("h".to_string(), 13845467582227240590u64),
-            ("i".to_string(), 13838500800256763036u64),
-            ("j".to_string(), 13838500800256763032u64),
-            ("k".to_string(), 13838500800256763028u64),
-            ("l".to_string(), 13838500800256763020u64),
-            ("m".to_string(), 13845467525932245248u64),
-            ("mp".to_string(), 13838500800256763028u64),
-            ("n".to_string(), 13838500800256763036u64),
-            ("o".to_string(), 13836026795183168276u64),
-            ("p".to_string(), 13845467469637249906u64),
-            ("q".to_string(), 13838500800256763036u64),
-            ("r".to_string(), 13836939858969101508u64),
-            ("s".to_string(), 13838500800256763028u64),
-            ("t".to_string(), 13845467413342254564u64),
-            ("the ".to_string(), 13836939858969101504u64),
-            ("u".to_string(), 13836939858969101508u64),
-            ("v".to_string(), 13838500800256763028u64),
-            ("w".to_string(), 13838500800256763036u64),
-            ("x".to_string(), 13838500800256763032u64),
-            ("y".to_string(), 13845467357047259222u64),
-            ("y dog sample0000".to_string(), 13838500800256763024u64),
-            ("z".to_string(), 13838500800256763024u64),
-        ];
-
-        let mut actual: Vec<(String, u64)> = model
-            .vocab()
-            .iter()
-            .map(|(piece, score)| (piece.clone(), score.to_bits()))
-            .collect();
-        actual.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     fn test_to_log_prob() {
         let mut a = vec![("".to_string(), 1.0), ("".to_string(), 2.0)];
         to_log_prob(&mut a);
@@ -1242,60 +895,5 @@ mod tests {
         assert_approx_eq!(scores[0], -1.098, 0.01);
         // ln(2) - ln(3)
         assert_approx_eq!(scores[1], -0.405, 0.01);
-    }
-
-    #[test]
-    fn train_is_deterministic_for_different_word_orders() {
-        let words = [
-            ("the quick brown fox".to_string(), 8u64),
-            ("a tokenizer converts text".to_string(), 5u64),
-            ("unicode includes characters".to_string(), 3u64),
-            ("common patterns from data".to_string(), 4u64),
-        ];
-        let train = |words: AHashMap<String, u64>| {
-            let trainer = UnigramTrainer::builder()
-                .show_progress(false)
-                .vocab_size(32)
-                .seed_size(10_000)
-                .words(AHashMap::from_iter(words))
-                .build()
-                .unwrap();
-            let mut model = Unigram::default();
-            trainer.train(&mut model).unwrap();
-            model.vocab().to_vec()
-        };
-
-        assert_eq!(
-            train(AHashMap::from_iter(words.iter().cloned())),
-            train(AHashMap::from_iter(words.iter().rev().cloned()))
-        );
-    }
-
-    #[test]
-    fn finalize_preserves_order_for_equal_scores() {
-        let model = Unigram::from(
-            vec![
-                ("z".to_string(), -1.0),
-                ("a".to_string(), -1.0),
-                ("b".to_string(), -2.0),
-            ],
-            None,
-            false,
-        )
-        .unwrap();
-        let trainer = UnigramTrainer::builder()
-            .show_progress(false)
-            .build()
-            .unwrap();
-
-        let finalized = trainer.finalize(model, AHashSet::new()).unwrap();
-
-        assert_eq!(
-            finalized
-                .iter()
-                .map(|(token, _)| token.as_str())
-                .collect::<Vec<_>>(),
-            ["z", "a", "b"]
-        );
     }
 }

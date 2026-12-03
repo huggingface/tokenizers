@@ -430,9 +430,9 @@ impl AddedVocabulary {
                 continue;
             }
             let id = existing.unwrap_or_else(|| {
-                let id = next_id;
+                let i = next_id;
                 next_id += 1;
-                id
+                i
             });
             let declared = (form != token.content.as_bytes()).then(|| token.content.clone());
             let entry = Entry {
