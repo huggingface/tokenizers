@@ -140,10 +140,10 @@ print(compiled.decode_tokens(encoding.ids))
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::{EncodeOptions, Token};
+use tokenizers::pipeline::EncodeOptions;
 
 let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
-let ids = Token::cast_slice(encodings[0].ids());
+let ids = encodings[0].ids();
 
 // Decode one sequence (true = skip special tokens)
 let text = tokenizer.decode(ids, true)?;
@@ -240,12 +240,12 @@ chunk = stream.step(compiled, [9707, 11])
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::{DecodeStream, EncodeOptions, Token};
+use tokenizers::pipeline::{DecodeStream, EncodeOptions};
 
 let encodings = tokenizer
     .encode("Hello, streaming world! 😁", &EncodeOptions::default())
     .wait()?;
-let ids = Token::cast_slice(encodings[0].ids());
+let ids = encodings[0].ids();
 
 let mut stream = DecodeStream::new(Vec::new(), true);
 for &id in ids {

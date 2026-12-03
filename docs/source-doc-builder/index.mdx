@@ -24,11 +24,11 @@ print(compiled.decode(encoding.ids)) # "Hello, world!"
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::{EncodeOptions, Token};
+use tokenizers::EncodeOptions;
 
 let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
 let enc = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
-let text = tokenizer.decode(Token::cast_slice(enc[0].ids()), true)?;
+let text = tokenizer.decode(enc[0].ids(), true)?;
 ```
 
 </hfoption>

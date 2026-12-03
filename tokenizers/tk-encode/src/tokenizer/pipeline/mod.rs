@@ -520,8 +520,8 @@ impl Encoding {
         self.ids.len()
     }
 
-    pub fn ids(&self) -> &[Token] {
-        &self.ids
+    pub fn ids(&self) -> &[u32] {
+        Token::cast_slice(&self.ids)
     }
 
     pub fn type_ids(&self) -> Option<&[u8]> {
@@ -858,7 +858,7 @@ impl Tokenizer {
             return self.encode_sequence_into(input, 0, options, &mut scratch, out);
         }
         let encoding = self.encode_one(Input::Single(input.to_owned()), options, &mut scratch)?;
-        out.extend_from_slice(encoding.ids());
+        out.extend_from_slice(&encoding.ids);
         Ok(())
     }
 
@@ -1323,7 +1323,7 @@ mod tests {
 
         let ids = |options: &EncodeOptions| -> Vec<u32> {
             let encodings = pipeline.encode("lolhello", options).wait().unwrap();
-            encodings[0].ids().iter().map(|t| t.id()).collect()
+            encodings[0].ids().to_vec()
         };
 
         assert_eq!(ids(&carved), vec![8, 7]);
@@ -1386,7 +1386,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1398,7 +1398,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7]
         );
     }
@@ -1417,7 +1417,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &EncodeOptions::default());
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1435,7 +1435,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &options);
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1451,7 +1451,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1465,7 +1465,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1482,7 +1482,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1498,7 +1498,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7, PAD, PAD]
         );
     }
@@ -1514,7 +1514,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     // Released 0.23.1 subtracts the specials from `max_length` only when it is about to add them
@@ -1531,7 +1531,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::no_specials())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3, 4, 5]);
+        assert_eq!(encoding.ids(), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -1545,7 +1545,7 @@ mod tests {
             .post_process(tokens(1..=3), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     #[test]
@@ -1556,7 +1556,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -1574,7 +1574,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -1592,7 +1592,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 1, 1, 1, 1]);
     }
 
@@ -1611,7 +1611,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 0, 0, 1, 1]);
     }
 
@@ -1649,7 +1649,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP]);
     }
 
     // Same case for a pair: the pair template places sequence B, so an emptied B still has to be
@@ -1669,7 +1669,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 1]);
     }
 
@@ -1686,7 +1686,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
     }
 
     // A single template that retags its sequence carries type ids, which rules out the fast path.
@@ -1712,7 +1712,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
         assert_eq!(encoding.type_ids().unwrap(), [1, 1, 1]);
     }
 
@@ -1728,7 +1728,7 @@ mod tests {
             .post_process(sequence, None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(encoding.ids().as_ptr(), address);
+        assert_eq!(encoding.ids().as_ptr(), address.cast());
     }
 
     // `encode_into` has a shortcut of its own for a template that adds nothing, and it skips
@@ -1759,10 +1759,6 @@ mod tests {
 
     fn tokens(sequence_ids: impl IntoIterator<Item = u32>) -> Vec<Token> {
         sequence_ids.into_iter().map(Token::from).collect()
-    }
-
-    fn ids(encoding: &Encoding) -> Vec<u32> {
-        encoding.ids().iter().copied().map(u32::from).collect()
     }
 
     /// `[CLS] $A [SEP]` and `[CLS] $A [SEP] $B:1 [SEP]:1`, the arrangement BERT's config declares.
@@ -1945,7 +1941,7 @@ mod tests {
             )
             .wait()
             .unwrap();
-        assert_eq!(ids(&encodings[0]), [0, 0, PAD, PAD, PAD]);
+        assert_eq!(encodings[0].ids(), [0, 0, PAD, PAD, PAD]);
     }
 
     fn hello_bpe() -> BPE {

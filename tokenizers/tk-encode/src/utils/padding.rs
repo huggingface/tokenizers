@@ -212,7 +212,7 @@ mod tests {
 
         pad_encodings(&mut encodings, &params).unwrap();
 
-        assert_eq!(encodings[0].ids(), make_tokens(0..5));
+        assert_eq!(encodings[0].ids(), [0, 1, 2, 3, 4]);
         assert!(encodings[0].attention_mask().is_none());
     }
 
@@ -228,7 +228,7 @@ mod tests {
 
         pad_encodings(&mut encodings, &params).unwrap();
 
-        assert_eq!(encodings[0].ids(), make_tokens([0, 1, 2, 99, 99]));
+        assert_eq!(encodings[0].ids(), [0, 1, 2, 99, 99]);
         assert_eq!(encodings[0].attention_mask().unwrap(), [1, 1, 1, 0, 0]);
     }
 
@@ -244,7 +244,7 @@ mod tests {
 
         pad_encodings(&mut encodings, &params).unwrap();
 
-        assert_eq!(encodings[0].ids(), make_tokens([99, 99, 0, 1, 2]));
+        assert_eq!(encodings[0].ids(), [99, 99, 0, 1, 2]);
         assert_eq!(encodings[0].attention_mask().unwrap(), [0, 0, 1, 1, 1]);
     }
 

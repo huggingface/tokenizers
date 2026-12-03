@@ -10,7 +10,7 @@ impl Encoding {
     /// The id of each token.
     #[wasm_bindgen(getter)]
     pub fn ids(&self) -> Vec<u32> {
-        self.0.ids().iter().map(|token| token.id()).collect()
+        self.0.ids().to_vec()
     }
 
     /// The type id of each token: 0 for the first sequence of a pair, 1 for the second.

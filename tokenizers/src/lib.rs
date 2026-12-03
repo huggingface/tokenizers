@@ -73,11 +73,11 @@
 //! ## Tokenization example
 //!
 //! ```no_run
-//! use tokenizers::{EncodeOptions, Token};
+//! use tokenizers::EncodeOptions;
 //!
 //! let tokenizer = tokenizers::from_file("./tokenizer.json")?;
 //! let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
-//! let text = tokenizer.decode(Token::cast_slice(encodings[0].ids()), true)?;
+//! let text = tokenizer.decode(encodings[0].ids(), true)?;
 //! # Ok::<(), tokenizers::Error>(())
 //! ```
 
@@ -235,7 +235,7 @@ mod tests {
 
     fn encode_ids(tok: &Tokenizer, text: &str) -> Vec<u32> {
         let encodings = tok.encode(text, &EncodeOptions::default()).wait().unwrap();
-        Token::cast_slice(encodings[0].ids()).to_vec()
+        encodings[0].ids().to_vec()
     }
 
     #[test]

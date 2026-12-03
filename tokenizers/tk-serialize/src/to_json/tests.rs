@@ -61,11 +61,7 @@ fn ids(tokenizer: &Tokenizer, text: &str, options: &EncodeOptions) -> Vec<u32> {
         .encode(text, options)
         .wait()
         .expect("encoding a text");
-    encoded
-        .iter()
-        .flat_map(|e| e.ids())
-        .map(|token| token.id())
-        .collect()
+    encoded.iter().flat_map(|e| e.ids()).copied().collect()
 }
 
 /// Every `data/*.json` the reader accepts, built. A refusal is a skip; `tokenizer.json` is another

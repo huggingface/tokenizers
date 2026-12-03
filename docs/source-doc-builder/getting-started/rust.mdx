@@ -56,7 +56,7 @@ For private or gated repositories, pass `Some(tokenizers::FromPretrainedParamete
 Call `tokenizer.encode(inputs, &EncodeOptions::default()).wait()?` to encode a single string, a pair of strings, or a batch:
 
 ```rust
-use tokenizers::{EncodeOptions, Token};
+use tokenizers::EncodeOptions;
 
 fn main() -> tokenizers::Result<()> {
     let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
@@ -65,7 +65,7 @@ fn main() -> tokenizers::Result<()> {
     let encodings = tokenizer
         .encode("Hello, world!", &EncodeOptions::default())
         .wait()?;
-    let ids = Token::cast_slice(encodings[0].ids());
+    let ids = encodings[0].ids();
     println!("IDs: {ids:?}");
 
     // Encode a pair of texts
