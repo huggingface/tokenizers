@@ -358,21 +358,6 @@ impl AddedVocabulary {
         model_token_to_id: impl Fn(&str) -> Option<u32>,
         normalizer: Option<&N>,
     ) -> Result<usize> {
-        self.add_tokens_with_optional_ids(
-            tokens.into_iter().map(|token| (None, token)),
-            model_vocab_size,
-            model_token_to_id,
-            normalizer,
-        )
-    }
-
-    fn add_tokens_with_optional_ids<N: Normalize>(
-        &mut self,
-        tokens: impl IntoIterator<Item = (Option<u32>, AddedToken)>,
-        model_vocab_size: usize,
-        model_token_to_id: impl Fn(&str) -> Option<u32>,
-        normalizer: Option<&N>,
-    ) -> Result<usize> {
         let mut ignored = 0;
         let mut total = 0;
 
@@ -409,7 +394,7 @@ impl AddedVocabulary {
         }
         let mut seen: AHashMap<String, u32> = AHashMap::new();
 
-        for (_, token) in tokens {
+        for token in tokens {
             total += 1;
             if token.content.is_empty() {
                 ignored += 1;
