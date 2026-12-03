@@ -238,7 +238,7 @@ You can also pass multiple newly generated IDs to `step` at once (for example, f
 chunk = stream.step([9707, 11])
 ```
 
-[`compiled.decode_stream()`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode_stream) is shorthand for `DecodeStream(compiled, ...)`. Because the stream is bound to `compiled`, `step` takes only the new token ID(s).
+[`compiled.decode_stream()`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode_stream) is shorthand for `DecodeStream(compiled, ...)` (import `DecodeStream` from `tokenizers` or `tokenizers.decoders`). Because the stream is bound to `compiled`, `step` takes only the new token ID(s).
 
 </hfoption>
 <hfoption id="Rust">
