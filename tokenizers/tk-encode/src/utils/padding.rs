@@ -105,7 +105,7 @@ fn pad_one(encoding: &mut Encoding, target_length: usize, params: &PaddingParams
 
     let mut alignment = encoding.alignment.take();
     if let Some(alignment) = alignment.as_mut() {
-        alignment.pad(pad_length, params.direction == PaddingDirection::Left);
+        alignment.pad(pad_length, params.direction == PaddingDirection::Left, None);
     }
     *encoding = Encoding {
         ids,

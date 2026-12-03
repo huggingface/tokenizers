@@ -25,12 +25,21 @@ pub enum ByteLevelTrim {
     AfterRoberta,
 }
 
+/// A legacy template whose inserted tokens a later ByteLevel processor assigns to a sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ByteLevelFrame {
+    Bert,
+    Roberta,
+}
+
 /// The templates to wrap around one sequence and around a pair.
 #[derive(Debug)]
 pub struct PostProcessor {
     single: Template,
     pair: Template,
     byte_level_trim: Box<[ByteLevelTrim]>,
+    byte_level_retag: Option<ByteLevelFrame>,
 }
 
 impl PostProcessor {
@@ -54,6 +63,7 @@ impl PostProcessor {
                 single,
                 pair,
                 byte_level_trim: Box::default(),
+                byte_level_retag: None,
             })
         } else {
             Err(problems.join("; ").into())
@@ -80,6 +90,17 @@ impl PostProcessor {
         self.byte_level_trim = passes;
         self
     }
+
+    /// Sequence reassignment by a ByteLevel processor, when set separately from trimming.
+    pub fn byte_level_retag(&self) -> Option<ByteLevelFrame> {
+        self.byte_level_retag
+    }
+
+    #[must_use]
+    pub fn with_byte_level_retag(mut self, frame: ByteLevelFrame) -> Self {
+        self.byte_level_retag = Some(frame);
+        self
+    }
 }
 
 impl Default for PostProcessor {
@@ -91,6 +112,7 @@ impl Default for PostProcessor {
                 ..Template::default()
             },
             byte_level_trim: Box::default(),
+            byte_level_retag: None,
         }
     }
 }

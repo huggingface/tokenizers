@@ -707,6 +707,7 @@ fn collapse_sequence(node: &mut Value) -> Result<(), ConvertError> {
     let mut chosen = None;
     let mut first_noop = None;
     let mut frame = None;
+    let mut retag = None;
     let mut trim = Vec::new();
     visit_processors(node, &mut |member| {
         // TemplateProcessing leaves special tokens in separate encodings. BERT and RoBERTa
@@ -714,6 +715,11 @@ fn collapse_sequence(node: &mut Value) -> Result<(), ConvertError> {
         let member_frame = match component_type(member) {
             Some("BertProcessing") => Some("after_bert"),
             Some("RobertaProcessing") => Some("after_roberta"),
+            Some("ByteLevel") => {
+                // ByteLevel reassigns the full encoding to its sequence even without trimming.
+                retag = frame;
+                None
+            }
             _ => None,
         };
         lower_template_node(member)?;
@@ -744,13 +750,11 @@ fn collapse_sequence(node: &mut Value) -> Result<(), ConvertError> {
             if chosen.is_some() {
                 return Err(ConvertError::PostProcessorSequenceAmbiguous);
             }
-            frame = member_frame.or_else(|| {
-                passes?.iter().find_map(|pass| match pass.as_str() {
-                    Some("after_bert") => Some("after_bert"),
-                    Some("after_roberta") => Some("after_roberta"),
-                    _ => None,
-                })
-            });
+            let member_retag = member.get("byte_level_retag").and_then(byte_level_frame);
+            retag = member_retag.or(retag);
+            frame = member_frame
+                .or(member_retag)
+                .or_else(|| passes?.iter().find_map(byte_level_frame));
             chosen = Some(member.take());
         }
         Ok(())
@@ -758,8 +762,25 @@ fn collapse_sequence(node: &mut Value) -> Result<(), ConvertError> {
     *node = chosen
         .or(first_noop)
         .ok_or(ConvertError::PostProcessorSequenceEmpty)?;
+    if let Some(retag) = retag
+        && let Some(pp) = node.as_object_mut()
+    {
+        if trim.iter().find_map(byte_level_frame) == Some(retag) {
+            pp.remove("byte_level_retag");
+        } else {
+            pp.insert("byte_level_retag".into(), Value::from(retag));
+        }
+    }
     set_byte_level_trim(node, trim);
     Ok(())
+}
+
+fn byte_level_frame(value: &Value) -> Option<&'static str> {
+    match value.as_str() {
+        Some("after_bert") => Some("after_bert"),
+        Some("after_roberta") => Some("after_roberta"),
+        _ => None,
+    }
 }
 
 fn legacy_trim_pass(pp: &Map<String, Value>) -> Option<Value> {

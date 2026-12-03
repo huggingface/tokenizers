@@ -396,6 +396,18 @@ fn a_sequence_post_processor_collapses_to_the_member_that_adds_tokens() {
             "byte_level_trim": [true, false]})
     );
 
+    // A later ByteLevel step assigns the BERT special tokens to the surrounding sequences,
+    // even when offset trimming is disabled.
+    let v = done(
+        BPE,
+        r#", "post_processor": {"type": "Sequence", "processors": [
+             {"type": "BertProcessing", "cls": ["a", 0], "sep": ["b", 1]},
+             {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": false, "use_regex": true}]}"#,
+    );
+    assert_eq!(v["post_processor"]["byte_level_retag"], "after_bert");
+    assert!(v["post_processor"].get("trim_offsets").is_none());
+    assert!(v["post_processor"].get("byte_level_trim").is_none());
+
     // Two members that both add tokens: there is no one canonical answer.
     let msg = err(
         BPE,

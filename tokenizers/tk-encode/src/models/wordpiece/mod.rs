@@ -1,7 +1,7 @@
 //! [WordPiece](https://static.googleusercontent.com/media/research.google.com/en//pubs/archive/37842.pdf)
 //! model.
 
-use crate::pipeline::{self, Token};
+use crate::pipeline::{self, Token, TrimWhitespace};
 use crate::tokenizer::Result;
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::word_cache::{Lookup, WordCache};
@@ -90,6 +90,7 @@ pub struct WordPiece {
     vocab_r: Box<[Option<Box<str>>]>,
     vocab_size: usize,
     unk_token: Option<u32>,
+    unk_whitespace: TrimWhitespace,
     continuing_subword_prefix: String,
     max_input_chars_per_word: usize,
 }
@@ -105,6 +106,7 @@ impl WordPiece {
             max_input_chars_per_word,
             ..
         } = config;
+        let unk_whitespace = TrimWhitespace::of(&unk_token);
         let unk_token = vocab.get(&unk_token).copied();
 
         let keyset: Vec<(String, u32)> = vocab.into_iter().collect();
@@ -133,6 +135,7 @@ impl WordPiece {
             continuing_subword_prefix,
             max_input_chars_per_word,
             unk_token,
+            unk_whitespace,
             vocab_trie,
             vocab_r: vocab_r.into_boxed_slice(),
             vocab_size,
@@ -149,9 +152,15 @@ impl WordPiece {
         candidate: &mut Vec<u8>,
         output: &mut Vec<Token>,
         offsets: &mut Vec<(usize, usize)>,
+        mut whitespace: Option<&mut Vec<TrimWhitespace>>,
     ) -> Result<()> {
         let checkpoint = output.len();
         let offsets_checkpoint = offsets.len();
+        let whitespace_checkpoint = if OFFSETS {
+            whitespace.as_ref().map_or(0, |items| items.len())
+        } else {
+            0
+        };
 
         let char_len = sequence.chars().count();
         if char_len > self.max_input_chars_per_word {
@@ -159,6 +168,9 @@ impl WordPiece {
             output.push(Token::from(unk_id));
             if OFFSETS {
                 offsets.push((0, sequence.len()));
+                if let Some(whitespace) = whitespace {
+                    whitespace.push(self.unk_whitespace);
+                }
             }
             return Ok(());
         }
@@ -167,13 +179,14 @@ impl WordPiece {
 
         while start < sequence.len() {
             candidate.clear();
-            let prefix_len = if start > 0 {
-                let prefix = self.continuing_subword_prefix.as_bytes();
-                candidate.extend(prefix.iter().copied().map(trie_byte));
-                prefix.len()
+            let prefix = if start > 0 {
+                let prefix = self.continuing_subword_prefix.as_str();
+                candidate.extend(prefix.bytes().map(trie_byte));
+                prefix
             } else {
-                0
+                ""
             };
+            let prefix_len = prefix.len();
             candidate.extend(sequence[start..].bytes().map(trie_byte));
 
             // Matches must extend past the continuing-subword prefix: the
@@ -191,6 +204,10 @@ impl WordPiece {
                 if OFFSETS {
                     offsets.truncate(offsets_checkpoint);
                     offsets.push((0, sequence.len()));
+                    if let Some(whitespace) = whitespace {
+                        whitespace.truncate(whitespace_checkpoint);
+                        whitespace.push(self.unk_whitespace);
+                    }
                 }
                 return Ok(());
             };
@@ -198,6 +215,9 @@ impl WordPiece {
             let end = start + (match_len - prefix_len);
             if OFFSETS {
                 offsets.push((start, end));
+                if let Some(whitespace) = whitespace.as_deref_mut() {
+                    whitespace.push(TrimWhitespace::of_parts(prefix, &sequence[start..end]));
+                }
             }
             start = end;
         }
@@ -210,9 +230,16 @@ impl WordPiece {
         scratch: &mut WordPieceScratch,
         output: &mut Vec<Token>,
         offsets: &mut Vec<(usize, usize)>,
+        whitespace: Option<&mut Vec<TrimWhitespace>>,
     ) -> Result<()> {
         // The cache stores IDs only, so keep the byte positions from the matching pass.
-        self.tokenize_word::<true>(sequence, &mut scratch.candidate, output, offsets)
+        self.tokenize_word::<true>(
+            sequence,
+            &mut scratch.candidate,
+            output,
+            offsets,
+            whitespace,
+        )
     }
 
     pub(crate) fn id_to_token(&self, id: u32) -> Option<String> {
@@ -297,7 +324,7 @@ impl pipeline::Tokenize for WordPiece {
         };
 
         let start = output.len();
-        self.tokenize_word::<false>(sequence, candidate, output, &mut Vec::new())?;
+        self.tokenize_word::<false>(sequence, candidate, output, &mut Vec::new(), None)?;
 
         word_cache.insert(placement, output[start..].iter().map(|token| token.id()));
         Ok(())
@@ -355,7 +382,7 @@ mod tests {
         for (input, split) in [("ab", 1), ("aaaab", 4)] {
             let (mut ids, mut offsets) = (Vec::new(), Vec::new());
             model
-                .tokenize_with_offsets(input, &mut scratch, &mut ids, &mut offsets)
+                .tokenize_with_offsets(input, &mut scratch, &mut ids, &mut offsets, None)
                 .unwrap();
             assert_eq!(Token::cast_slice(&ids), [1, 2]);
             assert_eq!(offsets, [(0, split), (split, input.len())]);

@@ -40,7 +40,7 @@ mod post_processor;
 mod pre_tokenizer;
 
 pub use normalizer::{Normalize, Normalizer, NormalizerChain, normalize_all};
-pub use post_processor::{ByteLevelTrim, PostProcessor, Template};
+pub use post_processor::{ByteLevelFrame, ByteLevelTrim, PostProcessor, Template};
 pub use pre_tokenizer::{PreTokenize, PreTokenizer, PreTokenizerScratch, PreTokens};
 pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
 
@@ -511,7 +511,7 @@ impl Alignment {
             .collect()
     }
 
-    pub(crate) fn pad(&mut self, count: usize, left: bool) {
+    pub(crate) fn pad(&mut self, count: usize, left: bool, sequence: Option<usize>) {
         fn insert<T: Copy>(items: &mut Vec<T>, value: T, count: usize, left: bool) {
             if left {
                 items.splice(0..0, std::iter::repeat_n(value, count));
@@ -521,7 +521,7 @@ impl Alignment {
         }
         insert(&mut self.offsets, (0, 0), count, left);
         insert(&mut self.word_ids, None, count, left);
-        insert(&mut self.sequence_ids, None, count, left);
+        insert(&mut self.sequence_ids, sequence, count, left);
     }
 }
 
@@ -529,23 +529,28 @@ struct AlignedToken {
     id: Token,
     offsets: (usize, usize),
     word: u32,
-    // Added tokens can match whitespace absent from their vocabulary spelling.
+    // The matched spelling can differ from the spelling returned by a reverse ID lookup.
     matched_whitespace: Option<TrimWhitespace>,
 }
 
 #[derive(Clone, Copy)]
-struct TrimWhitespace {
+pub(crate) struct TrimWhitespace {
     leading: usize,
     trailing: usize,
 }
 
 impl TrimWhitespace {
-    fn of(text: &str) -> Self {
+    pub(crate) fn of(text: &str) -> Self {
+        Self::of_parts("", text)
+    }
+
+    pub(crate) fn of_parts(prefix: &str, text: &str) -> Self {
         let space = crate::utils::byte_level::BYTES_CHAR_LOOKUP[b' ' as usize];
         let is_space = |ch: &char| *ch == space || ch.is_whitespace();
+        let chars = prefix.chars().chain(text.chars());
         Self {
-            leading: text.chars().take_while(is_space).count(),
-            trailing: text.chars().rev().take_while(is_space).count(),
+            leading: chars.clone().take_while(is_space).count(),
+            trailing: chars.rev().take_while(is_space).count(),
         }
     }
 }
@@ -661,12 +666,19 @@ impl Encoding {
     }
 
     /// Transform token offsets in place, for example to translate bytes to characters.
-    /// Special and padding tokens have no source sequence and are left alone.
+    /// Inserted special and padding tokens have no source text and are left alone.
     #[doc(hidden)]
     pub fn map_offsets(&mut self, mut map: impl FnMut(usize, (usize, usize)) -> (usize, usize)) {
         if let Some(alignment) = &mut self.alignment {
-            for (offset, &sequence) in alignment.offsets.iter_mut().zip(&alignment.sequence_ids) {
-                if let Some(sequence) = sequence {
+            for ((offset, &sequence), word) in alignment
+                .offsets
+                .iter_mut()
+                .zip(&alignment.sequence_ids)
+                .zip(&alignment.word_ids)
+            {
+                if let Some(sequence) = sequence
+                    && word.is_some()
+                {
                     *offset = map(sequence, *offset);
                 }
             }
@@ -712,7 +724,7 @@ impl Encoding {
             })
     }
 
-    /// Return the source range for `token_index`, or `None` for special/padding tokens.
+    /// Return the source range for `token_index`, or `None` if it has no sequence assignment.
     pub fn token_to_chars(&self, token_index: usize) -> Option<(usize, usize)> {
         let alignment = self.alignment.as_ref()?;
         alignment.sequence_ids.get(token_index).copied().flatten()?;
@@ -936,17 +948,37 @@ impl Tokenizer {
             self.trim_byte_level_offsets(text, tokens, true, options.add_special_tokens);
         }
 
+        let post_processor = &self.inner.post_processor;
+        let frame = post_processor.byte_level_retag().or_else(|| {
+            post_processor
+                .byte_level_trim()
+                .iter()
+                .find_map(|trim| match trim {
+                    ByteLevelTrim::AfterBert => Some(ByteLevelFrame::Bert),
+                    ByteLevelTrim::AfterRoberta => Some(ByteLevelFrame::Roberta),
+                    _ => None,
+                })
+        });
+        let frame_sequence = |sequence| frame.map(|_| sequence);
         let mut alignment = Alignment::default();
         if options.add_special_tokens {
-            alignment.pad(template.prefix.len(), false);
+            alignment.pad(template.prefix.len(), false, frame_sequence(0));
         }
         let a_ids = alignment.append(a_tokens, 0);
         if options.add_special_tokens {
-            alignment.pad(template.infix.len(), false);
+            // The second RoBERTa separator is the leading separator of B.
+            let b_prefix =
+                usize::from(frame == Some(ByteLevelFrame::Roberta) && !template.infix.is_empty());
+            alignment.pad(template.infix.len() - b_prefix, false, frame_sequence(0));
+            alignment.pad(b_prefix, false, frame_sequence(1));
         }
         let b_ids = b_tokens.map(|tokens| alignment.append(tokens, 1));
         if options.add_special_tokens {
-            alignment.pad(template.suffix.len(), false);
+            alignment.pad(
+                template.suffix.len(),
+                false,
+                frame_sequence(usize::from(b_ids.is_some())),
+            );
         }
 
         let mut encoding = Self::apply_template(template, a_ids, b_ids, options);
@@ -1090,6 +1122,7 @@ impl Tokenizer {
     ) -> Result<()> {
         let mut word = 0;
         let mut offsets = Vec::new();
+        let mut whitespace = Vec::new();
         let vocab = &self.inner.added_vocabulary;
         let trim = ALIGNED && !self.inner.post_processor.byte_level_trim().is_empty();
         for (segment, range) in segments_with_ranges(
@@ -1147,15 +1180,20 @@ impl Tokenizer {
                                     &mut scratch.model,
                                     ids,
                                     &mut offsets,
+                                    trim.then_some(&mut whitespace),
                                 )?;
                                 debug_assert_eq!(ids.len(), offsets.len());
+                                debug_assert!(
+                                    whitespace.is_empty() || whitespace.len() == ids.len()
+                                );
                                 let base = input_offset + span.start as usize;
+                                let mut matched_whitespace = whitespace.drain(..);
                                 for (id, (start, end)) in ids.drain(..).zip(offsets.drain(..)) {
                                     tokens.push(AlignedToken {
                                         id,
                                         offsets: project(base + start, base + end),
                                         word,
-                                        matched_whitespace: None,
+                                        matched_whitespace: matched_whitespace.next(),
                                     });
                                 }
                                 word += 1;
@@ -1427,8 +1465,31 @@ impl Model {
         scratch: &mut ModelScratch,
         ids: &mut Vec<Token>,
         offsets: &mut Vec<(usize, usize)>,
+        #[cfg_attr(
+            not(any(feature = "wordlevel", feature = "wordpiece")),
+            allow(unused_variables)
+        )]
+        whitespace: Option<&mut Vec<TrimWhitespace>>,
     ) -> Result<()> {
-        tokenize_with_scratch!(self, scratch, tokenize_with_offsets, text, ids, offsets)
+        match (self, scratch) {
+            (Self::BPE(model), ModelScratch::BPE(scratch)) => {
+                model.tokenize_with_offsets(text, scratch, ids, offsets)
+            }
+            #[cfg(feature = "unigram")]
+            (Self::Unigram(model), ModelScratch::Unigram(scratch)) => {
+                model.tokenize_with_offsets(text, scratch, ids, offsets)
+            }
+            #[cfg(feature = "wordlevel")]
+            (Self::WordLevel(model), ModelScratch::WordLevel(_)) => {
+                model.tokenize_with_offsets(text, ids, offsets, whitespace)
+            }
+            #[cfg(feature = "wordpiece")]
+            (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => {
+                model.tokenize_with_offsets(text, scratch, ids, offsets, whitespace)
+            }
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        }
     }
 
     /// `id -> token` used by [`Tokenizer::decode`]

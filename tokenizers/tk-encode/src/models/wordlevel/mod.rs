@@ -1,4 +1,4 @@
-use crate::pipeline::{self, Token};
+use crate::pipeline::{self, Token, TrimWhitespace};
 use crate::tokenizer::Result;
 use ahash::AHashMap;
 use std::collections::HashMap;
@@ -138,15 +138,29 @@ impl WordLevel {
         self.vocab.len()
     }
 
+    fn find_token<'a>(&'a self, sequence: &'a str) -> Result<(u32, &'a str)> {
+        if let Some(&id) = self.vocab.get(sequence) {
+            Ok((id, sequence))
+        } else if let Some(&id) = self.vocab.get(&self.unk_token) {
+            Ok((id, &self.unk_token))
+        } else {
+            Err(Error::MissingUnkToken.into())
+        }
+    }
+
     pub(crate) fn tokenize_with_offsets(
         &self,
         sequence: &str,
-        scratch: &mut (),
         output: &mut Vec<Token>,
         offsets: &mut Vec<(usize, usize)>,
+        whitespace: Option<&mut Vec<TrimWhitespace>>,
     ) -> Result<()> {
-        pipeline::Tokenize::tokenize(self, sequence, scratch, output)?;
+        let (id, spelling) = self.find_token(sequence)?;
+        output.push(Token::from(id));
         offsets.push((0, sequence.len()));
+        if let Some(whitespace) = whitespace {
+            whitespace.push(TrimWhitespace::of(spelling));
+        }
         Ok(())
     }
 }
@@ -160,13 +174,8 @@ impl pipeline::Tokenize for WordLevel {
         _scratch: &mut Self::Scratch,
         output: &mut Vec<pipeline::Token>,
     ) -> Result<()> {
-        if let Some(&id) = self.vocab.get(sequence) {
-            output.push(Token::from(id))
-        } else if let Some(&unk_id) = self.vocab.get(&self.unk_token) {
-            output.push(Token::from(unk_id));
-        } else {
-            return Err(Box::new(Error::MissingUnkToken));
-        }
+        let (id, _) = self.find_token(sequence)?;
+        output.push(Token::from(id));
         Ok(())
     }
 }

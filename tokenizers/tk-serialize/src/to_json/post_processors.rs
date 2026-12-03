@@ -1,12 +1,20 @@
 //! The `post_processor` object, written back out of the two `Template`s it was lowered into.
 use super::writer::Out;
-use tk_encode::pipeline::{ByteLevelTrim, PostProcessor, Template, Token};
+use tk_encode::pipeline::{ByteLevelFrame, ByteLevelTrim, PostProcessor, Template, Token};
 use tk_encode::tokenizer::Result;
 
 pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor) -> Result<()> {
     let (single, pair) = (post_processor.single(), post_processor.pair());
     let trim = post_processor.byte_level_trim();
-    if is_default(single, pair) && trim.is_empty() {
+    let trim_frame = trim.iter().find_map(|pass| match pass {
+        ByteLevelTrim::AfterBert => Some(ByteLevelFrame::Bert),
+        ByteLevelTrim::AfterRoberta => Some(ByteLevelFrame::Roberta),
+        _ => None,
+    });
+    let retag = post_processor
+        .byte_level_retag()
+        .filter(|&frame| Some(frame) != trim_frame);
+    if is_default(single, pair) && trim.is_empty() && retag.is_none() {
         out.null();
         return Ok(());
     }
@@ -33,6 +41,14 @@ pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor
             }
             out.arr_close();
         }
+    }
+    if let Some(frame) = retag {
+        let name = match frame {
+            ByteLevelFrame::Bert => "after_bert",
+            ByteLevelFrame::Roberta => "after_roberta",
+            other => return Err(format!("unknown ByteLevel frame: {other:?}").into()),
+        };
+        out.field_str("byte_level_retag", name);
     }
     out.obj_close();
     Ok(())

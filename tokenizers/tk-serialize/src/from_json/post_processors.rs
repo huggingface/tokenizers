@@ -2,7 +2,7 @@
 
 use super::unsupported;
 use crate::json::Json;
-use tk_encode::pipeline::{ByteLevelTrim, PostProcessor, Template, Token};
+use tk_encode::pipeline::{ByteLevelFrame, ByteLevelTrim, PostProcessor, Template, Token};
 use tk_encode::tokenizer::Result;
 
 pub(super) fn read_post_processor(cfg: Option<&Json<'_>>) -> Result<PostProcessor> {
@@ -70,7 +70,15 @@ fn read_template(cfg: &Json<'_>) -> Result<PostProcessor> {
         Ok(t)
     };
 
-    let post_processor = PostProcessor::new(template_for("single")?, template_for("pair")?)?;
+    let mut post_processor = PostProcessor::new(template_for("single")?, template_for("pair")?)?;
+    if let Some(frame) = cfg.field("byte_level_retag") {
+        let frame = match frame.as_str() {
+            Some("after_bert") => ByteLevelFrame::Bert,
+            Some("after_roberta") => ByteLevelFrame::Roberta,
+            _ => return Err("invalid post_processor.byte_level_retag frame".into()),
+        };
+        post_processor = post_processor.with_byte_level_retag(frame);
+    }
     let passes = if let Some(passes) = cfg.field("byte_level_trim") {
         passes
             .as_array()
