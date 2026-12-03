@@ -92,7 +92,7 @@ let tokens = tokenizer.decode_tokens(ids, false); // false = keep special tokens
 println!("Tokens: {tokens:?}");
 ```
 
-For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizers::DecodeStream`. See [Decoding and streaming](../guides/decoding).
+For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizer.decode_stream(...)` (which returns a `tokenizers::DecodeStream`). See [Decoding and streaming](../guides/decoding).
 
 ## Next steps
 
