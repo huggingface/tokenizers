@@ -37,7 +37,7 @@ let text = tokenizer.decode(enc[0].ids(), true)?;
 ```ts
 import { Tokenizer } from "tokenizers";
 
-const tokenizer = Tokenizer.fromFile("tokenizer.json");
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
 const encoding = tokenizer.encode("Hello, world!");
 console.log(encoding.ids);                  // Uint32Array [9707, 11, 1879, 0]
 console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"

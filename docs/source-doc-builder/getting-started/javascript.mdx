@@ -37,19 +37,24 @@ npm install tokenizers-wasm@next
 <hfoptions id="js-runtime">
 <hfoption id="Node.js">
 
-Load a `tokenizer.json` file from disk with `Tokenizer.fromFile`. Legacy `1.0` files are upgraded automatically on load:
+Download and load a `tokenizer.json` directly from the Hugging Face Hub with `Tokenizer.fromPretrained`, or load a local file or JSON string with `Tokenizer.fromFile` / `Tokenizer.fromJson`. Legacy `1.0` files are upgraded automatically on load:
 
 ```ts
 import { Tokenizer } from "tokenizers";
 
-const tokenizer = Tokenizer.fromFile("tokenizer.json");
+// Load directly from the Hugging Face Hub (uses HF_TOKEN if set)
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+
+// Or pin a revision / pass an access token for private or gated repos
+const pinned = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
+  revision: "main",
+  // token: "hf_...",
+});
+
+// Or load from disk or a JSON string you already have in memory
+// const tokenizer = Tokenizer.fromFile("tokenizer.json");
+// const tokenizer = Tokenizer.fromJson(jsonString);
 ```
-
-<Tip>
-
-**Hub loading (`fromPretrained`) is coming soon to Node.js.** In the meantime, download `tokenizer.json` from the Hugging Face Hub (for example via `hf download` or `@huggingface/hub`) and pass its path to `Tokenizer.fromFile`.
-
-</Tip>
 
 </hfoption>
 <hfoption id="WebAssembly (Browser)">

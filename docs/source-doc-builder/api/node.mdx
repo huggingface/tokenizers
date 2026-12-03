@@ -2,12 +2,6 @@
 
 API specification for the native Node.js package (`npm install tokenizers@next`), built with NAPI-RS over the Rust `tokenizers` engine.
 
-<Tip>
-
-`Tokenizer.fromPretrained` is coming soon to the Node.js package. Currently, load local `tokenizer.json` files with `Tokenizer.fromFile`.
-
-</Tip>
-
 ## `Tokenizer`
 
 Loads a `tokenizer.json`, encodes text into token IDs, and decodes IDs back into text. Legacy `1.0` `tokenizer.json` files are automatically upgraded to canonical `2.0` on load.
@@ -15,6 +9,13 @@ Loads a `tokenizer.json`, encodes text into token IDs, and decodes IDs back into
 ```ts
 export declare class Tokenizer {
   static fromFile(path: string): Tokenizer;
+
+  static fromJson(json: string): Tokenizer;
+
+  static fromPretrained(
+    identifier: string,
+    options?: PretrainedOptions | null,
+  ): Promise<Tokenizer>;
 
   encode(
     input: string | [string, string],
@@ -49,6 +50,8 @@ export declare class Tokenizer {
 ### Methods
 
 - **`Tokenizer.fromFile(path)`**: Reads a `tokenizer.json` from `path` (upgrading legacy `1.0` configs automatically).
+- **`Tokenizer.fromJson(json)`**: Loads a `tokenizer.json` string (upgrading legacy `1.0` configs automatically).
+- **`Tokenizer.fromPretrained(identifier, options?)`**: Downloads `tokenizer.json` from a Hugging Face Hub repository (e.g., `"Qwen/Qwen3-0.6B"`) using Node's `fetch` and loads it asynchronously.
 - **`encode(input, options?)`**: Encodes a single string or pair `[first, second]` into an `Encoding`.
 - **`tokenize(input, options?)`**: Shorthand for `decodeTokens(encode(input, options).ids)`. Returns the vocabulary token string for each ID (including special tokens).
 - **`encodeBatch(inputs, options?)`**: Encodes a batch of strings and/or pairs in parallel, returning `Encoding[]` in input order.
@@ -75,6 +78,26 @@ export declare class Encoding {
 | `typeIds` | `Uint32Array` | `0` for the first sequence of a pair, `1` for the second. |
 | `attentionMask` | `Uint32Array` | `1` for real tokens, `0` for padding tokens. |
 | `length` | `number` | Number of tokens in the encoding. |
+
+## `PretrainedOptions`
+
+```ts
+export interface PretrainedOptions {
+  revision?: string;
+  token?: string;
+  subfolder?: string;
+  hubUrl?: string;
+  fetch?: typeof globalThis.fetch;
+}
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `revision` | `"main"` | Git branch, tag, or commit ID on the Hub. |
+| `token` | `process.env.HF_TOKEN` (when `hubUrl` is not set) | Hugging Face access token (`hf_...`) for private or gated repositories. |
+| `subfolder` | Repo root | Subfolder inside the repository containing `tokenizer.json`. |
+| `hubUrl` | `process.env.HF_ENDPOINT` or `"https://huggingface.co"` | Base Hub URL to download from. |
+| `fetch` | `globalThis.fetch` | Optional custom `fetch` implementation. |
 
 ## `EncodeOptions`
 

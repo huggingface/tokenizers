@@ -28,7 +28,10 @@ npm install tokenizers@latest
 ```ts
 import { Tokenizer } from 'tokenizers'
 
-const tokenizer = Tokenizer.fromFile('tokenizer.json')
+const tokenizer = await Tokenizer.fromPretrained('Qwen/Qwen3-0.6B')
+// Or load from a local file or JSON string:
+// const tokenizer = Tokenizer.fromFile('tokenizer.json')
+// const tokenizer = Tokenizer.fromJson(jsonString)
 
 const encoding = tokenizer.encode('Who is John?')
 console.log(encoding.ids) // Uint32Array of token ids
