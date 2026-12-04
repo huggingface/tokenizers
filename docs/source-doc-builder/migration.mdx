@@ -94,5 +94,5 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 
 ## JavaScript changes
 
-- **Node.js (`tokenizers`)**: `Encoding` properties (`ids`, `typeIds`, `attentionMask`) are now `Uint32Array`s instead of plain JS arrays, options use camelCase (`addSpecialTokens`, `padId`, `maxLength`), and thread-pool parallelism is controlled with [`getMaxThreads` / `setMaxThreads`](api/node#parallelism).
+- **Node.js (`tokenizers`)**: Load from the Hub with `await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B")`, which returns a `Promise`. `Tokenizer.fromString` is renamed `Tokenizer.fromJson`. `Encoding` properties (`ids`, `typeIds`, `attentionMask`) are now `Uint32Array`s instead of plain JS arrays, options use camelCase (`addSpecialTokens`, `padId`, `maxLength`), and thread-pool parallelism is controlled with [`getMaxThreads` / `setMaxThreads`](api/node#parallelism).
 - **WebAssembly (`tokenizers-wasm`)**: Brand-new browser package with SIMD128 acceleration, `Tokenizer.fromPretrained`, and explicit memory cleanup via `using` / `.free()`.

@@ -19,12 +19,15 @@ export declare class Encoding {
 
 /** A tokenizer. Encodes text into token ids, and decodes token ids back into text. */
 export declare class Tokenizer {
-  /**
-   * Read a `tokenizer.json`. The file is put through the legacy "1.0" -> canonical "2.0"
-   * upgrade first, so the tokenizers already on disk keep loading; `tk_serialize` itself only
-   * reads the canonical form.
-   */
+  /** Read a `tokenizer.json` (upgrading legacy "1.0" configs to canonical "2.0" automatically). */
   static fromFile(path: string): Tokenizer
+  /**
+   * Loads a tokenizer from the contents of a `tokenizer.json` (upgrading legacy "1.0" configs to
+   * canonical "2.0" automatically).
+   */
+  static fromJson(json: string): Tokenizer
+  /** Downloads `tokenizer.json` from a repo on the Hugging Face Hub and loads it. */
+  static fromPretrained(identifier: string, options?: PretrainedOptions | undefined | null): Promise<Tokenizer>
   /**
    * Encodes the given text, or pair of texts, to token ids. The post-processor joins a pair,
    * for example as `[CLS] A [SEP] B [SEP]`.
@@ -121,6 +124,36 @@ export interface Padding {
   length?: number
   /** Rounds the padded length up to a multiple of this. */
   padToMultipleOf?: number
+}
+
+/** Options for `Tokenizer.fromPretrained`. */
+export interface PretrainedOptions {
+  /**
+   * The git revision to download the file from: commit ID, branch name or tag name.
+   * Defaults to `"main"` when omitted.
+   */
+  revision?: string
+  /**
+   * An optional HF access token (looks like `hf_xxxx`) to authenticate the download call.
+   * Required to download files from private or gated repositories.
+   * Defaults to `process.env.HF_TOKEN` when omitted and `hubUrl` is not overridden.
+   */
+  token?: string
+  /**
+   * The folder of the repo that holds `tokenizer.json`.
+   * Defaults to the repo root when omitted.
+   */
+  subfolder?: string
+  /**
+   * The URL to download from.
+   * Defaults to `process.env.HF_ENDPOINT` or `"https://huggingface.co"` when omitted.
+   */
+  hubUrl?: string
+  /**
+   * An optional override of the `fetch` function.
+   * Defaults to the global `fetch` when omitted.
+   */
+  fetch?: typeof globalThis.fetch
 }
 
 /**

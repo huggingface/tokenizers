@@ -1,5 +1,6 @@
 //! The Node surface: a [`Tokenizer`] loaded from a `tokenizer.json`, and its [`Encoding`].
 
+use crate::hub::{self, PretrainedOptions};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokenizers::pipeline::{self, Input, Inputs, Override};
@@ -227,6 +228,23 @@ impl Tokenizer {
   #[napi(factory)]
   pub fn from_file(path: String) -> Result<Self> {
     Ok(Self(tokenizers::from_file(&path).map_err(err)?))
+  }
+
+  /// Loads a tokenizer from the contents of a `tokenizer.json` (upgrading legacy "1.0" configs to
+  /// canonical "2.0" automatically).
+  #[napi(factory)]
+  pub fn from_json(json: String) -> Result<Self> {
+    Ok(Self(tokenizers::from_str(&json).map_err(err)?))
+  }
+
+  /// Downloads `tokenizer.json` from a repo on the Hugging Face Hub and loads it.
+  #[napi]
+  pub fn from_pretrained<'env>(
+    env: &'env Env,
+    identifier: String,
+    options: Option<PretrainedOptions<'env>>,
+  ) -> Result<PromiseRaw<'env, Tokenizer>> {
+    hub::from_pretrained(env, &identifier, options)
   }
 
   /// Encodes the given text, or pair of texts, to token ids. The post-processor joins a pair,
