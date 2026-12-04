@@ -216,6 +216,7 @@ mod tests {
             let _loaded = Tokenizer::from_parts(
                 Default::default(),
                 Vec::new(),
+                None,
                 PreTokenizer::None,
                 Model::BPE(bpe),
                 PostProcessor::default(),
