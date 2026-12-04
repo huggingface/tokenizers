@@ -657,9 +657,8 @@ fn lower_template_processing(root: &mut Map<String, Value>) -> Result<(), Conver
 
 /// Whether a `Sequence` member adds no tokens, so dropping it changes no ids.
 ///
-/// Anything that is not a `TemplateProcessing` is one: a `ByteLevel` post-processor only re-tags
-/// offsets, which the pipeline does not keep. A `TemplateProcessing` is one when its pieces are
-/// the default arrangement, `$A` and `$A $B` with type ids 0 then 1.
+/// Anything that is not a `TemplateProcessing` is one. A `TemplateProcessing` is one when its
+/// pieces are the default arrangement, `$A` and `$A $B` with type ids 0 then 1.
 fn adds_no_tokens(member: &Value) -> bool {
     if component_type(member) != Some("TemplateProcessing") {
         return true;
@@ -683,25 +682,131 @@ fn adds_no_tokens(member: &Value) -> bool {
     is("single", &[("A", 0)]) && is("pair", &[("A", 0), ("B", 1)])
 }
 
-/// Replace a `Sequence` post-processor with the one member that actually adds tokens.
-///
+/// Visit legacy sequence members before lowering erases their framing.
+fn visit_processors(
+    node: &mut Value,
+    visit: &mut impl FnMut(&mut Value) -> Result<(), ConvertError>,
+) -> Result<(), ConvertError> {
+    if component_type(node) == Some("Sequence")
+        && let Some(processors) = node.get_mut("processors")
+    {
+        let processors = processors
+            .as_array_mut()
+            .filter(|items| !items.is_empty())
+            .ok_or(ConvertError::PostProcessorSequenceEmpty)?;
+        processors
+            .iter_mut()
+            .try_for_each(|member| visit_processors(member, visit))
+    } else {
+        visit(node)
+    }
+}
+
+/// Lower a processor sequence to one template and an ordered list of offset trim passes.
 fn collapse_sequence(node: &mut Value) -> Result<(), ConvertError> {
-    let members = node
-        .get_mut("processors")
-        .and_then(Value::as_array_mut)
+    let mut chosen = None;
+    let mut first_noop = None;
+    let mut frame = None;
+    let mut retag = None;
+    let mut trim = Vec::new();
+    visit_processors(node, &mut |member| {
+        // TemplateProcessing leaves special tokens in separate encodings. BERT and RoBERTa
+        // insert them into the content encodings, which changes later trims' first-token rule.
+        let member_frame = match component_type(member) {
+            Some("BertProcessing") => Some("after_bert"),
+            Some("RobertaProcessing") => Some("after_roberta"),
+            Some("ByteLevel") => {
+                // ByteLevel reassigns the full encoding to its sequence even without trimming.
+                retag = frame;
+                None
+            }
+            _ => None,
+        };
+        lower_template_node(member)?;
+        let passes = member.get("byte_level_trim").and_then(Value::as_array);
+        let compact =
+            member
+                .get("trim_offsets")
+                .filter(|_| passes.is_none())
+                .map(|pass| match pass.as_str() {
+                    Some("all") => Value::Bool(false),
+                    Some("preserve_prefix") => Value::Bool(true),
+                    _ => pass.clone(),
+                });
+        trim.extend(
+            passes
+                .into_iter()
+                .flatten()
+                .cloned()
+                .chain(compact)
+                .map(|pass| match (frame, pass.as_bool()) {
+                    (Some(frame), Some(true)) => Value::from(frame),
+                    _ => pass,
+                }),
+        );
+        if adds_no_tokens(member) {
+            first_noop.get_or_insert_with(|| member.take());
+        } else {
+            if chosen.is_some() {
+                return Err(ConvertError::PostProcessorSequenceAmbiguous);
+            }
+            let member_retag = member.get("byte_level_retag").and_then(byte_level_frame);
+            retag = member_retag.or(retag);
+            frame = member_frame
+                .or(member_retag)
+                .or_else(|| passes?.iter().find_map(byte_level_frame));
+            chosen = Some(member.take());
+        }
+        Ok(())
+    })?;
+    *node = chosen
+        .or(first_noop)
         .ok_or(ConvertError::PostProcessorSequenceEmpty)?;
-    let mut adding = members
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| !adds_no_tokens(m));
-    let chosen = match (adding.next(), adding.next()) {
-        (Some(_), Some(_)) => return Err(ConvertError::PostProcessorSequenceAmbiguous),
-        (Some((i, _)), None) => i,
-        (None, _) if members.is_empty() => return Err(ConvertError::PostProcessorSequenceEmpty),
-        (None, _) => 0,
-    };
-    *node = members.swap_remove(chosen);
+    if let Some(retag) = retag
+        && let Some(pp) = node.as_object_mut()
+    {
+        if trim.iter().find_map(byte_level_frame) == Some(retag) {
+            pp.remove("byte_level_retag");
+        } else {
+            pp.insert("byte_level_retag".into(), Value::from(retag));
+        }
+    }
+    set_byte_level_trim(node, trim);
     Ok(())
+}
+
+fn byte_level_frame(value: &Value) -> Option<&'static str> {
+    match value.as_str() {
+        Some("after_bert") => Some("after_bert"),
+        Some("after_roberta") => Some("after_roberta"),
+        _ => None,
+    }
+}
+
+fn legacy_trim_pass(pp: &Map<String, Value>) -> Option<Value> {
+    (pp.get("trim_offsets").and_then(Value::as_bool) == Some(true))
+        .then(|| Value::Bool(pp.get("add_prefix_space").and_then(Value::as_bool) == Some(true)))
+}
+
+fn set_byte_level_trim(node: &mut Value, trim: Vec<Value>) {
+    let (key, value) = match trim.as_slice() {
+        [] => return,
+        [Value::Bool(false)] => ("trim_offsets", Value::from("all")),
+        [Value::Bool(true)] => ("trim_offsets", Value::from("preserve_prefix")),
+        _ => ("byte_level_trim", Value::Array(trim)),
+    };
+    if node.is_null() {
+        *node = serde_json::json!({
+            "type": "TemplateProcessing",
+            "single": [{"seq": "A"}],
+            "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}],
+        });
+    }
+    if let Some(pp) = node.as_object_mut() {
+        pp.remove("trim_offsets");
+        pp.remove("byte_level_trim");
+        pp.insert(key.into(), value);
+    }
 }
 
 /// `BertProcessing` and `RobertaProcessing` name the template they imply, only this pass has to know what the old names meant.
@@ -759,7 +864,11 @@ fn lower_bert_like(pp: &Map<String, Value>, kind: &str) -> Result<Value, Convert
     out.insert("type".to_string(), Value::from("TemplateProcessing"));
     out.insert("single".to_string(), Value::Array(single));
     out.insert("pair".to_string(), Value::Array(pair));
-    Ok(Value::Object(out))
+    let mut out = Value::Object(out);
+    if kind == "RobertaProcessing" && let Some(pass) = legacy_trim_pass(pp) {
+        set_byte_level_trim(&mut out, vec![pass]);
+    }
+    Ok(out)
 }
 
 /// A `TemplateProcessing` can sit inside a `Sequence` post-processor -- llama-3 puts one behind a
@@ -776,10 +885,7 @@ fn lower_template_node(node: &mut Value) -> Result<(), ConvertError> {
     let Some(pp) = node.as_object_mut() else {
         return Ok(());
     };
-    if kind == "Sequence"
-        && let Some(children) = pp.get_mut("processors")
-    {
-        lower_template_node(children)?;
+    if kind == "Sequence" && pp.contains_key("processors") {
         return collapse_sequence(node);
     }
     match kind.as_str() {
@@ -788,9 +894,10 @@ fn lower_template_node(node: &mut Value) -> Result<(), ConvertError> {
             *node = lowered;
             return Ok(());
         }
-        // TODO: depending on how we implement the byte level post processor we might have to re implement that
         "ByteLevel" => {
+            let trim = legacy_trim_pass(pp).into_iter().collect();
             *node = Value::Null;
+            set_byte_level_trim(node, trim);
             return Ok(());
         }
         "TemplateProcessing" => {}

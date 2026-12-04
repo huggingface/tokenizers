@@ -56,7 +56,7 @@ impl pipeline::Normalize for NFKC {
 }
 
 /// Control characters the NMT normalizer removes
-fn nmt_removes(c: char) -> bool {
+pub(crate) fn nmt_removes(c: char) -> bool {
     matches!(
         c as u32,
         0x0001..=0x0008 |
@@ -69,7 +69,7 @@ fn nmt_removes(c: char) -> bool {
 }
 
 /// Code points the NMT normalizer considers whitespace, folded to ' '
-fn nmt_to_space(c: char) -> char {
+pub(crate) fn nmt_to_space(c: char) -> char {
     match c as u32 {
         0x0009
         | 0x000A

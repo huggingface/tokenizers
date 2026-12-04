@@ -224,6 +224,10 @@ const IDEMPOTENT: &[(&str, &str)] = &[
     ("decoder",        r#"{"type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": true}"#),
     ("decoder",        r#"{"type": "Sequence", "decoders": [{"type": "Fuse"}, {"type": "ByteFallback"}]}"#),
     ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}]}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}], "trim_offsets": "all"}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"ids": [0]}, {"seq": "A"}, {"seq": "B"}], "trim_offsets": "preserve_prefix"}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"ids": [0]}, {"seq": "A"}, {"ids": [0]}, {"seq": "B"}], "byte_level_trim": [false, "after_roberta"]}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"ids": [0]}, {"seq": "A"}, {"seq": "B"}], "byte_level_retag": "after_bert"}"#),
 ];
 
 /// `(slot, in, out)`: what the pipeline folded or dropped. An empty `Sequence` disappears, a nested

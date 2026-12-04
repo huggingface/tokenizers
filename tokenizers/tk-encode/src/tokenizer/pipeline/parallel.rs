@@ -3,6 +3,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use rayon::prelude::*;
+
 use crate::parallelism::pool;
 use crate::pipeline::scratch_pool::{EncodeScratch, ScratchGuard};
 use crate::pipeline::{
@@ -440,7 +442,7 @@ impl Tokenizer {
 }
 
 pub(crate) fn encode(tok: &Tokenizer, inputs: Inputs, options: &EncodeOptions) -> EncodeHandle {
-    if inputs.size_bytes() < PARALLEL_MIN_BYTES {
+    if (options.return_offsets && inputs.len() < 2) || inputs.size_bytes() < PARALLEL_MIN_BYTES {
         return EncodeHandle::blocking(
             tok.encode_serial(inputs, options),
             tok.resolve_padding(&options.padding).cloned(),
@@ -461,6 +463,21 @@ pub(crate) fn encode(tok: &Tokenizer, inputs: Inputs, options: &EncodeOptions) -
             tok.resolve_padding(&options.padding).cloned(),
         );
     };
+    if options.return_offsets
+        && let Inputs::Batch(batch) = inputs
+    {
+        // Keep each input whole so offsets and word IDs stay relative to each sequence.
+        let encodings = pool.install(|| {
+            batch
+                .into_par_iter()
+                .map_init(
+                    || tok.get_scratch(),
+                    |scratch, input| tok.encode_one(input, options, scratch),
+                )
+                .collect()
+        });
+        return EncodeHandle::blocking(encodings, tok.resolve_padding(&options.padding).cloned());
+    }
     let Plan {
         chunks,
         tasks,

@@ -376,19 +376,37 @@ fn a_sequence_post_processor_collapses_to_the_member_that_adds_tokens() {
     );
     let pp = &v["post_processor"];
     assert_eq!(pp["type"], "TemplateProcessing");
+    assert_eq!(pp["trim_offsets"], "preserve_prefix");
     assert_eq!(
         pp["single"],
         serde_json::json!([{"ids": [1], "type_id": 0}, {"seq": "A", "type_id": 0}])
     );
 
-    // Nothing adds tokens, so the first member stands and still means the default frame -- which a
-    // `ByteLevel` lowers to, and `null` is how the writer spells it.
+    // Nothing adds tokens, but both trim passes still apply in order.
     let v = done(
         BPE,
         r#", "post_processor": {"type": "Sequence", "processors": [
-             {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true}]}"#,
+             {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+             {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}]}"#,
     );
-    assert_eq!(v["post_processor"], serde_json::Value::Null);
+    assert_eq!(
+        v["post_processor"],
+        serde_json::json!({"type": "TemplateProcessing",
+            "single": [{"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}],
+            "byte_level_trim": [true, false]})
+    );
+
+    // A later ByteLevel step assigns the BERT special tokens to the surrounding sequences,
+    // even when offset trimming is disabled.
+    let v = done(
+        BPE,
+        r#", "post_processor": {"type": "Sequence", "processors": [
+             {"type": "BertProcessing", "cls": ["a", 0], "sep": ["b", 1]},
+             {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": false, "use_regex": true}]}"#,
+    );
+    assert_eq!(v["post_processor"]["byte_level_retag"], "after_bert");
+    assert!(v["post_processor"].get("trim_offsets").is_none());
+    assert!(v["post_processor"].get("byte_level_trim").is_none());
 
     // Two members that both add tokens: there is no one canonical answer.
     let msg = err(
@@ -435,14 +453,21 @@ fn bert_and_roberta_processing_lower_to_the_frame_they_name() {
         v["post_processor"],
         serde_json::json!({"type": "TemplateProcessing",
             "single": [{"ids": [0]}, {"seq": "A"}, {"ids": [1]}],
-            "pair": [{"ids": [0]}, {"seq": "A"}, {"ids": [1, 1]}, {"seq": "B"}, {"ids": [1]}]})
+            "pair": [{"ids": [0]}, {"seq": "A"}, {"ids": [1, 1]}, {"seq": "B"}, {"ids": [1]}],
+            "trim_offsets": "preserve_prefix"})
     );
 
-    // A bare `ByteLevel` only ever re-tagged offsets, which the pipeline does not keep.
+    // A bare `ByteLevel` carries the trim setting even though it does not add tokens.
+    let v = done(
+        BPE,
+        r#", "post_processor": {"type": "ByteLevel", "add_prefix_space": false,
+             "trim_offsets": true, "use_regex": true}"#,
+    );
+    assert_eq!(v["post_processor"]["trim_offsets"], "all");
     let v = done(
         BPE,
         r#", "post_processor": {"type": "ByteLevel", "add_prefix_space": true,
-             "trim_offsets": true, "use_regex": true}"#,
+             "trim_offsets": false, "use_regex": true}"#,
     );
     assert_eq!(v["post_processor"], serde_json::Value::Null);
 

@@ -69,11 +69,20 @@ impl std::convert::AsRef<str> for TruncationStrategy {
 }
 
 pub fn truncate_pair(
-    mut s1: Vec<Token>,
+    s1: Vec<Token>,
     maybe_s2: Option<Vec<Token>>,
     truncation: Option<&TruncationParams>,
     num_added_special_tokens: usize,
 ) -> Result<(Vec<Token>, Option<Vec<Token>>)> {
+    truncate_sequences(s1, maybe_s2, truncation, num_added_special_tokens)
+}
+
+pub(crate) fn truncate_sequences<T>(
+    mut s1: Vec<T>,
+    maybe_s2: Option<Vec<T>>,
+    truncation: Option<&TruncationParams>,
+    num_added_special_tokens: usize,
+) -> Result<(Vec<T>, Option<Vec<T>>)> {
     let seq_len = s1.len() + maybe_s2.as_ref().map_or(0, Vec::len);
 
     if let Some(truncation) = truncation {
@@ -170,7 +179,7 @@ pub fn truncate_pair(
 }
 
 /// Truncates tokens to `keep` tokens.
-fn truncate_tokens(tokens: &mut Vec<Token>, keep: usize, direction: TruncationDirection) {
+fn truncate_tokens<T>(tokens: &mut Vec<T>, keep: usize, direction: TruncationDirection) {
     if direction == TruncationDirection::Left {
         tokens.drain(..tokens.len().saturating_sub(keep));
     } else {

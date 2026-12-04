@@ -13,7 +13,7 @@ use tk::pipeline::Token;
 use tk::pipeline::Tokenizer;
 
 use crate::added_token::AddedToken;
-use crate::encoding::Encoding;
+use crate::encoding::{CharacterPositions, Encoding};
 use crate::error::err;
 use crate::input::PyInput;
 use crate::options::OverrideSentinel;
@@ -98,29 +98,39 @@ impl CompiledTokenizer {
     ///         Truncation options. Pass `None` to disable truncation.
     ///         When omitted, uses the truncation the tokenizer had when compiled.
     ///
+    ///     return_offsets: bool
+    ///         Include original character offsets and word IDs.
+    ///
     /// Returns:
     ///     Encoding
-    #[pyo3(signature = (input, *, add_special_tokens=true, encode_special_tokens=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (input, *, add_special_tokens=true, encode_special_tokens=false, return_offsets=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
     fn encode(
         &self,
         py: Python<'_>,
         input: PyInput,
         add_special_tokens: bool,
         encode_special_tokens: bool,
+        return_offsets: bool,
         padding: OverrideSentinel<PaddingParams>,
         truncation: OverrideSentinel<TruncationParams>,
     ) -> PyResult<Encoding> {
-        let options = encode_options(
+        let mut options = encode_options(
             add_special_tokens,
             encode_special_tokens,
             padding,
             truncation,
         );
-        // py.detach releases the GIL while the Rust code runs.
-        let encoding = py
-            .detach(|| self.encode_one(input, &options))
-            .map_err(err)?;
-        Ok(Encoding::from(encoding))
+        options.return_offsets = return_offsets;
+        py.detach(|| -> tk::Result<Encoding> {
+            let positions = return_offsets.then(|| CharacterPositions::new(&input));
+            let encoding = self.encode_one(input, &options)?;
+            Ok(match positions {
+                Some(positions) => Encoding::with_positions(encoding, positions),
+                None => Encoding::from(encoding),
+            })
+        })
+        .map_err(err)
     }
 
     /// Encodes the given text, or pair of texts, and returns the string representation of each token.
@@ -191,30 +201,52 @@ impl CompiledTokenizer {
     ///         Truncation options. Pass `None` to disable truncation.
     ///         When omitted, uses the truncation the tokenizer had when compiled.
     ///
+    ///     return_offsets: bool
+    ///         Include original character offsets and word IDs in each encoding.
+    ///
     /// Returns:
     ///     List[Encoding]
-    #[pyo3(signature = (inputs, *, add_special_tokens=true, encode_special_tokens=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (inputs, *, add_special_tokens=true, encode_special_tokens=false, return_offsets=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
     fn encode_batch(
         &self,
         py: Python<'_>,
         inputs: Vec<PyInput>,
         add_special_tokens: bool,
         encode_special_tokens: bool,
+        return_offsets: bool,
         padding: OverrideSentinel<PaddingParams>,
         truncation: OverrideSentinel<TruncationParams>,
     ) -> PyResult<Vec<Encoding>> {
-        let options = encode_options(
+        let mut options = encode_options(
             add_special_tokens,
             encode_special_tokens,
             padding,
             truncation,
         );
-        let inputs = Inputs::Batch(inputs.into_iter().map(Input::from).collect());
-        // py.detach releases the GIL while the Rust code runs.
-        let encodings = py
-            .detach(|| self.pipeline.encode(inputs, &options).wait())
-            .map_err(err)?;
-        Ok(encodings.into_iter().map(Encoding::from).collect())
+        options.return_offsets = return_offsets;
+        py.detach(|| -> tk::Result<Vec<Encoding>> {
+            let positions = return_offsets.then(|| {
+                inputs
+                    .iter()
+                    .map(CharacterPositions::new)
+                    .collect::<Vec<_>>()
+            });
+            let inputs: Vec<Input> = inputs.into_iter().map(Input::from).collect();
+            let encodings = self
+                .pipeline
+                .encode(Inputs::Batch(inputs), &options)
+                .wait()?;
+            Ok(match positions {
+                Some(positions) => encodings
+                    .into_iter()
+                    .zip(positions)
+                    .map(|(encoding, positions)| Encoding::with_positions(encoding, positions))
+                    .collect(),
+                None => encodings.into_iter().map(Encoding::from).collect(),
+            })
+        })
+        .map_err(err)
     }
 
     /// Decodes token ids back into text

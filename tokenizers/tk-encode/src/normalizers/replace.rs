@@ -51,47 +51,48 @@ impl Replace {
     pub fn pattern(&self) -> &ReplacePattern {
         &self.pattern
     }
-}
 
-/// Builds the text with every match swapped for `content`. Borrows the input back untouched when
-/// nothing matched, which is what keeps the common case free of allocation.
-fn replace_matches<'a>(
-    input: &'a str,
-    content: &str,
-    matches: impl Iterator<Item = Result<(usize, usize)>>,
-) -> Result<Cow<'a, str>> {
-    let mut replaced: Option<String> = None;
-    let mut last_end = 0;
-    for found in matches {
-        let (start, end) = found?;
-        let replaced: &mut String =
-            replaced.get_or_insert_with(|| String::with_capacity(input.len()));
-        replaced.push_str(&input[last_end..start]);
-        replaced.push_str(content);
-        last_end = end;
-    }
-    Ok(match replaced {
-        Some(mut replaced) => {
-            replaced.push_str(&input[last_end..]);
-            Cow::Owned(replaced)
+    pub(crate) fn for_each_match(
+        &self,
+        input: &str,
+        mut visit: impl FnMut(usize, usize),
+    ) -> Result<()> {
+        match &self.search {
+            Search::Literal(literal) => {
+                let width = literal.pattern().len();
+                for start in literal.matches(input.as_bytes()) {
+                    visit(start, start + width);
+                }
+            }
+            Search::Regex(regex) => {
+                for found in regex.find_iter(input) {
+                    let (start, end) = found?;
+                    visit(start, end);
+                }
+            }
+            Search::Nothing => {}
         }
-        None => Cow::Borrowed(input),
-    })
+        Ok(())
+    }
 }
 
 impl pipeline::Normalize for Replace {
     fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
-        match &self.search {
-            Search::Literal(literal) => {
-                let width = literal.pattern().len();
-                let matches = literal
-                    .matches(input.as_bytes())
-                    .map(|start| Ok((start, start + width)));
-                replace_matches(input, &self.content, matches)
+        let mut replaced: Option<String> = None;
+        let mut last_end = 0;
+        self.for_each_match(input, |start, end| {
+            let output = replaced.get_or_insert_with(|| String::with_capacity(input.len()));
+            output.push_str(&input[last_end..start]);
+            output.push_str(&self.content);
+            last_end = end;
+        })?;
+        Ok(match replaced {
+            Some(mut output) => {
+                output.push_str(&input[last_end..]);
+                Cow::Owned(output)
             }
-            Search::Regex(regex) => replace_matches(input, &self.content, regex.find_iter(input)),
-            Search::Nothing => Ok(Cow::Borrowed(input)),
-        }
+            None => Cow::Borrowed(input),
+        })
     }
 }
 

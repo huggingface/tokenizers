@@ -172,6 +172,7 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "`Metaspace` pre-tokenizer"),
     ("post_processor", r#"{"type": "BertProcessing", "sep": ["b", 1], "cls": ["a", 0]}"#, "`BertProcessing` post-processor"),
     ("post_processor", r#"{"type": "Sequence", "processors": []}"#, "`Sequence` post-processor"),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B"}], "trim_offsets": true}"#, "post_processor.trim_offsets"),
     ("padding", r#"{"direction": "Right", "pad_id": 0, "pad_type_id": 0, "pad_token": "[PAD]"}"#, "no `strategy`"),
     ("padding", r#"{"strategy": "Invented", "direction": "Right", "pad_id": 0, "pad_type_id": 0,
         "pad_token": "[PAD]"}"#, "unknown padding strategy"),

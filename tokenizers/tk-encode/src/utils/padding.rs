@@ -103,10 +103,15 @@ fn pad_one(encoding: &mut Encoding, target_length: usize, params: &PaddingParams
         }
     }
 
+    let mut alignment = encoding.alignment.take();
+    if let Some(alignment) = alignment.as_mut() {
+        alignment.pad(pad_length, params.direction == PaddingDirection::Left, None);
+    }
     *encoding = Encoding {
         ids,
         type_ids: Some(type_ids),
         attention_mask: Some(attention_mask),
+        alignment,
     };
 }
 
@@ -123,6 +128,7 @@ mod tests {
             ids: make_tokens(ids),
             type_ids: None,
             attention_mask: None,
+            alignment: None,
         }
     }
 
@@ -209,6 +215,7 @@ mod tests {
             ids: make_tokens(0..3),
             type_ids: Some(vec![1, 1, 1]),
             attention_mask: None,
+            alignment: None,
         }];
         let params = PaddingParams {
             strategy: PaddingStrategy::Fixed(5),
@@ -228,6 +235,7 @@ mod tests {
             ids: make_tokens(0..3),
             type_ids: Some(vec![1, 1, 1]),
             attention_mask: None,
+            alignment: None,
         }];
         let params = PaddingParams {
             strategy: PaddingStrategy::Fixed(5),

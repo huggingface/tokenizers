@@ -1,11 +1,20 @@
 //! The `post_processor` object, written back out of the two `Template`s it was lowered into.
 use super::writer::Out;
-use tk_encode::pipeline::{PostProcessor, Template, Token};
+use tk_encode::pipeline::{ByteLevelFrame, ByteLevelTrim, PostProcessor, Template, Token};
 use tk_encode::tokenizer::Result;
 
 pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor) -> Result<()> {
     let (single, pair) = (post_processor.single(), post_processor.pair());
-    if is_default(single, pair) {
+    let trim = post_processor.byte_level_trim();
+    let trim_frame = trim.iter().find_map(|pass| match pass {
+        ByteLevelTrim::AfterBert => Some(ByteLevelFrame::Bert),
+        ByteLevelTrim::AfterRoberta => Some(ByteLevelFrame::Roberta),
+        _ => None,
+    });
+    let retag = post_processor
+        .byte_level_retag()
+        .filter(|&frame| Some(frame) != trim_frame);
+    if is_default(single, pair) && trim.is_empty() && retag.is_none() {
         out.null();
         return Ok(());
     }
@@ -14,13 +23,39 @@ pub(super) fn write_post_processor(out: &mut Out, post_processor: &PostProcessor
     out.type_tag("TemplateProcessing");
     write_pieces(out, "single", single);
     write_pieces(out, "pair", pair);
+    match trim {
+        [] => {}
+        [ByteLevelTrim::All] => out.field_str("trim_offsets", "all"),
+        [ByteLevelTrim::PreservePrefix] => out.field_str("trim_offsets", "preserve_prefix"),
+        _ => {
+            out.key("byte_level_trim");
+            out.arr_open();
+            for pass in trim {
+                match pass {
+                    ByteLevelTrim::All => out.bool(false),
+                    ByteLevelTrim::PreservePrefix => out.bool(true),
+                    ByteLevelTrim::AfterBert => out.str("after_bert"),
+                    ByteLevelTrim::AfterRoberta => out.str("after_roberta"),
+                    other => return Err(format!("unknown ByteLevel trim pass: {other:?}").into()),
+                }
+            }
+            out.arr_close();
+        }
+    }
+    if let Some(frame) = retag {
+        let name = match frame {
+            ByteLevelFrame::Bert => "after_bert",
+            ByteLevelFrame::Roberta => "after_roberta",
+            other => return Err(format!("unknown ByteLevel frame: {other:?}").into()),
+        };
+        out.field_str("byte_level_retag", name);
+    }
     out.obj_close();
     Ok(())
 }
 
 /// Whether these two templates are the frame that does nothing: `$A`, and `$A $B` with the default
-/// type ids. That is [`PostProcessor::default`], which is what a missing `post_processor`
-/// and a `ByteLevel` both produce.
+/// type ids. A missing `post_processor` uses this frame with offset trimming disabled.
 fn is_default(single: &Template, pair: &Template) -> bool {
     single.n_special() == 0
         && single.a_type_id == 0
