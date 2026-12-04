@@ -7,7 +7,7 @@ You can already build a tokenizer from individual components, edit an existing t
 A `Tokenizer` is an editable specification. You can either load one from a file or the Hub and tweak it, or assemble one from scratch by passing a [`Model`](../api/python/models) and assigning its pipeline components:
 
 ```python
-from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
+from tokenizers import Tokenizer, decoders, models, normalizers, piece_normalizers, pre_tokenizers
 
 # 1. Start from a model
 bpe = models.BPE(
@@ -29,11 +29,8 @@ bpe = models.BPE(
 tokenizer = Tokenizer(bpe)
 
 # 2. Attach pipeline components: lowercase, mark word starts with "▁", split before each "▁"
-tokenizer.normalizer = normalizers.Sequence([
-    normalizers.Lowercase(),
-    normalizers.Replace(" ", "▁"),
-    normalizers.Prepend("▁"),
-])
+tokenizer.normalizer = normalizers.Lowercase()
+tokenizer.piece_normalizer = piece_normalizers.Metaspace()
 tokenizer.pre_tokenizer = pre_tokenizers.Split("▁", behavior="merged_with_next")
 tokenizer.decoder = decoders.Metaspace()
 

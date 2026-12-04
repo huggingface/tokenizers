@@ -28,7 +28,7 @@ If you compile out a model or component (for example, `wordpiece` or `normalizer
 | `unigram` | Yes | SentencePiece `Unigram` model. |
 | `wordpiece` | Yes | BERT `WordPiece` model. |
 | `wordlevel` | Yes | `WordLevel` dictionary model. |
-| `normalizers` | Yes | Table-backed Unicode normalizers (`NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `BertNormalizer`, `Precompiled`, `StripAccents`, ~150 KB of tables). Simpler normalizers (`Lowercase`, `Strip`, `Prepend`, `Replace`, `ByteLevel`) are always built. |
+| `normalizers` | Yes | Table-backed Unicode normalizers (`NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `BertNormalizer`, `Precompiled`, `StripAccents`, ~150 KB of tables). Simpler normalizers (`Lowercase`, `Strip`, `Prepend`, `Replace`, `ByteLevel`) and piece normalizers (`Metaspace`, `PrefixSpace`) are always built. |
 | `unicode-scripts` | Yes | The `UnicodeScripts` pre-tokenizer. |
 | `parallelism` | Yes | Multi-threaded batch encoding with Rayon. |
 | `serialize` | Yes | Writing a tokenizer back out as JSON (`to_json`). Reading canonical JSON is always built. |

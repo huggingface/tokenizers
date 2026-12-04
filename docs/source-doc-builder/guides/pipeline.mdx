@@ -83,12 +83,12 @@ After added tokens are cut out, what remains is a sequence of ordinary text **pi
 
 Why keep this separate from whole-text normalization? Some tokenizers prepend a marker at the start of text or replace spaces with a special symbol:
 
-- **`Metaspace`** (used by SentencePiece models such as T5, ALBERT, XLM-R, and Mistral): replaces spaces with `▁` (`U+2581`) and optionally prepends `▁` to each piece (`always`, `first`, or `never`).
+- **`Metaspace`** (used by SentencePiece models such as T5, ALBERT, XLM-R, and Mistral): replaces spaces (or runs of Unicode whitespace when `whitespace_match="any_unicode"`) with `▁` (`U+2581`) and optionally prepends `▁` to each piece (`"always"`, `"first"`, or `"never"`).
 - **`PrefixSpace`** (used by RoBERTa and other `add_prefix_space=True` byte-level tokenizers): adds a leading space to each piece that does not already start with one.
 
-Running these rules per piece guarantees the prefix always lands at the start of a text piece and never in front of an added token.
+Running these rules per piece guarantees the prefix always lands at the start of a text piece and never in front of an added token. Legacy `1.0` `tokenizer.json` files using `Metaspace` or `ByteLevel(add_prefix_space=True)` pre-tokenizers are converted to the corresponding piece normalizer automatically on load.
 
-*(Note: The dedicated `piece_normalizer` pipeline stage is landing soon via PR #2755. Legacy `1.0` `tokenizer.json` files using `Metaspace` or `ByteLevel(add_prefix_space=True)` are converted to it automatically on load.)*
+See the [Piece normalizers API Reference](../api/python/piece-normalizers) for all available piece normalizers.
 
 ## 5. Pre-tokenization
 

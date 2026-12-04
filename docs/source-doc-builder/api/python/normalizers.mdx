@@ -1,6 +1,6 @@
 # Normalizers (Python)
 
-Normalizers clean up raw text before it is split into pre-tokens (for example, lowercasing, Unicode normalization, or stripping accents).
+Normalizers clean up raw text before it is split into pre-tokens (for example, lowercasing, Unicode normalization, or stripping accents). For per-piece rewrites that run after added-token extraction (such as `Metaspace` and `PrefixSpace`), see [Piece normalizers](piece-normalizers).
 
 ## Normalizer
 
@@ -20,13 +20,6 @@ Normalizers clean up raw text before it is split into pre-tokens (for example, l
 ## Lowercase
 
 [[autodoc]] tokenizers.normalizers.Lowercase
-    - all
-
-<!-- TODO(PR #2755): Remove MetaspaceNormalizer once moved to tokenizers.piece_normalizers and add api/python/piece-normalizers.mdx -->
-
-## MetaspaceNormalizer
-
-[[autodoc]] tokenizers.normalizers.MetaspaceNormalizer
     - all
 
 ## NFC

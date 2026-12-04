@@ -178,7 +178,7 @@ const rawTokens = tokenizer.decodeTokens(encoding.ids);
 
 When a language model generates text, it emits **one token ID at a time**. Calling `decode([token_id])` on each ID independently breaks in two common situations:
 
-1. **Multi-byte characters**: Emojis (`😁`) and many non-Latin characters take 2 to 4 bytes in UTF-8 and are often split across multiple tokens. Decoding the first half alone produces an invalid replacement character (``).
+1. **Multi-byte characters**: Emojis (`😁`) and many non-Latin characters take 2 to 4 bytes in UTF-8 and are often split across multiple tokens. Decoding the first half alone produces an invalid replacement character (`U+FFFD`).
 2. **Context-dependent spacing**: Decoders such as `Metaspace` (`▁`) or `WordPiece` (`##`) decide whether to insert or drop a leading space based on what came before the current token.
 
 `DecodeStream` solves both problems. Feed it each new token ID as it arrives via `.step(...)`:
