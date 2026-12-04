@@ -118,3 +118,24 @@ below, not the configured value.
 | `maxLength` | required | The maximum number of tokens, including special tokens, to keep. |
 | `strategy` | `longest_first` | Which sequence of a pair is truncated: `longest_first`, `only_first` or `only_second`. |
 | `direction` | `right` | Whether to truncate at the end of the sequence or at its beginning. |
+
+## Parallelism
+
+Large inputs and batches encode in parallel across threads in Rust, using at most
+`getMaxThreads()` threads (the calling thread included). By default this equals the
+number of available CPU cores.
+
+Control the process-wide limit with `setMaxThreads`:
+
+```js
+const { getMaxThreads, setMaxThreads } = require('tokenizers')
+
+getMaxThreads() // defaults to the number of available CPU cores
+setMaxThreads(4) // cap encoding to 4 threads (caller + 3 workers)
+setMaxThreads(1) // disable the worker pool (encode serially)
+setMaxThreads(null) // restore the default
+```
+
+Setting the value already in effect keeps the existing worker pool without restarting
+its threads. A child process forked after the worker pool has been created encodes
+serially regardless of this setting.
