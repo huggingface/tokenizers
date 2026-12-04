@@ -380,7 +380,7 @@ impl UnigramTrainer {
             } else if nbests[0].len() == 1 {
                 always_keep[id] = true;
                 for node in &nbests[1] {
-                    let alt_id = node.borrow().id;
+                    let alt_id = node.id;
                     alternatives[id].push(alt_id);
                 }
             }
@@ -403,7 +403,7 @@ impl UnigramTrainer {
                     model.populate_nodes(&mut lattice);
                     vsum += *count as f64;
                     for node_ref in lattice.viterbi() {
-                        let id = node_ref.borrow().id;
+                        let id = node_ref.id;
                         freq[id] += *count as f64;
                         inverted[id].push(*i);
                     }
