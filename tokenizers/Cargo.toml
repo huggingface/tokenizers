@@ -40,10 +40,14 @@ bench = false
 
 [dependencies]
 tk-encode = { path = "tk-encode", version = "0.1.0-rc.6.dev.0", default-features = false }
-tk-convert = { path = "tk-convert", version = "0.1.0-rc.6.dev.0", default-features = false }
+tk-convert = { path = "tk-convert", version = "0.1.0-rc.6.dev.0", default-features = false, optional = true }
 tk-serialize = { path = "tk-serialize", version = "0.1.0-rc.6.dev.0", default-features = false, features = [
   "deserialize",
 ] }
+hf-hub = { version = "1.0.0", features = [
+  "blocking",
+  "rustls-tls",
+], default-features = false, optional = true }
 
 # Everything is on by default; a binding that wants a smaller build turns defaults off and picks.
 # The component features go through `tk-serialize`, which forwards each one to `tk-encode`: the
@@ -52,6 +56,7 @@ tk-serialize = { path = "tk-serialize", version = "0.1.0-rc.6.dev.0", default-fe
 default = [
   "parallelism",
   "serialize",
+  "convert",
   "normalizers",
   "bpe",
   "unigram",
@@ -67,8 +72,9 @@ normalizers = ["tk-serialize/normalizers"]
 unicode-scripts = ["tk-serialize/unicode-scripts"]
 parallelism = ["tk-serialize/parallelism"]
 serialize = ["tk-serialize/serialize"]
+convert = ["dep:tk-convert"]
 regex = ["tk-serialize/fancy-regex"]
-http = ["tk-encode/http"]
+http = ["dep:hf-hub"]
 
 [profile.release]
 lto = "fat"

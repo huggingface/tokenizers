@@ -1,5 +1,3 @@
-use tokenizers::canonicalize_str;
-use tokenizers::from_json;
 use tokenizers::pipeline::{self, Inputs, Token};
 use tsify::Ts;
 
@@ -39,8 +37,7 @@ impl Tokenizer {
     /// @throws If `json` is not valid JSON or does not describe a tokenizer.
     #[wasm_bindgen(js_name = fromJson)]
     pub fn from_json(json: &str) -> Result<Self, JsError> {
-        let canonical = canonicalize_str(json)?;
-        let tok = from_json(&canonical).map_err(js_err)?;
+        let tok = tokenizers::from_str(json).map_err(js_err)?;
         Ok(Self(tok))
     }
 

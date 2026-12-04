@@ -223,13 +223,10 @@ pub struct Tokenizer(pipeline::Tokenizer);
 
 #[napi]
 impl Tokenizer {
-  /// Read a `tokenizer.json`. The file is put through the legacy "1.0" -> canonical "2.0"
-  /// upgrade first, so the tokenizers already on disk keep loading; `tk_serialize` itself only
-  /// reads the canonical form.
+  /// Read a `tokenizer.json` (upgrading legacy "1.0" configs to canonical "2.0" automatically).
   #[napi(factory)]
   pub fn from_file(path: String) -> Result<Self> {
-    let canonical = tokenizers::canonicalize_file(&path).map_err(err)?;
-    Ok(Self(tokenizers::from_json(&canonical).map_err(err)?))
+    Ok(Self(tokenizers::from_file(&path).map_err(err)?))
   }
 
   /// Encodes the given text, or pair of texts, to token ids. The post-processor joins a pair,

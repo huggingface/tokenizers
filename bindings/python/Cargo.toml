@@ -27,6 +27,7 @@ serde_json = "1.0"
 tk = { package = "tokenizers", path = "../../tokenizers", default-features = false, features = [
   # `to_json`, for `__repr__` and pickling.
   "serialize",
+  "convert",
   "parallelism",
   "normalizers",
   "bpe",

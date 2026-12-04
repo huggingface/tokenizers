@@ -3255,7 +3255,6 @@ dependencies = [
  "daachorse 5.1.0",
  "dary_heap",
  "fancy-regex",
- "hf-hub",
  "libc",
  "log",
  "memchr",
@@ -3340,6 +3339,7 @@ dependencies = [
 name = "tokenizers"
 version = "1.0.0-rc.6.dev.0"
 dependencies = [
+ "hf-hub",
  "tk-convert",
  "tk-encode",
  "tk-serialize",
