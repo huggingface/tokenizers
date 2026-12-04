@@ -130,6 +130,8 @@ Before entering heavy Rust work, the Python bindings call PyO3's `py.detach()`, 
 
 | Operation | Releases GIL? | Notes |
 | --- | --- | --- |
+| `Tokenizer.from_file()`, `Tokenizer.from_str()` | **Yes** | Releases the GIL while reading and parsing `tokenizer.json`. |
+| `Tokenizer.to_str()`, `Tokenizer.save()` | **Mostly yes** | Copies the tokenizer while holding the GIL, then releases it to write the JSON (and the file, for `save`). |
 | `Tokenizer.compile()` | **Yes** | Releases the GIL while building the compiled Rust pipeline. |
 | `CompiledTokenizer.encode()` | **Yes** | Releases the GIL for the entire encode. |
 | `CompiledTokenizer.encode_batch()` | **Mostly yes** | Releases the GIL for all Rust encoding, **but holds the GIL** while copying Python strings into Rust inputs beforehand and wrapping `Encoding` objects afterwards. |
@@ -138,16 +140,14 @@ Before entering heavy Rust work, the Python bindings call PyO3's `py.detach()`, 
 | `CompiledTokenizer.decode_tokens()` | **Yes** | Releases the GIL while looking up vocabulary strings. |
 | `CompiledTokenizer.get_vocab()` | **Partially** | Releases the GIL while collecting the Rust map, **but holds the GIL** while building the Python `dict` (which can be noticeable for 100k–250k+ token vocabularies). |
 | `CompiledTokenizer.get_vocab_size()` | **Yes** | Releases the GIL. |
+| `pickle.dumps()`, `pickle.loads()` | **Mostly yes** | Releases the GIL while writing and parsing `tokenizer.json`. Pickling a `Tokenizer` first copies it with the GIL held. Unpickling a `CompiledTokenizer` also compiles it without the GIL. |
 
 ### Calls that hold the GIL (and can block other Python threads)
 
 Keep these operations off latency-sensitive event loops or background threads if you have large vocabularies or very large batches:
 
-- **`Tokenizer.from_file()` and `Tokenizer.from_str()`**: Read and parse `tokenizer.json` (and upgrade legacy `1.0` files to `2.0`) while holding the GIL. For large 200k-token vocabularies, JSON parsing can take tens to hundreds of milliseconds.
-- **`Tokenizer.save()` and `Tokenizer.to_str()`**: Serialize the JSON specification (and pretty-print it when `pretty=True`) while holding the GIL.
 - **`Encoding.ids`, `Encoding.type_ids`, `Encoding.attention_mask`**: Each property allocates a new Python `list[int]` while holding the GIL. For large sequences or batches going into PyTorch/NumPy/JAX, use the **DLPack properties** (`ids_dlpack`, `type_ids_dlpack`, `attention_mask_dlpack`) instead.
 - **`CompiledTokenizer.encode_batch()` input/output boundary**: Extremely large batches (tens of thousands of strings in one call) spend time converting Python `str` objects before `py.detach()` and creating Python `Encoding` wrappers afterwards. Splitting into moderate batch chunks keeps GIL hold times short.
-- **Pickling (`pickle.dumps(compiled)`)**: Serializes `tokenizer.json` while holding the GIL. Unpickling parses JSON with the GIL held, then releases the GIL for compilation.
 - **`DecodeStream.step()`**: Does not release the GIL (typically sub-microsecond per token).
 
 ## Multiprocessing and `fork()` in Python
