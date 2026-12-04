@@ -6,7 +6,7 @@
 //!
 //! In a version 1.0 `tokenizer.json`, one `Metaspace` pre-tokenizer rewrites the text and cuts it into words.
 //! tk-convert rebuilds it as this piece normalizer plus a [`Split`] on the delimiter.
-//! As a piece normalizer, it writes the delimiter on each piece of text between added tokens, never in front of an added token.
+//! As a piece normalizer, it writes the delimiter at the beginning of each piece of text between added tokens, never in front of an added token, usually after the added token
 //!
 //! [`Split`]: crate::pre_tokenizers::split::Split
 
