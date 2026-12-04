@@ -88,6 +88,17 @@ export interface EncodeOptions {
 }
 
 /**
+ * Returns the maximum number of threads a single encode call uses, the calling thread included.
+ *
+ * `1` means serial encoding. Defaults to the number of available CPU cores, or the value set
+ * with `setMaxThreads`.
+ *
+ * A child process forked after the worker pool has already been created encodes serially
+ * regardless of this setting.
+ */
+export declare function getMaxThreads(): number
+
+/**
  * Padding for one call. It replaces the tokenizer's configured padding as a whole, so a field
  * left out takes the value noted on the field, not the configured one.
  */
@@ -111,6 +122,16 @@ export interface Padding {
   /** Rounds the padded length up to a multiple of this. */
   padToMultipleOf?: number
 }
+
+/**
+ * Sets the maximum number of threads a single encode call uses, for the whole process.
+ *
+ * The count includes the calling thread, so `1` disables the worker pool and encodes serially.
+ * Pass `null` or `undefined` (or omit the argument) to restore the default (every available CPU
+ * core). Setting the value already in effect keeps the existing worker pool without restarting
+ * its threads.
+ */
+export declare function setMaxThreads(maxThreads?: number | undefined | null): void
 
 /**
  * Truncation for one call. It replaces the tokenizer's configured truncation as a whole, so a
