@@ -737,3 +737,5 @@ if (!nativeBinding) {
 module.exports = nativeBinding
 module.exports.Encoding = nativeBinding.Encoding
 module.exports.Tokenizer = nativeBinding.Tokenizer
+module.exports.getMaxThreads = nativeBinding.getMaxThreads
+module.exports.setMaxThreads = nativeBinding.setMaxThreads

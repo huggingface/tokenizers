@@ -46,6 +46,20 @@ const batch = tokenizer.encodeBatch(['Who is John?', ['Who is John?', 'John is a
 Every encode method takes the same options: `addSpecialTokens`, `encodeSpecialTokens`, `padding` and `truncation`. The
 [Node documentation](https://huggingface.co/docs/tokenizers/node) describes them.
 
+## Parallelism
+
+Large inputs and batches encode in parallel across threads in Rust, using at most `getMaxThreads()` threads (the
+calling thread included). Control the process-wide limit with `setMaxThreads`:
+
+```ts
+import { getMaxThreads, setMaxThreads } from 'tokenizers'
+
+getMaxThreads() // defaults to the number of available CPU cores
+setMaxThreads(4) // cap encoding to 4 threads (caller + 3 workers)
+setMaxThreads(1) // disable the worker pool (encode serially)
+setMaxThreads(null) // restore the default
+```
+
 ## License
 
 [Apache License 2.0](../../LICENSE)
