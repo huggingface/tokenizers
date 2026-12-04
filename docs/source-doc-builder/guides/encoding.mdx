@@ -195,36 +195,30 @@ unpadded = compiled.encode("Hello", padding=None)
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::{EncodeOptions, Override};
-use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy};
+use tokenizers::pipeline::EncodeOptions;
+use tokenizers::{PaddingDirection, PaddingParams};
 
 // Pad a batch to its longest item (rounded up to a multiple of 8)
-let mut padding = PaddingParams::default();
-padding.direction = PaddingDirection::Left;
-padding.pad_id = 151643;
-padding.pad_token = "<|endoftext|>".to_string();
-padding.pad_to_multiple_of = Some(8);
-
-let mut options = EncodeOptions::default();
-options.padding = Override::With(padding);
-
+let options = EncodeOptions::default().with_padding(
+    PaddingParams::batch_longest()
+        .with_direction(PaddingDirection::Left)
+        .with_pad_id(151643)
+        .with_pad_token("<|endoftext|>")
+        .with_pad_to_multiple_of(8),
+);
 let batch = tokenizer
     .encode(vec!["Short", "A much longer sentence here."], &options)
     .wait()?;
 
 // Pad a single sequence to an exact length
-let mut fixed_pad = PaddingParams::default();
-fixed_pad.strategy = PaddingStrategy::Fixed(16);
-fixed_pad.pad_id = 151643;
-
-let mut fixed_opts = EncodeOptions::default();
-fixed_opts.padding = Override::With(fixed_pad);
+let fixed_opts = EncodeOptions::default()
+    .with_padding(PaddingParams::fixed(16).with_pad_id(151643));
 let fixed = tokenizer.encode("Hello", &fixed_opts).wait()?;
 
 // Disable the tokenizer's configured padding for one call
-let mut no_pad = EncodeOptions::default();
-no_pad.padding = Override::Off;
-let unpadded = tokenizer.encode("Hello", &no_pad).wait()?;
+let unpadded = tokenizer
+    .encode("Hello", &EncodeOptions::default().without_padding())
+    .wait()?;
 ```
 
 </hfoption>
@@ -300,22 +294,20 @@ full = compiled.encode("A very long document...", truncation=None)
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::{EncodeOptions, Override};
+use tokenizers::pipeline::EncodeOptions;
 use tokenizers::{TruncationDirection, TruncationParams, TruncationStrategy};
 
-let mut truncation = TruncationParams::default();
-truncation.max_length = 32;
-truncation.strategy = TruncationStrategy::LongestFirst;
-truncation.direction = TruncationDirection::Right;
-
-let mut options = EncodeOptions::default();
-options.truncation = Override::With(truncation);
+let options = EncodeOptions::default().with_truncation(
+    TruncationParams::new(32)
+        .with_strategy(TruncationStrategy::LongestFirst)
+        .with_direction(TruncationDirection::Right),
+);
 let short = tokenizer.encode("A very long document...", &options).wait()?;
 
 // Disable the tokenizer's configured truncation for one call
-let mut no_trunc = EncodeOptions::default();
-no_trunc.truncation = Override::Off;
-let full = tokenizer.encode("A very long document...", &no_trunc).wait()?;
+let full = tokenizer
+    .encode("A very long document...", &EncodeOptions::default().without_truncation())
+    .wait()?;
 ```
 
 </hfoption>

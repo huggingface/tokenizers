@@ -267,7 +267,7 @@ fn assert_matches_released(repo: &str, file: &str) {
             let ids = want.get_ids().to_vec();
             let encodings = pipeline.encode(text, &options).wait().unwrap();
             let encoding = &encodings[0];
-            let got: Vec<u32> = encoding.ids().iter().map(|t| t.id()).collect();
+            let got = encoding.ids();
             if ids != got {
                 diverged.push(format!("encode {cell:?} {text:?}"));
                 continue; // decoding ids we already disagree about says nothing

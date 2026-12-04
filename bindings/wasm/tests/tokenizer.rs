@@ -32,7 +32,7 @@ fn core_encode() -> Vec<u32> {
         .encode(TEXT, &EncodeOptions::default())
         .wait()
         .unwrap();
-    encodings[0].ids().iter().map(|token| token.id()).collect()
+    encodings[0].ids().to_vec()
 }
 
 #[wasm_bindgen_test]

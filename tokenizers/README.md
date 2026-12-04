@@ -86,9 +86,9 @@ decodes what a `tokenizer.json` describes (and can be serialized back out with `
 ### Tokenization example
 
 ```rust
-use tokenizers::{EncodeOptions, Token};
+use tokenizers::EncodeOptions;
 
 let tokenizer = tokenizers::from_file("./tokenizer.json")?;
 let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
-let text = tokenizer.decode(Token::cast_slice(encodings[0].ids()), true)?;
+let text = tokenizer.decode(encodings[0].ids(), true)?;
 ```

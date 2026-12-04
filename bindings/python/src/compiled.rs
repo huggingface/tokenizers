@@ -9,7 +9,6 @@ use tk::pipeline;
 use tk::pipeline::EncodeOptions;
 use tk::pipeline::Input;
 use tk::pipeline::Inputs;
-use tk::pipeline::Token;
 use tk::pipeline::Tokenizer;
 
 use crate::added_token::AddedToken;
@@ -165,9 +164,7 @@ impl CompiledTokenizer {
         // py.detach releases the GIL while the Rust code runs.
         py.detach(|| -> tk::Result<Vec<String>> {
             let encoding = self.encode_one(input, &options)?;
-            Ok(self
-                .pipeline
-                .decode_tokens(Token::cast_slice(encoding.ids()), false))
+            Ok(self.pipeline.decode_tokens(encoding.ids(), false))
         })
         .map_err(err)
     }

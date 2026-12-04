@@ -2,7 +2,7 @@
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use tokenizers::pipeline::{self, Input, Inputs, Override, Token};
+use tokenizers::pipeline::{self, Input, Inputs, Override};
 use tokenizers::{
   PaddingDirection, PaddingParams, PaddingStrategy, TruncationDirection, TruncationParams,
   TruncationStrategy,
@@ -173,7 +173,7 @@ impl Encoding {
   /// The id of each token.
   #[napi(getter)]
   pub fn ids(&self) -> Uint32Array {
-    Uint32Array::new(self.0.ids().iter().map(|token| token.id()).collect())
+    Uint32Array::new(self.0.ids().to_vec())
   }
 
   /// The type id of each token: 0 for the first sequence of a pair, 1 for the second.
@@ -260,7 +260,7 @@ impl Tokenizer {
     options: Option<EncodeOptions>,
   ) -> Result<Vec<String>> {
     let encoding = self.encode(input, options)?;
-    Ok(self.decode_tokens(Token::cast_slice(encoding.0.ids()), None))
+    Ok(self.decode_tokens(encoding.0.ids(), None))
   }
 
   /// Encodes a batch of texts, or pairs of texts. A batch can mix both. The encodings come back
@@ -306,9 +306,7 @@ impl Tokenizer {
         dst.len()
       )));
     }
-    for (d, t) in dst.iter_mut().zip(ids) {
-      *d = t.id();
-    }
+    dst[..ids.len()].copy_from_slice(ids);
     Ok(ids.len() as u32)
   }
 
