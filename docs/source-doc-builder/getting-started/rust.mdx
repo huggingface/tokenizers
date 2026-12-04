@@ -1,0 +1,125 @@
+# Getting started with Rust
+
+`tokenizers` is written in Rust, so the Rust crate is the reference implementation with full control over features, memory, and binary size.
+
+## Installation
+
+Add `tokenizers` to your project. Enable the `http` feature if you want to download `tokenizer.json` files directly from the Hugging Face Hub:
+
+```bash
+cargo add tokenizers@1.0.0-rc.5 --features http
+```
+
+Or in your `Cargo.toml`:
+
+```toml
+[dependencies]
+tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
+```
+
+<Tip>
+
+By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Performance and binary footprint](../guides/deployment).
+
+</Tip>
+
+## Load a tokenizer from the HF Hub
+
+With the `http` feature enabled, download and cache a model's `tokenizer.json` from the Hugging Face Hub with `from_pretrained`, upgrade any legacy `1.0` config to the canonical `2.0` format with `canonicalize_file`, and load it with `from_json`:
+
+```rust
+use tokenizers::utils::from_pretrained::from_pretrained;
+use tokenizers::{canonicalize_file, from_json};
+
+fn main() -> tokenizers::Result<()> {
+    // Download (or reuse cached) tokenizer.json from the Hugging Face Hub
+    let path = from_pretrained("Qwen/Qwen3-0.6B", None)?;
+
+    // Upgrade legacy 1.0 configs to canonical 2.0, then load the pipeline
+    let json = canonicalize_file(&path)?;
+    let tokenizer = from_json(&json)?;
+
+    println!("Vocab size: {}", tokenizer.get_vocab_size(true));
+    Ok(())
+}
+```
+
+If you already have a canonical `2.0` `tokenizer.json` file on disk, you can load it directly with `from_json_file`:
+
+```rust
+let tokenizer = tokenizers::from_json_file("tokenizer.json")?;
+```
+
+<Tip>
+
+For private or gated repositories, pass `Some(FromPretrainedParameters { token: Some("hf_...".into()), ..Default::default() })`, or set the `HF_TOKEN` environment variable.
+
+</Tip>
+
+## Encoding text to tokens
+
+Call `tokenizer.encode(inputs, &EncodeOptions::default()).wait()?` to encode a single string, a pair of strings, or a batch:
+
+```rust
+use tokenizers::pipeline::{EncodeOptions, Token};
+use tokenizers::{canonicalize_file, from_json};
+use tokenizers::utils::from_pretrained::from_pretrained;
+
+fn main() -> tokenizers::Result<()> {
+    let path = from_pretrained("Qwen/Qwen3-0.6B", None)?;
+    let tokenizer = from_json(&canonicalize_file(&path)?)?;
+
+    // Encode a single text
+    let encodings = tokenizer
+        .encode("Hello, world!", &EncodeOptions::default())
+        .wait()?;
+    let ids = Token::cast_slice(encodings[0].ids());
+    println!("IDs: {ids:?}");
+
+    // Encode a pair of texts
+    let pair = tokenizer
+        .encode(("What is a tokenizer?", "It turns text into numbers."), &EncodeOptions::default())
+        .wait()?;
+    println!("Type IDs: {:?}", pair[0].type_ids());
+
+    // Encode a batch in parallel across CPU cores
+    let batch = tokenizer
+        .encode(vec!["First sentence.", "Second sentence."], &EncodeOptions::default())
+        .wait()?;
+    println!("Encoded {} items", batch.len());
+
+    Ok(())
+}
+```
+
+`encode` returns an `EncodeHandle`. Calling `.wait()?` collects all encodings in input order; you can also iterate over the handle directly to stream completed encodings as worker threads finish them.
+
+## Decoding tokens to text
+
+Turn token IDs back into readable text with `decode`, `decode_batch`, or inspect raw vocabulary strings with `decode_tokens`:
+
+```rust
+let text = tokenizer.decode(ids, true)?; // true = skip special tokens
+println!("Decoded: {text}");
+
+let tokens = tokenizer.decode_tokens(ids, false); // false = keep special tokens
+println!("Tokens: {tokens:?}");
+```
+
+For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizers::pipeline::DecodeStream`. See [Decoding and streaming](../guides/decoding).
+
+## Training a tokenizer
+
+<Tip warning={true}>
+
+**Coming soon.** Training is not re-exported by the `tokenizers` crate yet. While a separate `tk-train` (`0.x`) crate exists in the workspace, **its API is still unstable and expected to break** before training is integrated into the stable crate. We discourage relying on `tk-train` in production.
+
+</Tip>
+
+## Next steps
+
+- Understand every stage of tokenization in [The tokenization pipeline](../guides/pipeline).
+- Configure padding and truncation in [Encoding, padding, and truncation](../guides/encoding).
+- Learn how work is split across threads in [Parallelism and multiprocessing](../guides/parallelism).
+- Shrink your binary with Cargo feature flags in [Performance and binary footprint](../guides/deployment).
+- Browse the full Rust API documentation on [docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/) (or see the [Rust API overview](../api/rust)).
