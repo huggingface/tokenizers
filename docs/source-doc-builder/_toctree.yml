@@ -36,6 +36,8 @@
       title: Models
     - local: api/python/normalizers
       title: Normalizers
+    - local: api/python/piece-normalizers
+      title: Piece normalizers
     - local: api/python/pre-tokenizers
       title: Pre-tokenizers
     - local: api/python/post-processors

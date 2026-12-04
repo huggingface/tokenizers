@@ -76,7 +76,7 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 
 | Removed in v1 | Replacement in v1 | Why it changed |
 | --- | --- | --- |
-| `pre_tokenizers.Metaspace` | `piece_normalizers.Metaspace` + `pre_tokenizers.Split(pattern="▁", behavior="merged_with_next")` (when `split=True`) | Separates rewriting spaces into `▁` (piece normalization, after added-token extraction) from splitting on `▁` (pre-tokenization). *(Note: `piece_normalizers` is landing in v1 via PR #2755, replacing the interim `normalizers.MetaspaceNormalizer`.)* |
+| `pre_tokenizers.Metaspace` | `piece_normalizers.Metaspace` + `pre_tokenizers.Split(pattern="▁", behavior="merged_with_next")` (when `split=True`) | Separates rewriting whitespace into `▁` (piece normalization, after added-token extraction) from splitting on `▁` (pre-tokenization). Use `whitespace_match="any_unicode"` for legacy `Sequence([WhitespaceSplit(), Metaspace()])`. See [Piece normalizers](api/python/piece-normalizers). |
 | `pre_tokenizers.ByteLevel` | `models.BPE(..., byte_level=True)` + `pre_tokenizers.Split` (GPT-2 regex when `use_regex=True`) + `piece_normalizers.PrefixSpace()` (when `add_prefix_space=True`) | Byte-level encoding is a property of the BPE vocabulary, prefix spacing is a piece normalizer, and regex splitting is a plain `Split`. |
 | `processors.BertProcessing` | `processors.TemplateProcessing` | Expresses `[CLS] $A [SEP]` and pairs directly via token IDs. |
 | `processors.RobertaProcessing` | `processors.TemplateProcessing` | Expresses `<s> $A </s>` and pairs directly via token IDs. |
