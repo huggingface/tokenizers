@@ -122,10 +122,8 @@ impl BertNormalizer {
         input: impl Iterator<Item = (char, T)>,
     ) -> impl Iterator<Item = (char, T)> {
         input
+            .filter(move |&(c, _)| !(self.clean_text && clean_text_removes(c)))
             .flat_map(move |(c, source)| {
-                if self.clean_text && clean_text_removes(c) {
-                    return [None; 3];
-                }
                 let c = if self.clean_text {
                     clean_text_map(c)
                 } else {

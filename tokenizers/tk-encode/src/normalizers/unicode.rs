@@ -55,38 +55,55 @@ impl pipeline::Normalize for NFKC {
     }
 }
 
-#[derive(Default, Copy, Clone, Debug)]
-pub struct Nmt;
+/// Control characters the NMT normalizer removes
+pub(crate) fn nmt_removes(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0001..=0x0008 |
+        0x000B |
+        0x000E..=0x001F |
+        0x007F |
+        0x008F |
+        0x009F
+    )
+}
 
-impl Nmt {
-    pub(crate) fn map_char(c: char) -> Option<char> {
-        match c as u32 {
-            0x0001..=0x0008 | 0x000B | 0x000E..=0x001F | 0x007F | 0x008F | 0x009F => None,
-            0x0009
-            | 0x000A
-            | 0x000C
-            | 0x000D
-            | 0x1680
-            | 0x200B..=0x200F
-            | 0x2028
-            | 0x2029
-            | 0x2581
-            | 0xFEFF
-            | 0xFFFD => Some(' '),
-            _ => Some(c),
-        }
+/// Code points the NMT normalizer considers whitespace, folded to ' '
+pub(crate) fn nmt_to_space(c: char) -> char {
+    match c as u32 {
+        0x0009
+        | 0x000A
+        | 0x000C
+        | 0x000D
+        | 0x1680
+        | 0x200B..=0x200F
+        | 0x2028
+        | 0x2029
+        | 0x2581
+        | 0xFEFF
+        | 0xFFFD => ' ',
+        _ => c,
     }
 }
 
+#[derive(Default, Copy, Clone, Debug)]
+pub struct Nmt;
+
 impl pipeline::Normalize for Nmt {
     fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
-        if input.chars().any(|c| Self::map_char(c) != Some(c)) {
-            Ok(Cow::Owned(
-                input.chars().filter_map(Self::map_char).collect(),
-            ))
-        } else {
-            Ok(Cow::Borrowed(input))
+        if input
+            .chars()
+            .any(|c| nmt_removes(c) || nmt_to_space(c) != c)
+        {
+            let normalized: String = input
+                .chars()
+                .filter(|&c| !nmt_removes(c))
+                .map(nmt_to_space)
+                .collect();
+            return Ok(Cow::Owned(normalized));
         }
+
+        Ok(input.into())
     }
 }
 

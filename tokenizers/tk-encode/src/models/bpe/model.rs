@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
-use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
+use crate::models::bpe::merge_hot_cold_queue::{
+    QueueScratch, merge_with_queue, merge_with_queue_boundaries,
+};
 use crate::models::bpe::merge_multipass::merge_multipass;
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
@@ -109,7 +111,24 @@ impl BPE {
 
         // Cached IDs do not retain which source bytes each symbol consumed.
         let symbols = &mut scratch.symbols;
-        self.merge_word_multipass::<true>(sequence, symbols, offsets);
+        let first = offsets.len();
+        self.convert_queue_with_offsets(sequence, symbols, &mut scratch.queue, offsets);
+
+        // Compact this pretoken's atom spans in place. Each surviving boundary
+        // ends one token and the next atom starts the following token.
+        let ranges = &mut offsets[first..];
+        let (mut atom, mut token) = (0, 0);
+        merge_with_queue_boundaries(&self.tables, symbols, &mut scratch.queue, |boundary| {
+            ranges[token] = (ranges[atom].0, ranges[boundary].1);
+            atom = boundary + 1;
+            token += 1;
+        });
+        if let Some(&(_, end)) = ranges.last() {
+            ranges[token] = (ranges[atom].0, end);
+            token += 1;
+        }
+        debug_assert_eq!(symbols.len(), token);
+        offsets.truncate(first + token);
         self.push_tokens(symbols, output);
         Ok(())
     }
@@ -213,27 +232,8 @@ impl BPE {
             self.convert_queue(sequence, symbols, queue_scratch);
             merge_with_queue(&self.tables, symbols, queue_scratch);
         } else {
-            self.merge_word_multipass::<false>(sequence, symbols, &mut Vec::new());
-        }
-    }
-
-    #[inline]
-    fn merge_word_multipass<const OFFSETS: bool>(
-        &self,
-        sequence: &str,
-        symbols: &mut Vec<u32>,
-        offsets: &mut Vec<(usize, usize)>,
-    ) {
-        let first = if OFFSETS { offsets.len() } else { 0 };
-        let first_merge = self.convert_multipass::<OFFSETS>(sequence, symbols, offsets);
-        let ranges = if OFFSETS {
-            &mut offsets[first..]
-        } else {
-            &mut []
-        };
-        merge_multipass::<OFFSETS>(&self.tables, symbols, first_merge, ranges);
-        if OFFSETS {
-            offsets.truncate(first + symbols.len());
+            let first_merge = self.convert_multipass(sequence, symbols);
+            merge_multipass(&self.tables, symbols, first_merge);
         }
     }
 

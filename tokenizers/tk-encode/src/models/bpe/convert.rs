@@ -55,42 +55,32 @@ trait SinkMode {
 
 /// The flat symbol array plus the lowest-ranked adjacent pair, which is the first merge multipass
 /// applies.
-struct MultipassSink<'a, const OFFSETS: bool> {
+struct MultipassSink<'a> {
     symbols: &'a mut Vec<u32>,
     lowest_merge: u64,
-    offsets: &'a mut Vec<(usize, usize)>,
 }
 
-impl<const OFFSETS: bool> SinkMode for MultipassSink<'_, OFFSETS> {
+impl SinkMode for MultipassSink<'_> {
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
         self.lowest_merge = self.lowest_merge.min(merge);
     }
 
     #[inline(always)]
-    fn push_symbol(&mut self, symbol: u32, range: (usize, usize)) {
+    fn push_symbol(&mut self, symbol: u32, _range: (usize, usize)) {
         self.symbols.push(symbol);
-        if OFFSETS {
-            self.offsets.push(range);
-        }
-    }
-
-    #[inline(always)]
-    fn extend_previous(&mut self, end: usize) {
-        if OFFSETS && !self.symbols.is_empty() {
-            self.offsets.last_mut().unwrap().1 = end;
-        }
     }
 }
 
 /// The pair entries and cold queue keys, built as the symbols are produced, so the hot/cold queue
 /// needs no intermediate array to read back.
-struct QueueSink<'a> {
+struct QueueSink<'a, const OFFSETS: bool> {
     entries: &'a mut Vec<Entry>,
     queue: &'a mut MergeQueue,
+    offsets: &'a mut Vec<(usize, usize)>,
 }
 
-impl SinkMode for QueueSink<'_> {
+impl<const OFFSETS: bool> SinkMode for QueueSink<'_, OFFSETS> {
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32) {
         let index = self.entries.len() as u32;
@@ -107,7 +97,17 @@ impl SinkMode for QueueSink<'_> {
         }
     }
     #[inline(always)]
-    fn push_symbol(&mut self, _symbol: u32, _range: (usize, usize)) {}
+    fn push_symbol(&mut self, _symbol: u32, range: (usize, usize)) {
+        if OFFSETS {
+            self.offsets.push(range);
+        }
+    }
+    #[inline(always)]
+    fn extend_previous(&mut self, end: usize) {
+        if OFFSETS {
+            self.offsets.last_mut().unwrap().1 = end;
+        }
+    }
 }
 
 /// Feeds each converted symbol to the [`SinkMode`], with its pair looked up exactly once: both
@@ -155,25 +155,16 @@ impl<M: SinkMode> SymbolSink<M> {
 }
 
 impl BPE {
-    /// Converts a pretoken to symbols for multipass, returning the lowest-ranked adjacent pair.
-    /// The offset specialization also records each emitted symbol's original range.
-    pub(super) fn convert_multipass<const OFFSETS: bool>(
-        &self,
-        sequence: &str,
-        symbols: &mut Vec<u32>,
-        offsets: &mut Vec<(usize, usize)>,
-    ) -> u64 {
+    /// Converts one pretoken to internal IDs, returning the lowest-ranked adjacent pair,
+    /// `u64::MAX` when no pair merges.
+    pub(super) fn convert_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) -> u64 {
         symbols.clear();
-        // A pretoken never has more symbols than bytes.
+        // a word never has more symbols than bytes, so one reserve covers every push
         symbols.reserve(sequence.len());
-        if OFFSETS {
-            offsets.reserve(sequence.len());
-        }
         let mut sink = SymbolSink {
-            mode: MultipassSink::<OFFSETS> {
+            mode: MultipassSink {
                 symbols,
                 lowest_merge: u64::MAX,
-                offsets,
             },
             previous_symbol: NO_SYMBOL,
         };
@@ -191,6 +182,28 @@ impl BPE {
         symbols: &mut Vec<u32>,
         scratch: &mut QueueScratch,
     ) {
+        self.convert_queue_impl::<false>(sequence, symbols, scratch, &mut Vec::new());
+    }
+
+    /// Also records the source range of each atom, in the order used to build the queue.
+    pub(super) fn convert_queue_with_offsets(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        scratch: &mut QueueScratch,
+        offsets: &mut Vec<(usize, usize)>,
+    ) {
+        offsets.reserve(sequence.len());
+        self.convert_queue_impl::<true>(sequence, symbols, scratch, offsets);
+    }
+
+    fn convert_queue_impl<const OFFSETS: bool>(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        scratch: &mut QueueScratch,
+        offsets: &mut Vec<(usize, usize)>,
+    ) {
         let QueueScratch { entries, queue } = scratch;
         symbols.clear();
         entries.clear();
@@ -198,7 +211,11 @@ impl BPE {
         entries.reserve(sequence.len());
         queue.clear(sequence.len());
         let mut sink = SymbolSink {
-            mode: QueueSink { entries, queue },
+            mode: QueueSink::<OFFSETS> {
+                entries,
+                queue,
+                offsets,
+            },
             previous_symbol: NO_SYMBOL,
         };
         self.convert(sequence, &mut sink);
@@ -369,7 +386,9 @@ fn push_unknown<M: SinkMode>(
             } else if let Some(unk) = unk_token {
                 let end = start + atom.len();
                 if *fuse_unk && *in_unk_run {
-                    sink.mode.extend_previous(end);
+                    if *unk != NO_SYMBOL {
+                        sink.mode.extend_previous(end);
+                    }
                 } else {
                     sink.push(tables, *unk, (start, end));
                 }

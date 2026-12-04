@@ -46,9 +46,10 @@ def test_pickle_encoding(bert):
     assert restored.attention_mask == encoding.attention_mask == [1, 1, 1, 1, 0, 0, 0, 0]
 
 
-def test_pickle_encoding_equals_original(bert):
-    encoding = bert.encode("Hello there", return_offsets=True)
-    assert encoding.offsets is not None
+@pytest.mark.parametrize("return_offsets", [False, True])
+def test_pickle_encoding_equals_original(bert, return_offsets):
+    encoding = bert.encode("Hello there", return_offsets=return_offsets)
+    assert (encoding.offsets is not None) == return_offsets
 
     assert pickle.loads(pickle.dumps(encoding)) == encoding
 

@@ -204,6 +204,24 @@ fn fused_unk_collapses_runs() {
     ] {
         assert_eq!(pipeline_ids(&pipeline, input), want, "{input:?}");
     }
+
+    let long = format!("he{}he", "x".repeat(30));
+    let mut scratch = pipeline.init_scratch();
+    for (input, spans) in [
+        ("xxxx", vec![(0, 4)]),
+        (&long, vec![(0, 2), (2, 32), (32, 34)]),
+    ] {
+        let (mut ids, mut offsets) = (Vec::new(), Vec::new());
+        pipeline
+            .tokenize_with_offsets(input, &mut scratch, &mut ids, &mut offsets)
+            .unwrap();
+        assert_eq!(
+            pipeline::Token::cast_slice(&ids),
+            pipeline_ids(&pipeline, input),
+            "{input:?}"
+        );
+        assert_eq!(offsets, spans, "{input:?}");
+    }
 }
 
 fn byte_fallback_vocab() -> Vocab {
@@ -657,11 +675,34 @@ fn byte_level_merges_across_a_dropped_byte() {
     assert_eq!(pipeline_ids(&pipeline, "a-b"), vec![ab]);
 
     let (mut ids, mut offsets) = (Vec::new(), Vec::new());
+    let mut scratch = pipeline.init_scratch();
     pipeline
-        .tokenize_with_offsets("a-b", &mut pipeline.init_scratch(), &mut ids, &mut offsets)
+        .tokenize_with_offsets("a-b", &mut scratch, &mut ids, &mut offsets)
         .unwrap();
     assert_eq!(pipeline::Token::cast_slice(&ids), [ab]);
     assert_eq!(offsets, [(0, 3)]);
+
+    // Exercise repeated surviving boundaries, gaps between tokens, and a pretoken
+    // with no atoms left, while appending to the output of a previous call.
+    let long = "-a-bx".repeat(8);
+    pipeline
+        .tokenize_with_offsets(&long, &mut scratch, &mut ids, &mut offsets)
+        .unwrap();
+    pipeline
+        .tokenize_with_offsets("-", &mut scratch, &mut ids, &mut offsets)
+        .unwrap();
+    assert_eq!(
+        &pipeline::Token::cast_slice(&ids)[1..],
+        pipeline_ids(&pipeline, &long)
+    );
+    let expected: Vec<_> = std::iter::once((0, 3))
+        .chain(
+            (0..long.len())
+                .step_by(5)
+                .flat_map(|start| [(start + 1, start + 4), (start + 4, start + 5)]),
+        )
+        .collect();
+    assert_eq!(offsets, expected);
 }
 
 #[test]

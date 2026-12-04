@@ -173,7 +173,9 @@ impl Rewrite<'_, '_> {
             }
             #[cfg(feature = "normalizers")]
             Normalizer::Nmt(_) => {
-                return Ok(self.map_characters(crate::normalizers::unicode::Nmt::map_char));
+                use crate::normalizers::unicode::{nmt_removes, nmt_to_space};
+
+                return Ok(self.map_characters(|c| (!nmt_removes(c)).then(|| nmt_to_space(c))));
             }
             #[cfg(feature = "normalizers")]
             Normalizer::Bert(bert) => {

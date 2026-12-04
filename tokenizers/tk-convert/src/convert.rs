@@ -841,22 +841,31 @@ fn lower_bert_like(pp: &Map<String, Value>, kind: &str) -> Result<Value, Convert
     let ids = |run: &[u64], type_id: u64| piece("ids", Value::from(run.to_vec()), type_id);
     let seq = |name: &str, type_id: u64| piece("seq", Value::from(name), type_id);
 
-    let roberta = kind == "RobertaProcessing";
-    let mut single = vec![ids(&[cls], 0), seq("A", 0)];
-    let mut pair = single.clone();
-    single.push(ids(&[sep], 0));
-    let b_type = u64::from(!roberta);
-    pair.extend([
-        if roberta {
-            ids(&[sep, sep], 0)
-        } else {
-            ids(&[sep], 0)
-        },
-        seq("B", b_type),
-        ids(&[sep], b_type),
-    ]);
-    let mut out = serde_json::json!({"type": "TemplateProcessing", "single": single, "pair": pair});
-    if roberta && let Some(pass) = legacy_trim_pass(pp) {
+    let single = vec![ids(&[cls], 0), seq("A", 0), ids(&[sep], 0)];
+    let pair = if kind == "BertProcessing" {
+        vec![
+            ids(&[cls], 0),
+            seq("A", 0),
+            ids(&[sep], 0),
+            seq("B", 1),
+            ids(&[sep], 1),
+        ]
+    } else {
+        vec![
+            ids(&[cls], 0),
+            seq("A", 0),
+            ids(&[sep, sep], 0),
+            seq("B", 0),
+            ids(&[sep], 0),
+        ]
+    };
+
+    let mut out = Map::new();
+    out.insert("type".to_string(), Value::from("TemplateProcessing"));
+    out.insert("single".to_string(), Value::Array(single));
+    out.insert("pair".to_string(), Value::Array(pair));
+    let mut out = Value::Object(out);
+    if kind == "RobertaProcessing" && let Some(pass) = legacy_trim_pass(pp) {
         set_byte_level_trim(&mut out, vec![pass]);
     }
     Ok(out)

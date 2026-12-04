@@ -34,6 +34,17 @@ const EMPTY_KEY: u64 = u64::MAX;
 /// Merges the word whose pair entries and queue keys `scratch` holds (filled by `convert_queue`),
 /// writing the merged word into `symbols` as internal ids.
 pub fn merge_with_queue(tables: &BpeTables, symbols: &mut Vec<u32>, scratch: &mut QueueScratch) {
+    merge_with_queue_boundaries(tables, symbols, scratch, |_| {});
+}
+
+/// Also visits the surviving boundaries in order. Entry `i` always separates the
+/// original atoms `i` and `i + 1` until a merge removes that boundary.
+pub(super) fn merge_with_queue_boundaries(
+    tables: &BpeTables,
+    symbols: &mut Vec<u32>,
+    scratch: &mut QueueScratch,
+    mut boundary: impl FnMut(usize),
+) {
     let QueueScratch { entries, queue } = scratch;
     if entries.is_empty() {
         return;
@@ -69,6 +80,7 @@ pub fn merge_with_queue(tables: &BpeTables, symbols: &mut Vec<u32>, scratch: &mu
     let mut index = leftmost as usize;
     symbols.push(entries[index].left_symbol);
     loop {
+        boundary(index);
         symbols.push(entries[index].right_symbol);
         match entries[index].right_pair_index {
             NONE => break,
