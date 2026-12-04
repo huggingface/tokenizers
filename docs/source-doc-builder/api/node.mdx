@@ -99,6 +99,15 @@ export interface PretrainedOptions {
 | `hubUrl` | `process.env.HF_ENDPOINT` or `"https://huggingface.co"` | Base Hub URL to download from. |
 | `fetch` | `globalThis.fetch` | Optional custom `fetch` implementation. |
 
+```ts
+import { Tokenizer } from "tokenizers";
+
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
+  revision: "main",
+  token: process.env.MY_HF_TOKEN,
+});
+```
+
 ## `EncodeOptions`
 
 Optional per-call overrides passed as the final argument to `encode`, `tokenize`, `encodeBatch`, and `encodeBytesInto`.

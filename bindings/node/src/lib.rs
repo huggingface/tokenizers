@@ -1,5 +1,5 @@
 #![deny(clippy::all)]
 
-pub mod parallelism;
 pub mod hub;
+pub mod parallelism;
 pub mod pipeline;
