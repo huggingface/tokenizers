@@ -69,7 +69,6 @@
 //! - `Choice(choices)`: the `json` of one of `choices`, a list of [`Choice`].
 //!   The default is a `name`.
 //! - `Pattern`: `{"String": "..."}` or `{"Regex": "..."}`.
-//! - `Base64Bytes`: bytes, written as a base64 string.
 //!
 //! A field with no default is a required argument.
 //! The getter also returns the default when the JSON leaves the field out.
@@ -167,10 +166,11 @@ macro_rules! normalizer_schemas {
             /// Removes control characters and replaces line breaks, tabs and some invisible
             /// characters with a space, like the Google NMT pipeline.
             Nmt,
+            /// SentencePiece's `nmt_nfkc` normalization: `Nmt`, then NFKC on everything except
+            /// U+FF5E FULLWIDTH TILDE, which Japanese text uses as a wave dash.
+            SentencePieceNormalizer,
             /// Replaces every match of `pattern` with `content`. A string pattern is a literal.
             Replace { pattern: Pattern, content: String },
-            /// SentencePiece's normalization rules, compiled into a charsmap (T5, ALBERT, XLM-R).
-            Precompiled { precompiled_charsmap: Base64Bytes },
             /// BERT's normalization: control characters removed, spaces around CJK characters,
             /// accents stripped and the text lowercased, each optional. `strip_accents` unset strips
             /// accents when `lowercase` is set.

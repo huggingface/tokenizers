@@ -4,8 +4,6 @@
 use super::needs_feature;
 use super::unsupported;
 use crate::json::Json;
-#[cfg(feature = "normalizers")]
-use base64::Engine as _;
 use tk_encode::normalizers::byte_level::ByteLevel as ByteLevelNormalizer;
 use tk_encode::normalizers::metaspace::{MetaspaceNormalizer, PrependScheme};
 use tk_encode::normalizers::prepend::Prepend;
@@ -18,9 +16,8 @@ use tk_encode::tokenizer::Result;
 #[cfg(feature = "normalizers")]
 use tk_encode::normalizers::{
     bert::BertNormalizer,
-    precompiled::PrecompiledNormalizer,
     strip_accents::StripAccents,
-    unicode::{NFC, NFD, NFKC, NFKD, Nmt},
+    unicode::{NFC, NFD, NFKC, NFKD, Nmt, SentencePieceNormalizer},
 };
 
 pub(super) fn read_normalizers(cfg: Option<&Json<'_>>) -> Result<Vec<Normalizer>> {
@@ -102,27 +99,16 @@ fn push_normalizer(cfg: &Json<'_>, out: &mut Vec<Normalizer>) -> Result<()> {
         #[cfg(feature = "normalizers")]
         "Nmt" => out.push(Normalizer::Nmt(Nmt)),
         #[cfg(feature = "normalizers")]
-        "Precompiled" => {
-            let charsmap = cfg
-                .field("precompiled_charsmap")
-                .and_then(Json::as_str)
-                .ok_or_else(|| -> tk_encode::Error {
-                    "Precompiled has no `precompiled_charsmap`".into()
-                })?;
-            let bytes = crate::BASE64
-                .decode(charsmap)
-                .map_err(|e| -> tk_encode::Error {
-                    format!("`precompiled_charsmap` is not valid base64: {e}").into()
-                })?;
-            // The bytes go in beside the parsed value: they are the whole of this normalizer's
-            // configuration, and `spm_precompiled` publishes them only through serde.
-            out.push(Normalizer::Precompiled(
-                PrecompiledNormalizer::from_charsmap(&bytes)?,
-            ));
-        }
+        "SentencePieceNormalizer" => out.push(Normalizer::SentencePiece(SentencePieceNormalizer)),
         #[cfg(not(feature = "normalizers"))]
-        "BertNormalizer" | "StripAccents" | "NFC" | "NFD" | "NFKC" | "NFKD" | "Nmt"
-        | "Precompiled" => {
+        "BertNormalizer"
+        | "StripAccents"
+        | "NFC"
+        | "NFD"
+        | "NFKC"
+        | "NFKD"
+        | "Nmt"
+        | "SentencePieceNormalizer" => {
             return Err(needs_feature(
                 &format!("the `{kind}` normalizer"),
                 "normalizers",

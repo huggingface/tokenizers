@@ -124,17 +124,6 @@ class Normalizer(Component):
         """
 
 @final
-class Precompiled(Normalizer):
-    """
-    SentencePiece's normalization rules, compiled into a charsmap (T5, ALBERT, XLM-R).
-    """
-    def __new__(cls, /, precompiled_charsmap: bytes) -> Precompiled: ...
-    @property
-    def precompiled_charsmap(self, /) -> bytes: ...
-    @precompiled_charsmap.setter
-    def precompiled_charsmap(self, /, precompiled_charsmap: bytes) -> None: ...
-
-@final
 class Prepend(Normalizer):
     """
     Adds `prepend` at the start of the text, unless the text is empty.
@@ -159,6 +148,14 @@ class Replace(Normalizer):
     def pattern(self, /) -> str | Regex: ...
     @pattern.setter
     def pattern(self, /, pattern: str | Regex) -> None: ...
+
+@final
+class SentencePieceNormalizer(Normalizer):
+    """
+    SentencePiece's `nmt_nfkc` normalization: `Nmt`, then NFKC on everything except
+    U+FF5E FULLWIDTH TILDE, which Japanese text uses as a wave dash.
+    """
+    def __new__(cls, /) -> SentencePieceNormalizer: ...
 
 @final
 class Sequence(Normalizer):

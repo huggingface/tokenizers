@@ -54,8 +54,6 @@ fn write_value(key: &str, value: &Value, indent: Option<usize>, out: &mut String
         Value::Null => out.push_str("None"),
         Value::Bool(b) => out.push_str(python_bool(*b)),
         Value::Number(n) => out.push_str(&n.to_string()),
-        // A charsmap is a base64 blob of hundreds of KB.
-        Value::String(_) if key == "precompiled_charsmap" => out.push_str("..."),
         Value::String(s) => write_str(s, out),
         Value::Array(items) => {
             out.push('[');

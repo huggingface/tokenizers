@@ -1,19 +1,12 @@
-import base64
 import inspect
 import json
 import pickle
 
 import pytest
 
-from conftest import ALBERT
 from tokenizers import Regex, decoders, normalizers, pre_tokenizers
 
 TEXT = "Hello world, how are you? 1234"
-
-# T5 and ALBERT ship their SentencePiece charsmap as base64; transformers decodes it and passes bytes.
-ALBERT_PRECOMPILED = json.loads(ALBERT.read_text())["normalizer"]["normalizers"][-1]
-CHARSMAP = base64.b64decode(ALBERT_PRECOMPILED["precompiled_charsmap"])
-
 
 COMPONENT_FIELD = {
     normalizers.Normalizer: "normalizer",
@@ -34,7 +27,6 @@ COMPONENT_CLASSES = [
 
 # The fields whose type and default don't give a sample value the core accepts.
 SAMPLES = {
-    "precompiled_charsmap": CHARSMAP,
     "behavior": "merged_with_previous",
     "prepend": "never",
     "prepend_scheme": "never",
@@ -87,10 +79,9 @@ def test_every_field_round_trips(wiki_spec, component_class):
     compiled.decode(compiled.encode(TEXT).ids)
 
 
-# The getters that convert the JSON back: base64 to bytes, `{"Regex": ...}` to a Regex, `null` to
-# None. spacy-curated-transformers reads `BertNormalizer.strip_accents`.
+# The getters that convert the JSON back: `{"Regex": ...}` to a Regex, `null` to None.
+# spacy-curated-transformers reads `BertNormalizer.strip_accents`.
 def test_getters_return_the_constructor_types():
-    assert normalizers.Precompiled(CHARSMAP).precompiled_charsmap == CHARSMAP
     assert isinstance(normalizers.Replace(Regex(r"\s+"), " ").pattern, Regex)
     assert normalizers.Replace("a", "b").pattern == "a"
     assert normalizers.BertNormalizer().strip_accents is None

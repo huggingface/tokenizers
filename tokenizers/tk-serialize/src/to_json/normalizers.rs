@@ -1,7 +1,5 @@
 //! The `normalizer` object, rebuilt from the pipeline's flattened `Vec<Normalizer>`.
 use super::writer::Out;
-#[cfg(feature = "normalizers")]
-use base64::Engine as _;
 use tk_encode::normalizers::metaspace::PrependScheme;
 use tk_encode::normalizers::replace::{Replace, ReplacePattern};
 use tk_encode::pipeline::Normalizer;
@@ -102,21 +100,7 @@ fn write_one(out: &mut Out, normalizer: &Normalizer) -> Result<()> {
         #[cfg(feature = "normalizers")]
         Normalizer::Nmt(_) => bare(out, "Nmt"),
         #[cfg(feature = "normalizers")]
-        Normalizer::Precompiled(precompiled) => {
-            // TODO: this will be fixed for v1!
-            // The one normalizer whose configuration is a binary blob, and the one place the
-            // pipeline had to be taught to remember something purely so it could be written back:
-            // `spm_precompiled` keeps the charsmap private and publishes it only through serde.
-            let charsmap = precompiled.charsmap().ok_or_else(|| -> tk_encode::Error {
-                "this `Precompiled` normalizer was built from an already-parsed value, so the \
-                 `precompiled_charsmap` bytes it came from are gone and cannot be written back"
-                    .into()
-            })?;
-            out.obj_open();
-            out.type_tag("Precompiled");
-            out.field_str("precompiled_charsmap", &crate::BASE64.encode(charsmap));
-            out.obj_close();
-        }
+        Normalizer::SentencePiece(_) => bare(out, "SentencePieceNormalizer"),
         _ => return Err("to_json cannot write this normalizer".into()),
     }
     Ok(())

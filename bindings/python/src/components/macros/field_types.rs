@@ -34,7 +34,6 @@
 //! | `Char` | `char` | `char` | a string of one character |
 //! | `Choice(choices)` | `&str` | `&'static str` | the `json` of one of `choices`, a list of [`Choice`] |
 //! | `Pattern` | `Pattern` | `Pattern` | `{"String": "..."}` or `{"Regex": "..."}` |
-//! | `Base64Bytes` | [`Base64Bytes`] | [`Base64Bytes`] | bytes, written as a base64 string |
 //!
 //! # Choices
 //!
@@ -46,16 +45,8 @@
 //! The getter converts the JSON string back with [`choice_name`].
 //! A name that isn't in the list raises `ValueError`.
 
-use std::convert::Infallible;
-
-use base64::Engine as _;
 use pyo3::exceptions::PyValueError;
-use pyo3::inspect::PyStaticExpr;
 use pyo3::prelude::*;
-use pyo3::type_object::PyTypeInfo;
-use pyo3::types::PyBytes;
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tk::schemas::Choice;
 
 use crate::error::err;
@@ -74,7 +65,6 @@ pub(crate) mod arg {
     pub(crate) type OptionalBool = Option<bool>;
     pub(crate) type Choice<'a> = &'a str;
     pub(crate) type Pattern = crate::regex::Pattern;
-    pub(crate) type Base64Bytes = super::Base64Bytes;
 }
 
 /// The Rust type the getter returns, for each field type.
@@ -86,7 +76,6 @@ pub(crate) mod value {
     pub(crate) type OptionalBool = Option<bool>;
     pub(crate) type Choice = &'static str;
     pub(crate) type Pattern = crate::regex::Pattern;
-    pub(crate) type Base64Bytes = super::Base64Bytes;
 }
 
 /// Converts a choice from its Python name to its JSON string, such as `"merged_with_previous"` to
@@ -112,44 +101,4 @@ pub(crate) fn choice_name(key: &str, json: String, choices: &[Choice]) -> PyResu
     Err(err(format!(
         "the `{key}` field holds {json:?}, which is not a choice it takes"
     )))
-}
-
-/// Python `bytes`, stored in the JSON as a base64 string.
-/// `Precompiled` stores its charsmap this way.
-pub(crate) struct Base64Bytes(Vec<u8>);
-
-impl FromPyObject<'_, '_> for Base64Bytes {
-    type Error = PyErr;
-    const INPUT_TYPE: PyStaticExpr = PyBytes::TYPE_HINT;
-
-    fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
-        Ok(Self(ob.extract::<&[u8]>()?.to_vec()))
-    }
-}
-
-impl<'py> IntoPyObject<'py> for Base64Bytes {
-    type Target = PyBytes;
-    type Output = Bound<'py, PyBytes>;
-    type Error = Infallible;
-    const OUTPUT_TYPE: PyStaticExpr = PyBytes::TYPE_HINT;
-
-    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        Ok(PyBytes::new(py, &self.0))
-    }
-}
-
-impl Serialize for Base64Bytes {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&tk::BASE64.encode(&self.0))
-    }
-}
-
-impl<'de> Deserialize<'de> for Base64Bytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        tk::BASE64
-            .decode(encoded)
-            .map(Self)
-            .map_err(D::Error::custom)
-    }
 }

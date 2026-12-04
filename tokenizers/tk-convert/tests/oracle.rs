@@ -98,6 +98,7 @@ const TEXTS: &[&str] = &[
     "cafe\u{301}",
     "👨\u{200d}👩\u{200d}👧\u{200d}👦 café",
     "\u{feff}bom",
+    "10\u{ff5e}20", // a fullwidth tilde, which NFKC would turn into `~`
     "\u{301}",
     "i\u{307}\u{323}",
     // Some byte-level vocabularies have no token for 0x04, 0x0B, or the 0xF1 that starts U+40000.

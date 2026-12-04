@@ -71,8 +71,7 @@
 //!   a model whose feature is off is refused at load rather than mis-read.
 //!
 //! - **normalizers**: the table-backed normalizers (NFC/NFD/NFKC/NFKD, `Nmt`, `StripAccents`,
-//!   `Bert`, SentencePiece's precompiled charsmap) and the ~150 KB of static Unicode tables behind
-//!   them.
+//!   `Bert`, `SentencePieceNormalizer`) and the ~150 KB of static Unicode tables behind them.
 //!
 //! - **unicode-scripts**: the `UnicodeScripts` pre-tokenizer. Its script table is a 64 KiB
 //!   `LazyLock` plus ~19 KB of generated range matching, and no widely-used `tokenizer.json`

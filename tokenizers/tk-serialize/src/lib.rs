@@ -9,15 +9,6 @@ pub mod json;
 pub mod schemas;
 mod vendored;
 
-/// Standard alphabet, padded on the way out and padding-*indifferent* on the way in, as `base64`
-/// 0.13 was under `spm_precompiled`'s serde.
-#[cfg(feature = "normalizers")]
-pub const BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
-    &base64::alphabet::STANDARD,
-    base64::engine::GeneralPurposeConfig::new()
-        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
-);
-
 #[cfg(feature = "deserialize")]
 mod from_json;
 

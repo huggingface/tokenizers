@@ -51,7 +51,7 @@
 //! | `unigram` | yes | The Unigram model. |
 //! | `wordpiece` | yes | The WordPiece model. |
 //! | `wordlevel` | yes | The WordLevel model. |
-//! | `normalizers` | yes | The normalizers that need Unicode tables: `NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `BertNormalizer`, `Precompiled` and `StripAccents`. The others are always built. |
+//! | `normalizers` | yes | The normalizers that need Unicode tables: `NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `SentencePieceNormalizer`, `BertNormalizer` and `StripAccents`. The others are always built. |
 //! | `unicode-scripts` | yes | The `UnicodeScripts` pre-tokenizer. |
 //! | `parallelism` | yes | Batch encoding across threads, with rayon. |
 //! | `serialize` | yes | Writing a tokenizer back out as `tokenizer.json` (`to_json`). Reading is always built. |
@@ -89,8 +89,6 @@ pub use tk_encode::FromPretrainedParameters;
 // ---------------------------------------------------------------------------
 // The reader and the writer — re-exported from `tk-serialize`.
 // ---------------------------------------------------------------------------
-#[cfg(feature = "normalizers")]
-pub use tk_serialize::BASE64;
 pub use tk_serialize::{decoder_schemas, normalizer_schemas, pre_tokenizer_schemas, schemas};
 pub use tk_serialize::{
     from_json, from_json_file, json, padding_from_json, post_processor_from_json,

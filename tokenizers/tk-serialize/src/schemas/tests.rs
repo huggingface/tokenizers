@@ -89,10 +89,6 @@ macro_rules! sample_values {
     (Pattern) => {
         vec![json!({"String": "a"}), json!({"Regex": "b"})]
     };
-    // A charsmap with an empty trie and no normalized text.
-    (Base64Bytes) => {
-        vec![json!("AAAAAA==")]
-    };
 }
 
 // Test for mis-spelled keys. Eg, the reader reads the `individual_digits` key of a `Digits`

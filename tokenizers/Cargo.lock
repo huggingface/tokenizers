@@ -3264,10 +3264,8 @@ dependencies = [
  "rayon",
  "rayon-cond",
  "serde_json",
- "spm_precompiled",
  "thiserror",
  "unicode-normalization",
- "unicode-segmentation",
  "unicode_categories",
  "wide",
  "yada",
@@ -3277,7 +3275,6 @@ dependencies = [
 name = "tk-serialize"
 version = "0.1.0-rc.6.dev.0"
 dependencies = [
- "base64 0.22.1",
  "bitcannon",
  "criterion 0.8.2",
  "hifijson",

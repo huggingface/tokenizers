@@ -40,9 +40,6 @@ wide = "1.6.1"
 ########### Optional dependencies ############################
 rayon = { version = "1.12", optional = true }
 rayon-cond = { version = "0.4", optional = true }
-# Only `normalizers/precompiled.rs` reaches it, which is `normalizers`-gated.
-unicode-segmentation = { version = "1.13", optional = true }
-spm_precompiled = { version = "0.1.4", optional = true }
 hf-hub = { version = "1.0.0", features = [
   "blocking",
   "rustls-tls",
@@ -61,11 +58,7 @@ bpe = []
 unigram = ["dep:dary_heap"]
 wordpiece = ["dep:yada"]
 wordlevel = []
-normalizers = [
-  "dep:unicode-normalization",
-  "dep:spm_precompiled",
-  "dep:unicode-segmentation",
-]
+normalizers = ["dep:unicode-normalization"]
 unicode-scripts = []
 http = ["hf-hub"]
 parallelism = ["dep:rayon", "dep:rayon-cond", "dep:libc"]
