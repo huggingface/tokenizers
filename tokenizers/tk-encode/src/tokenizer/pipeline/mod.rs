@@ -747,21 +747,18 @@ impl Tokenizer {
         })
     }
 
-    /// Encode one sequence, appending its ids to `output`.
-    ///
-    /// Takes the buffer rather than returning one, so a caller that already owns somewhere to put
-    /// the ids -- [`Self::encode_into`] -- pays neither an allocation nor a copy for them.
+    /// Encode one sequence into token ids.
     ///
     /// `offset` is where `input` starts in its sequence: the parallel encoder hands over slices of
     /// a longer sequence, and `PrependScheme::First` needs to know which slice opens it.
-    fn encode_sequence_into(
+    fn encode_sequence_with(
         &self,
         input: &str,
         offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
-        output: &mut Vec<Token>,
-    ) -> Result<()> {
+    ) -> Result<Vec<Token>> {
+        let mut output = Vec::with_capacity(input.len() / 4);
         // First, we extract all special tokens from the non-normalized input
         for segment in SpecialSegmentIterator::new(
             input,
@@ -811,7 +808,7 @@ impl Tokenizer {
                                 self.inner.model.tokenize_spans(
                                     pre_tokens,
                                     model_scratch,
-                                    output,
+                                    &mut output,
                                 )?;
                             }
                         }
@@ -819,47 +816,7 @@ impl Tokenizer {
                 }
             };
         }
-        Ok(())
-    }
-
-    /// [`Self::encode_sequence_into`] into a fresh buffer, for the callers that want one back.
-    fn encode_sequence_with(
-        &self,
-        input: &str,
-        offset: usize,
-        options: &EncodeOptions,
-        scratch: &mut EncodeScratch,
-    ) -> Result<Vec<Token>> {
-        let mut output = Vec::with_capacity(input.len() / 4);
-        self.encode_sequence_into(input, offset, options, scratch, &mut output)?;
         Ok(output)
-    }
-
-    /// Encode `input`, appending its ids to `out`.
-    ///
-    /// The entry point that allocates nothing per call: no `Encoding`, no `Vec<Encoding>` from the
-    /// handle, and no copy out of either. [`Self::encode`] is this plus those wrappers, and an
-    /// encode-only caller in a loop -- a server, a benchmark -- wants this one.
-    ///
-    /// Falls back to the general path when the post-processor actually has something to add
-    /// around the sequence, since that has to assemble a whole `Encoding` anyway.
-    pub fn encode_into(
-        &self,
-        input: &str,
-        options: &EncodeOptions,
-        out: &mut Vec<Token>,
-    ) -> Result<()> {
-        let mut scratch = self.inner.scratch_pool.get(&self.inner.model);
-        let template = self.inner.post_processor.single();
-        let reproduces_sequence = self.resolve_truncation(&options.truncation).is_none()
-            && !template.has_type_ids()
-            && (!options.add_special_tokens || template.n_special() == 0);
-        if reproduces_sequence {
-            return self.encode_sequence_into(input, 0, options, &mut scratch, out);
-        }
-        let encoding = self.encode_one(Input::Single(input.to_owned()), options, &mut scratch)?;
-        out.extend_from_slice(&encoding.ids);
-        Ok(())
     }
 
     /// Decode token ids back to a `String`.
@@ -1729,29 +1686,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(encoding.ids().as_ptr(), address.cast());
-    }
-
-    // `encode_into` has a shortcut of its own for a template that adds nothing, and it skips
-    // `post_process`, which is where truncation happens. Whatever route it takes, it has to agree
-    // with `encode`.
-    #[test]
-    fn test_encode_into() {
-        let pipeline = pipeline_with(
-            PostProcessor::default(),
-            truncation(2, TruncationStrategy::LongestFirst),
-        );
-        let mut out = Vec::new();
-
-        pipeline
-            .encode_into("hhello hhello", &EncodeOptions::default(), &mut out)
-            .unwrap();
-
-        let encoded = pipeline
-            .encode(vec!["hhello hhello"], &EncodeOptions::default())
-            .wait()
-            .unwrap();
-        assert_eq!(out.len(), 2);
-        assert_eq!(out, encoded[0].ids());
     }
 
     const CLS: u32 = 101;
