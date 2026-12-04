@@ -1,4 +1,5 @@
 use super::super::Result;
+use super::bucket_vocab_store::BucketVocabStore;
 use super::buckets::{AddedTokenFlags, Buckets};
 use crate::pipeline::Normalize;
 use crate::pipeline::PatternMatcher;
@@ -28,6 +29,8 @@ pub struct AddedToken {
     pub normalized: bool,
     /// Whether this token is special
     pub special: bool,
+    /// Whether this is a control token
+    pub control: bool,
 }
 
 #[inline]
@@ -39,10 +42,9 @@ fn is_ws(cp: u32) -> bool {
         char::from_u32(cp).is_some_and(|c| c.is_whitespace())
     }
 }
-fn is_single_word(bytes: &[u8], match_start: usize, match_end: usize) -> bool {
+fn is_single_word(s: &str, match_start: usize, match_end: usize) -> bool {
     // FIXME: we use chr conversion for now, this can be inproved by using bitmap.
     // This is the equivalent of `\w`, so its letters, numbers and underscore
-    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
     let before_ok = s[..match_start]
         .chars()
         .next_back()
@@ -57,12 +59,10 @@ fn is_single_word(bytes: &[u8], match_start: usize, match_end: usize) -> bool {
     before_ok && after_ok
 }
 
-fn skip_whitespace_backward(bytes: &[u8], match_start: usize) -> usize {
-    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+fn skip_whitespace_backward(s: &str, match_start: usize) -> usize {
     s[..match_start].trim_end_matches(|c| is_ws(c as u32)).len()
 }
-fn skip_whitespace_forward(bytes: &[u8], match_start: usize) -> usize {
-    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+fn skip_whitespace_forward(s: &str, match_start: usize) -> usize {
     s.len()
         - s[match_start..]
             .trim_start_matches(|c| is_ws(c as u32))
@@ -114,6 +114,12 @@ impl AddedToken {
         self.special = special;
         self
     }
+    /// Specify whether this token is a control token
+    #[must_use]
+    pub fn control(mut self, control: bool) -> Self {
+        self.control = control;
+        self
+    }
 }
 impl Default for AddedToken {
     fn default() -> Self {
@@ -124,6 +130,7 @@ impl Default for AddedToken {
             rstrip: false,
             normalized: true,
             special: false,
+            control: false,
         }
     }
 }
@@ -136,6 +143,7 @@ impl From<&AddedToken> for AddedTokenFlags {
             single_word: token.single_word,
             lstrip: token.lstrip,
             rstrip: token.rstrip,
+            control: token.control,
         }
     }
 }
@@ -172,7 +180,9 @@ pub struct AddedVocabulary {
     ///    to the inner vocab store.
     ///  - the metadata of each token.
     token_metadata: Box<[AddedTokenFlags]>, // indexed by internal id
-
+    ///The declared content of each `normalized` token when its bytes is modified by the normalizer,
+    /// mapped to its internal id. The normalized bytes for the token is held by normalized_vocab.
+    declared_contents: BucketVocabStore,
     normalized_vocab: Buckets,
     vocab: Buckets,
 }
@@ -244,17 +254,25 @@ impl AddedVocabulary {
         Self {
             ids: InternalIds::new(Box::new([])),
             token_metadata: Box::new([]),
+            declared_contents: BucketVocabStore::new(),
             normalized_vocab: Buckets::new(),
             vocab: Buckets::new(),
         }
     }
 
-    /// Every added token with its internal id, raw tokens first.
+    /// The content of each added token with its internal id, raw tokens first.
     fn tokens(&self) -> impl Iterator<Item = (String, u32)> {
         self.vocab
             .tokens()
             .into_iter()
             .chain(self.normalized_vocab.tokens())
+            .map(|(matcher_text, internal_id)| {
+                let content = self
+                    .declared_contents
+                    .id_to_token(internal_id)
+                    .unwrap_or(matcher_text);
+                (content, internal_id)
+            })
     }
 
     fn matcher(&self, normalized: bool) -> &Buckets {
@@ -282,8 +300,7 @@ impl AddedVocabulary {
         self.vocab.is_empty() && self.normalized_vocab.is_empty()
     }
 
-    /// Get the additional vocabulary (union of both matchers; normalized tokens appear by their
-    /// normalized form, since the original content isn't retained after partitioning).
+    /// Get the additional vocabulary: each token by the content it was declared with.
     pub(crate) fn get_vocab(&self) -> AHashMap<String, u32> {
         self.tokens()
             .map(|(token, internal_id)| (token, self.ids.vocab_id(internal_id)))
@@ -305,7 +322,8 @@ impl AddedVocabulary {
                         rstrip: m.rstrip,
                         normalized: m.normalized,
                         special: m.special,
-                    }, // TODO: implem from / to
+                        control: m.control,
+                    },
                 )
             })
             .collect::<AHashMap<u32, AddedToken>>()
@@ -353,15 +371,26 @@ impl AddedVocabulary {
             .map_or(0, |id| id + 1)
             .max(model_size);
 
-        let mut entries: BTreeMap<u32, (Vec<u8>, AddedTokenFlags)> = BTreeMap::new();
+        struct Entry {
+            /// What the matcher looks for.
+            matcher_text: Vec<u8>,
+            flags: AddedTokenFlags,
+            /// The declared content, when it is not `matcher_text`.
+            declared: Option<String>,
+        }
+        let mut entries: BTreeMap<u32, Entry> = BTreeMap::new();
         let existing_tokens = self
             .vocab
             .token_bytes()
             .into_iter()
             .chain(self.normalized_vocab.token_bytes());
-        for (form, internal_id) in existing_tokens {
-            let flags = self.token_metadata[internal_id as usize].clone();
-            entries.insert(self.ids.vocab_id(internal_id), (form, flags));
+        for (matcher_text, internal_id) in existing_tokens {
+            let entry = Entry {
+                matcher_text,
+                flags: self.token_metadata[internal_id as usize].clone(),
+                declared: self.declared_contents.id_to_token(internal_id),
+            };
+            entries.insert(self.ids.vocab_id(internal_id), entry);
         }
         let mut seen: AHashMap<String, u32> = AHashMap::new();
 
@@ -395,7 +424,7 @@ impl AddedVocabulary {
                         .map(|internal_id| self.ids.vocab_id(internal_id))
                 });
             if let Some(id) = existing
-                && entries.get(&id).map(|(_, f)| f) == Some(&flags)
+                && entries.get(&id).map(|entry| &entry.flags) == Some(&flags)
             {
                 ignored += 1;
                 continue;
@@ -405,27 +434,38 @@ impl AddedVocabulary {
                 next_id += 1;
                 i
             });
-            entries.insert(id, (form, flags));
+            let declared = (form != token.content.as_bytes()).then(|| token.content.clone());
+            let entry = Entry {
+                matcher_text: form,
+                flags,
+                declared,
+            };
+            entries.insert(id, entry);
             seen.insert(token.content.clone(), id);
         }
 
         let mut vocab_ids = Vec::with_capacity(entries.len());
         let mut token_metadata = Vec::with_capacity(entries.len());
+        let mut declared_contents = Vec::new();
         let (mut raw_tokens, mut norm_tokens) = (Vec::new(), Vec::new());
-        for (internal_id, (vocab_id, (form, flags))) in entries.into_iter().enumerate() {
+        for (internal_id, (vocab_id, entry)) in entries.into_iter().enumerate() {
             let internal_id = internal_id as u32;
-            if flags.normalized {
-                norm_tokens.push((form, internal_id));
+            if let Some(declared) = entry.declared {
+                declared_contents.push((declared.into_bytes(), internal_id));
+            }
+            if entry.flags.normalized {
+                norm_tokens.push((entry.matcher_text, internal_id));
             } else {
-                raw_tokens.push((form, internal_id));
+                raw_tokens.push((entry.matcher_text, internal_id));
             }
             vocab_ids.push(vocab_id);
-            token_metadata.push(flags);
+            token_metadata.push(entry.flags);
         }
         let vocab = Buckets::from_tokens(raw_tokens)?;
         let normalized_vocab = Buckets::from_tokens(norm_tokens)?;
         self.ids = InternalIds::new(vocab_ids.into());
         self.token_metadata = token_metadata.into();
+        self.declared_contents = BucketVocabStore::build(declared_contents)?;
         self.vocab = vocab;
         self.normalized_vocab = normalized_vocab;
         Ok(total - ignored)
@@ -435,11 +475,12 @@ impl AddedVocabulary {
 impl PatternMatcher for AddedVocabulary {
     fn extract_next(
         &self,
-        bytes: &[u8],
+        input: &str,
         search_offset: usize,
         normalized: bool,
         encode_special_tokens: bool,
     ) -> Option<((usize, usize), u32)> {
+        let bytes = input.as_bytes();
         let vocab = self.matcher(normalized);
         let mut search = search_offset;
         while search < bytes.len() {
@@ -457,16 +498,15 @@ impl PatternMatcher for AddedVocabulary {
             }
             // single_word: reject unless the token is a standalone word (neither neighbour
             // char is a word char). Checked on the raw byte bounds, before any strip.
-            if metadata.single_word && !is_single_word(bytes, match_start, match_end) {
+            if metadata.single_word && !is_single_word(input, match_start, match_end) {
                 search = match_start + 1;
                 continue;
             }
             if metadata.lstrip {
-                match_start =
-                    skip_whitespace_backward(&bytes[..match_end], match_start).max(search_offset)
+                match_start = skip_whitespace_backward(input, match_start).max(search_offset)
             }
             if metadata.rstrip {
-                match_end = skip_whitespace_forward(bytes, match_end)
+                match_end = skip_whitespace_forward(input, match_end)
             }
             return Some(((match_start, match_end), self.ids.vocab_id(internal_id)));
         }
@@ -548,7 +588,7 @@ mod tests {
         assert!(vocab.id_to_token_bytes(5).unwrap().1.special);
         assert!(!vocab.id_to_token_bytes(200_001).unwrap().1.special);
 
-        let text = b"say hello<|end|>";
+        let text = "say hello<|end|>";
         assert_eq!(
             vocab.extract_next(text, 0, false, false),
             Some(((9, 16), 200_000))
@@ -584,7 +624,7 @@ mod tests {
     #[test]
     fn changing_normalized_keeps_the_vocab_id() {
         let mut vocab = sparse_vocabulary();
-        let text = b"say hello<|end|>";
+        let text = "say hello<|end|>";
         let model = ModelMock::new(&[]);
         vocab
             .add_tokens(
@@ -599,7 +639,7 @@ mod tests {
             Some(((4, 9), 200_001))
         );
         assert_eq!(
-            vocab.extract_next(b"<|end|>", 0, true, false),
+            vocab.extract_next("<|end|>", 0, true, false),
             Some(((0, 7), 200_000))
         );
         assert_eq!(vocab.extract_next(text, 0, false, false), None);
@@ -765,33 +805,38 @@ mod tests {
     }
 
     #[test]
-    fn normalized_tokens_are_stored_by_normalized_form() {
-        // The Buckets rewrite doesn't retain the original content of normalized tokens:
-        // they are stored (and decoded) by their normalized form.
+    fn a_normalized_token_keeps_the_content_it_declares() {
         let model = ModelMock::new(&[]);
         let mut vocab = AddedVocabulary::new();
         let normalizer = Lowercase;
-
-        vocab
-            .add_tokens(
-                [
-                    AddedToken::from("Hello", false),
-                    AddedToken::from("[CLS]", true),
-                ],
-                model.get_vocab_size(),
-                |t| model.token_to_id(t),
-                Some(&normalizer),
-            )
-            .unwrap();
+        let tokens = [
+            AddedToken::from("Hello", false),
+            AddedToken::from("[CLS]", true),
+        ];
+        let add = |vocab: &mut AddedVocabulary| {
+            vocab
+                .add_tokens(
+                    tokens.clone(),
+                    model.get_vocab_size(),
+                    |t| model.token_to_id(t),
+                    Some(&normalizer),
+                )
+                .unwrap()
+        };
+        assert_eq!(add(&mut vocab), 2);
 
         let decoder = vocab.get_added_tokens_decoder();
-        // normalized=true → stored under the normalizer output
-        assert!(decoder.values().any(|t| t.content == "hello"));
-        // normalized=false → stored under the original content
-        assert!(decoder.values().any(|t| t.content == "[CLS]"));
+        assert_eq!(decoder[&0], tokens[0]);
+        assert_eq!(decoder[&1], tokens[1]);
+        assert_eq!(vocab.get_vocab()["Hello"], 0);
 
+        // Decoding writes the normalized form, for the decoder to undo the normalization.
         assert_eq!(vocab.id_to_token_bytes(0).unwrap().0, b"hello");
         assert_eq!(vocab.id_to_token_bytes(1).unwrap().0, b"[CLS]");
+
+        // Adding the same tokens again changes nothing, and the contents are still there.
+        assert_eq!(add(&mut vocab), 0);
+        assert_eq!(vocab.get_added_tokens_decoder()[&0], tokens[0]);
     }
 
     #[test]

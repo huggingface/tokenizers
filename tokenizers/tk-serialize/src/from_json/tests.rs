@@ -49,7 +49,7 @@ fn ids(text: &str, input: &str) -> Vec<u32> {
         .unwrap()
         .iter()
         .flat_map(|e| e.ids())
-        .map(|t| t.id())
+        .copied()
         .collect()
 }
 

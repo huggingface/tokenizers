@@ -103,7 +103,7 @@ pub trait PatternMatcher {
     /// Returns `None` if there are no added tokens left in `input`.
     fn extract_next(
         &self,
-        full_input: &[u8],
+        full_input: &str,
         search_offset: usize,
         normalized: bool,
         encode_special_tokens: bool,
@@ -180,7 +180,7 @@ impl<'a, 'b, M: PatternMatcher> Iterator for SpecialSegmentIterator<'a, 'b, M> {
             return None;
         }
         if let Some(((start, end), token)) = self.pattern_matcher.extract_next(
-            self.input.as_bytes(),
+            self.input,
             self.offset,
             self.normalized,
             self.encode_special_tokens,
@@ -251,8 +251,8 @@ impl Tokenizer {
     /// This is the new "constructor" we expose.
     ///
     /// `added_vocabulary` must already have had its tokens replayed *against the concrete model and
-    /// in id order*, because `add_tokens` reuses a model id when the token is already in the
-    /// vocabulary; doing it later, or out of order, moves ids silently.
+    /// in the order of the config*, because `add_tokens` reuses a model id when the token is
+    /// already in the vocabulary; doing it later, or out of order, moves ids silently.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         added_vocabulary: BucketAddedVocabulary,
@@ -520,8 +520,8 @@ impl Encoding {
         self.ids.len()
     }
 
-    pub fn ids(&self) -> &[Token] {
-        &self.ids
+    pub fn ids(&self) -> &[u32] {
+        Token::cast_slice(&self.ids)
     }
 
     pub fn type_ids(&self) -> Option<&[u8]> {
@@ -858,7 +858,7 @@ impl Tokenizer {
             return self.encode_sequence_into(input, 0, options, &mut scratch, out);
         }
         let encoding = self.encode_one(Input::Single(input.to_owned()), options, &mut scratch)?;
-        out.extend_from_slice(encoding.ids());
+        out.extend_from_slice(&encoding.ids);
         Ok(())
     }
 
@@ -896,15 +896,18 @@ impl Tokenizer {
         // Byte-level tokens average ~4 bytes
         let mut out: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
-            if id >= self.inner.added_id_min
-                && let Some((bytes, flags)) = self.inner.added_vocabulary.id_to_token_bytes(id)
-            {
-                if !skip_special_tokens || !flags.special {
-                    out.extend_from_slice(bytes);
-                }
+            // Fetch added token metadata
+            let added = if id >= self.inner.added_id_min {
+                self.inner.added_vocabulary.id_to_token_bytes(id)
+            } else {
+                None
+            };
+            if skip_special_tokens && added.is_some_and(|(_, flags)| flags.special) {
                 continue;
             }
-            if let Some(bytes) = bpe.id_to_token_bytes(id) {
+            // Prefer the model vocab's bytes over the added token bytes
+            let bytes = bpe.id_to_token_bytes(id).or(added.map(|(bytes, _)| bytes));
+            if let Some(bytes) = bytes {
                 out.extend_from_slice(bytes);
             }
         }
@@ -1200,7 +1203,7 @@ mod tests {
     impl PatternMatcher for FixedMatcher {
         fn extract_next(
             &self,
-            _bytes: &[u8],
+            _input: &str,
             search_offset: usize,
             _normalized: bool,
             _encode_special_tokens: bool,
@@ -1320,7 +1323,7 @@ mod tests {
 
         let ids = |options: &EncodeOptions| -> Vec<u32> {
             let encodings = pipeline.encode("lolhello", options).wait().unwrap();
-            encodings[0].ids().iter().map(|t| t.id()).collect()
+            encodings[0].ids().to_vec()
         };
 
         assert_eq!(ids(&carved), vec![8, 7]);
@@ -1383,7 +1386,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1395,7 +1398,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7]
         );
     }
@@ -1414,7 +1417,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &EncodeOptions::default());
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1432,7 +1435,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &options);
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1448,7 +1451,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1462,7 +1465,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1479,7 +1482,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1495,7 +1498,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7, PAD, PAD]
         );
     }
@@ -1511,7 +1514,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     // Released 0.23.1 subtracts the specials from `max_length` only when it is about to add them
@@ -1528,7 +1531,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::no_specials())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3, 4, 5]);
+        assert_eq!(encoding.ids(), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -1542,7 +1545,7 @@ mod tests {
             .post_process(tokens(1..=3), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     #[test]
@@ -1553,7 +1556,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -1571,7 +1574,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -1589,7 +1592,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 1, 1, 1, 1]);
     }
 
@@ -1608,7 +1611,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 0, 0, 1, 1]);
     }
 
@@ -1646,7 +1649,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP]);
     }
 
     // Same case for a pair: the pair template places sequence B, so an emptied B still has to be
@@ -1666,7 +1669,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 1]);
     }
 
@@ -1683,7 +1686,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
     }
 
     // A single template that retags its sequence carries type ids, which rules out the fast path.
@@ -1709,7 +1712,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
         assert_eq!(encoding.type_ids().unwrap(), [1, 1, 1]);
     }
 
@@ -1725,7 +1728,7 @@ mod tests {
             .post_process(sequence, None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(encoding.ids().as_ptr(), address);
+        assert_eq!(encoding.ids().as_ptr(), address.cast());
     }
 
     // `encode_into` has a shortcut of its own for a template that adds nothing, and it skips
@@ -1756,10 +1759,6 @@ mod tests {
 
     fn tokens(sequence_ids: impl IntoIterator<Item = u32>) -> Vec<Token> {
         sequence_ids.into_iter().map(Token::from).collect()
-    }
-
-    fn ids(encoding: &Encoding) -> Vec<u32> {
-        encoding.ids().iter().copied().map(u32::from).collect()
     }
 
     /// `[CLS] $A [SEP]` and `[CLS] $A [SEP] $B:1 [SEP]:1`, the arrangement BERT's config declares.
@@ -1927,6 +1926,22 @@ mod tests {
         let pipeline = hello_pipeline();
 
         assert_eq!(pipeline.decode(&[7, 4], false).unwrap(), "hello he");
+    }
+
+    #[test]
+    fn fluent_options_reach_truncation_and_padding() {
+        let pipeline = hello_pipeline();
+
+        let encodings = pipeline
+            .encode(
+                SIX_TOKENS,
+                &EncodeOptions::no_specials()
+                    .with_truncation(TruncationParams::new(2))
+                    .with_padding(PaddingParams::fixed(5).with_pad_id(PAD)),
+            )
+            .wait()
+            .unwrap();
+        assert_eq!(encodings[0].ids(), [0, 0, PAD, PAD, PAD]);
     }
 
     fn hello_bpe() -> BPE {

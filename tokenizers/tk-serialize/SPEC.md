@@ -23,12 +23,29 @@ A `1.0` file is a *legacy* file. tk-convert turns one into a `2.0` file; this cr
 ## Pipeline
 
 ```text
-             normalizer      pre_tokenizer        model       post_processor
-  text  ──▶  rewrite text ──▶ cut into words ──▶ words→ids ──▶ add specials  ──▶ ids
+  text
+    │
+    ├─▶ extract added/special tokens on the *raw* string
+    │
+    ├─▶ normalizer          rewrite each leftover segment
+    │
+    ├─▶ extract added/special tokens on the *normalized* segments
+    │     (`normalized: true` added tokens land here)
+    │
+    ├─▶ pre_tokenizer       cut leftover text into words
+    │
+    ├─▶ model               words → ids
+    │
+    └─▶ post_processor      add template specials  ──▶ ids
 
                                              decoder
   ids   ─────────────────────────────────────────────────────────────────────▶  text
 ```
+
+Added-token extraction before the pre-tokenizer is intentional: an `AddedToken`
+is a literal carve-out, so a `Split` / digit / RTL pre-tokenizer never sees those
+spans. Pieces that must go through the pre-tokenizer belong in the model vocab,
+not in `added_tokens`.
 
 ## Component
 
@@ -113,7 +130,7 @@ wrapper naming a table entry — is one more thing tk-convert rewrites.
 
 ```text
 { "id":0, "content":"<s>", "single_word":false, "lstrip":false,
-  "rstrip":false, "normalized":false, "special":true }
+  "rstrip":false, "normalized":false, "special":true, "control":false }
 ```
 
 ## Refused
@@ -126,6 +143,7 @@ Each is an error naming what to convert.
   "merges" spelled "a b" not ["a","b"]      ├──▶ tk-convert ──▶ canonical 2.0 ──▶ here
   a Metaspace *pre-tokenizer* (it is two)   │
   a Metaspace with "add_prefix_space"       │
+  an added token with no "control"          │
   a ByteLevel pre-tokenizer                ─┘
 
   a vocabulary named by path ("files")     ─────▶ refused, nothing converts it

@@ -23,12 +23,6 @@ impl From<pipeline::Encoding> for Encoding {
     }
 }
 
-impl Encoding {
-    pub(crate) fn get_ids(&self) -> &[u32] {
-        Token::cast_slice(self.inner.ids())
-    }
-}
-
 // The core stores "all zeros" type ids and an "all ones" mask as `None`, so equality compares
 // the values Python sees, not the core's storage or which caches were filled.
 impl PartialEq for Encoding {
@@ -47,7 +41,7 @@ impl Encoding {
     /// The id of each token, as a list of ints.
     #[getter]
     pub(crate) fn ids(&self) -> &[u32] {
-        self.get_ids()
+        self.inner.ids()
     }
 
     /// The type id of each token, as a list of ints.

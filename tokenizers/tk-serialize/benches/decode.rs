@@ -42,7 +42,7 @@ fn encode_lines(tokenizer: &Tokenizer, data: &str) -> Vec<Vec<u32>> {
         .wait()
         .unwrap()
         .iter()
-        .map(|encoding| encoding.ids().iter().copied().map(u32::from).collect())
+        .map(|encoding| encoding.ids().to_vec())
         .collect()
 }
 
