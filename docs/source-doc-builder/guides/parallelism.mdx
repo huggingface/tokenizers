@@ -46,7 +46,7 @@ When an encode call crosses those thresholds, the planner divides the work acros
           <div class="text-[11px] text-gray-500 dark:text-gray-400">own scratch</div>
         </div>
         <div class="rounded border bg-white dark:bg-gray-950 border-gray-200 dark:border-gray-700 px-2 py-1.5">
-          <div class="font-medium text-gray-900 dark:text-gray-100">Worker 2…N</div>
+          <div class="font-medium text-gray-900 dark:text-gray-100">Worker 2…N−1</div>
           <div class="text-[11px] text-gray-500 dark:text-gray-400">own scratch</div>
         </div>
         <div class="rounded border bg-white dark:bg-gray-950 border-gray-200 dark:border-gray-700 px-2 py-1.5">
@@ -61,17 +61,62 @@ When an encode call crosses those thresholds, the planner divides the work acros
 
 ## Controlling parallelism
 
-By default, Tokenizers uses up to `std::thread::available_parallelism()` total threads (the number of CPU cores available to your process).
+By default, Tokenizers uses up to the number of CPU cores available to your process (`std::thread::available_parallelism()`). You can read or change this process-wide limit at runtime across Python, Rust, and Node.js.
 
-- **Rust**: Call `tokenizers::parallelism::set_max_threads(n)` (landing in PR #2776; replaces the earlier `set_num_threads`). The count `n` **includes the calling thread**:
-  - `1` disables the worker pool and runs everything serially on the calling thread.
-  - `0` resets to the default (`available_parallelism()`).
-  - Any `n > 1` runs up to `n` total threads (`n - 1` pool workers plus the calling thread).
-- **Python**: Python `set_max_threads` control is coming soon (tracked in `#2643`).
+The limit **includes the calling thread**:
+
+- **`1`** disables the worker pool and runs everything serially on the calling thread.
+- **Any `n > 1`** runs up to `n` total threads (`n - 1` pool workers plus the calling thread).
+- **Default (`None` in Python, `null`/`undefined`/omitted in Node.js, `0` in Rust)** restores the limit to every available CPU core.
+
+<hfoptions id="parallelism-lang">
+<hfoption id="Python">
+
+Use [`tokenizers.get_max_threads`](../api/python/tokenizer#tokenizers.get_max_threads) and [`tokenizers.set_max_threads`](../api/python/tokenizer#tokenizers.set_max_threads):
+
+```python
+import tokenizers
+
+tokenizers.get_max_threads()      # defaults to the number of available CPU cores
+tokenizers.set_max_threads(4)     # cap encoding to 4 threads (caller + 3 workers)
+tokenizers.set_max_threads(1)     # disable the worker pool (encode serially)
+tokenizers.set_max_threads(None)  # restore the default
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+Use `tokenizers::parallelism::max_threads` and `tokenizers::parallelism::set_max_threads`:
+
+```rust
+use tokenizers::parallelism;
+
+let current = parallelism::max_threads(); // defaults to available_parallelism()
+parallelism::set_max_threads(4);          // cap encoding to 4 threads (caller + 3 workers)
+parallelism::set_max_threads(1);          // disable the worker pool (encode serially)
+parallelism::set_max_threads(0);          // restore the default
+```
+
+</hfoption>
+<hfoption id="Node.js">
+
+Use [`getMaxThreads` and `setMaxThreads`](../api/node#parallelism):
+
+```ts
+import { getMaxThreads, setMaxThreads } from "tokenizers";
+
+getMaxThreads();     // defaults to the number of available CPU cores
+setMaxThreads(4);    // cap encoding to 4 threads (caller + 3 workers)
+setMaxThreads(1);    // disable the worker pool (encode serially)
+setMaxThreads(null); // restore the default (undefined or no argument also works)
+```
+
+</hfoption>
+</hfoptions>
 
 <Tip warning={true}>
 
-**`TOKENIZERS_PARALLELISM` and `RAYON_RS_NUM_THREADS` do not control encoding.** The encode path uses its own dedicated thread pool rather than Rayon's global pool and ignores `TOKENIZERS_PARALLELISM`. Use `set_max_threads` instead.
+**`TOKENIZERS_PARALLELISM` and `RAYON_RS_NUM_THREADS` do not control encoding.** The encode path uses its own dedicated thread pool rather than Rayon's global pool and ignores `TOKENIZERS_PARALLELISM`. Use `set_max_threads` (Python / Rust) or `setMaxThreads` (Node.js) instead.
 
 </Tip>
 
@@ -117,9 +162,9 @@ If your pipeline already uses worker processes (such as `multiprocessing.Pool`, 
 
 ### Lazy pool creation and `fork()`
 
-Because the Rust thread pool is created lazily on the first large encode (≥ 8 KiB), **whether the parent process encoded before calling `fork()` changes how child processes run** (landing in PR #2776):
+Because the Rust thread pool is created lazily on the first large encode (≥ 8 KiB), **whether the parent process encoded before calling `fork()` changes how child processes run**:
 
-> **Rule:** The first process to encode a large input (≥ 8 KiB) owns the thread pool. Any child process forked from it afterwards encodes **serially**.
+> **Rule:** The first process to encode a large input (≥ 8 KiB) owns the thread pool. Any child process forked from it afterwards encodes **serially**, regardless of `set_max_threads`.
 
 Here is what that means in practice:
 

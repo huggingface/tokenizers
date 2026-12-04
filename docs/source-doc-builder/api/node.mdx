@@ -137,3 +137,18 @@ export interface Truncation {
 | `maxLength` | *(required)* | Maximum number of tokens to keep, including special tokens. |
 | `strategy` | `"longest_first"` | Which sequence of a pair to trim: `"longest_first"`, `"only_first"`, or `"only_second"`. |
 | `direction` | `"right"` | Trim tokens from the end (`"right"`) or beginning (`"left"`). |
+
+## Parallelism
+
+Large inputs and batches encode in parallel across threads in Rust. Control the process-wide thread limit with `getMaxThreads` and `setMaxThreads`:
+
+```ts
+export declare function getMaxThreads(): number;
+
+export declare function setMaxThreads(
+  maxThreads?: number | undefined | null,
+): void;
+```
+
+- **`getMaxThreads()`**: Returns the maximum number of threads a single encode call uses, the calling thread included (`1` means serial encoding). Defaults to the number of available CPU cores, or the value set with `setMaxThreads`. A child process forked after the worker pool has already been created encodes serially regardless of this setting.
+- **`setMaxThreads(maxThreads?)`**: Sets the process-wide maximum number of threads a single encode call uses, including the calling thread. Pass `1` to disable the worker pool and encode serially, or pass `null`, `undefined`, or omit the argument to restore the default (every available CPU core). Throws if `maxThreads` is not a positive integer (`>= 1`).

@@ -49,10 +49,11 @@ unpadded = compiled.encode("Hello, world!", padding=None)
 short = compiled.encode("Hello, world!", truncation=Truncation(max_length=16))
 ```
 
-### 3. Vocabulary, added tokens, and DLPack
+### 3. Vocabulary, added tokens, DLPack, and parallelism
 
 - `get_added_tokens_decoder()` is deprecated in favor of the `compiled.added_tokens` property.
 - `Encoding` now provides `ids_dlpack`, `type_ids_dlpack`, and `attention_mask_dlpack` for direct zero-loop interoperability with PyTorch (`torch.tensor(...)`), NumPy (`np.from_dlpack(...)`), and JAX (`jax.dlpack.from_dlpack(...)`).
+- Encoding thread counts are controlled programmatically with [`tokenizers.set_max_threads`](api/python/tokenizer#tokenizers.set_max_threads) and [`tokenizers.get_max_threads`](api/python/tokenizer#tokenizers.get_max_threads) instead of the `TOKENIZERS_PARALLELISM` environment variable.
 
 ### 4. Features still landing in v1
 
@@ -62,7 +63,6 @@ Some `0.x` features are not in the initial v1 builds yet and are planned to retu
 - **Windowing / stride** in truncation (`stride` and overflowing tokens)
 - **Training bindings** in Python (`tokenizers.trainers`)
 - **🤗 Transformers integration**
-- **Python thread-count control** (`set_max_threads`, replacing `TOKENIZERS_PARALLELISM`)
 
 ## Removed and replaced components
 
@@ -82,17 +82,17 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 | `processors.RobertaProcessing` | `processors.TemplateProcessing` | Expresses `<s> $A </s>` and pairs directly via token IDs. |
 | `processors.ByteLevel` | *(Removed, no replacement needed)* | Previously only adjusted offsets. |
 | `processors.Sequence` | Single `processors.TemplateProcessing` | `TemplateProcessing` is the single canonical post-processor in v1. |
-| `TOKENIZERS_PARALLELISM` env var | `set_max_threads(n)` *(Rust; Python binding landing for v1)* | The v1 encode path uses its own lazy thread pool and no longer reads `TOKENIZERS_PARALLELISM`. See [Parallelism and multiprocessing](guides/parallelism). |
+| `TOKENIZERS_PARALLELISM` env var | `tokenizers.set_max_threads(n)` (Python), `setMaxThreads(n)` (Node.js), `tokenizers::parallelism::set_max_threads(n)` (Rust) | The v1 encode path uses its own lazy thread pool and no longer reads `TOKENIZERS_PARALLELISM`. Pass `1` for serial encoding, or `None` / `null` / `0` to restore the default. See [Parallelism and multiprocessing](guides/parallelism). |
 
 ## Rust crate changes
 
 - **Modular workspace**: The engine is split into `tk-encode` (inference), `tk-serialize` (serde-free canonical `2.0` JSON reader/writer), `tk-convert` (`1.0 → 2.0` JSON upgrade), and `bitcannon` (SIMD pre-tokenization). The `tokenizers` umbrella crate re-exports the inference, serialization, and conversion APIs.
 - **Read-only pipeline**: `tokenizers::pipeline::Tokenizer` is immutable after loading. Load a `tokenizer.json` via `canonicalize_file` + `from_json` (or `from_json_file` for canonical `2.0` files).
 - **Opt-in features**: Downloading from the Hub (`http`) and fallback regex matching (`regex`) are opt-in Cargo features. See [Performance and binary footprint](guides/deployment).
-- **Parallelism**: Thread count is controlled programmatically (`set_max_threads` in v1) rather than via `TOKENIZERS_PARALLELISM` or `RAYON_RS_NUM_THREADS`.
+- **Parallelism**: Thread count is controlled programmatically via `tokenizers::parallelism::set_max_threads` and `max_threads` (replacing `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits) rather than via `TOKENIZERS_PARALLELISM` or `RAYON_RS_NUM_THREADS`.
 - **Training**: Training is not re-exported by the `tokenizers` v1 crate yet. A separate `tk-train` (`0.x`) crate exists, but its API is still unstable and expected to break before stable v1 integration.
 
 ## JavaScript changes
 
-- **Node.js (`tokenizers`)**: `Encoding` properties (`ids`, `typeIds`, `attentionMask`) are now `Uint32Array`s instead of plain JS arrays, and options use camelCase (`addSpecialTokens`, `padId`, `maxLength`).
+- **Node.js (`tokenizers`)**: `Encoding` properties (`ids`, `typeIds`, `attentionMask`) are now `Uint32Array`s instead of plain JS arrays, options use camelCase (`addSpecialTokens`, `padId`, `maxLength`), and thread-pool parallelism is controlled with [`getMaxThreads` / `setMaxThreads`](api/node#parallelism).
 - **WebAssembly (`tokenizers-wasm`)**: Brand-new browser package with SIMD128 acceleration, `Tokenizer.fromPretrained`, and explicit memory cleanup via `using` / `.free()`.
