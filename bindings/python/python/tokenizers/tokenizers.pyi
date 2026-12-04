@@ -786,3 +786,29 @@ class Truncation:
         """
         Which sequence of a pair is truncated.
         """
+
+def get_max_threads() -> int:
+    """
+    Returns the maximum number of threads a single encode call uses, the calling thread included.
+
+    `1` means serial encoding. Defaults to the number of available CPU cores, or the value set
+    with `set_max_threads`.
+
+    A child process forked after the worker pool has already been created encodes serially
+    regardless of this setting.
+
+    Returns:
+        int
+    """
+
+def set_max_threads(max_threads: int | None) -> None:
+    """
+    Sets the maximum number of threads a single encode call uses, for the whole process.
+
+    The count includes the calling thread, so `1` disables the worker pool and encodes serially.
+    Pass `None` to restore the default (every available CPU core).
+
+    Args:
+        max_threads: int or None
+            Maximum number of threads (`>= 1`), or `None` to restore the default.
+    """
