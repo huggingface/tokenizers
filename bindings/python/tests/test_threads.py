@@ -1,10 +1,12 @@
+import pickle
 import sys
 import sysconfig
 import threading
 
 import pytest
 
-from conftest import GPT2
+from conftest import BERT
+from tokenizers import Tokenizer
 
 
 def test_concurrent_encode(gpt2):
@@ -26,19 +28,36 @@ def test_concurrent_encode(gpt2):
     assert all(run == expected for run in results)
 
 
-def test_read_array_while_decoding_it(gpt2):
-    encoding = gpt2.encode(GPT2.read_text()[:4000])
-    ids = encoding.ids_array
+def test_concurrent_io_and_serialization(bert_spec, bert, tmp_path):
+    raw_json = BERT.read_text()
+    expected_compact = bert_spec.to_str()
+    expected_pretty = bert_spec.to_str(pretty=True)
+    expected_ids = bert.encode("Hello there").ids
+    errors = []
 
-    def decode():
-        for _ in range(100):
-            gpt2.decode(ids)
+    def worker(idx):
+        try:
+            loaded_file = Tokenizer.from_file(BERT)
+            loaded_str = Tokenizer.from_str(raw_json)
+            assert loaded_file.to_str() == expected_compact
+            assert loaded_str.to_str(pretty=True) == expected_pretty
+            out = tmp_path / f"tok_{idx}.json"
+            bert_spec.save(out, pretty=False)
+            assert out.read_text() == expected_compact
+            restored_spec = pickle.loads(pickle.dumps(bert_spec))
+            assert restored_spec.to_str() == expected_compact
+            restored_compiled = pickle.loads(pickle.dumps(bert))
+            assert restored_compiled.encode("Hello there").ids == expected_ids
+        except BaseException as exc:
+            errors.append(exc)
 
-    decoder = threading.Thread(target=decode)
-    decoder.start()
-    while decoder.is_alive():
-        encoding.ids_array
-    decoder.join()
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
 
 
 # `sys._is_gil_enabled` exists on every build from 3.13 on, so only the config var tells the two apart.

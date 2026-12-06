@@ -81,7 +81,9 @@ pub enum ConvertError {
     )]
     MetaspaceDropWhitespaceScheme { scheme: String },
 
-    #[error("a `ByteLevel` pre-tokenizer with `add_prefix_space: true` is not supported")]
+    #[error(
+        "tokenizers v1 cannot represent this pipeline: a `ByteLevel` pre-tokenizer with `add_prefix_space: true` in a `Sequence`"
+    )]
     ByteLevelAddPrefixSpace,
 
     /// A second map is still unsupported. Retain the error variant from before
@@ -97,6 +99,12 @@ pub enum ConvertError {
 
     #[error("the template names the special token {name:?}, which its `special_tokens` does not")]
     UnknownTemplateSpecial { name: String },
+
+    #[error("`added_tokens` must be an array, found {found}")]
+    AddedTokensNotArray { found: &'static str },
+
+    #[error("an added token must be an object, found {found}")]
+    AddedTokenNotObject { found: &'static str },
 }
 
 fn in_backticks(keys: &[String]) -> String {
@@ -161,6 +169,11 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
             canonicalize_component(node)?;
         }
     }
+
+    if let Some(added_tokens) = root.get_mut("added_tokens") {
+        canonicalize_added_tokens(added_tokens)?;
+    }
+
     Ok(())
 }
 
@@ -175,8 +188,11 @@ const COMPONENT_KEYS: [&str; 4] = ["normalizer", "pre_tokenizer", "post_processo
 const OTHER_TOP_LEVEL_KEYS: [&str; 5] =
     ["version", "truncation", "padding", "added_tokens", "model"];
 
+/// The top-level keys only a `"2.0"` file has. This pass writes them and never reads them.
+const KEYS_ADDED_IN_2_0: [&str; 2] = ["role_to_token", "piece_normalizer"];
+
 /// Refuses an unknown `version`, an unknown key, and a component that is neither an object nor
-/// null. A file without `"version"` is a `"1.0"` one, and only `"2.0"` has `role_to_token`.
+/// null. A file without `"version"` is a `"1.0"` one.
 fn check_top_level(root: &Map<String, Value>) -> Result<(), ConvertError> {
     let version = match root.get("version") {
         None => "1.0",
@@ -192,7 +208,7 @@ fn check_top_level(root: &Map<String, Value>) -> Result<(), ConvertError> {
         .filter(|key| {
             !COMPONENT_KEYS.contains(&key.as_str())
                 && !OTHER_TOP_LEVEL_KEYS.contains(&key.as_str())
-                && !(key.as_str() == "role_to_token" && version == "2.0")
+                && !(KEYS_ADDED_IN_2_0.contains(&key.as_str()) && version == "2.0")
         })
         .cloned()
         .collect();
@@ -221,31 +237,6 @@ fn tagged(tag: &str, fields: &[(&str, Value)]) -> Value {
         obj.insert((*k).to_string(), v.clone());
     }
     Value::Object(obj)
-}
-
-/// Append `normalizer` to the chain, after whatever the config already declared.
-///
-/// The order matters and is the one the old reader used: a `Metaspace` pre-tokenizer rewrote the
-/// text *after* the declared normalizer had run.
-fn append_normalizer(root: &mut Map<String, Value>, normalizer: Value) {
-    let existing = root.get("normalizer").cloned().unwrap_or(Value::Null);
-    let chain = match existing {
-        Value::Null => normalizer,
-        ref sequence if component_type(sequence) == Some("Sequence") => {
-            let mut members = sequence
-                .get("normalizers")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            members.push(normalizer);
-            tagged("Sequence", &[("normalizers", Value::Array(members))])
-        }
-        declared => tagged(
-            "Sequence",
-            &[("normalizers", Value::Array(vec![declared, normalizer]))],
-        ),
-    };
-    root.insert("normalizer".to_string(), chain);
 }
 
 /// Give the model a `"type"` if it has none, in the order both read paths use.
@@ -399,6 +390,21 @@ fn canonicalize_metaspace(obj: &mut Map<String, Value>) -> Result<String, Conver
     Ok(scheme)
 }
 
+fn canonicalize_added_tokens(node: &mut Value) -> Result<(), ConvertError> {
+    let found = kind_of(node);
+    let tokens = node
+        .as_array_mut()
+        .ok_or(ConvertError::AddedTokensNotArray { found })?;
+    for token in tokens {
+        let found = kind_of(token);
+        let token = token
+            .as_object_mut()
+            .ok_or(ConvertError::AddedTokenNotObject { found })?;
+        token.entry("control").or_insert(Value::Bool(false));
+    }
+    Ok(())
+}
+
 fn component_type(component: &Value) -> Option<&str> {
     component.get("type").and_then(Value::as_str)
 }
@@ -415,17 +421,13 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
-/// A `Metaspace` pre-tokenizer is two components, so it does not survive as itself.
+/// Transform the Metaspace pre-tokenizer to two components of the new pipeline:
+/// - A `piece_normalizer` that normalizes text after special tokens are matched and split
+/// - a `Split` pre-tokenizer on the metaspace delimiter
 ///
-/// It becomes a `MetaspaceNormalizer` in the `normalizer` slot (which rewrites the text) plus a
-/// `Split` on the delimiter here (which cuts it).
-///
-/// `Sequence[Metaspace]` is equivalent.
-///
-/// `Sequence[WhitespaceSplit, Metaspace]` (eg, t5 or albert) is the same thing with `drop_whitespace`.
-///
-/// `split: false` leaves this slot empty. The reader reads a null `pre_tokenizer` as one span
-/// covering the whole text, which is what not cutting means.
+/// `Sequence[Metaspace]` is equivalent to a single, root-level `Metaspace`.
+/// `Sequence[WhitespaceSplit, Metaspace]` (eg, t5 or albert) additionally set a flag on the piece normalizer
+/// to collapse contiguous runs of whitespaces
 fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), ConvertError> {
     let Some(pretokenizer) = root.get("pre_tokenizer") else {
         return Ok(());
@@ -472,29 +474,38 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
         return Err(ConvertError::MetaspaceDropWhitespaceNoSplit);
     }
 
-    let replacement = metaspace
+    let delimiter = metaspace
         .get("replacement")
         .and_then(Value::as_str)
         .ok_or(ConvertError::MetaspaceNoReplacement)?
         .to_string();
 
-    append_normalizer(
-        root,
-        tagged(
-            "MetaspaceNormalizer",
-            &[
-                ("replacement", Value::String(replacement.clone())),
-                ("prepend", Value::String(prepend)),
-                ("drop_whitespace", Value::Bool(drop_whitespace)),
-            ],
-        ),
+    let metaspace = tagged(
+        "Metaspace",
+        &[
+            ("replacement", Value::String(delimiter.clone())),
+            ("prepend", Value::String(prepend)),
+            // The `WhitespaceSplit` in front dropped any whitespace and gave each word a prefix.
+            (
+                "whitespace_match",
+                Value::String(
+                    if drop_whitespace {
+                        "any_unicode"
+                    } else {
+                        "only_space"
+                    }
+                    .into(),
+                ),
+            ),
+        ],
     );
+    root.insert("piece_normalizer".to_string(), metaspace);
     // No cut means an empty pre-tokenizer slot.
     let cut = if split {
         tagged(
             "Split",
             &[
-                ("pattern", serde_json::json!({ "String": replacement })),
+                ("pattern", serde_json::json!({ "String": delimiter })),
                 ("behavior", Value::String("MergedWithNext".to_string())),
                 ("invert", Value::Bool(false)),
             ],
@@ -517,27 +528,23 @@ fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), C
     let is_byte_level = |v: &Value| component_type(v) == Some("ByteLevel");
 
     // `use_regex` defaults to true, which is what gpt2 and roberta rely on.
-    let split_for = |bl: &Value| -> Result<Option<Value>, ConvertError> {
-        if bl.get("add_prefix_space").and_then(Value::as_bool) == Some(true) {
-            return Err(ConvertError::ByteLevelAddPrefixSpace);
+    let split_for = |bl: &Value| -> Option<Value> {
+        match bl.get("use_regex").and_then(Value::as_bool).unwrap_or(true) {
+            true => Some(tagged(
+                "Split",
+                &[(
+                    "pattern",
+                    serde_json::json!({ "Regex": bitcannon::regexes::GPT2 }),
+                )],
+            )),
+            false => None,
         }
-        Ok(
-            match bl.get("use_regex").and_then(Value::as_bool).unwrap_or(true) {
-                true => Some(tagged(
-                    "Split",
-                    &[(
-                        "pattern",
-                        serde_json::json!({ "Regex": bitcannon::regexes::GPT2 }),
-                    )],
-                )),
-                false => None,
-            },
-        )
     };
 
     let mut model_byte_level = true;
+    let prefix_space = is_byte_level(pretok) && adds_prefix_space(pretok);
     let replacement = if is_byte_level(pretok) {
-        Some(split_for(pretok)?)
+        Some(split_for(pretok))
     } else if component_type(pretok) == Some("Sequence") {
         let Some(members) = pretok
             .get_mut("pretokenizers")
@@ -551,7 +558,11 @@ fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), C
         if members[index + 1..].iter().any(is_byte_level) {
             return Err(ConvertError::ByteLevelNotLast);
         }
-        let split = split_for(&members[index])?;
+        let byte_level = &members[index];
+        if adds_prefix_space(byte_level) {
+            return Err(ConvertError::ByteLevelAddPrefixSpace);
+        }
+        let split = split_for(byte_level);
         members.remove(index);
         if index < members.len() {
             members.insert(index, tagged("ByteMap", &[]));
@@ -581,7 +592,14 @@ fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), C
         };
     }
     set_model_flag(root, "byte_level", model_byte_level)?;
+    if prefix_space {
+        root.insert("piece_normalizer".to_string(), tagged("PrefixSpace", &[]));
+    }
     Ok(())
+}
+
+fn adds_prefix_space(byte_level: &Value) -> bool {
+    byte_level.get("add_prefix_space").and_then(Value::as_bool) == Some(true)
 }
 
 /// Set a boolean on the `model` object.

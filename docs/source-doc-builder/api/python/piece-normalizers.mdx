@@ -1,0 +1,18 @@
+# Piece normalizers (Python)
+
+Piece normalizers rewrite each piece of text between added tokens, after normalization and added-token extraction and before pre-tokenization. Running these rules per piece ensures prefixes such as `▁` or a leading space never land in front of an added token.
+
+## PieceNormalizer
+
+[[autodoc]] tokenizers.piece_normalizers.PieceNormalizer
+    - all
+
+## Metaspace
+
+[[autodoc]] tokenizers.piece_normalizers.Metaspace
+    - all
+
+## PrefixSpace
+
+[[autodoc]] tokenizers.piece_normalizers.PrefixSpace
+    - all

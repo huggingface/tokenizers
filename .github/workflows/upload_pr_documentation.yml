@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@6f0962e04218e46b8117ac5990789cccebb647d8  # main
+    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@911ed7872ad44fe0e1e6f03c232fbf4ab42c5957  # main
     with:
       package_name: tokenizers
     secrets:

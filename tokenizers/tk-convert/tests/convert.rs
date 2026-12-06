@@ -70,8 +70,8 @@ fn assert_no_legacy_residue(v: &Value, what: &str) {
             "{what}: a {tag:?} survives in the pre_tokenizer slot"
         );
     });
-    // What is left of a `Metaspace` is a decoder, which the writer spells without the legacy keys.
-    walk(v, &mut |o| {
+    // The writer spells a `Metaspace` decoder without the legacy keys.
+    walk(&v["decoder"], &mut |o| {
         if o.get("type").and_then(Value::as_str) == Some("Metaspace") {
             assert!(
                 o.contains_key("prepend_scheme"),
@@ -184,16 +184,16 @@ fn metaspace_fields_follow_the_legacy_rules() {
 }
 
 #[test]
-fn a_metaspace_pre_tokenizer_becomes_a_normalizer_and_a_split() {
-    // Lone: the delimiter half goes to the normalizer slot, the cut stays a `Split`.
+fn a_metaspace_pre_tokenizer_becomes_a_piece_normalizer_and_a_split() {
+    // Lone: the delimiter half goes to `piece_normalizer`, the cut stays a `Split`.
     let v = done(
         BPE,
         r#", "pre_tokenizer": {"type": "Metaspace", "replacement": "▁"}"#,
     );
     assert_eq!(
-        v["normalizer"],
-        serde_json::json!({"type": "MetaspaceNormalizer", "replacement": "▁",
-                           "prepend": "always", "drop_whitespace": false})
+        v["piece_normalizer"],
+        serde_json::json!({"type": "Metaspace", "replacement": "▁", "prepend": "always",
+                           "whitespace_match": "only_space"})
     );
     assert_eq!(
         v["pre_tokenizer"],
@@ -210,7 +210,7 @@ fn a_metaspace_pre_tokenizer_becomes_a_normalizer_and_a_split() {
                      "prepend_scheme": "{scheme}"}}"#
             ),
         );
-        assert_eq!(v["normalizer"]["prepend"], scheme);
+        assert_eq!(v["piece_normalizer"]["prepend"], scheme);
     }
 
     // `split: false`: the normalizer stays, the pre-tokenizer slot is empty.
@@ -220,23 +220,27 @@ fn a_metaspace_pre_tokenizer_becomes_a_normalizer_and_a_split() {
              "prepend_scheme": "first", "split": false}"#,
     );
     assert_eq!(
-        v["normalizer"],
-        serde_json::json!({"type": "MetaspaceNormalizer", "replacement": "▁",
-                           "prepend": "first", "drop_whitespace": false})
+        v["piece_normalizer"],
+        serde_json::json!({"type": "Metaspace", "replacement": "▁", "prepend": "first",
+                           "whitespace_match": "only_space"})
     );
     assert_eq!(v["pre_tokenizer"], serde_json::Value::Null);
 
-    // The t5/albert pair: the `WhitespaceSplit` was never a component, it was `drop_whitespace`.
+    // The t5/albert pair: the `WhitespaceSplit` becomes settings of the `Metaspace`.
     let v = done(
         BPE,
         r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
              {"type": "WhitespaceSplit"}, {"type": "Metaspace", "replacement": "▁"}]}"#,
     );
-    assert_eq!(v["normalizer"]["drop_whitespace"], true);
+    assert_eq!(
+        v["piece_normalizer"],
+        serde_json::json!({"type": "Metaspace", "replacement": "▁", "prepend": "always",
+                           "whitespace_match": "any_unicode"})
+    );
     assert_eq!(v["pre_tokenizer"]["type"], "Split");
 
-    // That pair only works under `always`. With the whitespace gone, the delimiter is the only
-    // cut left, so the words would run together into one span.
+    // That pair only works under `always`. Under the others, released gives the words no
+    // delimiter, but a collapsed run of whitespace always writes one.
     for scheme in ["first", "never"] {
         let e = err(
             BPE,
@@ -260,26 +264,15 @@ fn a_metaspace_pre_tokenizer_becomes_a_normalizer_and_a_split() {
     );
     assert!(e.contains("with `split: false` is not supported"), "{e}");
 
-    // The delimiter half lands *after* a declared normalizer -- the order the old reader applied,
-    // and the one the added-token matcher depends on.
+    // A declared normalizer keeps its key. Added tokens are matched after it and before the
+    // delimiter is written.
     let v = done(
         BPE,
         r#", "normalizer": {"type": "NFKC"}
            , "pre_tokenizer": {"type": "Metaspace", "replacement": "▁"}"#,
     );
-    let chain = &v["normalizer"]["normalizers"];
-    assert_eq!(chain[0]["type"], "NFKC");
-    assert_eq!(chain[1]["type"], "MetaspaceNormalizer");
-
-    // The delimiter half still lands after a declared normalizer under `split: false`.
-    let v = done(
-        BPE,
-        r#", "normalizer": {"type": "NFKC"}
-           , "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "split": false}"#,
-    );
-    let chain = &v["normalizer"]["normalizers"];
-    assert_eq!(chain[1]["type"], "MetaspaceNormalizer");
-    assert_eq!(v["pre_tokenizer"], serde_json::Value::Null);
+    assert_eq!(v["normalizer"], serde_json::json!({"type": "NFKC"}));
+    assert_eq!(v["piece_normalizer"]["type"], "Metaspace");
 }
 
 #[test]
@@ -317,13 +310,23 @@ fn a_byte_level_pre_tokenizer_becomes_a_model_flag_and_a_split() {
     // A model that never had one still has to say so.
     assert_eq!(done(BPE, "")["model"]["byte_level"], false);
 
+    let v = done(
+        BPE,
+        r#", "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": true}"#,
+    );
+    assert_eq!(
+        v["piece_normalizer"],
+        serde_json::json!({"type": "PrefixSpace"})
+    );
+
     // Guards the canonical reader no longer carries: it reads `byte_level` only off a BPE, so
     // one anywhere else would be silently ignored rather than refused.
     let bl = r#", "pre_tokenizer": {"type": "ByteLevel"}"#;
     assert!(
         err(
             BPE,
-            r#", "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": true}"#
+            r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "WhitespaceSplit"}, {"type": "ByteLevel", "add_prefix_space": true}]}"#
         )
         .contains("add_prefix_space")
     );
@@ -393,6 +396,32 @@ fn nonterminal_byte_level_splits_the_mapped_text() {
 }
 
 #[test]
+fn byte_map_runs_after_the_piece_normalizer() {
+    use tk_encode::pipeline::{EncodeOptions, Token};
+
+    let mut config = done(
+        r#"{"type":"BPE","vocab":{"Ġ":0,"Î":1,"²":2,"Î²":3},"merges":[["Î","²"]]}"#,
+        r#", "pre_tokenizer": {"type":"Sequence","pretokenizers":[
+               {"type":"ByteLevel","use_regex":false},
+               {"type":"Digits","individual_digits":false}]}"#,
+    );
+    config["piece_normalizer"] = serde_json::json!({"type":"PrefixSpace"});
+    let tokenizer = tk_serialize::from_json(&config.to_string()).unwrap();
+    let saved = tk_serialize::to_json(&tokenizer).unwrap();
+    let reopened = tk_serialize::from_json(&saved).unwrap();
+
+    for tokenizer in [tokenizer, reopened] {
+        for input in ["β", " β"] {
+            let mut tokens = Vec::new();
+            tokenizer
+                .encode_into(input, &EncodeOptions::no_specials(), &mut tokens)
+                .unwrap();
+            assert_eq!(Token::cast_slice(&tokens), [0, 1, 2]);
+        }
+    }
+}
+
+#[test]
 fn a_canonical_byte_map_requires_one_nonterminal_stage_and_text_bpe() {
     for (byte_level, members, expected) in [
         (
@@ -441,6 +470,7 @@ fn a_manually_built_byte_map_sequence_rejects_byte_level_bpe() {
     let tokenizer = Tokenizer::from_parts(
         AddedVocabulary::new(),
         Vec::new(),
+        None,
         PreTokenizer::Sequence(sequence),
         Model::BPE(model),
         Default::default(),
@@ -627,16 +657,11 @@ fn is_idempotent() {
 /// the file. `tk_serialize` is a dev-dependency with every component feature on, so this cannot
 /// silently drop to "read nothing and pass".
 ///
-/// The contract is absolute -- every fixture converts and reads, or is named in `UNCONVERTIBLE`.
+/// The contract is absolute -- every fixture converts and reads.
 /// Comparing the reader's verdict before and after would say nothing now: the reader refuses every
 /// raw `1.0` file, so "before" is the same version error every time.
 #[test]
 fn every_fixture_canonicalises_into_something_the_canonical_reader_accepts() {
-    /// Fixtures with no canonical form, each with a substring its refusal must contain. Every
-    /// entry is a limit of what the pipeline can *build*, not a gap in this pass; listing them
-    /// makes adding one a diff a reviewer sees. Checked both ways, so a stale entry fails too.
-    const UNCONVERTIBLE: &[(&str, &str)] = &[("tokenizer.json", "add_prefix_space")];
-
     let Ok(entries) = std::fs::read_dir(std::path::Path::new(DATA)) else {
         eprintln!("skipping: no fixtures at {DATA} (populated by `make data models`)");
         return;
@@ -647,7 +672,7 @@ fn every_fixture_canonicalises_into_something_the_canonical_reader_accepts() {
         .collect();
     files.sort();
 
-    let (mut read, mut unconvertible, mut skipped) = (0usize, 0usize, 0usize);
+    let (mut read, mut skipped) = (0usize, 0usize);
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let text = std::fs::read_to_string(path).unwrap();
@@ -659,35 +684,15 @@ fn every_fixture_canonicalises_into_something_the_canonical_reader_accepts() {
             skipped += 1;
             continue;
         }
-        let listed = UNCONVERTIBLE.iter().find(|(n, _)| *n == name);
-        let canonical = match canonicalize_file(path) {
-            Err(e) => {
-                let (_, why) = listed
-                    .unwrap_or_else(|| panic!("{name}: this pass refuses to convert it: {e}"));
-                assert!(
-                    e.to_string().contains(why),
-                    "{name}: not the listed reason: {e}"
-                );
-                unconvertible += 1;
-                continue;
-            }
-            Ok(c) => {
-                assert!(
-                    listed.is_none(),
-                    "{name}: listed as unconvertible, but it converted"
-                );
-                c
-            }
-        };
+        let canonical = canonicalize_file(path)
+            .unwrap_or_else(|e| panic!("{name}: this pass refuses to convert it: {e}"));
         assert_no_legacy_residue(&serde_json::from_str(&canonical).unwrap(), &name);
         if let Err(e) = tk_serialize::from_json(&canonical) {
             panic!("{name}: canonicalised, but the canonical reader still refuses it: {e}");
         }
         read += 1;
     }
-    eprintln!(
-        "{read} converted and read; {unconvertible} with no canonical form; {skipped} not configs"
-    );
+    eprintln!("{read} converted and read; {skipped} not configs");
     assert!(read > 0, "no fixture was actually read");
 }
 
@@ -716,4 +721,31 @@ fn keeps_role_to_token() {
     let mut v: Value = serde_json::from_str(text).unwrap();
     canonicalize_value(&mut v).unwrap();
     assert_eq!(v["role_to_token"], serde_json::json!({"bos_token": "<s>"}));
+}
+
+#[test]
+fn fills_a_missing_control_and_keeps_a_declared_one() {
+    let v = done(
+        UNIGRAM,
+        r#", "added_tokens": [{"id": 0, "content": "<a>"},
+                              {"id": 1, "content": "<b>", "control": true}]"#,
+    );
+    assert_eq!(v["added_tokens"][0]["control"], false);
+    assert_eq!(v["added_tokens"][1]["control"], true);
+}
+
+#[test]
+fn refuses_added_tokens_that_are_not_an_array_of_objects() {
+    // The reader takes anything but an array as "no added tokens", and would drop them silently.
+    let mut not_an_array = config(UNIGRAM, r#", "added_tokens": {}"#);
+    assert!(matches!(
+        canonicalize_value(&mut not_an_array).unwrap_err(),
+        ConvertError::AddedTokensNotArray { .. }
+    ));
+    // An added token needs its `content` and `id` keys, which only an object has.
+    let mut not_an_object = config(UNIGRAM, r#", "added_tokens": ["<a>"]"#);
+    assert!(matches!(
+        canonicalize_value(&mut not_an_object).unwrap_err(),
+        ConvertError::AddedTokenNotObject { .. }
+    ));
 }

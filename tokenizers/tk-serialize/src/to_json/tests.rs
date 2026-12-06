@@ -21,11 +21,12 @@ fn config(slots: &[(&str, &str)]) -> String {
             .to_string()
     };
     format!(
-        r#"{{"version": "2.0", "added_tokens": {}, "normalizer": {}, "pre_tokenizer": {},
+        r#"{{"version": "2.0", "added_tokens": {}, "normalizer": {}, "piece_normalizer": {}, "pre_tokenizer": {},
             "post_processor": {}, "decoder": {}, "model": {}, "padding": {},
             "truncation": {}}}"#,
         slot("added_tokens", "[]"),
         slot("normalizer", "null"),
+        slot("piece_normalizer", "null"),
         slot("pre_tokenizer", "null"),
         slot("post_processor", "null"),
         slot("decoder", "null"),
@@ -61,11 +62,7 @@ fn ids(tokenizer: &Tokenizer, text: &str, options: &EncodeOptions) -> Vec<u32> {
         .encode(text, options)
         .wait()
         .expect("encoding a text");
-    encoded
-        .iter()
-        .flat_map(|e| e.ids())
-        .map(|token| token.id())
-        .collect()
+    encoded.iter().flat_map(|e| e.ids()).copied().collect()
 }
 
 /// Every `data/*.json` the reader accepts, built. A refusal is a skip; `tokenizer.json` is another
@@ -110,7 +107,6 @@ const TEXTS: &[&str] = &[
 /// Read a real config, write it, read it back, encode with both. A *writer* refusal is a failure,
 /// not a skip: everything the reader builds, the writer must describe.
 // The fixtures in `data/` are 1.0 files, so they go through tk-convert first.
-#[ignore = "llama-2 fails: the writer emits a normalized added token's normalized content (backlog #18)"]
 #[test]
 fn round_trip_preserves_ids_on_every_real_config() {
     let mut configs = 0usize;
@@ -201,11 +197,12 @@ const IDEMPOTENT: &[(&str, &str)] = &[
     ("normalizer",     r#"{"type": "Lowercase"}"#),
     ("normalizer",     r#"{"type": "Prepend", "prepend": "_"}"#),
     ("normalizer",     r#"{"type": "Replace", "pattern": {"String": " "}, "content": "_"}"#),
-    ("normalizer",     r#"{"type": "MetaspaceNormalizer", "replacement": "▁", "prepend": "always", "drop_whitespace": false}"#),
-    ("normalizer",     r#"{"type": "MetaspaceNormalizer", "replacement": "▁", "prepend": "first", "drop_whitespace": false}"#),
-    ("normalizer",     r#"{"type": "MetaspaceNormalizer", "replacement": "▁", "prepend": "never", "drop_whitespace": false}"#),
-    // `drop_whitespace` is one flag, never the legacy `Sequence[WhitespaceSplit, Metaspace]`.
-    ("normalizer",     r#"{"type": "MetaspaceNormalizer", "replacement": "▁", "prepend": "always", "drop_whitespace": true}"#),
+    ("piece_normalizer", r#"{"type": "Metaspace", "replacement": "▁", "prepend": "always", "whitespace_match": "only_space"}"#),
+    ("piece_normalizer", r#"{"type": "Metaspace", "replacement": "▁", "prepend": "first", "whitespace_match": "only_space"}"#),
+    ("piece_normalizer", r#"{"type": "Metaspace", "replacement": "▁", "prepend": "never", "whitespace_match": "only_space"}"#),
+    // A 1.0 `Sequence[WhitespaceSplit, Metaspace]`, written as one `Metaspace`.
+    ("piece_normalizer", r#"{"type": "Metaspace", "replacement": "▁", "prepend": "always", "whitespace_match": "any_unicode"}"#),
+    ("piece_normalizer", r#"{"type": "PrefixSpace"}"#),
     // A `Metaspace` with `split: false` leaves the slot empty, so `null` has to round-trip.
     ("pre_tokenizer",  r#"null"#),
     ("pre_tokenizer",  r#"{"type": "Digits", "individual_digits": true}"#),
@@ -241,12 +238,12 @@ const REWRITTEN: &[(&str, &str, &str)] = &[
                 r#"{"type": "ByteLevel"}"#),
     ("decoder", r#"{"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": false}"#,
                 r#"{"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first"}"#),
-    // Ascending id order is load-bearing: the reader replays added tokens in that order, and
-    // `add_tokens` reuses a model id when the token is already in the vocabulary.
-    ("added_tokens", r#"[{"id": 5, "content": "<b>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false, "special": true},
-        {"id": 4, "content": "<a>", "single_word": true, "lstrip": false, "rstrip": true, "normalized": true, "special": false}]"#,
-        r#"[{"id": 4, "content": "<a>", "single_word": true, "lstrip": false, "rstrip": true, "normalized": true, "special": false},
-        {"id": 5, "content": "<b>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false, "special": true}]"#),
+    // The reader gives ids in the order of the array, not the ids it declares: `<b>` comes first
+    // and takes 4. The writer lists the tokens by id.
+    ("added_tokens", r#"[{"id": 5, "content": "<b>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false, "special": true, "control": true},
+        {"id": 4, "content": "<a>", "single_word": true, "lstrip": false, "rstrip": true, "normalized": true, "special": false, "control": false}]"#,
+        r#"[{"id": 4, "content": "<b>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false, "special": true, "control": true},
+        {"id": 5, "content": "<a>", "single_word": true, "lstrip": false, "rstrip": true, "normalized": true, "special": false, "control": false}]"#),
 ];
 
 /// `strip_accents: null` means "decide from `lowercase`", which is why the reader requires the key.
@@ -298,11 +295,7 @@ fn padding_round_trips() {
 #[test]
 fn the_canonical_shape_is_tagged_versioned_and_null_where_absent() {
     let text = rewrite(&config(&[
-        (
-            "normalizer",
-            r#"{"type": "MetaspaceNormalizer", "replacement": "▁",
-            "prepend": "always", "drop_whitespace": false}"#,
-        ),
+        ("normalizer", r#"{"type": "Lowercase"}"#),
         ("pre_tokenizer", r#"{"type": "Whitespace"}"#),
         ("decoder", r#"{"type": "Fuse"}"#),
     ]));

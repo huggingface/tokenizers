@@ -27,9 +27,10 @@
 //!
 //! - `truncation` and `padding` are default settings
 //! - `added_tokens` and `role_to_token`
-//! - `normalizer`, `pre_tokenizer`, `post_processor`, `decoder` and `model`
+//! - `normalizer`, `piece_normalizer`, `pre_tokenizer`, `post_processor`, `decoder` and `model`
 //!
-//! `normalizer`, `pre_tokenizer`, `post_processor`, `decoder` and `model` are [`ComponentSpec`].
+//! `normalizer`, `piece_normalizer`, `pre_tokenizer`, `post_processor`, `decoder` and `model` are
+//! [`ComponentSpec`].
 //! See [`components`](crate::components) module docs for more details about components.
 //!
 //! Copying a [`Tokenizer`] or its components is cheap:
@@ -80,6 +81,7 @@ use crate::components::component_spec::ComponentSpec;
 use crate::components::decoders::Decoder;
 use crate::components::models::Model;
 use crate::components::normalizers::Normalizer;
+use crate::components::piece_normalizers::PieceNormalizer;
 use crate::components::pre_tokenizers::PreTokenizer;
 use crate::components::processors::PostProcessor;
 use crate::error::err;
@@ -171,11 +173,15 @@ impl Tokenizer {
     ///     OSError: The file cannot be read.
     #[staticmethod]
     #[pyo3(signature = (path))]
-    fn from_file(path: PathBuf) -> PyResult<Self> {
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            std::io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
+    fn from_file(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        // py.detach releases the GIL while the Rust code runs.
+        let spec = py.detach(|| -> PyResult<TokenizerSpec> {
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
+            })?;
+            TokenizerSpec::from_json(&text).map_err(err)
         })?;
-        Self::from_str(&text)
+        Ok(Self::from_spec(spec))
     }
 
     /// Loads a tokenizer from a JSON string, in the `tokenizer.json` format.
@@ -191,10 +197,10 @@ impl Tokenizer {
     ///     ValueError: The JSON is malformed or is not a `tokenizer.json`.
     #[staticmethod]
     #[pyo3(signature = (json))]
-    fn from_str(json: &str) -> PyResult<Self> {
-        Ok(Self::from_spec(
-            TokenizerSpec::from_json(json).map_err(err)?,
-        ))
+    fn from_str(py: Python<'_>, json: &str) -> PyResult<Self> {
+        // py.detach releases the GIL while the Rust code runs.
+        let spec = py.detach(|| TokenizerSpec::from_json(json)).map_err(err)?;
+        Ok(Self::from_spec(spec))
     }
 
     /// Returns the tokenizer as a JSON string, in the `tokenizer.json` format.
@@ -203,13 +209,10 @@ impl Tokenizer {
     ///     pretty: bool
     ///         Whether to indent the JSON. Defaults to `False`.
     #[pyo3(signature = (pretty=false))]
-    fn to_str(&self, pretty: bool) -> PyResult<String> {
-        let json = self.spec().to_json().map_err(err)?;
-        if !pretty {
-            return Ok(json);
-        }
-        let value: Value = serde_json::from_str(&json).expect("the spec writes valid JSON");
-        Ok(serde_json::to_string_pretty(&value).expect("a serde_json::Value always serializes"))
+    fn to_str(&self, py: Python<'_>, pretty: bool) -> PyResult<String> {
+        let snapshot = self.spec().deep_clone();
+        // py.detach releases the GIL while the Rust code runs.
+        py.detach(|| snapshot.to_json_string(pretty)).map_err(err)
     }
 
     /// Saves the tokenizer to a file as JSON, for example `tokenizer.json`
@@ -220,11 +223,16 @@ impl Tokenizer {
     ///     pretty: bool
     ///         Whether to indent the JSON. Defaults to `True`.
     #[pyo3(signature = (path, pretty=true))]
-    fn save(&self, path: PathBuf, pretty: bool) -> PyResult<()> {
-        std::fs::write(&path, self.to_str(pretty)?).map_err(|e| {
-            std::io::Error::new(e.kind(), format!("cannot write {}: {e}", path.display()))
-        })?;
-        Ok(())
+    fn save(&self, py: Python<'_>, path: PathBuf, pretty: bool) -> PyResult<()> {
+        let snapshot = self.spec().deep_clone();
+        // py.detach releases the GIL while the Rust code runs.
+        py.detach(|| -> PyResult<()> {
+            let json = snapshot.to_json_string(pretty).map_err(err)?;
+            std::fs::write(&path, json).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("cannot write {}: {e}", path.display()))
+            })?;
+            Ok(())
+        })
     }
 
     /// Loads a tokenizer from the `tokenizer.json` of a model repo on the Hugging Face Hub.
@@ -299,7 +307,7 @@ impl Tokenizer {
             .getattr("hf_hub_download")?
             .call((), Some(&kwargs))?
             .extract()?;
-        Self::from_file(path)
+        Self::from_file(py, path)
     }
 
     /// The model, which turns words into token ids.
@@ -318,6 +326,8 @@ impl Tokenizer {
 
     /// The normalizer, which cleans up the text before it is split, or `None`.
     ///
+    /// Added tokens with `normalized=True` are matched on its output.
+    ///
     /// Returns an editable view of the tokenizer's normalizer.
     #[getter]
     fn normalizer(slf: &Bound<'_, Self>) -> PyResult<Option<Py<Normalizer>>> {
@@ -327,6 +337,25 @@ impl Tokenizer {
     #[setter]
     fn set_normalizer(&self, normalizer: Option<Bound<'_, Normalizer>>) {
         self.set(normalizer)
+    }
+
+    /// The piece normalizer, which rewrites the text between added tokens, or `None`.
+    ///
+    /// It runs on each piece of text between added tokens , after the normalizer.
+    ///
+    /// For example, with `<s>` as an added token and the `Metaspace` piece-normalizer,
+    /// `"Hi<s>there"` is transformed to `"▁Hi"`, `<s>`, `"▁there"`
+    /// The piece normalizer is the part that rewrites `"Hi"` to `"▁Hi"` and `"there"` to  `"▁there"`.
+    ///
+    /// Returns an editable view of the tokenizer's piece normalizer.
+    #[getter]
+    fn piece_normalizer(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PieceNormalizer>>> {
+        Self::get(slf)
+    }
+
+    #[setter]
+    fn set_piece_normalizer(&self, piece_normalizer: Option<Bound<'_, PieceNormalizer>>) {
+        self.set(piece_normalizer)
     }
 
     /// The pre-tokenizer, which splits the text into words, or `None`.
@@ -431,8 +460,8 @@ impl Tokenizer {
     /// Raises:
     ///     ValueError: A component has an unknown type or an invalid setting.
     fn compile(&self, py: Python<'_>) -> PyResult<CompiledTokenizer> {
-        let spec = self.spec().deep_clone();
-        CompiledTokenizer::new(py, &spec)
+        let snapshot = self.spec().deep_clone();
+        CompiledTokenizer::new(py, snapshot)
     }
 
     /// Returns an independent copy. Editing one tokenizer leaves the other unchanged.
@@ -452,7 +481,9 @@ impl Tokenizer {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
-        let json = self.spec().to_json().map_err(err)?;
+        let snapshot = self.spec().deep_clone();
+        // py.detach releases the GIL while the Rust code runs.
+        let json = py.detach(|| snapshot.to_json()).map_err(err)?;
         // Bytes, not str: a non-ASCII str isn't stored as UTF-8, so each pickle step re-encodes it.
         // https://docs.python.org/3.14/c-api/unicode.html#unicode-objects
         let json = PyBytes::new(py, json.as_bytes());
@@ -460,11 +491,15 @@ impl Tokenizer {
     }
 
     #[staticmethod]
-    fn _unpickle(json: &[u8]) -> PyResult<Self> {
-        let json = std::str::from_utf8(json).map_err(err)?;
-        Ok(Self::from_spec(
-            TokenizerSpec::from_json(json).map_err(err)?,
-        ))
+    fn _unpickle(py: Python<'_>, json: &[u8]) -> PyResult<Self> {
+        // py.detach releases the GIL while the Rust code runs.
+        let spec = py
+            .detach(|| -> Result<TokenizerSpec> {
+                let json = std::str::from_utf8(json)?;
+                TokenizerSpec::from_json(json)
+            })
+            .map_err(err)?;
+        Ok(Self::from_spec(spec))
     }
 
     fn __repr__(&self) -> PyResult<String> {
@@ -481,6 +516,7 @@ pub(crate) struct TokenizerSpec {
     role_to_token: Arc<Value>,
     added_tokens: Arc<AddedTokensSpec>,
     pub(crate) normalizer: Option<ComponentSpec>,
+    pub(crate) piece_normalizer: Option<ComponentSpec>,
     pub(crate) pre_tokenizer: Option<ComponentSpec>,
     pub(crate) post_processor: Option<ComponentSpec>,
     pub(crate) decoder: Option<ComponentSpec>,
@@ -511,6 +547,7 @@ impl TokenizerSpec {
             role_to_token: Arc::new(take("role_to_token")),
             added_tokens: Arc::new(added_tokens),
             normalizer: component(Normalizer::ITEMS_KEY, take("normalizer")),
+            piece_normalizer: component(PieceNormalizer::ITEMS_KEY, take("piece_normalizer")),
             pre_tokenizer: component(PreTokenizer::ITEMS_KEY, take("pre_tokenizer")),
             post_processor: component(PostProcessor::ITEMS_KEY, take("post_processor")),
             decoder: component(Decoder::ITEMS_KEY, take("decoder")),
@@ -529,6 +566,7 @@ impl TokenizerSpec {
             role_to_token: Arc::new(Value::Null),
             added_tokens: Arc::new(AddedTokensSpec::new(Vec::new())),
             normalizer: None,
+            piece_normalizer: None,
             pre_tokenizer: None,
             post_processor: None,
             decoder: None,
@@ -557,6 +595,7 @@ impl TokenizerSpec {
             role_to_token: self.role_to_token.clone(),
             added_tokens: self.added_tokens.clone(),
             normalizer: deep_clone(&self.normalizer),
+            piece_normalizer: deep_clone(&self.piece_normalizer),
             pre_tokenizer: deep_clone(&self.pre_tokenizer),
             post_processor: deep_clone(&self.post_processor),
             decoder: deep_clone(&self.decoder),
@@ -565,7 +604,7 @@ impl TokenizerSpec {
     }
 
     /// The top-level keys and their values, in the order `to_json` writes them.
-    fn fields(&self) -> [(&'static str, Field<'_>); 10] {
+    fn fields(&self) -> [(&'static str, Field<'_>); 11] {
         let component = |spec: &Option<ComponentSpec>| match spec {
             Some(spec) => Field::JsonObject(spec.json()),
             None => Field::JsonValue(Cow::Owned(Value::Null)),
@@ -583,6 +622,7 @@ impl TokenizerSpec {
                 Field::JsonValue(Cow::Borrowed(self.added_tokens.json())),
             ),
             ("normalizer", component(&self.normalizer)),
+            ("piece_normalizer", component(&self.piece_normalizer)),
             ("pre_tokenizer", component(&self.pre_tokenizer)),
             ("post_processor", component(&self.post_processor)),
             ("decoder", component(&self.decoder)),
@@ -596,7 +636,7 @@ impl TokenizerSpec {
     }
 
     /// Writes the spec as a `tokenizer.json` in the 2.0 format.
-    fn to_json(&self) -> Result<String> {
+    pub(crate) fn to_json(&self) -> Result<String> {
         let mut out = String::from("{");
         for (key, field) in self.fields() {
             out.push('"');
@@ -608,6 +648,16 @@ impl TokenizerSpec {
         out.pop();
         out.push('}');
         Ok(out)
+    }
+
+    /// Writes the spec as a `tokenizer.json` in the 2.0 format, optionally pretty-printed.
+    pub(crate) fn to_json_string(&self, pretty: bool) -> Result<String> {
+        let json = self.to_json()?;
+        if !pretty {
+            return Ok(json);
+        }
+        let value: Value = serde_json::from_str(&json).expect("the spec writes valid JSON");
+        Ok(serde_json::to_string_pretty(&value).expect("a serde_json::Value always serializes"))
     }
 }
 

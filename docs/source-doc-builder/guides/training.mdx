@@ -1,0 +1,118 @@
+# Building and training a tokenizer
+
+You can already build a tokenizer from individual components, edit an existing tokenizer, add new tokens, and save it to disk in Python. Full training bindings in Python are coming soon.
+
+## Building and editing a tokenizer (Python)
+
+A `Tokenizer` is an editable specification. You can either load one from a file or the Hub and tweak it, or assemble one from scratch by passing a [`Model`](../api/python/models) and assigning its pipeline components:
+
+```python
+from tokenizers import Tokenizer, decoders, models, normalizers, piece_normalizers, pre_tokenizers
+
+# 1. Start from a model
+bpe = models.BPE(
+    vocab={
+        "[UNK]": 0,
+        "▁": 1,
+        "h": 2,
+        "u": 3,
+        "g": 4,
+        "s": 5,
+        "▁h": 6,
+        "▁hu": 7,
+        "▁hug": 8,
+        "▁hugs": 9,
+    },
+    merges=[("▁", "h"), ("▁h", "u"), ("▁hu", "g"), ("▁hug", "s")],
+    unk_token="[UNK]",
+)
+tokenizer = Tokenizer(bpe)
+
+# 2. Attach pipeline components: lowercase, mark word starts with "▁", split before each "▁"
+tokenizer.normalizer = normalizers.Lowercase()
+tokenizer.piece_normalizer = piece_normalizers.Metaspace()
+tokenizer.pre_tokenizer = pre_tokenizers.Split("▁", behavior="merged_with_next")
+tokenizer.decoder = decoders.Metaspace()
+
+# 3. Compile into a fast, read-only CompiledTokenizer
+compiled = tokenizer.compile()
+encoding = compiled.encode("Hugs hug")
+print(encoding.ids)                   # [9, 8]
+print(compiled.decode(encoding.ids))  # "hugs hug"
+```
+
+### Shared references vs. independent copies
+
+Components point to a shared specification object. Assigning the same component to two tokenizers links them, so editing one updates both. Use `copy.deepcopy(...)` when you want an independent copy:
+
+```python
+import copy
+
+# Shared: changing a.normalizer also changes b.normalizer
+b.normalizer = a.normalizer
+
+# Independent: editing one leaves the other untouched
+b.normalizer = copy.deepcopy(a.normalizer)
+```
+
+Copying a whole `Tokenizer` with `copy.copy(tokenizer)` or `copy.deepcopy(tokenizer)` always returns an independent copy (and is cheap even with a large vocabulary).
+
+A `CompiledTokenizer` is a snapshot: edits made to `tokenizer` *after* calling `tokenizer.compile()` never affect the already-compiled instance. Call `tokenizer.compile()` again to apply your changes.
+
+### Adding tokens and special tokens
+
+Register new literal tokens (or special control tokens) with [`Tokenizer.add_tokens`](../api/python/tokenizer#tokenizers.Tokenizer.add_tokens) and [`Tokenizer.add_special_tokens`](../api/python/tokenizer#tokenizers.Tokenizer.add_special_tokens):
+
+```python
+from tokenizers import AddedToken, Tokenizer
+
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+
+# Add special tokens (skipped by default in decode())
+tokenizer.add_special_tokens(["<|doc_start|>", "<|doc_end|>"])
+
+# Add a token with custom matching flags
+tokenizer.add_tokens([
+    AddedToken("MyBrandName", single_word=True, normalized=False),
+])
+
+compiled = tokenizer.compile()
+```
+
+New tokens not already in the model vocabulary receive the next free token IDs when `.compile()` runs.
+
+### Saving a tokenizer
+
+Persist your modified tokenizer in the canonical `2.0` `tokenizer.json` format with [`Tokenizer.save`](../api/python/tokenizer#tokenizers.Tokenizer.save) or [`Tokenizer.to_str`](../api/python/tokenizer#tokenizers.Tokenizer.to_str):
+
+```python
+tokenizer.save("my-tokenizer.json", pretty=True)
+
+# Or serialize to a JSON string
+json_str = tokenizer.to_str(pretty=False)
+```
+
+## Training a tokenizer
+
+<Tip>
+
+**Coming soon in Python.** Training bindings (`BpeTrainer`, `WordPieceTrainer`, `UnigramTrainer`, `WordLevelTrainer`) are being reworked to bring the same performance gains to training. They are not exposed in the Python package yet.
+
+</Tip>
+
+### What to consider when training a new tokenizer
+
+When training support lands, designing a good tokenizer comes down to four choices:
+
+1. **Choose a model algorithm**: **BPE** (especially byte-level BPE) is the standard choice for modern LLMs because it handles any UTF-8 text with zero unknown tokens. **Unigram** is popular for multilingual models and SentencePiece compatibility; **WordPiece** is used by BERT-style encoders.
+2. **Pick a normalizer and pre-tokenizer**: Decide whether case, accents, and whitespace matter for your domain (for example, keep case and indentation intact for code; split digits if arithmetic matters). Remember that changing the normalizer or pre-tokenizer later requires retraining the vocabulary.
+3. **Choose a vocabulary size**: Larger vocabularies (e.g., 64k–128k+) compress multilingual and code text into fewer tokens per sequence, at the cost of a larger embedding table in the model.
+4. **Order your special tokens carefully**: The order in which you list special tokens determines their IDs (for example, putting `[UNK]` first assigns it ID `0`), so keep your special token list consistent with your model configuration and post-processor template.
+
+### Note for Rust users (`tk-train`)
+
+<Tip warning={true}>
+
+The `tokenizers` crate does **not** re-export training yet. While a standalone `tk-train` (`0.x`) crate exists in the repository, **its API is unstable and expected to break** before training is integrated into the stable crate. We discourage using `tk-train` in production workloads until the stable training API is finalized.
+
+</Tip>
