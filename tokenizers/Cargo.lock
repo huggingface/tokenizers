@@ -3238,6 +3238,7 @@ name = "tk-convert"
 version = "0.1.0-rc.6.dev.0"
 dependencies = [
  "bitcannon",
+ "fancy-regex",
  "serde_json",
  "thiserror",
  "tk-encode",

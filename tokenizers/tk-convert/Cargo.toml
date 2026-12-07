@@ -57,3 +57,6 @@ tk-encode = { path = "../tk-encode", default-features = false, features = [
 ] }
 # Latest released tokenizers, the independent id/decode oracle `tests/oracle.rs` compares against.
 tokenizers-release = { package = "tokenizers", version = "=0.23.2" }
+# The regex engine tk-encode compiles patterns with, which `tests/regex_dialect.rs` runs the
+# converted patterns on.
+fancy-regex = "0.19"

@@ -7,6 +7,8 @@ use std::slice;
 
 use serde_json::{Map, Value};
 
+use crate::regex_dialect;
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConvertError {
@@ -106,6 +108,15 @@ pub enum ConvertError {
 
     #[error("an added token must be an object, found {found}")]
     AddedTokenNotObject { found: &'static str },
+
+    #[error(
+        "the regex {pattern:?} uses {construct}, which v1's regex engine cannot reproduce the way \
+         tokenizers 0.23 read it. Rewrite it for fancy-regex and set \"version\": \"2.0\"."
+    )]
+    UntranslatableRegex {
+        pattern: String,
+        construct: &'static str,
+    },
 }
 
 fn in_backticks(keys: &[String]) -> String {
@@ -143,7 +154,15 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
         .as_object_mut()
         .ok_or(ConvertError::NotAnObject { found })?;
 
-    check_top_level(root)?;
+    let version = check_top_level(root)?;
+    if version == "1.0" {
+        // Before the lowering below adds regexes of its own, which are already fancy-regex's.
+        for key in COMPONENT_KEYS {
+            if let Some(node) = root.get_mut(key) {
+                translate_regexes(node)?;
+            }
+        }
+    }
     root.insert("version".to_string(), Value::String(VERSION.to_string()));
 
     {
@@ -192,17 +211,18 @@ const OTHER_TOP_LEVEL_KEYS: [&str; 5] =
 /// The top-level keys only a `"2.0"` file has. This pass writes them and never reads them.
 const KEYS_ADDED_IN_2_0: [&str; 2] = ["role_to_token", "piece_normalizer"];
 
-/// Refuses an unknown `version`, an unknown key, and a component that is neither an object nor
-/// null. A file without `"version"` is a `"1.0"` one.
-fn check_top_level(root: &Map<String, Value>) -> Result<(), ConvertError> {
-    let version = match root.get("version") {
-        None => "1.0",
-        Some(Value::String(v)) if KNOWN_VERSIONS.contains(&v.as_str()) => v.as_str(),
-        Some(v) => {
-            return Err(ConvertError::UnknownVersion {
-                version: v.to_string(),
-            });
-        }
+/// The file's version. Refuses an unknown `version`, an unknown key, and a component that is
+/// neither an object nor null. A file without `"version"` is a `"1.0"` one.
+fn check_top_level(root: &Map<String, Value>) -> Result<&'static str, ConvertError> {
+    let declared = match root.get("version") {
+        None => Some("1.0"),
+        Some(Value::String(v)) => KNOWN_VERSIONS.into_iter().find(|known| known == v),
+        Some(_) => None,
+    };
+    let Some(version) = declared else {
+        return Err(ConvertError::UnknownVersion {
+            version: root["version"].to_string(),
+        });
     };
     let keys: Vec<String> = root
         .keys()
@@ -226,6 +246,29 @@ fn check_top_level(root: &Map<String, Value>) -> Result<(), ConvertError> {
                 });
             }
         }
+    }
+    Ok(version)
+}
+
+/// Rewrites every `{"Regex": ...}` pattern under `node` from Oniguruma's dialect to fancy-regex's.
+fn translate_regexes(node: &mut Value) -> Result<(), ConvertError> {
+    match node {
+        Value::Object(obj) => {
+            for (key, value) in obj.iter_mut() {
+                match value {
+                    Value::String(pattern) if key == "Regex" => {
+                        *pattern = regex_dialect::oniguruma_to_fancy(pattern)?;
+                    }
+                    value => translate_regexes(value)?,
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                translate_regexes(item)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

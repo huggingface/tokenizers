@@ -16,7 +16,12 @@
 //! the slim reader accepts. Anything genuinely ambiguous is *refused* with a [`ConvertError`]
 //! naming what a human has to decide, rather than guessed at.
 //!
+//! The regexes of a `"1.0"` file were written for Oniguruma, the engine releases up to 0.23
+//! compiled them with. They are rewritten for fancy-regex, the engine v1 uses, which reads a few
+//! constructs differently. A `"2.0"` file's regexes are already written for fancy-regex.
+//!
 pub mod convert;
+mod regex_dialect;
 
 pub use convert::{
     ConvertError, canonicalize_file, canonicalize_post_processor, canonicalize_str,

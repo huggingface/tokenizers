@@ -129,6 +129,13 @@ const TEXTS: &[&str] = &[
     "\u{2f57}",
     // glm-5.2 merges a character here with a neighbour before its own bytes are merged.
     "小组件",
+    // Regexes that 0.23 read in Oniguruma's dialect. ERNIE groups digits from the right.
+    "Population: 1234567",
+    // WeMM replaces a newline at the end of a line.
+    "a\n\nb",
+    // Oniguruma's `\w` takes `²` and not the zero-width joiner, which moves Cohere's `\b`.
+    "1234² 5678",
+    "x1234\u{200d}5",
     "的件",
     // hyperclovax-seed-text-instruct-0.5b has unreachable single-character 3-byte Korean vocab entries.
     "△고추 △무 △배추",
@@ -509,5 +516,29 @@ fn falcon3_1b_base() {
     assert_matches_released(
         "tiiuae/Falcon3-1B-Base",
         "fixtures/models/falcon3-1b-base.json",
+    );
+}
+
+#[test]
+fn ernie_5_5_flash_base() {
+    assert_matches_released(
+        "baidu/ERNIE-5.5-Flash-Base",
+        "fixtures/models/ernie-5.5-flash-base.json",
+    );
+}
+
+#[test]
+fn wemm_embedding_2b() {
+    assert_matches_released(
+        "tencent/WeMM-Embedding-2B",
+        "fixtures/models/wemm-embedding-2b.json",
+    );
+}
+
+#[test]
+fn tiny_cohere2() {
+    assert_matches_released(
+        "trl-internal-testing/tiny-Cohere2ForCausalLM",
+        "fixtures/models/tiny-cohere2.json",
     );
 }
