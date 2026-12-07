@@ -535,42 +535,26 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
 /// What is left is the split it asked for: the GPT-2 regex when `use_regex` (the default), and
 /// nothing at all when not.
 fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), ConvertError> {
+    move_byte_map_last(root);
     let Some(pretok) = root.get_mut("pre_tokenizer") else {
         return Ok(());
     };
     let is_byte_level = |v: &Value| component_type(v) == Some("ByteLevel");
 
-    // `use_regex` defaults to true, which is what gpt2 and roberta rely on.
-    let split_for = |bl: &Value| -> Option<Value> {
-        match bl.get("use_regex").and_then(Value::as_bool).unwrap_or(true) {
-            true => Some(tagged(
-                "Split",
-                &[(
-                    "pattern",
-                    serde_json::json!({ "Regex": bitcannon::regexes::GPT2 }),
-                )],
-            )),
-            false => None,
-        }
-    };
-
     let prefix_space = is_byte_level(pretok) && adds_prefix_space(pretok);
     let replacement = if is_byte_level(pretok) {
-        Some(split_for(pretok))
+        Some(regex_split_of(pretok))
     } else if component_type(pretok) == Some("Sequence") {
-        let mut members = pretok
+        let members = pretok
             .get_mut("pretokenizers")
             .and_then(Value::as_array_mut);
-        if let Some(members) = members.as_deref_mut() {
-            move_byte_level_past_digit_splits(members);
-        }
         match members {
             Some(members) if members.last().is_some_and(is_byte_level) => {
                 let bl = members.pop().expect("checked by `last`");
                 if adds_prefix_space(&bl) {
                     return Err(ConvertError::ByteLevelAddPrefixSpace);
                 }
-                if let Some(split) = split_for(&bl) {
+                if let Some(split) = regex_split_of(&bl) {
                     members.push(split);
                 }
                 // A `Sequence` whose only member was the dropped `ByteLevel` is not an empty
@@ -582,8 +566,8 @@ fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), C
                     None // the `Sequence` was edited in place
                 }
             }
-            // A `ByteLevel` anywhere but last never loaded: the byte map has to apply after every
-            // split, and guessing an order would produce a different tokenizer rather than an error.
+            // A member after this `ByteLevel` cuts the byte-mapped text in places that no cut of
+            // the raw text reproduces, such as BabyLM's 24-byte chunks.
             Some(members) if members.iter().any(is_byte_level) => {
                 return Err(ConvertError::ByteLevelNotLast);
             }
@@ -619,41 +603,151 @@ fn adds_prefix_space(byte_level: &Value) -> bool {
     byte_level.get("add_prefix_space").and_then(Value::as_bool) == Some(true)
 }
 
-/// Moves a `ByteLevel` to the end of `members` when every member after it is a `[0-9]` split.
+/// The `Split` a `ByteLevel` pre-tokenizer cuts with before its byte map, if any.
 ///
-/// The byte map keeps ASCII digits as they are and turns no other byte into one.
-/// A `[0-9]` split therefore cuts in the same places before and after the map.
-fn move_byte_level_past_digit_splits(members: &mut Vec<Value>) {
+/// `use_regex` defaults to true, which is what gpt2 and roberta rely on.
+fn regex_split_of(byte_level: &Value) -> Option<Value> {
+    match byte_level
+        .get("use_regex")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        true => Some(tagged(
+            "Split",
+            &[(
+                "pattern",
+                serde_json::json!({ "Regex": bitcannon::regexes::GPT2 }),
+            )],
+        )),
+        false => None,
+    }
+}
+
+/// Moves the byte map of a `ByteLevel` in a `Sequence` to its end, when the members after it allow.
+///
+/// The `ByteLevel` becomes its regex [`Split`](regex_split_of) in its own place, then a
+/// `ByteLevel` with `use_regex: false` at the end. Each member after it is rewritten to cut the
+/// raw text where it cut the byte-mapped text (see [`raw_text_cut`]). When one cannot be, the
+/// `Sequence` stays as it is, and the caller refuses it.
+fn move_byte_map_last(root: &mut Map<String, Value>) {
+    let Some(pretok) = root.get("pre_tokenizer") else {
+        return;
+    };
+    if component_type(pretok) != Some("Sequence") {
+        return;
+    }
+    let Some(members) = pretok.get("pretokenizers").and_then(Value::as_array) else {
+        return;
+    };
     let Some(at) = members
         .iter()
         .position(|m| component_type(m) == Some("ByteLevel"))
     else {
         return;
     };
-    let byte_level = &members[at];
-    // The GPT-2 regex looks past the end of a match (`\s+(?!\S)`), so an earlier cut moves its cuts.
-    // `add_prefix_space` adds a space to each pre-token, and the digit splits make more of them.
-    if byte_level
-        .get("use_regex")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-        || adds_prefix_space(byte_level)
-    {
+    // `add_prefix_space` adds a space to each pre-token, and the cuts after it make more of them.
+    if at + 1 == members.len() || adds_prefix_space(&members[at]) {
         return;
     }
-    if members[at + 1..].iter().all(is_digit_split) {
-        let byte_level = members.remove(at);
-        members.push(byte_level);
+    let Some(model) = root.get("model") else {
+        return;
+    };
+    let rewritten: Option<Vec<Value>> = members[at + 1..]
+        .iter()
+        .map(|m| raw_text_cut(m, model))
+        .collect();
+    let Some(rewritten) = rewritten else {
+        return;
+    };
+
+    let members = root
+        .get_mut("pre_tokenizer")
+        .and_then(|p| p.get_mut("pretokenizers"))
+        .and_then(Value::as_array_mut)
+        .expect("read as an array above");
+    members.truncate(at + 1);
+    let mut byte_level = members.pop().expect("`at` indexes a member");
+    members.extend(regex_split_of(&byte_level));
+    members.extend(rewritten);
+    byte_level["use_regex"] = Value::Bool(false);
+    members.push(byte_level);
+}
+
+/// The member that cuts the raw text where `member` cuts the byte-mapped text, if there is one.
+///
+/// The byte map keeps ASCII digits as they are and turns no other byte into one. A `Split` on
+/// `[0-9]` patterns therefore cuts in the same places before and after the map. A `Digits`
+/// becomes such a `Split` when [`vocab_joins_across_numeric_bytes`] allows.
+fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
+    match component_type(member) {
+        Some("Split") if is_ascii_digit_pattern(member) => Some(member.clone()),
+        Some("Digits") => {
+            let individual = member
+                .get("individual_digits")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if vocab_joins_across_numeric_bytes(model, individual) {
+                return None;
+            }
+            let behavior = if individual { "Isolated" } else { "Contiguous" };
+            Some(tagged(
+                "Split",
+                &[
+                    ("pattern", serde_json::json!({ "Regex": "[0-9]" })),
+                    ("behavior", Value::String(behavior.to_string())),
+                ],
+            ))
+        }
+        _ => None,
     }
 }
 
-fn is_digit_split(member: &Value) -> bool {
-    component_type(member) == Some("Split")
-        && member
-            .get("pattern")
-            .and_then(|p| p.get("Regex"))
-            .and_then(Value::as_str)
-            == Some("[0-9]")
+/// Whether `member` is a `Split` whose pattern is one or more `[0-9]`.
+fn is_ascii_digit_pattern(member: &Value) -> bool {
+    let pattern = member
+        .get("pattern")
+        .and_then(|p| p.get("Regex"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    !pattern.is_empty() && pattern.replace("[0-9]", "").is_empty()
+}
+
+/// The characters the byte map makes from bytes `B2 B3 B9 BC BD BE`, and the only non-ASCII
+/// ones it makes that `Digits` matches.
+const NUMERIC_MAPPED_BYTES: [char; 6] = ['²', '³', '¹', '¼', '½', '¾'];
+
+/// Whether a token of the model joins one of [`NUMERIC_MAPPED_BYTES`] to another character,
+/// or to anything at all when `individual`.
+///
+/// Those bytes only occur inside multi-byte characters, so after the byte map `Digits` cuts
+/// characters apart, which a `Split` on the raw text cannot do. When no token crosses such a cut,
+/// BPE cannot build one, and the ids are the same without the cut.
+fn vocab_joins_across_numeric_bytes(model: &Value, individual: bool) -> bool {
+    // An affix marks where a word starts or ends, so every cut shows in the ids.
+    let has_affix = ["continuing_subword_prefix", "end_of_word_suffix"]
+        .iter()
+        .any(|key| model.get(key).is_some_and(|v| !v.is_null()));
+    if has_affix {
+        return true;
+    }
+    let Some(vocab) = model.get("vocab").and_then(Value::as_object) else {
+        return true;
+    };
+    for token in vocab.keys() {
+        for (left, right) in token.chars().zip(token.chars().skip(1)) {
+            let left_numeric = NUMERIC_MAPPED_BYTES.contains(&left);
+            let right_numeric = NUMERIC_MAPPED_BYTES.contains(&right);
+            let cut = if individual {
+                left_numeric || right_numeric
+            } else {
+                left_numeric != right_numeric
+            };
+            if cut {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Set a boolean on the `model` object.

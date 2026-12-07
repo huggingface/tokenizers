@@ -376,36 +376,78 @@ fn a_byte_level_pre_tokenizer_becomes_a_model_flag_and_a_split() {
 }
 
 #[test]
-fn a_byte_level_before_digit_splits_lowers_like_a_last_member() {
-    // Falcon-H1's shape.
+fn a_byte_level_before_digit_cuts_leaves_its_regex_in_place_and_moves_its_byte_map_last() {
+    // The original Falcon's shape. Falcon3 has `individual_digits` and no three-digit `Split`.
     let v = done(
         BPE,
         r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
              {"type": "Punctuation", "behavior": "Contiguous"},
-             {"type": "ByteLevel", "use_regex": false},
-             {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}]}"#,
+             {"type": "ByteLevel", "add_prefix_space": false},
+             {"type": "Digits", "individual_digits": false},
+             {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated"}]}"#,
     );
     assert_eq!(v["model"]["byte_level"], true);
     assert_eq!(
         v["pre_tokenizer"]["pretokenizers"],
         serde_json::json!([
             {"type": "Punctuation", "behavior": "Contiguous"},
+            {"type": "Split", "pattern": {"Regex": bitcannon::regexes::GPT2}},
+            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Contiguous"},
+            {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated"}])
+    );
+
+    // Falcon3's shape.
+    let v = done(
+        BPE,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "ByteLevel"}, {"type": "Digits", "individual_digits": true}]}"#,
+    );
+    assert_eq!(
+        v["pre_tokenizer"]["pretokenizers"],
+        serde_json::json!([
+            {"type": "Split", "pattern": {"Regex": bitcannon::regexes::GPT2}},
             {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}])
+    );
+
+    // Falcon-H1's shape.
+    let v = done(
+        BPE,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "ByteLevel", "use_regex": false},
+             {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}]}"#,
+    );
+    assert_eq!(
+        v["pre_tokenizer"]["pretokenizers"],
+        serde_json::json!([{"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}])
     );
 }
 
 #[test]
-fn a_byte_level_before_a_split_it_would_change_is_refused() {
-    // `Digits` matches `²`, which the byte map makes from the second byte of `β`.
-    let digits = r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-             {"type": "ByteLevel", "use_regex": false}, {"type": "Digits"}]}"#;
-    assert!(err(BPE, digits).contains("last member"));
+fn a_byte_level_before_cuts_it_would_change_is_refused() {
+    let digits = |individual: bool| {
+        format!(
+            r#", "pre_tokenizer": {{"type": "Sequence", "pretokenizers": [
+                 {{"type": "ByteLevel", "use_regex": false}},
+                 {{"type": "Digits", "individual_digits": {individual}}}]}}"#
+        )
+    };
+    // After the byte map, `Digits` cuts `β` (`Î²`) inside the character, which v1 cannot do.
+    // Without the cut, BPE would build this token.
+    let joins_a_letter = r#"{"vocab": {"Î": 0, "²": 1, "Î²": 2}, "merges": [["Î", "²"]]}"#;
+    assert!(err(joins_a_letter, &digits(false)).contains("last member"));
+    // Individual digits also cut between two of these bytes.
+    let joins_two_digits = r#"{"vocab": {"²": 0, "³": 1, "²³": 2}, "merges": [["²", "³"]]}"#;
+    assert!(err(joins_two_digits, &digits(true)).contains("last member"));
+    done(joins_two_digits, &digits(false));
+    // A prefix marks which pieces start a word, so every cut shows in the ids.
+    let with_prefix = r#"{"vocab": {"a": 0}, "merges": [], "continuing_subword_prefix": "_"}"#;
+    assert!(err(with_prefix, &digits(false)).contains("last member"));
 
-    // The GPT-2 regex looks past the end of a match, so a `[0-9]` cut in front of it moves its cuts.
-    let gpt2_regex = r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-             {"type": "ByteLevel"},
-             {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}]}"#;
-    assert!(err(BPE, gpt2_regex).contains("last member"));
+    // BabyLM's gpt-bert: the chunks count bytes after the byte map, so they end inside characters.
+    let byte_chunks = r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "ByteLevel", "use_regex": false},
+             {"type": "Split", "pattern": {"Regex": ".{1,24}"}, "behavior": "Isolated"}]}"#;
+    assert!(err(BPE, byte_chunks).contains("last member"));
 
     // `add_prefix_space` would add a space to each piece the `[0-9]` split cuts.
     let prefix_space = r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
