@@ -7,7 +7,7 @@ HF_TEST_REPO = hf-internal-testing/tokenizers-test-data
 # CI overrides with `uvx --from huggingface_hub hf`.
 HF ?= hf
 
-HF_REVISION ?= 7c3cb9c0786f843affa4342380923d431952eff8
+HF_REVISION ?= 58281c571d49d6545b0a4e0038a11b1af42a09cc
 
 $(DATA_DIR)/% :
 	$(dir_guard)
