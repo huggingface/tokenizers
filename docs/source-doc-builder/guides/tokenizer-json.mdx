@@ -23,7 +23,7 @@ The upgrade is a JSON-to-JSON rewrite. It produces the same tokenizer in the `2.
 | A `ByteLevel` pre-tokenizer with `add_prefix_space: true` | The same as above, plus a `PrefixSpace` piece normalizer |
 | A `BertProcessing` or `RobertaProcessing` post-processor | A `TemplateProcessing` post-processor |
 | A `ByteLevel` post-processor | Removed |
-| A `Sequence` post-processor | The one member that adds tokens |
+| A `Sequence` post-processor | The one member that adds tokens, or the first member if none do |
 
 [Migrating to v1](../migration#removed-and-replaced-components) explains why each component changed, and [The tokenization pipeline](pipeline#piece-normalization) explains what a piece normalizer does.
 
@@ -31,15 +31,15 @@ The upgrade is a JSON-to-JSON rewrite. It produces the same tokenizer in the `2.
 
 Every binding runs the upgrade when it loads a file, so you don't call it yourself:
 
-- In Python, `Tokenizer.from_file`, `Tokenizer.from_str`, and `Tokenizer.from_pretrained` upgrade the file.
-- In Node.js and WebAssembly, `Tokenizer.fromFile`, `Tokenizer.fromJson`, and `Tokenizer.fromPretrained` upgrade the file.
+- In Python, [`Tokenizer.from_file`](../api/python/tokenizer#tokenizers.Tokenizer.from_file), [`Tokenizer.from_str`](../api/python/tokenizer#tokenizers.Tokenizer.from_str), and [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained) upgrade the file.
+- In Node.js and WebAssembly, `Tokenizer.fromJson` and `Tokenizer.fromPretrained` upgrade the file, and so does `Tokenizer.fromFile` in Node.js.
 - In Rust, `tokenizers::from_file`, `from_str`, `from_bytes`, and `from_pretrained` upgrade the file when the `convert` feature is on, which it is by default. Without `convert`, these loaders only accept `2.0` files.
 
 The upgrade happens in memory and doesn't change the file on disk.
 
 ## Convert a file ahead of time
 
-Convert a file ahead of time when you want to ship only `2.0` files, for example to build Rust without the `convert` feature. In Python, load the file and save it again. `save` always writes `2.0`:
+Convert a file ahead of time when you want to ship only `2.0` files, for example to build Rust without the `convert` feature. In Python, load the file and save it again. [`save`](../api/python/tokenizer#tokenizers.Tokenizer.save) always writes `2.0`:
 
 ```python
 from tokenizers import Tokenizer
@@ -61,7 +61,7 @@ The most common cases are:
 | tokenizers v1 cannot represent this pipeline: a `ByteLevel` pre-tokenizer with `add_prefix_space: true` after other pre-tokenizers | A `Sequence` pre-tokenizer ends with a `ByteLevel` that adds a prefix space. |
 | a `ByteLevel` pre-tokenizer needs a BPE model | A `ByteLevel` pre-tokenizer is used with a `WordPiece`, `Unigram`, or `WordLevel` model. |
 | a `Sequence` post-processor with more than one member that adds tokens is not supported | Two post-processors in a `Sequence` both insert special tokens, so there's no single template. |
-| unknown keys in the tokenizer.json | The file has a top-level key that neither version defines. |
+| unknown keys in the tokenizer.json | The file has a top-level key that its version doesn't define. |
 
 See [`ConvertError`](https://github.com/huggingface/tokenizers/blob/main/tokenizers/tk-convert/src/convert.rs) for every error the upgrade can raise.
 

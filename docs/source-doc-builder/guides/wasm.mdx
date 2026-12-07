@@ -1,6 +1,6 @@
 # WebAssembly in the browser
 
-The `tokenizers-wasm` npm package runs Tokenizers in the browser. It's compiled with WebAssembly SIMD128, so it needs a browser that supports SIMD, and its objects live in WebAssembly memory that you can free yourself. For installing, loading, and encoding, see [Getting started with JavaScript](../getting-started/javascript).
+The `tokenizers-wasm` npm package runs Tokenizers in the browser. It's compiled with WebAssembly SIMD128, and its objects live in WebAssembly memory that you can free yourself. For installing, loading, and encoding, see [Getting started with JavaScript](../getting-started/javascript).
 
 ## Minimum browser versions
 
@@ -26,6 +26,8 @@ import { Tokenizer } from "tokenizers-wasm";
   console.log(encoding.ids);
 } // Both tokenizer and encoding are freed immediately here
 ```
+
+`using` needs a browser or bundler that supports explicit resource management. Otherwise, call `tokenizer.free()` and `encoding.free()` when you're done.
 
 ## Next steps
 
