@@ -11,27 +11,41 @@
   - local: migration
     title: Migrating to v1
 
-- title: Guides
+- title: Use a tokenizer
   sections:
-  - local: guides/pipeline
-    title: The tokenization pipeline
+  - local: guides/hub
+    title: Load from the Hub
   - local: guides/encoding
     title: Encoding, padding, and truncation
   - local: guides/decoding
     title: Decoding and streaming
+
+- title: Customize a tokenizer
+  sections:
+  - local: guides/pipeline
+    title: The tokenization pipeline
+  - local: guides/compiled-tokenizer
+    title: Tokenizer and CompiledTokenizer
+  - local: guides/build
+    title: Build and edit a tokenizer
+  - local: guides/tokenizer-json
+    title: The tokenizer.json format
+
+- title: Performance and deployment
+  sections:
   - local: guides/parallelism
     title: Parallelism and multiprocessing
-  - local: guides/deployment
-    title: Performance and binary footprint
-  - local: guides/training
-    title: Building and training a tokenizer
+  - local: guides/rust-binary
+    title: Rust features and binary size
+  - local: guides/wasm
+    title: WebAssembly in the browser
 
 - title: API Reference
   sections:
   - title: Python
     sections:
     - local: api/python/tokenizer
-      title: Tokenizer & Core
+      title: Tokenizer and Encoding
     - local: api/python/models
       title: Models
     - local: api/python/normalizers
@@ -50,5 +64,3 @@
     title: JavaScript (Node.js)
   - local: api/wasm
     title: JavaScript (WebAssembly)
-  - local: api/c
-    title: C (Coming soon)

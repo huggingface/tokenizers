@@ -19,7 +19,7 @@ tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
 
 <Tip>
 
-By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Performance and binary footprint](../guides/deployment).
+By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Rust features and binary size](../guides/rust-binary).
 
 </Tip>
 
@@ -45,11 +45,7 @@ let tokenizer = tokenizers::from_file("tokenizer.json")?;
 
 Older `1.0` `tokenizer.json` files are upgraded automatically on load. If you disable the `convert` feature for a smaller build, only `2.0` files are accepted.
 
-<Tip>
-
-For private or gated repositories, pass `Some(tokenizers::FromPretrainedParameters::default().with_token("hf_..."))`, or set the `HF_TOKEN` environment variable.
-
-</Tip>
+To load a private or gated repo or pin a revision, see [Load a tokenizer from the Hub](../guides/hub).
 
 ## Encoding text to tokens
 
@@ -100,18 +96,10 @@ println!("Tokens: {tokens:?}");
 
 For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizers::DecodeStream`. See [Decoding and streaming](../guides/decoding).
 
-## Training a tokenizer
-
-<Tip warning={true}>
-
-**Coming soon.** Training is not re-exported by the `tokenizers` crate yet. While a separate `tk-train` (`0.x`) crate exists in the workspace, **its API is still unstable and expected to break** before training is integrated into the stable crate. We discourage relying on `tk-train` in production.
-
-</Tip>
-
 ## Next steps
 
 - Understand every stage of tokenization in [The tokenization pipeline](../guides/pipeline).
 - Configure padding and truncation in [Encoding, padding, and truncation](../guides/encoding).
 - Learn how work is split across threads in [Parallelism and multiprocessing](../guides/parallelism).
-- Shrink your binary with Cargo feature flags in [Performance and binary footprint](../guides/deployment).
+- Shrink your binary with Cargo feature flags in [Rust features and binary size](../guides/rust-binary).
 - Browse the full Rust API documentation on [docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/) (or see the [Rust API overview](../api/rust)).

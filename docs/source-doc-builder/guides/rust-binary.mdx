@@ -1,6 +1,6 @@
-# Performance and binary footprint
+# Rust features and binary size
 
-Tokenizers is built to scale from multi-core inference servers down to compact edge binaries and web browsers. This guide explains how hardware acceleration works, how to shrink Rust binaries with Cargo feature flags, how legacy `tokenizer.json` files are handled, and how to manage memory in WebAssembly.
+Tokenizers is built to scale from multi-core inference servers down to compact edge binaries. This guide shows how to shrink a Rust binary with Cargo feature flags, how to drop legacy file support from a build, and which SIMD kernels each CPU target uses.
 
 ## Rust binary footprint and Cargo features
 
@@ -40,6 +40,10 @@ If you compile out a model or component (for example, `wordpiece` or `normalizer
 
 A minimal BPE-only build compiled with size optimizations (`opt-level = "z"`, LTO, stripped) is roughly **~325 KB gzipped** on stable Rust. Using nightly Rust with `-Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort` drops panic unwinding and backtrace symbols, bringing the gzipped binary down to roughly **~213 KB**. This trades panic messages for immediate aborts, which works well in embedded or edge environments.
 
+### Drop legacy file support
+
+The `convert` feature is what lets a build read legacy `1.0` `tokenizer.json` files. To drop it, convert your `tokenizer.json` to `2.0` ahead of time, then build without `convert` (for example, `default-features = false, features = ["bpe"]`). This removes `tk-convert` and `serde_json` from your binary, and the loader calls stay the same. See [Convert a file ahead of time](tokenizer-json#convert-a-file-ahead-of-time).
+
 ## Hardware acceleration (SIMD)
 
 Every hot kernel in Tokenizers ships a **portable scalar fallback** that is always compiled and acts as the byte-exact correctness oracle. Hardware SIMD kernels accelerate throughput automatically without changing a single output token ID:
@@ -53,37 +57,8 @@ Every hot kernel in Tokenizers ships a **portable scalar fallback** that is alwa
 
 On `x86_64`, CPU features are detected at runtime (`is_x86_feature_detected!`), so a single compiled binary automatically picks the fastest available instruction set on any x86-64 CPU since 2008.
 
-## Legacy `1.0` vs. canonical `2.0` `tokenizer.json`
+## Next steps
 
-Tokenizers uses a strict, clean **canonical `2.0`** `tokenizer.json` format read by `tk-serialize`. Older files written by `0.x` releases use version `1.0` (which carried legacy spellings like `Metaspace` or `ByteLevel` pre-tokenizers, string-encoded merges `"a b"`, and `BertProcessing`/`RobertaProcessing`).
-
-- **In Python, Node.js, and WebAssembly**: Legacy `1.0` files are automatically upgraded in memory on load, so you do not need to do anything.
-- **In Rust**: By default, `from_file`, `from_str`, `from_bytes`, and `from_pretrained` upgrade legacy `1.0` files automatically in memory.
-- **On-device / smallest builds**: Pre-convert your `tokenizer.json` to `2.0` at build time and disable `convert` (for example, `default-features = false, features = ["bpe"]`). This drops `tk-convert` and `serde_json` from your binary while keeping the exact same loader calls.
-
-## WebAssembly deployment
-
-The `tokenizers-wasm` npm package is compiled with WebAssembly **SIMD128** enabled for high in-browser throughput.
-
-### Minimum browser versions
-
-| Browser | Minimum version |
-| --- | --- |
-| Chrome | 96 |
-| Edge | 96 |
-| Firefox | 89 |
-| Safari (macOS & iOS) | 16.4 |
-
-### Memory management
-
-Each `Tokenizer` and `Encoding` instance allocates its vocabulary or token buffers inside linear WebAssembly memory. JavaScript's garbage collector eventually frees unreachable objects, or you can reclaim memory immediately with `using` (`Symbol.dispose`) or `.free()`:
-
-```ts
-import { Tokenizer } from "tokenizers-wasm";
-
-{
-  using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
-  using encoding = tokenizer.encode("Hello, browser!");
-  console.log(encoding.ids);
-} // Both tokenizer and encoding are freed immediately here
-```
+- Run Tokenizers in the browser in [WebAssembly in the browser](wasm).
+- Read what the `convert` feature does in [The tokenizer.json format](tokenizer-json).
+- Browse the [Rust API overview](../api/rust).
