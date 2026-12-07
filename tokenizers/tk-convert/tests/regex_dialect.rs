@@ -35,12 +35,17 @@ const CASES: &[(&str, &str)] = &[
     (r"\d{2}{2}", "12345"),
     (r"x\d{2}?y", "xy x12y"),
     (r"\d{1,2}?", "123"),
-    // `$` and `^` match at every line. WeMM, phonon, llm-jp.
+    // `$` and `^` match at every line. WeMM, phonon, llm-jp, sarashina.
     (r"\n$", "a\n\nb"),
     (r"\s+$", "a  \nb"),
     ("^a", "b\na"),
     ("^", "a\n"),
     ("^a*", "a\n"),
+    (r"(?<!\n)^", "a\nb\n"),
+    (r"(?<!\n)^", ""),
+    (r"(?<!\n)^ ", " a\n b"),
+    // Redundant trailing lookahead on Laguna's newline splitter.
+    (r"(?:\r?\n)+(?!\r?\n)", "a\n\nb\r\n\r\nc\r\rd\n"),
     // `\w` covers `²³¹¼½¾` and not the zero-width joiner, and inside a class not `²³¹¼½¾` either.
     // robertuito, Cohere North, dictabert.
     (r"\w+", "a²b a\u{200d}b"),
@@ -109,6 +114,31 @@ fn a_line_start_before_a_character_needs_no_lookaround() {
     }
 }
 
+/// `(?<!\n)^` (llm-jp, sarashina) and `(?:\r?\n)+(?!\r?\n)` (Laguna) hit fancy-regex's backtrack
+/// count limit on long plain texts (~500k chars) and its stack limit on long newline runs (~1M
+/// `\n`s) if their lookarounds are kept. Rewriting them drops the lookarounds so they run on the
+/// linear-time engine.
+#[test]
+fn rewritten_lookarounds_handle_long_documents() {
+    assert_eq!(legacy(r"(?<!\n)^"), r"\A");
+    assert_eq!(legacy(r"(?<!\n)^ "), r"\A ");
+    assert_eq!(legacy(r"(?:\r?\n)+(?!\r?\n)"), r"(?:\r?\n)+");
+
+    let plain = "word ".repeat(120_000);
+    let newlines = "\n".repeat(1_050_000);
+    for pattern in [r"(?<!\n)^", r"(?<!\n)^ ", r"(?:\r?\n)+(?!\r?\n)"] {
+        let translated = legacy(pattern);
+        let regex = fancy_regex::Regex::new(&translated).expect("fancy-regex compiles the rewrite");
+        for text in [&plain, &newlines] {
+            let failure = regex.find_iter(text).find_map(Result::err);
+            assert!(
+                failure.is_none(),
+                "{pattern:?} -> {translated:?}: {failure:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn refuses_what_it_cannot_translate() {
     let refused = [
@@ -174,7 +204,15 @@ fn keeps_every_natively_split_pattern_byte_for_byte() {
 
 #[test]
 fn reads_a_2_0_regex_in_fancy_regex_syntax() {
-    for pattern in [r"a$", r"\d{3}+", r"\w+", "(?s)a.b", "[[:alpha:]]"] {
+    for pattern in [
+        r"a$",
+        r"\d{3}+",
+        r"\w+",
+        "(?s)a.b",
+        "[[:alpha:]]",
+        r"(?<!\n)^",
+        r"(?:\r?\n)+(?!\r?\n)",
+    ] {
         assert_eq!(
             converted("2.0", pattern).expect("2.0 regexes are not checked"),
             pattern

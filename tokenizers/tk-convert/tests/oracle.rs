@@ -542,3 +542,46 @@ fn tiny_cohere2() {
         "fixtures/models/tiny-cohere2.json",
     );
 }
+
+/// Long inputs that hit fancy-regex's backtrack count limit (~500k plain chars) or stack limit
+/// (~1M `\n`s) unless lookarounds like `(?<!\n)^` and `(?:\r?\n)+(?!\r?\n)` are rewritten away.
+fn assert_handles_long_documents(repo: &str, file: &str) {
+    let path = format!("{DATA}/{file}");
+    let canonical = tk_convert::canonicalize_file(&path)
+        .unwrap_or_else(|e| panic!("{repo}: this pass refuses it: {e}"));
+    let pipeline = tk_serialize::from_json(&canonical)
+        .unwrap_or_else(|e| panic!("{repo}: the canonical reader refuses the conversion: {e}"));
+    let options = EncodeOptions::no_specials();
+    for text in ["word ".repeat(110_000), "\n".repeat(1_050_000)] {
+        let encodings = pipeline
+            .encode(text.as_str(), &options)
+            .wait()
+            .unwrap_or_else(|e| panic!("{repo}: encode failed on {} chars: {e}", text.len()));
+        let ids = encodings[0].ids();
+        assert!(!ids.is_empty(), "{repo}: empty encoding on long input");
+        let decoded = pipeline
+            .decode(ids, false)
+            .unwrap_or_else(|e| panic!("{repo}: decode failed on {} ids: {e}", ids.len()));
+        assert_eq!(
+            decoded.len(),
+            text.len(),
+            "{repo}: long-document round-trip length mismatch"
+        );
+        assert!(
+            decoded == text,
+            "{repo}: long-document round-trip text mismatch"
+        );
+    }
+}
+
+#[test]
+fn laguna_xs_2() {
+    assert_matches_released("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
+    assert_handles_long_documents("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
+}
+
+#[test]
+fn llm_jp_3_150m() {
+    assert_matches_released("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
+    assert_handles_long_documents("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
+}

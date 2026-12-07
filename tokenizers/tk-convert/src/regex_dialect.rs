@@ -15,6 +15,12 @@
 //! - **`^` and `$`** match at every line in Oniguruma, and only at the ends of the text in
 //!   fancy-regex. `$` becomes `(?m:$)`. `^` becomes `(?m:^)` before a character. Elsewhere it
 //!   needs a lookaround, because `(?m:^)` also matches after a final newline.
+//! - **`(?<!\n)^`** is Oniguruma's idiom for start of text only, since `^` matches after every
+//!   `\n`. It becomes `\A`, avoiding a lookbehind that would send the pattern to fancy-regex's
+//!   backtracking engine and fail on long documents.
+//! - **`(?:\r?\n)+(?!\r?\n)`** becomes `(?:\r?\n)+`: because `\r?\n` is prefix-free and `+` is
+//!   greedy, the trailing lookahead is always satisfied at the end of a match, and dropping it
+//!   keeps the pattern off fancy-regex's backtracking engine.
 //! - **`\w`** covers six more characters in Oniguruma (`²³¹¼½¾`) and two fewer (the zero-width
 //!   joiner and non-joiner). Inside a class it leaves out the six again. `\W` and `\b` follow.
 //!
@@ -42,6 +48,8 @@ const NOT_WORD_IN_CLASS: &str = r"[^\w&&[^\x{200C}\x{200D}]]";
 const LINE_START: &str = r"(?:\A|(?<=\n)(?!\z))";
 const LINE_START_BEFORE_A_CHARACTER: &str = "(?m:^)";
 const LINE_END: &str = "(?m:$)";
+const NEWLINE_RUN_WITH_REDUNDANT_LOOKAHEAD: &str = r"(?:\r?\n)+(?!\r?\n)";
+const NEWLINE_RUN: &str = r"(?:\r?\n)+";
 
 /// The escapes that match one character.
 const CHARACTER_ESCAPES: [char; 12] = ['d', 'D', 's', 'S', 'w', 'W', 'h', 'H', 'p', 'P', 'x', 'u'];
@@ -61,16 +69,48 @@ pub(crate) fn oniguruma_to_fancy(pattern: &str) -> Result<String, ConvertError> 
 }
 
 fn translate(pattern: &str) -> Result<String, Refusal> {
+    if pattern == NEWLINE_RUN_WITH_REDUNDANT_LOOKAHEAD {
+        return Ok(NEWLINE_RUN.to_string());
+    }
     let ignores_case = check_flags(pattern)?;
     let pieces = cut_into_pieces(pattern);
     if ignores_case {
         refuse_case_folds(pattern, &pieces)?;
     }
     let mut fancy = String::with_capacity(pattern.len());
-    for (i, piece) in pieces.iter().enumerate() {
-        piece.write(pieces.get(i + 1), &mut fancy)?;
+    let mut i = 0;
+    while i < pieces.len() {
+        // In Oniguruma, `^` matches at every line, so `(?<!\n)^` only matches at the start of
+        // the text (`\A`). Rewriting it to `\A` keeps the pattern off fancy-regex's backtracking
+        // engine, which otherwise fails on long documents.
+        if starts_with_not_after_newline_line_start(&pieces[i..]) {
+            fancy.push_str(r"\A");
+            i += 6;
+            continue;
+        }
+        pieces[i].write(pieces.get(i + 1), &mut fancy)?;
+        i += 1;
     }
     Ok(fancy)
+}
+
+/// Whether `pieces` starts with `(?<!\n)^` (a negative lookbehind for `\n` followed by bare `^`).
+fn starts_with_not_after_newline_line_start(pieces: &[Piece]) -> bool {
+    let [open, lt, bang, nl, close, caret, ..] = pieces else {
+        return false;
+    };
+    open.text == "("
+        && open.quantifiers.as_slice() == ["?"]
+        && lt.text == "<"
+        && lt.quantifiers.is_empty()
+        && bang.text == "!"
+        && bang.quantifiers.is_empty()
+        && nl.text == r"\n"
+        && nl.quantifiers.is_empty()
+        && close.text == ")"
+        && close.quantifiers.is_empty()
+        && caret.text == "^"
+        && caret.quantifiers.is_empty()
 }
 
 /// Whether the pattern ignores case. Refuses the flags this rewrite does not translate.
