@@ -657,7 +657,10 @@ fn byte_level_drops_bytes_real_text_can_contain() {
 #[test]
 fn byte_level_does_not_fold_unreachable_single_multibyte_char() {
     let proj = |bytes: &[u8]| -> String {
-        bytes.iter().map(|&b| BYTES_CHAR_LOOKUP[b as usize]).collect()
+        bytes
+            .iter()
+            .map(|&b| BYTES_CHAR_LOOKUP[b as usize])
+            .collect()
     };
     let build = |ignore_merges: bool| -> BPE {
         let mut vocab: Vocab = (0..=255u8)
