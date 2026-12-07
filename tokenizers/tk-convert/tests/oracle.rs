@@ -27,6 +27,9 @@
 //! glm-5.2 has merges that take a whole multi-byte character as an operand at a lower rank than
 //! the merges that assemble the character from its bytes.
 //!
+//! hyperclovax-seed-text-instruct-0.5b is byte-level BPE with single-character multi-byte vocab
+//! entries (`무`, `초`, `중`) that no merge sequence can reach (`ignore_merges = false`).
+//!
 //! Decode is fed the release's *own* ids, so it is judged on decode alone even where encode
 //! legitimately diverges.
 //!
@@ -119,6 +122,10 @@ const TEXTS: &[&str] = &[
     // glm-5.2 merges a character here with a neighbour before its own bytes are merged.
     "小组件",
     "的件",
+    // hyperclovax-seed-text-instruct-0.5b has unreachable single-character 3-byte Korean vocab entries.
+    "△고추 △무 △배추",
+    "초",
+    "중",
 ];
 
 /// [`TEXTS`] plus inputs long enough for the parallel encoder and the hot/cold queue to take over.
@@ -458,4 +465,12 @@ fn robertuito_sentiment_analysis() {
 #[test]
 fn maira_2() {
     assert_matches_released("microsoft/maira-2", "fixtures/models/maira-2.json");
+}
+
+#[test]
+fn hyperclovax_seed_text_instruct_0_5b() {
+    assert_matches_released(
+        "naver-hyperclovax/HyperCLOVAX-SEED-Text-Instruct-0.5B",
+        "fixtures/models/hyperclovax-seed-text-instruct-0.5b.json",
+    );
 }
