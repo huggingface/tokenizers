@@ -1,0 +1,35 @@
+# WebAssembly in the browser
+
+The `tokenizers-wasm` npm package runs Tokenizers in the browser. It's compiled with WebAssembly SIMD128, and its objects live in WebAssembly memory that you can free yourself. For installing, loading, and encoding, see [Getting started with JavaScript](../getting-started/javascript).
+
+## Minimum browser versions
+
+`tokenizers-wasm` requires WebAssembly SIMD support. Importing the package in an older browser throws a `WebAssembly.CompileError`.
+
+| Browser | Minimum version |
+| --- | --- |
+| Chrome | 96 |
+| Edge | 96 |
+| Firefox | 89 |
+| Safari (macOS & iOS) | 16.4 |
+
+## Memory management
+
+Each `Tokenizer` and `Encoding` instance allocates its vocabulary or token buffers inside linear WebAssembly memory. JavaScript's garbage collector eventually frees unreachable objects, or you can reclaim memory immediately with `using` (`Symbol.dispose`) or `.free()`:
+
+```ts
+import { Tokenizer } from "tokenizers-wasm";
+
+{
+  using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+  using encoding = tokenizer.encode("Hello, browser!");
+  console.log(encoding.ids);
+} // Both tokenizer and encoding are freed immediately here
+```
+
+`using` needs a browser or bundler that supports explicit resource management. Otherwise, call `tokenizer.free()` and `encoding.free()` when you're done.
+
+## Next steps
+
+- Load private repos or pin a revision in [Load a tokenizer from the Hub](hub).
+- Read the full [WebAssembly API reference](../api/wasm).

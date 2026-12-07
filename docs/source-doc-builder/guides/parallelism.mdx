@@ -4,18 +4,18 @@ Tokenizers is designed to use all available CPU cores automatically when encodin
 
 ## How multi-threading works
 
-### 1. Lazy thread pool creation
+### Lazy thread pool creation
 
 Tokenizers does **not** spawn worker threads when you import the library or when you call `Tokenizer.compile()`. Instead, it creates its dedicated Rayon thread pool **lazily on the first parallel encode** that is large enough to benefit from multiple threads.
 
-### 2. Serial fast-path for small inputs
+### Serial fast-path for small inputs
 
 Coordinating threads has a small fixed overhead. For tiny inputs, encoding directly on the calling thread is faster:
 
 - A batch with fewer than **8 KiB** of total input text (`PARALLEL_MIN_BYTES`) always runs serially on the calling thread.
 - A single input string shorter than **16 KiB** (`2 × PARALLEL_MIN_BYTES`) also runs serially on the calling thread.
 
-### 3. Splitting work across worker threads
+### Splitting work across worker threads
 
 When an encode call crosses those thresholds, the planner divides the work across threads in four steps:
 

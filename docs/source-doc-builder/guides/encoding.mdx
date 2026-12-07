@@ -256,16 +256,7 @@ A per-call `padding` argument replaces the tokenizer's configured padding **as a
 
 </Tip>
 
-### Padding options at a glance
-
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `direction` | `"right"` | `"right"` appends pad tokens at the end; `"left"` prepends them at the start. |
-| `pad_id` | `0` | Token ID inserted for padding. |
-| `pad_type_id` | `0` | Type ID assigned to padding positions. |
-| `pad_token` | `"[PAD]"` | String representation of the pad token. |
-| `length` | `None` (batch longest) | Pad every item to this exact length. When omitted, each batch pads to its longest item. |
-| `pad_to_multiple_of` | `None` | Round the padded length up to a multiple of this number (e.g., `8` or `64`). |
+Every padding option and its default is listed in the [`Padding`] reference for Python, and in the [Node.js](../api/node#padding) and [WebAssembly](../api/wasm#encodeoptions-padding-and-truncation) references.
 
 ## Truncation
 

@@ -7,11 +7,7 @@
 | **`tokenizers`** | Node.js | Native compiled Rust addon (NAPI-RS) with multi-threading and zero-copy typed arrays |
 | **`tokenizers-wasm`** | Browser (and WebAssembly runtimes) | WebAssembly with SIMD128 acceleration |
 
-<Tip>
-
-`tokenizers-wasm` requires WebAssembly SIMD support: **Chrome 96+**, **Edge 96+**, **Firefox 89+**, or **Safari 16.4+** (macOS and iOS). Older browsers throw a `WebAssembly.CompileError` on import.
-
-</Tip>
+`tokenizers-wasm` needs a browser with WebAssembly SIMD support. See [WebAssembly in the browser](../guides/wasm) for the minimum browser versions.
 
 ## Installation
 
@@ -158,4 +154,6 @@ console.log(rawTokens); // ["Hello", ",", "Ġworld", "!"]
 - Learn how tokenization works step by step in [The tokenization pipeline](../guides/pipeline).
 - Explore padding and truncation options in [Encoding, padding, and truncation](../guides/encoding).
 - Control thread counts in Node.js in [Parallelism and multiprocessing](../guides/parallelism).
+- Manage WebAssembly memory in [WebAssembly in the browser](../guides/wasm).
+- Load private repos or pin a revision in [Load a tokenizer from the Hub](../guides/hub).
 - Read the full [Node.js API Reference](../api/node) or [WebAssembly API Reference](../api/wasm).

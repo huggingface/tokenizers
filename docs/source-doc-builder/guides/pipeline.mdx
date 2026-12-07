@@ -49,7 +49,7 @@ During **encoding**, text moves through seven steps to produce token IDs, and **
 
 Every step except the **Model** is optional. Each step has one clear job so components stay simple and predictable.
 
-## 1 & 3. Added-token extraction
+## Added-token extraction
 
 Alongside regular words learned from text, AI models rely on **special control tokens** that mark structure rather than ordinary language. For example, chat models use tags like `<|im_start|>` and `<|im_end|>` to separate user and assistant turns, `<|endoftext|>` to signal the end of a document, and `[MASK]` (as in the diagram above) to mark a missing word to predict. You can also register your own custom tags after a tokenizer has been trained. Together, these are called **added tokens**.
 
@@ -66,7 +66,7 @@ Because added tokens are matched literally before piece normalization and pre-to
 
 </Tip>
 
-## 2. Normalization
+## Normalization
 
 Normalization cleans up raw text before splitting it. Common examples include:
 
@@ -77,7 +77,7 @@ Normalization cleans up raw text before splitting it. Common examples include:
 
 You can chain multiple normalizers in order using a `Sequence`. See the [Normalizers API Reference](../api/python/normalizers) for every built-in normalizer.
 
-## 4. Piece normalization
+## Piece normalization
 
 After added tokens are cut out, what remains is a sequence of ordinary text **pieces** sitting between those added tokens. **Piece normalization** rewrites each piece on its own before pre-tokenization.
 
@@ -90,7 +90,7 @@ Running these rules per piece guarantees the prefix always lands at the start of
 
 See the [Piece normalizers API Reference](../api/python/piece-normalizers) for all available piece normalizers.
 
-## 5. Pre-tokenization
+## Pre-tokenization
 
 Pre-tokenization splits each text piece into initial word-like chunks. The **model** only builds tokens *inside* these chunks and never across chunk boundaries. For example, splitting on whitespace stops the model from creating a single token that glues two unrelated words together.
 
@@ -100,7 +100,7 @@ For the most common LLM pre-tokenization regexes (**GPT-2**, **cl100k** / GPT-4,
 
 See the [Pre-tokenizers API Reference](../api/python/pre-tokenizers) for all available pre-tokenizers.
 
-## 6. Model
+## Model
 
 The **Model** is the core tokenization algorithm. It takes each pre-tokenized chunk, splits it into subword tokens from its vocabulary, and looks up each token's integer ID.
 
@@ -115,7 +115,7 @@ Tokenizers supports four algorithms:
 
 See the [Models API Reference](../api/python/models) for model parameters and options.
 
-## 7. Post-processing
+## Post-processing
 
 Post-processing finishes the [`Encoding`](../api/python/tokenizer#tokenizers.Encoding) right before it is returned. Its main jobs are:
 
@@ -124,7 +124,7 @@ Post-processing finishes the [`Encoding`](../api/python/tokenizer#tokenizers.Enc
 
 `TemplateProcessing` is the single canonical post-processor. It expresses single-sequence and pair templates directly with token IDs. See the [Post-processors API Reference](../api/python/post-processors).
 
-## 8. Decoding
+## Decoding
 
 Decoding runs in reverse. It maps token IDs back to vocabulary strings, optionally drops special tokens, and passes the strings through a **Decoder** to undo model-specific formatting, such as:
 
@@ -133,3 +133,8 @@ Decoding runs in reverse. It maps token IDs back to vocabulary strings, optional
 - Reassembling UTF-8 bytes from byte-level characters (`ByteLevel`) or `<0xNN>` fallback tokens (`ByteFallback`)
 
 See [Decoding and streaming](decoding) and the [Decoders API Reference](../api/python/decoders) for details.
+
+## Next steps
+
+- Learn how editing works in [Tokenizer and CompiledTokenizer](compiled-tokenizer).
+- Assemble or edit a tokenizer in [Build and edit a tokenizer](build).

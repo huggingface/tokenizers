@@ -1,8 +1,8 @@
-# Building and training a tokenizer
+# Build and edit a tokenizer
 
-You can already build a tokenizer from individual components, edit an existing tokenizer, add new tokens, and save it to disk in Python. Full training bindings in Python are coming soon.
+In Python, you can assemble a tokenizer from individual components, edit an existing one, add tokens, and save the result as a `tokenizer.json`. Read [Tokenizer and CompiledTokenizer](compiled-tokenizer) first if you haven't used the two-object API yet.
 
-## Building and editing a tokenizer (Python)
+## Assemble a tokenizer from components
 
 A `Tokenizer` is an editable specification. You can either load one from a file or the Hub and tweak it, or assemble one from scratch by passing a [`Model`](../api/python/models) and assigning its pipeline components:
 
@@ -41,7 +41,7 @@ print(encoding.ids)                   # [9, 8]
 print(compiled.decode(encoding.ids))  # "hugs hug"
 ```
 
-### Shared references vs. independent copies
+## Share or copy components
 
 Components point to a shared specification object. Assigning the same component to two tokenizers links them, so editing one updates both. Use `copy.deepcopy(...)` when you want an independent copy:
 
@@ -57,9 +57,9 @@ b.normalizer = copy.deepcopy(a.normalizer)
 
 Copying a whole `Tokenizer` with `copy.copy(tokenizer)` or `copy.deepcopy(tokenizer)` always returns an independent copy (and is cheap even with a large vocabulary).
 
-A `CompiledTokenizer` is a snapshot: edits made to `tokenizer` *after* calling `tokenizer.compile()` never affect the already-compiled instance. Call `tokenizer.compile()` again to apply your changes.
+A `CompiledTokenizer` is a snapshot of the settings at the time you called `compile()`. Call `compile()` again after you edit a tokenizer. See [A compiled tokenizer is a snapshot](compiled-tokenizer#a-compiled-tokenizer-is-a-snapshot).
 
-### Adding tokens and special tokens
+## Add tokens and special tokens
 
 Register new literal tokens (or special control tokens) with [`Tokenizer.add_tokens`](../api/python/tokenizer#tokenizers.Tokenizer.add_tokens) and [`Tokenizer.add_special_tokens`](../api/python/tokenizer#tokenizers.Tokenizer.add_special_tokens):
 
@@ -81,7 +81,7 @@ compiled = tokenizer.compile()
 
 New tokens not already in the model vocabulary receive the next free token IDs when `.compile()` runs.
 
-### Saving a tokenizer
+## Save a tokenizer
 
 Persist your modified tokenizer in the canonical `2.0` `tokenizer.json` format with [`Tokenizer.save`](../api/python/tokenizer#tokenizers.Tokenizer.save) or [`Tokenizer.to_str`](../api/python/tokenizer#tokenizers.Tokenizer.to_str):
 
@@ -92,27 +92,7 @@ tokenizer.save("my-tokenizer.json", pretty=True)
 json_str = tokenizer.to_str(pretty=False)
 ```
 
-## Training a tokenizer
+## Next steps
 
-<Tip>
-
-**Coming soon in Python.** Training bindings (`BpeTrainer`, `WordPieceTrainer`, `UnigramTrainer`, `WordLevelTrainer`) are being reworked to bring the same performance gains to training. They are not exposed in the Python package yet.
-
-</Tip>
-
-### What to consider when training a new tokenizer
-
-When training support lands, designing a good tokenizer comes down to four choices:
-
-1. **Choose a model algorithm**: **BPE** (especially byte-level BPE) is the standard choice for modern LLMs because it handles any UTF-8 text with zero unknown tokens. **Unigram** is popular for multilingual models and SentencePiece compatibility; **WordPiece** is used by BERT-style encoders.
-2. **Pick a normalizer and pre-tokenizer**: Decide whether case, accents, and whitespace matter for your domain (for example, keep case and indentation intact for code; split digits if arithmetic matters). Remember that changing the normalizer or pre-tokenizer later requires retraining the vocabulary.
-3. **Choose a vocabulary size**: Larger vocabularies (e.g., 64k–128k+) compress multilingual and code text into fewer tokens per sequence, at the cost of a larger embedding table in the model.
-4. **Order your special tokens carefully**: The order in which you list special tokens determines their IDs (for example, putting `[UNK]` first assigns it ID `0`), so keep your special token list consistent with your model configuration and post-processor template.
-
-### Note for Rust users (`tk-train`)
-
-<Tip warning={true}>
-
-The `tokenizers` crate does **not** re-export training yet. While a standalone `tk-train` (`0.x`) crate exists in the repository, **its API is unstable and expected to break** before training is integrated into the stable crate. We discourage using `tk-train` in production workloads until the stable training API is finalized.
-
-</Tip>
+- Learn what each component does in [The tokenization pipeline](pipeline).
+- Browse every component in the [Python API reference](../api/python/models).

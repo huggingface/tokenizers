@@ -30,10 +30,7 @@ maturin develop --release
 
 ## Load a tokenizer
 
-Working with a tokenizer has two clear steps:
-
-1. **`Tokenizer`** holds the tokenizer's configuration (from `tokenizer.json`). You can inspect it, change settings like padding or truncation, edit components, or save it back to disk.
-2. **`Tokenizer.compile()`** builds an optimized, read-only **`CompiledTokenizer`** in Rust. This is the object you use to encode and decode text. Because it is immutable, you can safely share it across threads.
+Working with a tokenizer has two steps. A `Tokenizer` holds the editable configuration from `tokenizer.json`, and `Tokenizer.compile()` builds a read-only `CompiledTokenizer` that encodes and decodes. [Tokenizer and CompiledTokenizer](../guides/compiled-tokenizer) explains why.
 
 Load any tokenizer that has a `tokenizer.json` on the Hugging Face Hub with [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained):
 
@@ -54,11 +51,7 @@ tokenizer = Tokenizer.from_file("tokenizer.json")
 compiled = tokenizer.compile()
 ```
 
-<Tip>
-
-To load a private or gated model, log in with `hf auth login` and pass `token=True` (or pass a token string directly). You can also pin a specific commit, branch, or tag with `revision=...`, or stay offline with `local_files_only=True`.
-
-</Tip>
+To load a private or gated repo, pin a revision, or work offline, see [Load a tokenizer from the Hub](../guides/hub).
 
 ## Encoding text to tokens
 
@@ -97,25 +90,7 @@ tokens = compiled.tokenize("Hello, world!")
 print(tokens)  # ['Hello', ',', 'Ġworld', '!']
 ```
 
-### Direct PyTorch, NumPy, and JAX interop (DLPack)
-
-Every `Encoding` exposes `ids_dlpack`, `type_ids_dlpack`, and `attention_mask_dlpack`. These let array and deep learning libraries read token data directly as `int64` tensors without creating slow Python `list[int]` objects:
-
-```python
-import numpy as np
-import torch
-
-encoding = compiled.encode("Hello, world!")
-
-# PyTorch (2.6+)
-input_ids = torch.tensor(encoding.ids_dlpack)
-attention_mask = torch.tensor(encoding.attention_mask_dlpack)
-
-# NumPy
-ids_np = np.from_dlpack(encoding.ids_dlpack)
-```
-
-See [Encoding, padding, and truncation](../guides/encoding) for padding, truncation, and more DLPack examples.
+See [Encoding, padding, and truncation](../guides/encoding) for padding, truncation, and passing token IDs to PyTorch, NumPy, or JAX without a Python list.
 
 ## Decoding tokens to text
 
@@ -140,25 +115,10 @@ print(compiled.decode_tokens(encoding.ids))  # ['Hello', ',', 'Ġworld', '!']
 
 See [Decoding and streaming](../guides/decoding) for token-by-token streaming output with `DecodeStream`.
 
-## Usage with 🤗 Transformers
-
-<Tip>
-
-**Coming soon.** Integration between Tokenizers v1 and 🤗 Transformers is not live yet. Until it lands, `transformers` continues to use Tokenizers `0.x`.
-
-</Tip>
-
-## Training a tokenizer
-
-<Tip>
-
-**Coming soon.** Training a tokenizer is not available in Python yet. See [Building and training a tokenizer](../guides/training) for updates and what is planned.
-
-</Tip>
-
 ## Next steps
 
 - Learn how text flows through a tokenizer in [The tokenization pipeline](../guides/pipeline).
+- Edit components, add tokens, and save in [Build and edit a tokenizer](../guides/build).
 - Configure padding, truncation, and DLPack in [Encoding, padding, and truncation](../guides/encoding).
 - Decode LLM output token by token in [Decoding and streaming](../guides/decoding).
 - Tune threading and multiprocessing in [Parallelism and multiprocessing](../guides/parallelism).
