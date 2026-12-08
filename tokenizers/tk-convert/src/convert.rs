@@ -83,12 +83,12 @@ pub enum ConvertError {
     MetaspaceDropWhitespaceScheme { scheme: String },
 
     #[error(
-        "tokenizers v1 cannot represent this pipeline: a `ByteLevel` pre-tokenizer with `add_prefix_space: true` next to other pre-tokenizers"
+        "tokenizers v1 cannot load this tokenizer: its `pre_tokenizer` has a `ByteLevel` with `add_prefix_space: true` next to other pre-tokenizers"
     )]
     ByteLevelAddPrefixSpace,
 
     #[error(
-        "tokenizers v1 cannot represent this pipeline: a `{member}` pre-tokenizer runs after `ByteLevel`. v1 applies the byte-level mapping inside the BPE model, after every pre-tokenizer, so this `{member}` would cut the original text instead of the byte-mapped text, and the cuts would differ"
+        "tokenizers v1 cannot load this tokenizer: its `pre_tokenizer` has a `{member}` after a `ByteLevel`"
     )]
     ByteLevelNotLast { member: String },
 

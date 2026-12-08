@@ -379,7 +379,7 @@ fn a_byte_level_pre_tokenizer_becomes_a_model_flag_and_a_split() {
             r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
              {"type": "ByteLevel"}, {"type": "WhitespaceSplit"}]}"#
         )
-        .contains("a `WhitespaceSplit` pre-tokenizer runs after `ByteLevel`")
+        .contains("a `WhitespaceSplit` after a `ByteLevel`")
     );
     assert!(err(UNIGRAM, bl).contains("needs a BPE model"));
 }
@@ -443,29 +443,20 @@ fn a_byte_level_before_cuts_it_would_change_is_refused() {
     // After the byte map, `Digits` cuts `β` (`Î²`) inside the character, which v1 cannot do.
     // Without the cut, BPE would build this token.
     let joins_a_letter = r#"{"vocab": {"Î": 0, "²": 1, "Î²": 2}, "merges": [["Î", "²"]]}"#;
-    assert!(
-        err(joins_a_letter, &digits(false))
-            .contains("a `Digits` pre-tokenizer runs after `ByteLevel`")
-    );
+    assert!(err(joins_a_letter, &digits(false)).contains("a `Digits` after a `ByteLevel`"));
     // Individual digits also cut between two of these bytes.
     let joins_two_digits = r#"{"vocab": {"²": 0, "³": 1, "²³": 2}, "merges": [["²", "³"]]}"#;
-    assert!(
-        err(joins_two_digits, &digits(true))
-            .contains("a `Digits` pre-tokenizer runs after `ByteLevel`")
-    );
+    assert!(err(joins_two_digits, &digits(true)).contains("a `Digits` after a `ByteLevel`"));
     done(joins_two_digits, &digits(false));
     // A prefix marks which pieces start a word, so every cut shows in the ids.
     let with_prefix = r#"{"vocab": {"a": 0}, "merges": [], "continuing_subword_prefix": "_"}"#;
-    assert!(
-        err(with_prefix, &digits(false))
-            .contains("a `Digits` pre-tokenizer runs after `ByteLevel`")
-    );
+    assert!(err(with_prefix, &digits(false)).contains("a `Digits` after a `ByteLevel`"));
 
     // BabyLM's gpt-bert: the chunks count bytes after the byte map, so they end inside characters.
     let byte_chunks = r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
              {"type": "ByteLevel", "use_regex": false},
              {"type": "Split", "pattern": {"Regex": ".{1,24}"}, "behavior": "Isolated"}]}"#;
-    assert!(err(BPE, byte_chunks).contains("a `Split` pre-tokenizer runs after `ByteLevel`"));
+    assert!(err(BPE, byte_chunks).contains("a `Split` after a `ByteLevel`"));
 
     // `add_prefix_space` would add a space to each piece the `[0-9]` split cuts.
     let prefix_space = r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
