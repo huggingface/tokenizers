@@ -164,6 +164,15 @@ To download from a Hub mirror, set `HF_ENDPOINT` (Python, Rust, and Node.js) or 
 
 Node.js and WebAssembly also accept a `fetch` option, which replaces the global `fetch` for the download. Use it to add headers, route through a proxy, or serve the file from your own cache.
 
+## Common loading errors
+
+| Error | Cause | How to fix |
+| --- | --- | --- |
+| `401 Unauthorized` / `403 Forbidden` (Python: `GatedRepoError`, JS: `401 fetching ...` / `403 fetching ...`) | The repo is private or gated, your token is missing/expired, or you haven't accepted the repo's access terms. | Log in with `hf auth login`, set `HF_TOKEN`, or pass `token` explicitly. For gated models, accept the license on the repo page first. |
+| `404 Not Found` (Python: `EntryNotFoundError`, JS: `404 fetching ...`) | The repo ID or `revision` doesn't exist, the repo has no `tokenizer.json`, or the file lives in a subfolder. | Check the repo's **Files** tab on the Hub, verify `revision`, and pass `subfolder` if `tokenizer.json` isn't at the repo root. |
+| `Model "..." contains invalid characters` / `Revision "..." contains invalid characters` (Rust) | The repo ID or revision contains characters other than letters, digits, `/`, `-`, `_`, or `.`. | Pass a plain `owner/model` repo ID and valid git branch, tag, or commit hash. |
+| Network or offline errors | The environment has no Hub access or sits behind a proxy/mirror. | Pass `local_files_only=True` in Python, set `HF_ENDPOINT` / `hubUrl`, or load a saved file with `from_file` / `fromFile` / `fromJson`. |
+
 ## Next steps
 
 - See every option in the [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained), [Node.js `PretrainedOptions`](../api/node#pretrainedoptions), and [WebAssembly `PretrainedOptions`](../api/wasm#pretrainedoptions) references.

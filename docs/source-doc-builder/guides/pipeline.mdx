@@ -1,5 +1,7 @@
 # The tokenization pipeline
 
+Every Hugging Face tokenizer turns raw text into token IDs through a fixed sequence of modular stages: added-token extraction, normalization, piece normalization, pre-tokenization, the core model (**BPE**, **WordPiece**, **Unigram**, or **WordLevel**), post-processing, and decoding. This page explains what each stage does so you can inspect unexpected tokens, debug a `tokenizer.json`, or assemble a custom pipeline.
+
 ## What is a tokenizer?
 
 AI language models cannot read raw text directly. They only work with numbers.

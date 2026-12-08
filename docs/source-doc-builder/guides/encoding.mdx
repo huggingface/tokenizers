@@ -81,6 +81,38 @@ const tokens = tokenizer.tokenize("Hello, world!");
 
 To inspect how a tokenizer splits text into subword tokens without decoding back to a string, use `tokenize` (or [`decode_tokens`](decoding#decode-vs-decode_tokens) on an existing sequence of IDs).
 
+## Counting tokens
+
+To count how many tokens a prompt uses (for example, to check an LLM context window limit), encode the text and read the length of `ids`:
+
+<hfoptions id="encode-lang">
+<hfoption id="Python">
+
+```python
+token_count = len(compiled.encode("Hello, world!").ids)
+# Exclude automatic framing special tokens if you only want content tokens
+raw_count = len(compiled.encode("Hello, world!", add_special_tokens=False).ids)
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+```rust
+let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+let token_count = encodings[0].ids().len();
+```
+
+</hfoption>
+<hfoption id="JavaScript (Node.js & WASM)">
+
+```ts
+const tokenCount = tokenizer.encode("Hello, world!").length;
+const rawCount = tokenizer.encode("Hello, world!", { addSpecialTokens: false }).length;
+```
+
+</hfoption>
+</hfoptions>
+
 ## Controlling special tokens
 
 Two boolean flags control how special tokens behave during encoding. They do different things, so it helps to keep them distinct:
@@ -405,15 +437,3 @@ type_ids_np = np.from_dlpack(encoding.type_ids_dlpack)
 ```
 
 Each DLPack read copies the underlying Rust buffer into a contiguous `int64` array owned by the target library, avoiding Python object boxing completely.
-
-## Upcoming encoding features
-
-<Tip>
-
-The following encoding features are on the roadmap and coming soon:
-
-- **Offsets / alignment tracking**: Mapping each output token back to its exact character span in the original input string.
-- **Windowing / stride**: Splitting long documents into overlapping windows instead of discarding truncated tokens.
-- **2D flat batch buffers**: Exporting an entire padded batch as a single 2D DLPack tensor in one step.
-
-</Tip>

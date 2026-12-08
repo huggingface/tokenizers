@@ -114,11 +114,11 @@ setMaxThreads(null); // restore the default (undefined or no argument also works
 </hfoption>
 </hfoptions>
 
-<Tip warning={true}>
+### Migrating from `TOKENIZERS_PARALLELISM`
 
-**`TOKENIZERS_PARALLELISM` and `RAYON_RS_NUM_THREADS` do not control encoding.** The encode path uses its own dedicated thread pool rather than Rayon's global pool and ignores `TOKENIZERS_PARALLELISM`. Use `set_max_threads` (Python / Rust) or `setMaxThreads` (Node.js) instead.
+In `0.x`, setting `TOKENIZERS_PARALLELISM=false` disabled multi-threading to silence fork warnings. In v1, **`TOKENIZERS_PARALLELISM` and `RAYON_RS_NUM_THREADS` no longer control encoding**—the encode path uses its own dedicated thread pool rather than Rayon's global pool, and forked processes fall back to serial encoding automatically instead of deadlocking.
 
-</Tip>
+To disable or cap multi-threading in v1, call `set_max_threads(1)` (Python / Rust) or `setMaxThreads(1)` (Node.js).
 
 ## Python GIL release mechanics and threading
 
