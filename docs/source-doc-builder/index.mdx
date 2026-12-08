@@ -7,10 +7,9 @@
   <img class="hidden dark:block" src="/imgs/tokenizers-logo-dark.png" alt="Hugging Face Tokenizers" width="420" height="61" />
 </div>
 
-Fast, lightweight tokenization for LLMs and NLP models, written in Rust with official packages for
-Python, Rust, Node.js, and WebAssembly. Tokenizers implements **BPE** (Byte-Pair Encoding),
-**WordPiece**, **Unigram**, and **WordLevel** models, and loads any model's `tokenizer.json`
-directly from the [Hugging Face Hub](https://huggingface.co/models).
+**Fast, lightweight, state-of-the-art tokenization for AI models—running everywhere.**
+Built in Rust with official packages for Python, Rust, Node.js, and WebAssembly, ready to load any
+`tokenizer.json` from the [Hugging Face Hub](https://huggingface.co/models).
 
 <hfoptions id="hero-lang">
 <hfoption id="Python">
@@ -117,7 +116,13 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
   <img class="w-full h-auto m-0" style="max-width: 100% !important; width: 100%;" width="1238" height="677" loading="lazy" alt="Hugging Face Tokenizers v1 encoding throughput benchmarks across models and languages" src="https://github.com/user-attachments/assets/49c672aa-f7c3-4eb5-a89c-99703f8ee38f" />
 </div>
 
-Tokenizers v1 accelerates common LLM pre-tokenization grammars (**GPT-2**, **cl100k**, **o200k**, **Tekken**, **DeepSeek**, and **Kimi-K2**) with a SIMD bitstream engine (`bitcannon`), scales large documents and batches across CPU cores automatically, and exports token buffers directly to PyTorch, NumPy, and JAX via DLPack (or `Uint32Array` in JavaScript). Explore the full interactive benchmarks across models, languages, and corpora on the [Tokenizers Benchmark Dashboard](https://huggingface-tokenizers-v1.static.hf.space/index.html).
+Tokenizers v1 supports **BPE** (Byte-Pair Encoding), **WordPiece**, **Unigram**, and **WordLevel**
+models, accelerates common LLM pre-tokenization grammars (**GPT-2**, **cl100k**, **o200k**,
+**Tekken**, **DeepSeek**, and **Kimi-K2**) with a SIMD bitstream engine (`bitcannon`), scales large
+documents and batches across CPU cores automatically, and exports token buffers directly to PyTorch,
+NumPy, and JAX via DLPack (or `Uint32Array` in JavaScript). Explore the full interactive benchmarks
+across models, languages, and corpora on the
+[Tokenizers Benchmark Dashboard](https://huggingface-tokenizers-v1.static.hf.space/index.html).
 
 ## Get started
 
