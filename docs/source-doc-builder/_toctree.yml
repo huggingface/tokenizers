@@ -38,7 +38,7 @@
   - local: guides/rust-binary
     title: Rust features and binary size
   - local: guides/wasm
-    title: WebAssembly tokenizer in the browser
+    title: Tokenizers in the browser with WASM
 
 - title: API Reference
   sections:
