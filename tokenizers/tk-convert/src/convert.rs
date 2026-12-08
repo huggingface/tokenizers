@@ -83,12 +83,12 @@ pub enum ConvertError {
     MetaspaceDropWhitespaceScheme { scheme: String },
 
     #[error(
-        "tokenizers v1 cannot load this tokenizer: its `pre_tokenizer` has a `ByteLevel` with `add_prefix_space: true` next to other pre-tokenizers"
+        "tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `ByteLevel` with `add_prefix_space: true` combined with other pre-tokenizers"
     )]
     ByteLevelAddPrefixSpace,
 
     #[error(
-        "tokenizers v1 cannot load this tokenizer: its `pre_tokenizer` has a `{member}` after a `ByteLevel`"
+        "tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `{member}` after a `ByteLevel`"
     )]
     ByteLevelNotLast { member: String },
 
