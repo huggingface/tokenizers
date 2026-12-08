@@ -1,6 +1,9 @@
 # The tokenizer.json format
 
-A `tokenizer.json` file holds everything needed to rebuild a tokenizer: the model and its vocabulary, the pipeline components, the added tokens, and the default padding and truncation. Tokenizers v1 reads one canonical version of this format, `2.0`. Files written by `0.x` releases are version `1.0`, and v1 upgrades them to `2.0` when it loads them.
+A `tokenizer.json` file holds everything needed to rebuild a tokenizer: the model and its
+vocabulary, the pipeline components, the added tokens, and the default padding and truncation.
+Tokenizers v1 reads one canonical version of this format, `2.0`. Files written by `0.x` releases
+are version `1.0`, and v1 upgrades them to `2.0` when it loads them.
 
 This page explains what changes between the two versions, where the upgrade runs, and which `1.0` files can't be upgraded.
 
