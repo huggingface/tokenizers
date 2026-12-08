@@ -72,7 +72,7 @@ stream = compiled.decode_stream(skip_special_tokens=True)
 chunk = stream.step(token_id)
 ```
 
-You can also construct it directly with `DecodeStream(compiled, ids=..., skip_special_tokens=...)` — `DecodeStream` is importable from `tokenizers` as well as `tokenizers.decoders`. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
+You can also construct it directly with `DecodeStream(compiled, ids=..., skip_special_tokens=...)`. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
 
 ### 0.x features not in v1
 
