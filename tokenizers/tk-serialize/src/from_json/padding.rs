@@ -16,7 +16,9 @@ pub(super) fn read_padding(cfg: Option<&Json<'_>>) -> Result<Option<PaddingParam
     // multiple to round the padded length up to.
     padding.pad_to_multiple_of = cfg.field("pad_to_multiple_of").and_then(Json::as_usize);
     padding.pad_id = cfg.need("the `padding` config", "pad_id", Json::as_u32)?;
-    padding.pad_type_id = cfg.need("the `padding` config", "pad_type_id", Json::as_u32)?;
+    padding.pad_type_id = cfg.need("the `padding` config", "pad_type_id", |v| {
+        v.as_u32().and_then(|n| u8::try_from(n).ok())
+    })?;
     padding.pad_token = cfg
         .need("the `padding` config", "pad_token", Json::as_str)?
         .to_string();

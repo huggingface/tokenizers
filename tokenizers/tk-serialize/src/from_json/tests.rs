@@ -382,3 +382,10 @@ fn invalid_json_error_downcasts_to_json_error() {
         "expected crate::json::Error, got: {err}"
     );
 }
+
+#[test]
+fn padding_rejects_pad_type_id_above_u8_max() {
+    let json = r#"{"strategy": "BatchLongest", "direction": "Right",
+        "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 256, "pad_token": "[PAD]"}"#;
+    assert!(padding_from_json(json).is_err());
+}

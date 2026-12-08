@@ -37,7 +37,7 @@ pub(super) fn write_padding(out: &mut Out, padding: Option<&PaddingParams>) -> R
         None => out.null(),
     }
     out.field_u32("pad_id", padding.pad_id);
-    out.field_u32("pad_type_id", padding.pad_type_id);
+    out.field_u32("pad_type_id", u32::from(padding.pad_type_id));
     out.field_str("pad_token", &padding.pad_token);
     out.obj_close();
     Ok(())

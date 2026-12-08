@@ -90,6 +90,7 @@ When you load an older `1.0` `tokenizer.json`, Tokenizers converts it to the can
 - **Read-only pipeline & free-function loaders**: `tokenizers::Tokenizer` is immutable after loading. Load a `tokenizer.json` with `tokenizers::from_file`, `tokenizers::from_str`, `tokenizers::from_bytes`, or `tokenizers::from_pretrained` (behind `http`) instead of `Tokenizer::from_*` methods. All four upgrade legacy `1.0` files automatically by default.
 - **Opt-in features**: Downloading from the Hub (`http`) and fallback regex matching (`regex`) are opt-in Cargo features. See [Rust features and binary size](guides/rust-binary).
 - **Parallelism**: `tokenizers::parallelism::set_max_threads` and `max_threads` replace `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits. See [Controlling parallelism](guides/parallelism#controlling-parallelism).
+- **Tighter ID types**: `PaddingParams.pad_type_id` is `u8` (matching `Encoding::type_ids()`) instead of `u32`, and `Unigram::unk_id` / `Unigram::from` use `Option<u32>` instead of `Option<usize>`.
 - **Training**: Training is not re-exported by the `tokenizers` v1 crate yet. A separate `tk-train` (`0.x`) crate exists, but its API is still unstable and expected to break before stable v1 integration.
 
 ## JavaScript changes

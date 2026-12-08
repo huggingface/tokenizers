@@ -21,7 +21,7 @@ pub struct Unigram {
     pub(crate) vocab: Vocab,
     trie: Trie<u8>,
     pub min_score: f64,
-    pub(super) unk_id: Option<usize>,
+    pub(super) unk_id: Option<u32>,
     pub bos_id: usize,
     pub eos_id: usize,
 
@@ -79,7 +79,7 @@ impl Unigram {
     /// Further versions might allow that part to be hidden.
     pub fn from(
         vocab: Vec<(String, f64)>,
-        unk_id: Option<usize>,
+        unk_id: Option<u32>,
         byte_fallback: bool,
     ) -> Result<Self> {
         let n = vocab.len();
@@ -90,7 +90,7 @@ impl Unigram {
             if vocab.is_empty() {
                 return Err(Box::new(UnigramError::EmptyVocabulary));
             }
-            if unk_id >= vocab.len() {
+            if unk_id as usize >= vocab.len() {
                 return Err(Box::new(UnigramError::UnkIdNotInVocabulary));
             }
         }
@@ -178,7 +178,7 @@ impl Unigram {
             }
 
             if !has_single_node && let Some(unk_id) = self.unk_id {
-                lattice.insert(begin_pos, mblen, unk_score, unk_id);
+                lattice.insert(begin_pos, mblen, unk_score, unk_id as usize);
             }
             begin_pos += mblen
         }
@@ -261,7 +261,7 @@ impl Unigram {
                 {
                     target_node.best_path_score = candidate_best_path_score;
                     target_node.starts_at = Some(starts_at);
-                    target_node.id = self.unk_id.ok_or(UnigramError::MissingUnkId)?;
+                    target_node.id = self.unk_id.ok_or(UnigramError::MissingUnkId)? as usize;
                 }
             }
             starts_at += mblen
@@ -272,7 +272,7 @@ impl Unigram {
         while ends_at > 0 {
             let node = &best_path_ends_at[ends_at];
             let starts_at = node.starts_at.unwrap();
-            if self.fuse_unk && Some(node.id) == self.unk_id {
+            if self.fuse_unk && self.unk_id.is_some_and(|id| node.id == id as usize) {
                 token.push(sentence[starts_at..ends_at].to_string());
             } else {
                 if !token.is_empty() {
@@ -305,7 +305,7 @@ impl Unigram {
             let mut token = String::new();
             for node in path.iter() {
                 let item = lattice.piece(&node.borrow());
-                if node.borrow().id == self.unk_id.ok_or(UnigramError::MissingUnkId)? {
+                if node.borrow().id == self.unk_id.ok_or(UnigramError::MissingUnkId)? as usize {
                     token.push_str(&item);
                 } else {
                     if !token.is_empty() {
@@ -334,11 +334,7 @@ impl Unigram {
     }
 
     /// The id of the unknown-token entry, if this model declares one.
-    ///
-    /// This and [`Self::vocab`] exist for `tk-convert`'s serde mirror: the fields themselves are
-    /// crate-private, and a `unigram.json` is written from exactly these three values plus
-    /// [`Self::byte_fallback`].
-    pub fn unk_id(&self) -> Option<usize> {
+    pub fn unk_id(&self) -> Option<u32> {
         self.unk_id
     }
 
@@ -447,9 +443,7 @@ impl pipeline::Tokenize for Unigram {
                             continue;
                         }
                     }
-                    output.push(Token::from(
-                        self.unk_id.ok_or(UnigramError::MissingUnkId)? as u32
-                    ));
+                    output.push(Token::from(self.unk_id.ok_or(UnigramError::MissingUnkId)?));
                 }
             };
         }

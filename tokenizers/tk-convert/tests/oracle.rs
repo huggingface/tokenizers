@@ -225,7 +225,7 @@ fn released_padding(params: &PaddingParams) -> release::PaddingParams {
         },
         pad_to_multiple_of: params.pad_to_multiple_of,
         pad_id: params.pad_id,
-        pad_type_id: params.pad_type_id,
+        pad_type_id: u32::from(params.pad_type_id),
         pad_token: params.pad_token.clone(),
     }
 }

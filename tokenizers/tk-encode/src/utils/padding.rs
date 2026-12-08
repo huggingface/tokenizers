@@ -24,7 +24,7 @@ pub struct PaddingParams {
     pub direction: PaddingDirection,
     pub pad_to_multiple_of: Option<usize>,
     pub pad_id: u32,
-    pub pad_type_id: u32,
+    pub pad_type_id: u8,
     pub pad_token: String,
 }
 
@@ -75,7 +75,7 @@ impl PaddingParams {
         self
     }
 
-    pub fn with_pad_type_id(mut self, pad_type_id: u32) -> Self {
+    pub fn with_pad_type_id(mut self, pad_type_id: u8) -> Self {
         self.pad_type_id = pad_type_id;
         self
     }
@@ -124,7 +124,7 @@ fn pad_one(encoding: &mut Encoding, target_length: usize, params: &PaddingParams
     }
     let pad_length = target_length - original_len;
     let pad_id = Token::from(params.pad_id);
-    let pad_type_id = params.pad_type_id as u8;
+    let pad_type_id = params.pad_type_id;
 
     let mut ids = std::mem::take(&mut encoding.ids);
     let mut type_ids =
