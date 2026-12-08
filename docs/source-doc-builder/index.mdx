@@ -137,11 +137,8 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
   </div>
   <div class="grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-gray-200 dark:divide-gray-800">
     <div class="p-5 space-y-3">
-      <h3 class="font-semibold text-sm text-amber-700 dark:text-amber-400 m-0">Multilingual by design</h3>
-      <p class="text-xs leading-relaxed text-gray-600 dark:text-gray-400 m-0">
-        UTF-8 uses more bytes outside Latin scripts, and tokenizer implementations often compound that cost with extra splitting work. Tokenizers v1 treats non-Latin languages as part of the performance target.
-      </p>
-      <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400 pt-1">× throughput vs tokenizers 0.23</div>
+      <h3 class="font-semibold text-sm text-amber-700 dark:text-amber-400 m-0">Fast on non-Latin scripts</h3>
+      <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">× throughput vs tokenizers 0.23</div>
       <div class="space-y-1.5 font-mono text-xs">
         <div class="flex items-center gap-2"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Amharic</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-700 dark:bg-amber-500" style="width: 100%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">14.6×</span></div>
         <div class="flex items-center gap-2"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Hindi</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-700 dark:bg-amber-500" style="width: 86%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">12.5×</span></div>
@@ -153,43 +150,33 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
       </div>
     </div>
     <div class="p-5 space-y-3">
-      <h3 class="font-semibold text-sm text-amber-700 dark:text-amber-400 m-0">Latency reaches the first token</h3>
-      <p class="text-xs leading-relaxed text-gray-600 dark:text-gray-400 m-0">
-        Every prompt must be tokenized before inference can return its first token. That cost becomes visible in time to first token (TTFT) for long agent contexts and requests that reuse a cached model prefix.
-      </p>
-      <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400 pt-1">median p99 for 512-byte English documents</div>
+      <h3 class="font-semibold text-sm text-amber-700 dark:text-amber-400 m-0">Microsecond time to first token</h3>
+      <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">median p99 for 512-byte English documents</div>
       <div class="space-y-2 font-mono text-xs">
         <div class="flex items-center gap-2"><span class="w-24 shrink-0 text-gray-900 dark:text-gray-100 font-semibold">tokenizers v1</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-700 dark:bg-amber-500" style="width: 6.4%"></div></div><span class="w-16 text-right text-gray-900 dark:text-gray-100 font-semibold">7.0 µs</span></div>
         <div class="flex items-center gap-2"><span class="w-24 shrink-0 text-gray-600 dark:text-gray-400">tokenizers 0.23</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-gray-400 dark:bg-gray-600" style="width: 100%"></div></div><span class="w-16 text-right text-gray-600 dark:text-gray-400">110.0 µs</span></div>
       </div>
       <p class="text-[11px] leading-relaxed text-gray-500 dark:text-gray-400 m-0">
-        Median p99 across eight model families, measured call by call on an Apple M4 Max. Lower is better.
+        Median p99 across 8 model families (Apple M4 Max). Lower is better.
       </p>
     </div>
     <div class="p-5 space-y-3">
-      <h3 class="font-semibold text-sm text-amber-700 dark:text-amber-400 m-0">Performance across tokenizer families</h3>
-      <p class="text-xs leading-relaxed text-gray-600 dark:text-gray-400 m-0">
-        WordPiece gained a double-array trie, a zero-allocation encode path, and a shared word cache. Unigram uses the same allocation-conscious pipeline and word cache.
-      </p>
-      <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400 pt-1">× throughput vs tokenizers 0.23</div>
+      <h3 class="font-semibold text-sm text-amber-700 dark:text-amber-400 m-0">Speedups across every model family</h3>
+      <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">× throughput vs tokenizers 0.23</div>
       <div class="space-y-1.5 font-mono text-xs">
         <div class="flex items-center gap-2"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300">BPE</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-700 dark:bg-amber-500" style="width: 100%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">18.0×</span></div>
         <div class="flex items-center gap-2"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300">WordPiece</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-700 dark:bg-amber-500" style="width: 37%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">6.7×</span></div>
         <div class="flex items-center gap-2"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300">Unigram</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-700 dark:bg-amber-500" style="width: 18%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">3.3×</span></div>
       </div>
       <p class="text-[11px] leading-relaxed text-gray-500 dark:text-gray-400 m-0">
-        BPE: aggregate of headline models; WordPiece uses BERT; Unigram uses T5.
+        BPE: headline LLMs; WordPiece: BERT; Unigram: T5.
       </p>
     </div>
   </div>
 </div>
 
-Tokenizers v1 supports **BPE** (Byte-Pair Encoding), **WordPiece**, **Unigram**, and **WordLevel**
-models, accelerates common LLM pre-tokenization grammars (**GPT-2**, **cl100k**, **o200k**,
-**Tekken**, **DeepSeek**, and **Kimi-K2**) with a SIMD bitstream engine (`bitcannon`), scales large
-documents and batches across CPU cores automatically, and exports token buffers directly to PyTorch,
-NumPy, and JAX via DLPack (or `Uint32Array` in JavaScript). Explore the full interactive benchmarks
-across models, languages, and corpora on the
+SIMD pre-tokenization accelerates GPT-2, cl100k, o200k, Tekken, DeepSeek, and Kimi-K2 out of the
+box. Explore every model, language, and corpus on the
 [Tokenizers Benchmark Dashboard](https://huggingface-tokenizers-v1.static.hf.space/index.html).
 
 ## Get started
