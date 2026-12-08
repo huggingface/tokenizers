@@ -35,7 +35,7 @@ The upgrade is a JSON-to-JSON rewrite. It produces the same tokenizer in the `2.
 Every binding runs the upgrade when it loads a file, so you don't call it yourself:
 
 - In Python, [`Tokenizer.from_file`](../api/python/tokenizer#tokenizers.Tokenizer.from_file), [`Tokenizer.from_str`](../api/python/tokenizer#tokenizers.Tokenizer.from_str), and [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained) upgrade the file.
-- In Node.js and WebAssembly, `Tokenizer.fromJson` and `Tokenizer.fromPretrained` upgrade the file, and so does `Tokenizer.fromFile` in Node.js.
+- In JavaScript (`tokenizers`) and WebAssembly (`tokenizers-wasm`), `Tokenizer.fromJson` and `Tokenizer.fromPretrained` upgrade the file, and so does `Tokenizer.fromFile` in native JavaScript.
 - In Rust, `tokenizers::from_file`, `from_str`, `from_bytes`, and `from_pretrained` upgrade the file when the `convert` feature is on, which it is by default. Without `convert`, these loaders only accept `2.0` files.
 
 The upgrade happens in memory and doesn't change the file on disk.

@@ -61,6 +61,6 @@
   - local: api/rust
     title: Rust API Reference
   - local: api/node
-    title: Node.js API Reference
+    title: JavaScript API Reference
   - local: api/wasm
     title: WebAssembly API Reference

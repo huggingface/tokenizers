@@ -57,7 +57,7 @@ Pickling a `CompiledTokenizer` stores its `tokenizer.json`, and unpickling it ru
 
 ## Rust and JavaScript use a single object
 
-Only the Python package has the two-object split. In Rust, `tokenizers::Tokenizer` is already read-only once loaded. In Node.js and WebAssembly, the `Tokenizer` returned by `fromPretrained` or `fromJson` (or `fromFile` in Node.js) encodes and decodes directly.
+Only the Python package has the two-object split. In Rust, `tokenizers::Tokenizer` is already read-only once loaded. In JavaScript (`tokenizers` for Node.js, Bun, and Deno) and WebAssembly (`tokenizers-wasm`), the `Tokenizer` returned by `fromPretrained` or `fromJson` (or `fromFile` in native JavaScript) encodes and decodes directly.
 
 ## Next steps
 

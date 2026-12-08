@@ -59,7 +59,7 @@ let batch = tokenizer
 ```
 
 </hfoption>
-<hfoption id="JavaScript (Node.js & WASM)">
+<hfoption id="JavaScript & WebAssembly">
 
 ```ts
 // Single text
@@ -103,7 +103,7 @@ let token_count = encodings[0].ids().len();
 ```
 
 </hfoption>
-<hfoption id="JavaScript (Node.js & WASM)">
+<hfoption id="JavaScript & WebAssembly">
 
 ```ts
 const tokenCount = tokenizer.encode("Hello, world!").length;
@@ -256,7 +256,7 @@ let unpadded = tokenizer
 ```
 
 </hfoption>
-<hfoption id="JavaScript (Node.js & WASM)">
+<hfoption id="JavaScript & WebAssembly">
 
 ```ts
 // Pad a batch to its longest item
@@ -290,7 +290,7 @@ A per-call `padding` argument replaces the tokenizer's configured padding **as a
 
 </Tip>
 
-Every padding option and its default is listed in the [`Padding`] reference for Python, and in the [Node.js](../api/node#padding) and [WebAssembly](../api/wasm#encodeoptions-padding-and-truncation) references.
+Every padding option and its default is listed in the [`Padding`] reference for Python, and in the [JavaScript](../api/node#padding) and [WebAssembly](../api/wasm#encodeoptions-padding-and-truncation) references.
 
 ## Truncation
 
@@ -336,7 +336,7 @@ let full = tokenizer
 ```
 
 </hfoption>
-<hfoption id="JavaScript (Node.js & WASM)">
+<hfoption id="JavaScript & WebAssembly">
 
 ```ts
 const short = tokenizer.encode("A very long document...", {
@@ -442,4 +442,4 @@ Each DLPack read copies the underlying Rust buffer into a contiguous `int64` arr
 
 - Turn token IDs back into text or stream LLM output in [Decoding and streaming](decoding).
 - Tune CPU threading and Python `multiprocessing` in [Parallelism and multiprocessing](parallelism).
-- See all encoding parameters in the [Python Tokenizer and Encoding API](../api/python/tokenizer), [Node.js API](../api/node), or [WebAssembly API](../api/wasm).
+- See all encoding parameters in the [Python Tokenizer and Encoding API](../api/python/tokenizer), [JavaScript API](../api/node), or [WebAssembly API](../api/wasm).

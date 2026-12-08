@@ -63,13 +63,13 @@ When an encode call crosses those thresholds, the planner divides the work acros
 
 ## Controlling parallelism
 
-By default, Tokenizers uses up to the number of CPU cores available to your process (`std::thread::available_parallelism()`). You can read or change this process-wide limit at runtime across Python, Rust, and Node.js.
+By default, Tokenizers uses up to the number of CPU cores available to your process (`std::thread::available_parallelism()`). You can read or change this process-wide limit at runtime across Python, Rust, and native JavaScript (Node.js, Bun, Deno).
 
 The limit **includes the calling thread**:
 
 - **`1`** disables the worker pool and runs everything serially on the calling thread.
 - **Any `n > 1`** runs up to `n` total threads (`n - 1` pool workers plus the calling thread).
-- **Default (`None` in Python, `null`/`undefined`/omitted in Node.js, `0` in Rust)** restores the limit to every available CPU core.
+- **Default (`None` in Python, `null`/`undefined`/omitted in JavaScript, `0` in Rust)** restores the limit to every available CPU core.
 
 <hfoptions id="parallelism-lang">
 <hfoption id="Python">
@@ -100,7 +100,7 @@ parallelism::set_max_threads(0);          // restore the default
 ```
 
 </hfoption>
-<hfoption id="Node.js">
+<hfoption id="JavaScript">
 
 Use [`getMaxThreads` and `setMaxThreads`](../api/node#parallelism):
 
@@ -120,7 +120,7 @@ setMaxThreads(null); // restore the default (undefined or no argument also works
 
 In `0.x`, setting `TOKENIZERS_PARALLELISM=false` disabled multi-threading to silence fork warnings. In v1, **`TOKENIZERS_PARALLELISM` and `RAYON_RS_NUM_THREADS` no longer control encoding**; the encode path uses its own dedicated thread pool rather than Rayon's global pool, and forked processes fall back to serial encoding automatically instead of deadlocking.
 
-To disable or cap multi-threading in v1, call `set_max_threads(1)` (Python / Rust) or `setMaxThreads(1)` (Node.js).
+To disable or cap multi-threading in v1, call `set_max_threads(1)` (Python / Rust) or `setMaxThreads(1)` (JavaScript).
 
 ## Python GIL release mechanics and threading
 

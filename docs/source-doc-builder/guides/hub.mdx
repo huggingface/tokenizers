@@ -36,7 +36,7 @@ let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
 ```
 
 </hfoption>
-<hfoption id="Node.js">
+<hfoption id="JavaScript">
 
 ```ts
 import { Tokenizer } from "tokenizers";
@@ -64,7 +64,7 @@ A private or gated repo needs an access token. Each binding finds a token differ
 | --- | --- | --- |
 | Python | The token stored by `hf auth login` or set in `HF_TOKEN`, if there is one | `token="hf_..."`. `token=True` requires the stored token, and `token=False` sends none. |
 | Rust | `HF_TOKEN`, or the token stored by `hf auth login` | `FromPretrainedParameters::default().with_token("hf_...")` |
-| Node.js | `HF_TOKEN`, but only when you don't set `hubUrl` | `token: "hf_..."`. An empty string sends none. |
+| JavaScript (Node.js, Bun, Deno) | `HF_TOKEN`, but only when you don't set `hubUrl` | `token: "hf_..."`. An empty string sends none. |
 | WebAssembly | None | `token: "hf_..."` |
 
 <hfoptions id="hub-lang">
@@ -85,7 +85,7 @@ let tokenizer = tokenizers::from_pretrained("meta-llama/Llama-3.2-1B", Some(para
 ```
 
 </hfoption>
-<hfoption id="Node.js">
+<hfoption id="JavaScript">
 
 ```ts
 const tokenizer = await Tokenizer.fromPretrained("meta-llama/Llama-3.2-1B", {
@@ -134,7 +134,7 @@ let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", Some(params))?;
 ```
 
 </hfoption>
-<hfoption id="Node.js">
+<hfoption id="JavaScript">
 
 ```ts
 const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
@@ -156,17 +156,17 @@ using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
 
 ## Caching and offline use
 
-Python and Rust cache the downloaded file and reuse it on later calls. Node.js and WebAssembly don't keep a cache of their own.
+Python and Rust cache the downloaded file and reuse it on later calls. The JavaScript (`tokenizers`) and WebAssembly (`tokenizers-wasm`) packages don't keep a cache of their own.
 
 - Python downloads through [`huggingface_hub.hf_hub_download`](https://huggingface.co/docs/huggingface_hub/package_reference/file_download#huggingface_hub.hf_hub_download), so the file lands in the standard Hugging Face cache. Pass `cache_dir` to use another directory, `force_download=True` to download again, or `local_files_only=True` to read only from the cache without contacting the Hub.
 - Rust caches through the `hf-hub` crate. It reads the cache location from `HF_HOME` and the Hub URL from `HF_ENDPOINT`.
-- Node.js and WebAssembly call `fetch` on every `fromPretrained` call. Load the tokenizer once and reuse it. To work offline, save the `tokenizer.json` and load it with `Tokenizer.fromFile` (Node.js) or `Tokenizer.fromJson`.
+- JavaScript (`tokenizers`) and WebAssembly (`tokenizers-wasm`) call `fetch` on every `fromPretrained` call. Load the tokenizer once and reuse it. To work offline, save the `tokenizer.json` and load it with `Tokenizer.fromFile` (native JavaScript) or `Tokenizer.fromJson`.
 
 ## Use a mirror or a custom fetch
 
-To download from a Hub mirror, set `HF_ENDPOINT` (Python, Rust, and Node.js) or pass `hubUrl` (Node.js and WebAssembly). Node.js doesn't send `HF_TOKEN` to a URL you set with `hubUrl`, so pass `token` explicitly if the mirror needs one.
+To download from a Hub mirror, set `HF_ENDPOINT` (Python, Rust, and native JavaScript) or pass `hubUrl` (JavaScript and WebAssembly). The native JavaScript package doesn't send `HF_TOKEN` to a URL you set with `hubUrl`, so pass `token` explicitly if the mirror needs one.
 
-Node.js and WebAssembly also accept a `fetch` option, which replaces the global `fetch` for the download. Use it to add headers, route through a proxy, or serve the file from your own cache.
+Both JavaScript packages also accept a `fetch` option, which replaces the global `fetch` for the download. Use it to add headers, route through a proxy, or serve the file from your own cache.
 
 ## Common loading errors
 
@@ -179,5 +179,5 @@ Node.js and WebAssembly also accept a `fetch` option, which replaces the global 
 
 ## Next steps
 
-- See every option in the [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained), [Node.js `PretrainedOptions`](../api/node#pretrainedoptions), and [WebAssembly `PretrainedOptions`](../api/wasm#pretrainedoptions) references.
+- See every option in the [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained), [JavaScript `PretrainedOptions`](../api/node#pretrainedoptions), and [WebAssembly `PretrainedOptions`](../api/wasm#pretrainedoptions) references.
 - Learn what happens to legacy files on load in [The tokenizer.json format](tokenizer-json).

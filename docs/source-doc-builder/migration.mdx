@@ -84,7 +84,7 @@ When you load an older `1.0` `tokenizer.json`, Tokenizers converts it to the can
 | `processors.RobertaProcessing` | `processors.TemplateProcessing` | Expresses `<s> $A </s>` and pairs directly via token IDs. |
 | `processors.ByteLevel` | *(Removed, no replacement needed)* | Previously only adjusted offsets. |
 | `processors.Sequence` | Single `processors.TemplateProcessing` | `TemplateProcessing` is the single canonical post-processor in v1. |
-| `TOKENIZERS_PARALLELISM` env var | `set_max_threads` (Python and Rust), `setMaxThreads` (Node.js) | The v1 encode path uses its own lazy thread pool and no longer reads `TOKENIZERS_PARALLELISM`. See [Controlling parallelism](guides/parallelism#controlling-parallelism). |
+| `TOKENIZERS_PARALLELISM` env var | `set_max_threads` (Python and Rust), `setMaxThreads` (JavaScript) | The v1 encode path uses its own lazy thread pool and no longer reads `TOKENIZERS_PARALLELISM`. See [Controlling parallelism](guides/parallelism#controlling-parallelism). |
 
 ## Rust crate changes
 
@@ -97,11 +97,11 @@ When you load an older `1.0` `tokenizer.json`, Tokenizers converts it to the can
 
 ## JavaScript changes
 
-- **Node.js (`tokenizers`)**: Load from the Hub with `await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B")`, which returns a `Promise`. `Tokenizer.fromString` is renamed `Tokenizer.fromJson`. `Encoding` properties (`ids`, `typeIds`, `attentionMask`) are now `Uint32Array`s instead of plain JS arrays, options use camelCase (`addSpecialTokens`, `padId`, `maxLength`), and thread-pool parallelism is controlled with [`getMaxThreads` / `setMaxThreads`](api/node#parallelism).
+- **Native JavaScript (`tokenizers` for Node.js, Bun, Deno)**: Load from the Hub with `await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B")`, which returns a `Promise`. `Tokenizer.fromString` is renamed `Tokenizer.fromJson`. `Encoding` properties (`ids`, `typeIds`, `attentionMask`) are now `Uint32Array`s instead of plain JS arrays, options use camelCase (`addSpecialTokens`, `padId`, `maxLength`), and thread-pool parallelism is controlled with [`getMaxThreads` / `setMaxThreads`](api/node#parallelism).
 - **WebAssembly (`tokenizers-wasm`)**: Brand-new browser package with SIMD128 acceleration, `Tokenizer.fromPretrained`, and explicit memory cleanup via `using` / `.free()`.
 
 ## Next steps
 
-- Follow the v1 quickstart for [Python](getting-started/python), [Rust](getting-started/rust), or [JavaScript (Node.js & WebAssembly)](getting-started/javascript).
+- Follow the v1 quickstart for [Python](getting-started/python), [Rust](getting-started/rust), or [JavaScript](getting-started/javascript).
 - Understand the two-object Python API in [Tokenizer and CompiledTokenizer](guides/compiled-tokenizer).
 - Learn how legacy `1.0` files upgrade to `2.0` in [The tokenizer.json format](guides/tokenizer-json).

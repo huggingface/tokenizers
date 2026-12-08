@@ -1,10 +1,10 @@
-# Getting started with Tokenizers in JavaScript (Node.js & WebAssembly)
+# Getting started with Tokenizers in JavaScript
 
 🤗 Tokenizers ships two JavaScript/TypeScript packages backed by the same Rust engine:
 
 | Package | Runtime | How it runs |
 | --- | --- | --- |
-| **`tokenizers`** | Node.js | Native compiled Rust addon (NAPI-RS) with multi-threading and zero-copy typed arrays |
+| **`tokenizers`** | Node.js, Bun, Deno | Native compiled Rust addon (NAPI-RS) with multi-threading and zero-copy typed arrays |
 | **`tokenizers-wasm`** | Browser (and WebAssembly runtimes) | WebAssembly with SIMD128 acceleration |
 
 `tokenizers-wasm` needs a browser with WebAssembly SIMD support. See [WebAssembly in the browser](../guides/wasm) for the minimum browser versions.
@@ -12,7 +12,7 @@
 ## Installation
 
 <hfoptions id="js-runtime">
-<hfoption id="Node.js">
+<hfoption id="JavaScript (Node.js / Bun / Deno)">
 
 ```bash
 npm install tokenizers@next
@@ -33,7 +33,7 @@ npm install tokenizers-wasm@next
 Both packages load a `tokenizer.json` directly from the Hugging Face Hub with `Tokenizer.fromPretrained` or from an in-memory JSON string with `Tokenizer.fromJson`, automatically upgrading legacy `1.0` files on load:
 
 <hfoptions id="js-runtime">
-<hfoption id="Node.js">
+<hfoption id="JavaScript (Node.js / Bun / Deno)">
 
 ```ts
 import { Tokenizer } from "tokenizers";
@@ -111,7 +111,7 @@ console.log(rawTokens); // ["Hello", ",", "Ġworld", "!"]
 
 - Learn how tokenization works step by step in [The tokenization pipeline](../guides/pipeline).
 - Explore padding and truncation options in [Encoding, padding, and truncation](../guides/encoding).
-- Control thread counts in Node.js in [Parallelism and multiprocessing](../guides/parallelism).
+- Control thread counts in Node.js, Bun, and Deno in [Parallelism and multiprocessing](../guides/parallelism).
 - Manage WebAssembly memory in [WebAssembly in the browser](../guides/wasm).
 - Load private repos or pin a revision in [Load a tokenizer from the Hub](../guides/hub).
-- Read the full [Node.js API Reference](../api/node) or [WebAssembly API Reference](../api/wasm).
+- Read the full [JavaScript API Reference](../api/node) or [WebAssembly API Reference](../api/wasm).
