@@ -6,7 +6,7 @@
   <img src="https://huggingface.co/landing/assets/tokenizers/tokenizers-logo.png" alt="Hugging Face Tokenizers" width="420" />
 </p>
 
-Fast, lightweight, state-of-the-art tokenization for AI models, running everywhere.
+Fast, lightweight tokenization for LLMs and NLP models, written in Rust with official packages for Python, Rust, Node.js, and WebAssembly. Tokenizers implements **BPE** (Byte-Pair Encoding), **WordPiece**, **Unigram**, and **WordLevel** models, and loads any model's `tokenizer.json` directly from the [Hugging Face Hub](https://huggingface.co/models).
 
 <hfoptions id="hero-lang">
 <hfoption id="Python">
@@ -110,10 +110,10 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
 ## Performance
 
 <div class="my-6 rounded-xl border border-gray-200 dark:border-gray-800 p-4 bg-white dark:bg-gray-950">
-  <img class="w-full h-auto m-0" style="max-width: 100% !important; width: 100%;" alt="Tokenizers throughput benchmarks" src="https://github.com/user-attachments/assets/49c672aa-f7c3-4eb5-a89c-99703f8ee38f" />
+  <img class="w-full h-auto m-0" style="max-width: 100% !important; width: 100%;" width="1238" height="677" loading="lazy" alt="Hugging Face Tokenizers v1 encoding throughput benchmarks across models and languages" src="https://github.com/user-attachments/assets/49c672aa-f7c3-4eb5-a89c-99703f8ee38f" />
 </div>
 
-Explore the full interactive benchmarks across models, languages, and corpora on the [Tokenizers Benchmark Dashboard](https://huggingface-tokenizers-v1.static.hf.space/index.html).
+Tokenizers v1 accelerates common LLM pre-tokenization grammars (**GPT-2**, **cl100k**, **o200k**, **Tekken**, **DeepSeek**, and **Kimi-K2**) with a SIMD bitstream engine (`bitcannon`), scales large documents and batches across CPU cores automatically, and exports token buffers directly to PyTorch, NumPy, and JAX via DLPack (or `Uint32Array` in JavaScript). Explore the full interactive benchmarks across models, languages, and corpora on the [Tokenizers Benchmark Dashboard](https://huggingface-tokenizers-v1.static.hf.space/index.html).
 
 ## Get started
 
@@ -158,3 +158,10 @@ Explore the full interactive benchmarks across models, languages, and corpora on
 
 > [!TIP]
 > New to tokenization? Read [The tokenization pipeline](guides/pipeline) for an introduction to what a tokenizer does and how each step works.
+
+## Guides and API reference
+
+- **Use a tokenizer**: [Load from the Hugging Face Hub](guides/hub), [Encoding, padding, and truncation](guides/encoding), and [Decoding and streaming](guides/decoding).
+- **Customize a tokenizer**: [The tokenization pipeline](guides/pipeline), [Tokenizer and CompiledTokenizer](guides/compiled-tokenizer), [Build and edit a custom tokenizer](guides/build), and [The tokenizer.json format](guides/tokenizer-json).
+- **Performance and deployment**: [Parallelism and multiprocessing](guides/parallelism), [Rust features and binary size](guides/rust-binary), and [WebAssembly tokenizer in the browser](guides/wasm).
+- **API Reference**: [Python](api/python/tokenizer), [Rust](api/rust), [Node.js](api/node), and [WebAssembly](api/wasm).
