@@ -7,7 +7,7 @@
   - local: getting-started/rust
     title: Rust quickstart
   - local: getting-started/javascript
-    title: JavaScript (Node.js & WASM)
+    title: JavaScript quickstart
   - local: migration
     title: Migrating to Tokenizers v1
 
