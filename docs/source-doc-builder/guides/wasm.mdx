@@ -53,19 +53,11 @@ const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
 });
 ```
 
-> [!WARNING]
-> Any `token` passed to `fromPretrained` in browser JavaScript is visible to end users. Only load public repos from client-side code.
+Only load public repos from client-side code; see [Load a private or gated repo](hub#load-a-private-or-gated-repo).
 
-## Count tokens and keep the UI responsive
+## Keep the UI responsive with Web Workers
 
-To count tokens in a prompt before sending it to an LLM API, read `encoding.length`:
-
-```ts
-using encoding = tokenizer.encode(userPrompt);
-console.log(`Prompt length: ${encoding.length} tokens`);
-```
-
-`encode` and `encodeBatch` run synchronously on the calling JavaScript thread. Short inputs finish in microseconds, but if your app encodes large documents or runs on every keystroke, move `tokenizers-wasm` into a **Web Worker** so tokenization never blocks rendering or user input.
+`encode` and `encodeBatch` run synchronously on the calling JavaScript thread. Short inputs (such as [counting tokens](encoding#count-tokens) for a prompt) finish in microseconds, but if your app encodes large documents or runs on every keystroke, move `tokenizers-wasm` into a **Web Worker** so tokenization never blocks rendering or user input.
 
 ## Manage WebAssembly memory
 
