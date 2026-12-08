@@ -21,7 +21,7 @@ tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
 > [!TIP]
 > By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Rust features and binary size](../guides/rust-binary).
 
-## Load a tokenizer from the HF Hub
+## Load a tokenizer
 
 With the `http` feature enabled, `from_pretrained` downloads, caches, and loads a model's `tokenizer.json` from the Hugging Face Hub:
 
@@ -45,7 +45,7 @@ Older `1.0` `tokenizer.json` files are upgraded automatically on load. If you di
 
 To load a private or gated repo or pin a revision, see [Load a tokenizer from the Hub](../guides/hub).
 
-## Encoding text to tokens
+## Encode text to tokens
 
 Call `tokenizer.encode(inputs, &EncodeOptions::default()).wait()?` to encode a single string, a pair of strings, or a batch:
 
@@ -80,7 +80,7 @@ fn main() -> tokenizers::Result<()> {
 
 `encode` returns an `EncodeHandle`. Calling `.wait()?` collects all encodings in input order; you can also iterate over the handle directly to stream completed encodings as worker threads finish them.
 
-## Decoding tokens to text
+## Decode tokens to text
 
 Turn token IDs back into readable text with `decode`, `decode_batch`, or inspect raw vocabulary strings with `decode_tokens`:
 

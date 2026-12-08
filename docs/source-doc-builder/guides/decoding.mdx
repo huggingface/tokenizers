@@ -177,7 +177,7 @@ const rawTokens = tokenizer.decodeTokens(encoding.ids);
 </hfoption>
 </hfoptions>
 
-## Streaming decoding (`DecodeStream`)
+## Stream decoded output (`DecodeStream`)
 
 When a language model generates text, it emits **one token ID at a time**. Calling `decode([token_id])` on each ID independently breaks in two common situations:
 
@@ -262,7 +262,7 @@ println!();
 </hfoption>
 </hfoptions>
 
-### Providing prompt context
+### Provide prompt context
 
 Some decoders (especially SentencePiece `Metaspace` tokenizers) strip a leading space from the very first token of a sequence. If you start a `DecodeStream` right after a prompt, pass the trailing prompt token IDs when creating the stream so the decoder knows it is mid-sequence. `step` uses those IDs as context without emitting their text:
 

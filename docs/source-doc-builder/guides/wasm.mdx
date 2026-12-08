@@ -67,7 +67,7 @@ console.log(`Prompt length: ${encoding.length} tokens`);
 
 `encode` and `encodeBatch` run synchronously on the calling JavaScript thread. Short inputs finish in microseconds, but if your app encodes large documents or runs on every keystroke, move `tokenizers-wasm` into a **Web Worker** so tokenization never blocks rendering or user input.
 
-## Memory management
+## Manage WebAssembly memory
 
 Each `Tokenizer` and `Encoding` instance allocates its vocabulary or token buffers inside linear WebAssembly memory. JavaScript's garbage collector eventually frees unreachable objects, or you can reclaim memory immediately with `using` (`Symbol.dispose`) or `.free()`:
 

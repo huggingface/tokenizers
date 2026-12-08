@@ -81,14 +81,14 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 | `processors.RobertaProcessing` | `processors.TemplateProcessing` | Expresses `<s> $A </s>` and pairs directly via token IDs. |
 | `processors.ByteLevel` | *(Removed, no replacement needed)* | Previously only adjusted offsets. |
 | `processors.Sequence` | Single `processors.TemplateProcessing` | `TemplateProcessing` is the single canonical post-processor in v1. |
-| `TOKENIZERS_PARALLELISM` env var | `set_max_threads` (Python and Rust), `setMaxThreads` (JavaScript) | The v1 encode path uses its own lazy thread pool and no longer reads `TOKENIZERS_PARALLELISM`. See [Controlling parallelism](guides/parallelism#controlling-parallelism). |
+| `TOKENIZERS_PARALLELISM` env var | `set_max_threads` (Python and Rust), `setMaxThreads` (JavaScript) | The v1 encode path uses its own lazy thread pool and no longer reads `TOKENIZERS_PARALLELISM`. See [Control parallelism](guides/parallelism#control-parallelism). |
 
 ## Rust crate changes
 
 - **Modular workspace**: The engine is split into `tk-encode` (inference), `tk-serialize` (serde-free canonical `2.0` JSON reader/writer), `tk-convert` (`1.0 → 2.0` JSON upgrade), and `bitcannon` (SIMD pre-tokenization). The `tokenizers` umbrella crate re-exports the inference, serialization, and conversion APIs.
 - **Read-only pipeline & free-function loaders**: `tokenizers::Tokenizer` is immutable after loading. Load a `tokenizer.json` with `tokenizers::from_file`, `tokenizers::from_str`, `tokenizers::from_bytes`, or `tokenizers::from_pretrained` (behind `http`) instead of `Tokenizer::from_*` methods. All four upgrade legacy `1.0` files automatically by default.
 - **Opt-in features**: Downloading from the Hub (`http`) and fallback regex matching (`regex`) are opt-in Cargo features. See [Rust features and binary size](guides/rust-binary).
-- **Parallelism**: `tokenizers::parallelism::set_max_threads` and `max_threads` replace `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits. See [Controlling parallelism](guides/parallelism#controlling-parallelism).
+- **Parallelism**: `tokenizers::parallelism::set_max_threads` and `max_threads` replace `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits. See [Control parallelism](guides/parallelism#control-parallelism).
 - **Tighter ID types**: `PaddingParams.pad_type_id` is `u8` (matching `Encoding::type_ids()`) instead of `u32`, and `Unigram::unk_id` / `Unigram::from` use `Option<u32>` instead of `Option<usize>`.
 - **Training**: Training is not re-exported by the `tokenizers` v1 crate yet. A separate `tk-train` (`0.x`) crate exists, but its API is still unstable and expected to break before stable v1 integration.
 

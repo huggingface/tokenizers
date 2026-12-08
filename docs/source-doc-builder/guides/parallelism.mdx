@@ -61,7 +61,7 @@ When an encode call crosses those thresholds, the planner divides the work acros
   </div>
 </div>
 
-## Controlling parallelism
+## Control parallelism
 
 By default, Tokenizers uses up to the number of CPU cores available to your process (`std::thread::available_parallelism()`). You can read or change this process-wide limit at runtime across Python, Rust, and native JavaScript (Node.js, Bun, Deno).
 
@@ -116,7 +116,7 @@ setMaxThreads(null); // restore the default (undefined or no argument also works
 </hfoption>
 </hfoptions>
 
-### Migrating from `TOKENIZERS_PARALLELISM`
+### Migrate from `TOKENIZERS_PARALLELISM`
 
 In `0.x`, setting `TOKENIZERS_PARALLELISM=false` disabled multi-threading to silence fork warnings. In v1, **`TOKENIZERS_PARALLELISM` and `RAYON_RS_NUM_THREADS` no longer control encoding**; the encode path uses its own dedicated thread pool rather than Rayon's global pool, and forked processes fall back to serial encoding automatically instead of deadlocking.
 
@@ -171,7 +171,7 @@ Here is what that means in practice:
 - **Encode a large input in the parent, *then* fork**: The parent already owns the thread pool. Forked children deliberately run **serially** on their own thread instead of trying to start new threads after `fork()`. This guarantees forked children **never deadlock** on locks held by parent threads. When you run many worker processes (for example, 16 to 32 workers), serial encoding inside each worker also avoids thread oversubscription and delivers higher total throughput.
 - **`spawn` or `forkserver`**: Every worker starts as a fresh process with no inherited threads, so every worker gets its own thread pool.
 
-### Avoiding repeated compilation when pickling
+### Avoid repeated compilation when pickling
 
 Every `tokenizers` class can be pickled. However, pickling a `CompiledTokenizer` sends the bytes of `tokenizer.json`, and **unpickling runs `.compile()` again** (which can take a second or more for a large vocabulary).
 

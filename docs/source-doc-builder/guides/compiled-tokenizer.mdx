@@ -53,7 +53,7 @@ Assigning a component to a `Tokenizer` shares it. If you assign the same normali
 
 ## Pickling recompiles
 
-Pickling a `CompiledTokenizer` stores its `tokenizer.json`, and unpickling it runs `compile()` again. Unpickle a compiled tokenizer once per process, not once per task. [Avoiding repeated compilation when pickling](parallelism#avoiding-repeated-compilation-when-pickling) shows how to set up a worker pool so each worker compiles once.
+Pickling a `CompiledTokenizer` stores its `tokenizer.json`, and unpickling it runs `compile()` again. Unpickle a compiled tokenizer once per process, not once per task. [Avoid repeated compilation when pickling](parallelism#avoid-repeated-compilation-when-pickling) shows how to set up a worker pool so each worker compiles once.
 
 ## Rust and JavaScript use a single object
 
