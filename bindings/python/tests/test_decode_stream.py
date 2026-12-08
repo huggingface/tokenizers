@@ -1,6 +1,6 @@
 import pytest
 
-from tokenizers.decoders import DecodeStream
+from tokenizers import DecodeStream
 
 TEXT = "Hello, streaming 世界"
 
