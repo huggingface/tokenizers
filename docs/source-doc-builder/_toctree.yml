@@ -42,7 +42,7 @@
 
 - title: API Reference
   sections:
-  - title: Python
+  - title: Python API Reference
     sections:
     - local: api/python/tokenizer
       title: Tokenizer and Encoding
@@ -59,8 +59,8 @@
     - local: api/python/decoders
       title: Decoders
   - local: api/rust
-    title: Rust API
+    title: Rust API Reference
   - local: api/node
-    title: Node.js API
+    title: Node.js API Reference
   - local: api/wasm
-    title: WebAssembly API
+    title: WebAssembly API Reference
