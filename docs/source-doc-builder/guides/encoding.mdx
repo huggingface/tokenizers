@@ -81,8 +81,6 @@ const tokens = tokenizer.tokenize("Hello, world!");
 </hfoption>
 </hfoptions>
 
-To inspect how a tokenizer splits text into subword tokens without decoding back to a string, use `tokenize` (or [`decode_tokens`](decoding#decode-vs-decode_tokens) on an existing sequence of IDs).
-
 ## Counting tokens
 
 To count how many tokens a prompt uses (for example, to check an LLM context window limit), encode the text and read the length of `ids`:
