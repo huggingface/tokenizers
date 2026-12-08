@@ -2,8 +2,6 @@
 //! Building it from a vocabulary and a merge list, and recovering the config back out of it, live
 //! in `serialization`. Conversion to symbols lives in `convert`; the merge engines are
 //! `merge_multipass` and `merge_hot_cold_queue`.
-use std::collections::HashMap;
-
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
@@ -112,11 +110,9 @@ impl BPE {
         self.vocab.get_bytes(&bytes)
     }
 
-    /// `{token: id}`, with each token as [`Self::id_to_token`] spells it.
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
-        let ids = 0..self.vocab.id_space() as u32;
-        ids.filter_map(|id| Some((self.id_to_token(id)?, id)))
-            .collect()
+    /// Iterate over `(token, id)` entries, with each token as [`Self::id_to_token`] spells it.
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        (0..self.vocab.id_space() as u32).filter_map(|id| Some((self.id_to_token(id)?, id)))
     }
 
     pub(crate) fn get_vocab_size(&self) -> usize {

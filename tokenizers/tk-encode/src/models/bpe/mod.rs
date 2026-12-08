@@ -1,5 +1,6 @@
 //! [Byte Pair Encoding](https://www.aclweb.org/anthology/P16-1162/) model.
 use ahash::AHashMap;
+use std::collections::HashMap;
 
 mod convert;
 mod fold;
@@ -15,7 +16,7 @@ mod tests;
 
 pub type Pair = (u32, u32);
 /// Token string -> external id, as the model file declares it.
-pub type Vocab = AHashMap<String, u32>;
+pub type Vocab = HashMap<String, u32>;
 /// Merge pairs as token strings, highest priority first.
 pub type Merges = Vec<(String, String)>;
 /// Merge pair (external ids) -> (rank, external id of the merged token).

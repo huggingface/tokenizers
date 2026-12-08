@@ -94,7 +94,7 @@ pub fn to_json(tokenizer: &Tokenizer) -> Result<String> {
     // Which token plays which role, so this file can stand in for a `tokenizer_config.json`.
     out.key("role_to_token");
     let roles = tokenizer.get_role_to_token();
-    if roles.is_empty() {
+    if roles.len() == 0 {
         out.null();
     } else {
         out.obj_open();

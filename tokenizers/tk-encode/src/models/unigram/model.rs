@@ -8,7 +8,6 @@ use crate::{
     tokenizer::Result,
 };
 use crate::{utils::cache::DEFAULT_CACHE_CAPACITY, vocab::bucket_vocab_store::BucketVocabStore};
-use std::collections::HashMap;
 
 use std::convert::TryInto;
 
@@ -370,8 +369,8 @@ impl<'a> Iterator for UnigramIterator<'a> {
 /// `Model` trait; that trait had no implementor left that needed polymorphism, so they are
 /// plain inherent methods now and every call site is unchanged.
 impl Unigram {
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
-        self.token_to_ids.content().into_iter().collect()
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        self.token_to_ids.content().into_iter()
     }
 
     pub fn get_vocab_size(&self) -> usize {

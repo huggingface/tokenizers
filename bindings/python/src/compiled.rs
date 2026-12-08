@@ -291,11 +291,9 @@ impl CompiledTokenizer {
                 .pipeline
                 .get_added_vocabulary()
                 .get_added_tokens_decoder();
-            // The core returns a HashMap, which has no order. A BTreeMap sorts it by id.
-            let by_id: BTreeMap<u32, AddedToken> = decoder
-                .into_iter()
-                .map(|(id, token)| (id, token.into()))
-                .collect();
+            // Collect into a BTreeMap so the dict is sorted by id.
+            let by_id: BTreeMap<u32, AddedToken> =
+                decoder.map(|(id, token)| (id, token.into())).collect();
             PyResult::Ok(by_id.into_pyobject(py)?.unbind())
         })?;
         Ok(AddedTokens(added_tokens.bind(py).copy()?))
@@ -321,7 +319,7 @@ impl CompiledTokenizer {
     #[pyo3(signature = (with_added_tokens=true))]
     fn get_vocab(&self, py: Python<'_>, with_added_tokens: bool) -> HashMap<String, u32> {
         // py.detach releases the GIL while the Rust code runs.
-        py.detach(|| self.pipeline.get_vocab(with_added_tokens))
+        py.detach(|| self.pipeline.get_vocab(with_added_tokens).collect())
     }
 
     /// Returns the size of the vocabulary.
