@@ -92,6 +92,13 @@ tokenizer.save("my-tokenizer.json", pretty=True)
 json_str = tokenizer.to_str(pretty=False)
 ```
 
+## Training a tokenizer
+
+Python training bindings (`tokenizers.trainers`, such as `BpeTrainer` and `WordPieceTrainer`) are not included in the initial v1 release. To train a new vocabulary today:
+
+- **In Rust**, depend on the standalone [`tk-train`](https://docs.rs/tk-train/latest/tk_train/) (`0.x`, unstable) crate directly. See the [Rust API reference](../api/rust#workspace-crates).
+- **In Python**, use a `0.x` release of `tokenizers` to train and save a `tokenizer.json`, then load it in v1—legacy `1.0` `tokenizer.json` files upgrade automatically on load. See [The tokenizer.json format](tokenizer-json) and [Migrating to Tokenizers v1](../migration#features-still-landing-in-v1).
+
 ## Next steps
 
 - Learn what each component does in [The tokenization pipeline](pipeline).

@@ -18,4 +18,4 @@ api/trainers: guides/build
 api/visualizer: guides/encoding
 guides/training: guides/build
 guides/deployment: guides/rust-binary
-api/c: index
+api/c: migration

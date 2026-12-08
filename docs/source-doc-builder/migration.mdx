@@ -97,3 +97,7 @@ When you load an older `1.0` `tokenizer.json`, Tokenizers converts it to the can
 
 - **Node.js (`tokenizers`)**: Load from the Hub with `await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B")`, which returns a `Promise`. `Tokenizer.fromString` is renamed `Tokenizer.fromJson`. `Encoding` properties (`ids`, `typeIds`, `attentionMask`) are now `Uint32Array`s instead of plain JS arrays, options use camelCase (`addSpecialTokens`, `padId`, `maxLength`), and thread-pool parallelism is controlled with [`getMaxThreads` / `setMaxThreads`](api/node#parallelism).
 - **WebAssembly (`tokenizers-wasm`)**: Brand-new browser package with SIMD128 acceleration, `Tokenizer.fromPretrained`, and explicit memory cleanup via `using` / `.free()`.
+
+## Other bindings (C / C++)
+
+C and C++ bindings are not included in v1 yet. Use the [Rust crate](getting-started/rust) directly for native applications without Python or Node.js.
