@@ -24,7 +24,7 @@ If you use a bundler such as Vite, Webpack, Rollup, or esbuild, make sure your t
 
 ## Load and cache `tokenizer.json` in the browser
 
-`Tokenizer.fromPretrained` fetches `tokenizer.json` from the Hugging Face Hub on every call and does not keep a cache of its own. To avoid re-downloading a multi-megabyte vocabulary on every page load:
+`Tokenizer.fromPretrained` fetches `tokenizer.json` from the Hugging Face Hub on every call and doesn't keep a cache of its own. To avoid re-downloading a multi-megabyte vocabulary on every page load:
 
 - **Reuse one `Tokenizer` instance** across calls instead of recreating it per request.
 - **Serve `tokenizer.json` from your own origin or CDN** and load it with `Tokenizer.fromJson`:

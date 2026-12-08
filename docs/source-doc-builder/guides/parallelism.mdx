@@ -22,7 +22,7 @@ Coordinating threads has a small fixed overhead. For tiny inputs, encoding direc
 When an encode call crosses those thresholds, the planner divides the work across threads in four steps:
 
 1. **Split large sequences into chunks**: Short sequences stay intact as one chunk. Long sequences (≥ 16 KiB) are split along special-token boundaries into smaller `SequenceChunk`s so even a single huge document can run across multiple cores.
-2. **Schedule large chunks first**: Chunks ≥ 8 KiB are moved to the front of the work list so a single huge chunk does not start late and become a tail straggler.
+2. **Schedule large chunks first**: Chunks ≥ 8 KiB are moved to the front of the work list so a single huge chunk doesn't start late and become a tail straggler.
 3. **Group tiny chunks into tasks**: Small chunks are packed into tasks of at least 8 KiB each so worker threads process meaningful batches of bytes instead of contending on an atomic counter for every short sentence.
 4. **Lock-free work pulling + caller participation**: Worker threads pull tasks via a cache-padded atomic cursor, each using its own reusable scratch buffers (`ScratchPool`, skipping busy sub-pools via `try_lock` rather than blocking). The calling thread also pulls and encodes tasks while waiting for results instead of sitting idle.
 
@@ -150,7 +150,7 @@ Keep these operations off latency-sensitive event loops or background threads if
 
 - **`Encoding.ids`, `Encoding.type_ids`, `Encoding.attention_mask`**: Each property allocates a new Python `list[int]` while holding the GIL. For large sequences or batches going into PyTorch/NumPy/JAX, use the [**DLPack properties**](encoding#dlpack-interoperability-with-ml-libraries) (`ids_dlpack`, `type_ids_dlpack`, `attention_mask_dlpack`) instead.
 - **`CompiledTokenizer.encode_batch()` input/output boundary**: Extremely large batches (tens of thousands of strings in one call) spend time converting Python `str` objects before `py.detach()` and creating Python `Encoding` wrappers afterwards. Splitting into moderate batch chunks keeps GIL hold times short.
-- **`DecodeStream.step()`**: Does not release the GIL (typically sub-microsecond per token).
+- **`DecodeStream.step()`**: Doesn't release the GIL (typically sub-microsecond per token).
 
 ## Multiprocessing and `fork()` in Python
 

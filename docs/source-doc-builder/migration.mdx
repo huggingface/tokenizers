@@ -57,9 +57,9 @@ short = compiled.encode("Hello, world!", truncation=Truncation(max_length=16))
 - `Encoding` now provides `ids_dlpack`, `type_ids_dlpack`, and `attention_mask_dlpack` for PyTorch, NumPy, and JAX. See [DLPack interoperability](guides/encoding#dlpack-interoperability-with-ml-libraries).
 - `TOKENIZERS_PARALLELISM` no longer controls encoding. See the table below.
 
-### Features still landing in v1
+### 0.x features not in v1
 
-Some `0.x` features are not in the initial v1 builds yet and are planned to return:
+These `0.x` features aren't included in v1:
 
 - **Offsets / alignment tracking** (`encoding.offsets`, `word_ids`, `sequence_ids`)
 - **Windowing / stride** in truncation (`stride` and overflowing tokens)
@@ -90,7 +90,7 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 - **Opt-in features**: Downloading from the Hub (`http`) and fallback regex matching (`regex`) are opt-in Cargo features. See [Rust features and binary size](guides/rust-binary).
 - **Parallelism**: `tokenizers::parallelism::set_max_threads` and `max_threads` replace `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits. See [Control parallelism](guides/parallelism#control-parallelism).
 - **Tighter ID types**: `PaddingParams.pad_type_id` is `u8` (matching `Encoding::type_ids()`) instead of `u32`, and `Unigram::unk_id` / `Unigram::from` use `Option<u32>` instead of `Option<usize>`.
-- **Training**: Training is not re-exported by the `tokenizers` v1 crate yet. A separate `tk-train` (`0.x`) crate exists, but its API is still unstable and expected to break before stable v1 integration.
+- **Training**: Training isn't re-exported by the `tokenizers` v1 crate. A separate `tk-train` (`0.x`) crate exists, but its API is unstable and expected to break.
 
 ## JavaScript changes
 

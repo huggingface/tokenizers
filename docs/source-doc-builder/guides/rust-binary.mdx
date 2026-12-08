@@ -33,7 +33,7 @@ tokenizers = { version = "1.0.0-rc.5", default-features = false, features = ["bp
 | `serialize` | Yes | Writing a tokenizer back out as JSON (`to_json`). Reading canonical JSON is always built. |
 | `convert` | Yes | Loads older `1.0` `tokenizer.json` files by upgrading them in memory (pulls in `tk-convert` and `serde_json`). Turn off for a smaller, serde-free build that only reads `2.0` files. |
 | `http` | No | Loads `tokenizer.json` directly from the Hugging Face Hub (`from_pretrained`). |
-| `regex` | No | Fallback regex engine (`fancy-regex`) for custom regex patterns in `Split` and `Replace` that are not covered by `bitcannon`'s built-in grammars. Plain literal patterns work without it. |
+| `regex` | No | Fallback regex engine (`fancy-regex`) for custom regex patterns in `Split` and `Replace` that aren't covered by `bitcannon`'s built-in grammars. Plain literal patterns work without it. |
 
 ### Minimal release builds
 
