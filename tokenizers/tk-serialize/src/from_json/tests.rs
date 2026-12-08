@@ -371,3 +371,14 @@ fn a_unigram_score_is_serdes_f64_one_ulp_off_the_correctly_rounded_one() {
         "the score must sit exactly one ULP from the f32 the file encodes"
     );
 }
+
+#[test]
+fn invalid_json_error_downcasts_to_json_error() {
+    let Err(err) = from_json("{not valid json") else {
+        panic!("expected invalid JSON to fail");
+    };
+    assert!(
+        err.is::<crate::json::Error>(),
+        "expected crate::json::Error, got: {err}"
+    );
+}
