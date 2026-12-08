@@ -181,7 +181,7 @@ When a language model generates text, it emits **one token ID at a time**. Calli
 1. **Multi-byte characters**: Emojis (`😁`) and many non-Latin characters take 2 to 4 bytes in UTF-8 and are often split across multiple tokens. Decoding the first half alone produces an invalid replacement character (`U+FFFD`).
 2. **Context-dependent spacing**: Decoders such as `Metaspace` (`▁`) or `WordPiece` (`##`) decide whether to insert or drop a leading space based on what came before the current token.
 
-`DecodeStream` solves both problems. Feed it each new token ID as it arrives via `.step(...)`:
+`DecodeStream` solves both problems (see the [`DecodeStream` Python API](../api/python/decoders#tokenizers.decoders.DecodeStream)). Feed it each new token ID as it arrives via `.step(...)`:
 
 - While the output ends on an incomplete character, `step` buffers the token and returns `None`.
 - As soon as the character is complete, `step` returns only the **newly completed text delta**.
@@ -276,3 +276,9 @@ for next_id in generated_ids:
     if chunk is not None:
         print(chunk, end="", flush=True)
 ```
+
+## Next steps
+
+- Configure padding, truncation, and DLPack tensors in [Encoding, padding, and truncation](encoding).
+- See how decoders reverse each pipeline stage in [The tokenization pipeline](pipeline#decoding).
+- Browse every built-in decoder in the [Python Decoders API](../api/python/decoders), [Rust API](../api/rust), [Node.js API](../api/node), or [WebAssembly API](../api/wasm).

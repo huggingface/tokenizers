@@ -122,7 +122,7 @@ To disable or cap multi-threading in v1, call `set_max_threads(1)` (Python / Rus
 
 ## Python GIL release mechanics and threading
 
-In Python, `CompiledTokenizer` is immutable and safe to share across as many Python `threading.Thread` workers as you want. It also supports **free-threaded Python (3.13+)** (`Py_GIL_DISABLED`).
+In Python, [`CompiledTokenizer`](compiled-tokenizer) is immutable and safe to share across as many Python `threading.Thread` workers as you want. It also supports **free-threaded Python (3.13+)** (`Py_GIL_DISABLED`).
 
 ### When the GIL is released
 
@@ -146,7 +146,7 @@ Before entering heavy Rust work, the Python bindings call PyO3's `py.detach()`, 
 
 Keep these operations off latency-sensitive event loops or background threads if you have large vocabularies or very large batches:
 
-- **`Encoding.ids`, `Encoding.type_ids`, `Encoding.attention_mask`**: Each property allocates a new Python `list[int]` while holding the GIL. For large sequences or batches going into PyTorch/NumPy/JAX, use the **DLPack properties** (`ids_dlpack`, `type_ids_dlpack`, `attention_mask_dlpack`) instead.
+- **`Encoding.ids`, `Encoding.type_ids`, `Encoding.attention_mask`**: Each property allocates a new Python `list[int]` while holding the GIL. For large sequences or batches going into PyTorch/NumPy/JAX, use the [**DLPack properties**](encoding#dlpack-interoperability-with-ml-libraries) (`ids_dlpack`, `type_ids_dlpack`, `attention_mask_dlpack`) instead.
 - **`CompiledTokenizer.encode_batch()` input/output boundary**: Extremely large batches (tens of thousands of strings in one call) spend time converting Python `str` objects before `py.detach()` and creating Python `Encoding` wrappers afterwards. Splitting into moderate batch chunks keeps GIL hold times short.
 - **`DecodeStream.step()`**: Does not release the GIL (typically sub-microsecond per token).
 
@@ -218,3 +218,9 @@ if __name__ == "__main__":
     ) as pool:
         encoded = list(pool.imap(encode, texts, chunksize=32))
 ```
+
+## Next steps
+
+- Understand why `compile()` is immutable and thread-safe in [Tokenizer and CompiledTokenizer](compiled-tokenizer).
+- Avoid Python list allocation overhead with DLPack in [Encoding, padding, and truncation](encoding#dlpack-interoperability-with-ml-libraries).
+- Configure Rust Cargo features and SIMD kernels in [Rust features and binary size](rust-binary).

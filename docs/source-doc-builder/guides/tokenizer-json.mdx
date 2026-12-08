@@ -39,7 +39,7 @@ The upgrade happens in memory and doesn't change the file on disk.
 
 ## Convert a file ahead of time
 
-Convert a file ahead of time when you want to ship only `2.0` files, for example to build Rust without the `convert` feature. In Python, load the file and save it again. [`save`](../api/python/tokenizer#tokenizers.Tokenizer.save) always writes `2.0`:
+Convert a file ahead of time when you want to ship only `2.0` files, for example to [build Rust without the `convert` feature](rust-binary#drop-legacy-file-support). In Python, load the file and save it again. [`save`](../api/python/tokenizer#tokenizers.Tokenizer.save) always writes `2.0`:
 
 ```python
 from tokenizers import Tokenizer
@@ -66,3 +66,9 @@ The most common cases are:
 See [`ConvertError`](https://github.com/huggingface/tokenizers/blob/main/tokenizers/tk-convert/src/convert.rs) for every error the upgrade can raise.
 
 To use one of these tokenizers, edit the `tokenizer.json` so the pipeline has a `2.0` equivalent, then check that the new file encodes your text to the same token IDs as the original under `0.x`.
+
+## Next steps
+
+- Edit components and save a `2.0` file in [Build and edit a custom tokenizer](build).
+- Shrink your Rust binary by disabling `convert` in [Rust features and binary size](rust-binary#drop-legacy-file-support).
+- Review every breaking change in [Migrating to Tokenizers v1](../migration).

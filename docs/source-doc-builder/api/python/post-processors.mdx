@@ -1,6 +1,6 @@
 # Tokenizers Python API: Post-processors
 
-Post-processors insert framing special tokens (such as `[CLS]` and `[SEP]`) and assign `type_ids` to single sequences and pairs.
+Post-processors insert framing special tokens (such as `[CLS]` and `[SEP]`) and assign `type_ids` to single sequences and pairs. See [Post-processing](../../guides/pipeline#post-processing) for how this stage finishes an `Encoding`.
 
 Every post-processor is expressed as a `TemplateProcessing`. Legacy post-processors (`BertProcessing`, `RobertaProcessing`, `ByteLevel`, and `Sequence`) were alternate spellings of templates, so legacy `tokenizer.json` files using them are automatically rewritten into `TemplateProcessing` on load.
 

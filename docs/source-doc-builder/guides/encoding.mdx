@@ -437,3 +437,9 @@ type_ids_np = np.from_dlpack(encoding.type_ids_dlpack)
 ```
 
 Each DLPack read copies the underlying Rust buffer into a contiguous `int64` array owned by the target library, avoiding Python object boxing completely.
+
+## Next steps
+
+- Turn token IDs back into text or stream LLM output in [Decoding and streaming](decoding).
+- Tune CPU threading and Python `multiprocessing` in [Parallelism and multiprocessing](parallelism).
+- See all encoding parameters in the [Python Tokenizer and Encoding API](../api/python/tokenizer), [Node.js API](../api/node), or [WebAssembly API](../api/wasm).
