@@ -532,14 +532,19 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
     Ok(())
 }
 
-/// A `ByteLevel` pre-tokenizer says two things, and only one of them is about splitting.
+/// Unpacks a legacy `ByteLevel` pre-tokenizer into v1's separate pieces.
 ///
-/// The byte map is a property of the vocabulary, so it becomes `"byte_level": true` on the model.
-/// What is left is the split it asked for: the GPT-2 regex when `use_regex` (the default), and
-/// nothing at all when not.
+/// In the old format, `ByteLevel` bundled three jobs into one pre-tokenizer:
+/// 1. Byte-mapping raw UTF-8 bytes into a fixed alphabet of 256 printable characters, which moves
+///    onto the BPE model as `"byte_level": true` and always runs last (after all pre-tokenizers).
+/// 2. Splitting with the GPT-2 regex when `use_regex` is true (the default), which becomes a plain
+///    `Split` pre-tokenizer.
+/// 3. Optionally prepending a leading space (`add_prefix_space`), which becomes a `PrefixSpace`
+///    piece normalizer.
 ///
-/// v1 applies the byte map after every pre-tokenizer. Each member after the `ByteLevel` is
-/// rewritten to cut the raw text where it cut the byte-mapped text (see [`raw_text_cut`]).
+/// Because byte-mapping now runs last, any pre-tokenizer that came *after* `ByteLevel` has to move
+/// *before* it and run on raw text instead of byte-mapped text. We only allow that when
+/// [`raw_text_cut`] can guarantee identical output.
 fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), ConvertError> {
     let Some(pretok) = root.get("pre_tokenizer") else {
         return Ok(());
@@ -567,7 +572,8 @@ fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), C
 
     let byte_level = &members[at];
     let prefix_space = adds_prefix_space(byte_level);
-    // `PrefixSpace` adds one space per piece of text, where `ByteLevel` added one per pre-token.
+    // `PrefixSpace` adds one space to the whole input, whereas `ByteLevel` added one to every
+    // chunk already split by other pre-tokenizers. If `ByteLevel` isn't alone, those diverge.
     if prefix_space && members.len() > 1 {
         return Err(ConvertError::ByteLevelAddPrefixSpace);
     }
@@ -600,9 +606,10 @@ fn adds_prefix_space(byte_level: &Value) -> bool {
     byte_level.get("add_prefix_space").and_then(Value::as_bool) == Some(true)
 }
 
-/// The `Split` a `ByteLevel` pre-tokenizer cuts with before its byte map, if any.
+/// Returns the GPT-2 regex `Split` that `ByteLevel` ran before byte-mapping, if any.
 ///
-/// `use_regex` defaults to true, which is what gpt2 and roberta rely on.
+/// `use_regex` defaults to true (used by GPT-2, RoBERTa, etc.). When false, `ByteLevel` did no
+/// splitting of its own.
 fn regex_split_of(byte_level: &Value) -> Option<Value> {
     match byte_level
         .get("use_regex")
@@ -620,11 +627,15 @@ fn regex_split_of(byte_level: &Value) -> Option<Value> {
     }
 }
 
-/// The member that cuts the raw text where `member` cuts the byte-mapped text, if there is one.
+/// Rewrites a pre-tokenizer that ran *after* `ByteLevel` (on byte-mapped text) into one that runs
+/// *before* byte-mapping (on raw text) with the same effect, if possible.
 ///
-/// The byte map keeps ASCII digits as they are and turns no other byte into one. A `Split` on
-/// `[0-9]` patterns therefore cuts in the same places before and after the map. A `Digits`
-/// becomes such a `Split` when [`vocab_joins_across_numeric_bytes`] allows.
+/// Two cases are safe:
+/// - A `Split` matching only ASCII `[0-9]` sequences: the byte map leaves `'0'`–`'9'` untouched
+///   and never maps any other byte into them, so it cuts in the exact same places on raw text.
+/// - A `Digits` pre-tokenizer: can be rewritten into a `[0-9]` `Split` whenever
+///   [`vocab_joins_across_numeric_bytes`] confirms the model's vocab cannot merge across the few
+///   extra non-ASCII cuts `Digits` would make on byte-mapped text.
 fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
     match component_type(member) {
         Some("Split") if is_ascii_digit_pattern(member) => Some(member.clone()),
@@ -649,7 +660,8 @@ fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
     }
 }
 
-/// Whether `member` is a `Split` whose pattern is one or more `[0-9]`.
+/// Returns whether `member` is a regex `Split` matching only one or more `[0-9]` (e.g. `[0-9]`,
+/// `[0-9][0-9]`).
 fn is_ascii_digit_pattern(member: &Value) -> bool {
     let pattern = member
         .get("pattern")
@@ -659,18 +671,25 @@ fn is_ascii_digit_pattern(member: &Value) -> bool {
     !pattern.is_empty() && pattern.replace("[0-9]", "").is_empty()
 }
 
-/// The characters the byte map makes from bytes `B2 B3 B9 BC BD BE`, and the only non-ASCII
-/// ones it makes that `Digits` matches.
+/// The only non-ASCII characters in the 256-symbol byte-map alphabet that Unicode considers
+/// numeric (and thus that `Digits` matches).
+///
+/// They come from raw UTF-8 bytes `0xB2`, `0xB3`, `0xB9`, `0xBC`, `0xBD`, `0xBE`, which only ever
+/// appear inside multi-byte UTF-8 characters (such as accented letters, emojis, or CJK text).
 const NUMERIC_MAPPED_BYTES: [char; 6] = ['²', '³', '¹', '¼', '½', '¾'];
 
-/// Whether a token of the model joins one of [`NUMERIC_MAPPED_BYTES`] to another character,
-/// or to anything at all when `individual`.
+/// Returns whether skipping `Digits`'s cuts around [`NUMERIC_MAPPED_BYTES`] could change BPE's
+/// output token IDs.
 ///
-/// Those bytes only occur inside multi-byte characters, so after the byte map `Digits` cuts
-/// characters apart, which a `Split` on the raw text cannot do. When no token crosses such a cut,
-/// BPE cannot build one, and the ids are the same without the cut.
+/// Because those 6 bytes only appear inside multi-byte UTF-8 characters, `Digits` running after
+/// `ByteLevel` slices right through the middle of those characters—something a raw-text `[0-9]`
+/// `Split` cannot do. However, a cut only changes BPE's output if BPE could actually merge across
+/// it. If no token in the vocab pairs one of these 6 symbols with a neighbor across a `Digits`
+/// boundary (any neighbor when `individual`, or any character outside those 6 otherwise), BPE
+/// produces the exact same token IDs without those cuts.
 fn vocab_joins_across_numeric_bytes(model: &Value, individual: bool) -> bool {
-    // An affix marks where a word starts or ends, so every cut shows in the ids.
+    // Word-boundary markers (like `##` or `</w>`) are injected at every pre-tokenizer cut, so
+    // dropping any cut changes the tokens even if BPE never merges across it.
     let has_affix = ["continuing_subword_prefix", "end_of_word_suffix"]
         .iter()
         .any(|key| model.get(key).is_some_and(|v| !v.is_null()));
