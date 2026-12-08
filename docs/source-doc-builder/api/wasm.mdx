@@ -90,6 +90,8 @@ export interface PretrainedOptions {
 
 ## `EncodeOptions`, `Padding`, and `Truncation`
 
+`tokenizers-wasm` accepts the same per-call `EncodeOptions`, `Padding`, and `Truncation` shapes and defaults as the [Node.js API](node#encodeoptions):
+
 ```ts
 export type Direction = "left" | "right";
 export type Strategy = "longest_first" | "only_first" | "only_second";
@@ -117,9 +119,12 @@ export interface Truncation {
 }
 ```
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `addSpecialTokens` | `true` | Whether the post-processor inserts framing special tokens. |
-| `encodeSpecialTokens` | `false` | Whether special tokens written in input text go through the model (`true`) or match as added tokens (`false`). |
-| `padding` | Tokenizer config | Padding overrides for this call (`false` disables padding). Omitted fields take their defaults (`direction: "right"`, `padId: 0`, `padTypeId: 0`, `padToken: "[PAD]"`). |
-| `truncation` | Tokenizer config | Truncation overrides for this call (`false` disables truncation). Requires `maxLength`; `strategy` defaults to `"longest_first"`, `direction` to `"right"`. |
+See the [Node.js `EncodeOptions`, `Padding`, and `Truncation` tables](node#encodeoptions) for every field default, and [Encoding, padding, and truncation](../guides/encoding) for usage examples.
+
+## Differences from the Node.js package
+
+Compared to the native [`tokenizers` Node.js package](node), `tokenizers-wasm`:
+
+- Adds explicit WebAssembly memory cleanup via `free()` and `[Symbol.dispose]()` (`using`).
+- Runs single-threaded with WebAssembly SIMD128 (no `getMaxThreads` / `setMaxThreads`).
+- Omits filesystem and Node-only buffer APIs (`fromFile`, `encodeBytesInto`) and does not read `HF_TOKEN` or `HF_ENDPOINT` environment variables.
