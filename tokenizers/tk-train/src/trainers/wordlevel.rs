@@ -3,7 +3,6 @@ use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::convert::Infallible;
 use tk_encode::Result;
 use tk_encode::models::wordlevel::WordLevel;
 use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
@@ -24,8 +23,7 @@ pub struct WordLevelTrainer {
     words: AHashMap<String, u64>,
 }
 
-/// Builds a [`WordLevelTrainer`]. Every field has a default, so `build` cannot fail -- the
-/// [`Infallible`] error is kept only so callers can go on writing `.build().unwrap()`.
+/// Builds a [`WordLevelTrainer`]. Every field has a default, so `build` is infallible.
 #[derive(Debug, Clone, Default)]
 pub struct WordLevelTrainerBuilder {
     min_frequency: Option<u64>,
@@ -55,20 +53,20 @@ impl WordLevelTrainerBuilder {
         self
     }
 
-    pub fn build(&self) -> std::result::Result<WordLevelTrainer, Infallible> {
-        Ok(WordLevelTrainer {
+    pub fn build(&self) -> WordLevelTrainer {
+        WordLevelTrainer {
             min_frequency: self.min_frequency.unwrap_or(0),
             vocab_size: self.vocab_size.unwrap_or(30_000),
             show_progress: self.show_progress.unwrap_or(true),
             special_tokens: self.special_tokens.clone().unwrap_or_default(),
             words: AHashMap::new(),
-        })
+        }
     }
 }
 
 impl Default for WordLevelTrainer {
     fn default() -> Self {
-        Self::builder().build().unwrap()
+        Self::builder().build()
     }
 }
 

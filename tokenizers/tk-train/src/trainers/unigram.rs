@@ -5,7 +5,6 @@ use log::debug;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::convert::Infallible;
 use std::convert::TryInto;
 use tk_encode::Result;
 use tk_encode::models::unigram::{lattice::Lattice, model::Unigram};
@@ -66,8 +65,7 @@ pub struct UnigramTrainer {
     words: AHashMap<String, u32>,
 }
 
-/// Builds a [`UnigramTrainer`]. Every field has a default, so `build` cannot fail -- the
-/// [`Infallible`] error is kept only so callers can go on writing `.build().unwrap()`.
+/// Builds a [`UnigramTrainer`]. Every field has a default, so `build` is infallible.
 #[derive(Debug, Clone, Default)]
 pub struct UnigramTrainerBuilder {
     show_progress: Option<bool>,
@@ -133,8 +131,8 @@ impl UnigramTrainerBuilder {
         self
     }
 
-    pub fn build(&self) -> std::result::Result<UnigramTrainer, Infallible> {
-        Ok(UnigramTrainer {
+    pub fn build(&self) -> UnigramTrainer {
+        UnigramTrainer {
             show_progress: self.show_progress.unwrap_or(true),
             vocab_size: self.vocab_size.unwrap_or(8000),
             n_sub_iterations: self.n_sub_iterations.unwrap_or(2),
@@ -145,13 +143,13 @@ impl UnigramTrainerBuilder {
             max_piece_length: self.max_piece_length.unwrap_or(16),
             seed_size: self.seed_size.unwrap_or(1_000_000),
             words: self.words.clone().unwrap_or_default(),
-        })
+        }
     }
 }
 
 impl Default for UnigramTrainer {
     fn default() -> Self {
-        Self::builder().build().unwrap()
+        Self::builder().build()
     }
 }
 
@@ -739,8 +737,7 @@ mod tests {
     fn test_unigram_chars() {
         let trainer = UnigramTrainerBuilder::default()
             .show_progress(false)
-            .build()
-            .unwrap();
+            .build();
 
         let sentences = vec![
             ("This is a".to_string(), 1),
@@ -789,8 +786,7 @@ mod tests {
         let trainer = UnigramTrainerBuilder::default()
             .show_progress(false)
             .initial_alphabet(AHashSet::from_iter(vec!['a', 'b', 'c', 'd', 'e', 'f']))
-            .build()
-            .unwrap();
+            .build();
 
         let sentences = vec![("こんにちは友達".to_string(), 1)];
         let required_chars = trainer.required_chars(&sentences);
@@ -815,8 +811,7 @@ mod tests {
                 AddedToken::from("[CLS]", true),
             ])
             .unk_token(Some("[UNK]".into()))
-            .build()
-            .unwrap();
+            .build();
 
         let mut unigram = Unigram::default();
         trainer
@@ -837,8 +832,7 @@ mod tests {
                 AddedToken::from("[UNK]", true),
             ])
             .unk_token(Some("[UNK]".into()))
-            .build()
-            .unwrap();
+            .build();
 
         let mut unigram = Unigram::default();
         trainer
@@ -853,8 +847,7 @@ mod tests {
         // 3. Don't put it there if not needed
         let trainer = UnigramTrainerBuilder::default()
             .show_progress(false)
-            .build()
-            .unwrap();
+            .build();
 
         let mut unigram = Unigram::default();
         trainer
@@ -873,8 +866,7 @@ mod tests {
                 AddedToken::from("[SEP]", true),
                 AddedToken::from("[CLS]", true),
             ])
-            .build()
-            .unwrap();
+            .build();
 
         let mut unigram = Unigram::default();
         trainer
