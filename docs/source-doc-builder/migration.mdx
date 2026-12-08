@@ -13,7 +13,7 @@ This page lists every breaking change, removed component, and replacement so you
 In `0.x`, a single `Tokenizer` object was both editable and used for encoding. In v1, those roles are split:
 
 - **`Tokenizer`** is the editable configuration (components, padding, truncation, added tokens, saving).
-- **`tokenizer.compile()`** builds an immutable **`CompiledTokenizer`** that runs `encode`, `encode_batch`, `tokenize`, `decode`, and `decode_tokens`.
+- **`tokenizer.compile()`** builds an immutable **`CompiledTokenizer`** that runs `encode`, `encode_batch`, `tokenize`, `decode`, `decode_tokens`, and `decode_stream`.
 
 ```python
 # Before (0.x)
@@ -57,6 +57,23 @@ short = compiled.encode("Hello, world!", truncation=Truncation(max_length=16))
 - `Encoding` now provides `ids_dlpack`, `type_ids_dlpack`, and `attention_mask_dlpack` for PyTorch, NumPy, and JAX. See [DLPack interoperability](guides/encoding#dlpack-interoperability-with-ml-libraries).
 - `TOKENIZERS_PARALLELISM` no longer controls encoding. See the table below.
 
+### Bound `DecodeStream`
+
+`DecodeStream` is now bound to a `CompiledTokenizer` at construction, so `step()` takes only the next token ID (or list of IDs):
+
+```python
+# Before (0.x)
+from tokenizers.decoders import DecodeStream
+stream = DecodeStream(skip_special_tokens=True)
+chunk = stream.step(tokenizer, token_id)
+
+# After (v1)
+stream = compiled.decode_stream(skip_special_tokens=True)
+chunk = stream.step(token_id)
+```
+
+You can also construct it directly with `DecodeStream(compiled, ids=..., skip_special_tokens=...)`. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
+
 ### 0.x features not in v1
 
 These `0.x` features aren't included in v1:
@@ -90,6 +107,7 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 - **Opt-in features**: Downloading from the Hub (`http`) and fallback regex matching (`regex`) are opt-in Cargo features. See [Rust features and binary size](guides/rust-binary).
 - **Parallelism**: `tokenizers::parallelism::set_max_threads` and `max_threads` replace `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits. See [Control parallelism](guides/parallelism#control-parallelism).
 - **Tighter ID types**: `PaddingParams.pad_type_id` is `u8` (matching `Encoding::type_ids()`) instead of `u32`, and `Unigram::unk_id` / `Unigram::from` use `Option<u32>` instead of `Option<usize>`.
+- **Bound `DecodeStream`**: `DecodeStream` holds its `Tokenizer` from construction (`tokenizer.decode_stream(prompt, skip_special_tokens)` or `DecodeStream::new(tokenizer.clone(), ...)`), so `step(&[id])` no longer takes a `&Tokenizer` argument. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
 - **Training**: Training isn't re-exported by the `tokenizers` v1 crate. A separate `tk-train` (`0.x`) crate exists, but its API is unstable and expected to break.
 
 ## JavaScript changes

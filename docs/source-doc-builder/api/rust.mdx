@@ -15,7 +15,7 @@ The umbrella `tokenizers` crate re-exports the inference engine, JSON reader/wri
 | **Loaders** | `from_file`, `from_str`, `from_bytes`, `from_pretrained` *(feature: `http`)* | Load a read-only `Tokenizer` from disk, memory, or the Hugging Face Hub, automatically upgrading legacy `1.0` files when `convert` is enabled. Use `from_json` / `from_json_file` for canonical `2.0`-only builds. |
 | **Encoding** | `Tokenizer::encode`, `EncodeOptions`, `Encoding`, `Input`, `Inputs` | Encode single strings, pairs, or batches across threads and inspect `ids()`, `type_ids()`, and `attention_mask()`. |
 | **Padding & truncation** | `PaddingParams`, `PaddingDirection`, `TruncationParams`, `TruncationStrategy`, `TruncationDirection` | Override padding or truncation per `EncodeOptions` call (or disable configured defaults with `without_padding()` / `without_truncation()`). |
-| **Decoding & streaming** | `Tokenizer::decode`, `decode_batch`, `decode_tokens`, `DecodeStream` | Convert token IDs back to text, inspect raw vocabulary strings, or stream LLM token output incrementally. |
+| **Decoding & streaming** | `Tokenizer::decode`, `decode_batch`, `decode_tokens`, `decode_stream`, `DecodeStream` | Convert token IDs back to text, inspect raw vocabulary strings, or stream LLM token output incrementally. |
 | **Parallelism** | `parallelism::max_threads`, `parallelism::set_max_threads` *(feature: `parallelism`)* | Read or cap the process-wide thread pool limit (including the calling thread). |
 | **Serialization & conversion** | `to_json` *(feature: `serialize`)*, `canonicalize_file`, `canonicalize_str` *(feature: `convert`)* | Write canonical `2.0` JSON or upgrade legacy `1.0` `tokenizer.json` files ahead of time. |
 

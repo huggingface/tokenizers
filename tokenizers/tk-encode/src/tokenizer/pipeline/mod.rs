@@ -958,6 +958,13 @@ impl Tokenizer {
             .map(|ids| self.decode(ids, skip_special_tokens))
             .collect()
     }
+
+    /// Creates a [`DecodeStream`] bound to this tokenizer.
+    ///
+    /// The first steps decode `prompt` as context, without returning its text.
+    pub fn decode_stream(&self, prompt: Vec<u32>, skip_special_tokens: bool) -> DecodeStream {
+        DecodeStream::new(self.clone(), prompt, skip_special_tokens)
+    }
 }
 
 /// Decodes a stream of token ids, such as a model's output, into text as the ids arrive.
@@ -971,6 +978,7 @@ impl Tokenizer {
 /// ends with one.
 #[derive(Clone)]
 pub struct DecodeStream {
+    tokenizer: Tokenizer,
     skip_special_tokens: bool,
     ids: Vec<u32>,
     /// The text of `ids[..prefix_index]`. Each decode of `ids` must start with it, and the
@@ -981,11 +989,12 @@ pub struct DecodeStream {
 }
 
 impl DecodeStream {
-    /// Creates a stream that continues `prompt`.
+    /// Creates a stream bound to `tokenizer` that continues `prompt`.
     ///
     /// The first steps decode the prompt ids as context, but never return their text.
-    pub fn new(prompt: Vec<u32>, skip_special_tokens: bool) -> Self {
+    pub fn new(tokenizer: Tokenizer, prompt: Vec<u32>, skip_special_tokens: bool) -> Self {
         Self {
+            tokenizer,
             skip_special_tokens,
             ids: prompt,
             prefix: String::new(),
@@ -997,10 +1006,10 @@ impl DecodeStream {
     ///
     /// Returns `None` while the text ends with an incomplete character. Fails when the decode
     /// changes text that an earlier step already returned.
-    pub fn step(&mut self, tokenizer: &Tokenizer, ids: &[u32]) -> Result<Option<String>> {
-        // `new` has no tokenizer, so the first step decodes the prompt.
+    pub fn step(&mut self, ids: &[u32]) -> Result<Option<String>> {
+        // Decode the prompt lazily on the first step so construction stays infallible.
         if self.prefix.is_empty() && !self.ids.is_empty() {
-            let new_prefix = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            let new_prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
             if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
                 self.prefix = new_prefix;
                 self.prefix_index = self.ids.len();
@@ -1008,7 +1017,7 @@ impl DecodeStream {
         }
 
         self.ids.extend_from_slice(ids);
-        let decoded = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+        let decoded = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
         if decoded.len() <= self.prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
             Ok(None)
         } else {
@@ -1023,7 +1032,7 @@ impl DecodeStream {
             };
             let new_text = new_text.to_owned();
             self.ids.drain(..self.prefix_index);
-            self.prefix = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
             self.prefix_index = self.ids.len();
             Ok(Some(new_text))
         }
