@@ -1,4 +1,4 @@
-# Load a tokenizer from the Hub
+# Load a tokenizer from the Hugging Face Hub
 
 Each binding has a loader that downloads a model repo's `tokenizer.json` from the [Hugging Face Hub](https://huggingface.co/models) and loads it: `from_pretrained` in Python and Rust, and `fromPretrained` in JavaScript. The loaders differ in how they authenticate, where they cache the file, and which options they take. This guide covers private and gated repos, pinned revisions, subfolders, caching, and offline use.
 

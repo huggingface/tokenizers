@@ -1,20 +1,20 @@
 - title: Getting started
   sections:
   - local: index
-    title: 🤗 Tokenizers
+    title: Tokenizers
   - local: getting-started/python
-    title: Python
+    title: Python quickstart
   - local: getting-started/rust
-    title: Rust
+    title: Rust quickstart
   - local: getting-started/javascript
-    title: JavaScript (Node.js & Browser)
+    title: JavaScript (Node.js & WASM)
   - local: migration
-    title: Migrating to v1
+    title: Migrating to Tokenizers v1
 
 - title: Use a tokenizer
   sections:
   - local: guides/hub
-    title: Load from the Hub
+    title: Load from the Hugging Face Hub
   - local: guides/encoding
     title: Encoding, padding, and truncation
   - local: guides/decoding
@@ -27,7 +27,7 @@
   - local: guides/compiled-tokenizer
     title: Tokenizer and CompiledTokenizer
   - local: guides/build
-    title: Build and edit a tokenizer
+    title: Build and edit a custom tokenizer
   - local: guides/tokenizer-json
     title: The tokenizer.json format
 
@@ -38,7 +38,7 @@
   - local: guides/rust-binary
     title: Rust features and binary size
   - local: guides/wasm
-    title: WebAssembly in the browser
+    title: WebAssembly tokenizer in the browser
 
 - title: API Reference
   sections:
@@ -59,8 +59,8 @@
     - local: api/python/decoders
       title: Decoders
   - local: api/rust
-    title: Rust
+    title: Rust API
   - local: api/node
-    title: JavaScript (Node.js)
+    title: Node.js API
   - local: api/wasm
-    title: JavaScript (WebAssembly)
+    title: WebAssembly API
