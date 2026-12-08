@@ -1,6 +1,9 @@
 # Tokenizer and CompiledTokenizer
 
-In Python, Tokenizers v1 splits a tokenizer into two objects. A [`Tokenizer`] is the editable configuration from a `tokenizer.json`. A [`CompiledTokenizer`] is the read-only object that encodes and decodes. You get the second from the first with [`compile`](../api/python/tokenizer#tokenizers.Tokenizer.compile).
+In Python, Tokenizers v1 splits a tokenizer into two objects. A [`Tokenizer`] is the editable
+configuration from a `tokenizer.json`. A [`CompiledTokenizer`] is the read-only object that encodes
+and decodes. You get the second from the first with
+[`compile`](../api/python/tokenizer#tokenizers.Tokenizer.compile).
 
 ```python
 from tokenizers import Tokenizer, Truncation
@@ -50,11 +53,11 @@ Assigning a component to a `Tokenizer` shares it. If you assign the same normali
 
 ## Pickling recompiles
 
-Pickling a `CompiledTokenizer` stores its `tokenizer.json`, and unpickling it runs `compile()` again. Unpickle a compiled tokenizer once per process, not once per task. [Avoiding repeated compilation when pickling](parallelism#avoiding-repeated-compilation-when-pickling) shows how to set up a worker pool so each worker compiles once.
+Pickling a `CompiledTokenizer` stores its `tokenizer.json`, and unpickling it runs `compile()` again. Unpickle a compiled tokenizer once per process, not once per task. [Avoid repeated compilation when pickling](parallelism#avoid-repeated-compilation-when-pickling) shows how to set up a worker pool so each worker compiles once.
 
 ## Rust and JavaScript use a single object
 
-Only the Python package has the two-object split. In Rust, `tokenizers::Tokenizer` is already read-only once loaded. In Node.js and WebAssembly, the `Tokenizer` returned by `fromPretrained` or `fromJson` (or `fromFile` in Node.js) encodes and decodes directly.
+Only the Python package has the two-object split. In Rust, `tokenizers::Tokenizer` is already read-only once loaded. In JavaScript (`tokenizers` for Node.js, Bun, and Deno) and WebAssembly (`tokenizers-wasm`), the `Tokenizer` returned by `fromPretrained` or `fromJson` (or `fromFile` in native JavaScript) encodes and decodes directly.
 
 ## Next steps
 

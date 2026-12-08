@@ -1,6 +1,7 @@
-# Getting started with Python
+# Getting started with Tokenizers in Python
 
-This guide walks you through installing `tokenizers`, loading a tokenizer from the Hugging Face Hub, turning text into token IDs, and turning token IDs back into text.
+This guide walks you through installing `tokenizers`, loading a tokenizer from the Hugging Face Hub,
+turning text into token IDs, and turning token IDs back into text.
 
 ## Installation
 
@@ -53,7 +54,7 @@ compiled = tokenizer.compile()
 
 To load a private or gated repo, pin a revision, or work offline, see [Load a tokenizer from the Hub](../guides/hub).
 
-## Encoding text to tokens
+## Encode text to tokens
 
 Call [`CompiledTokenizer.encode`](../api/python/tokenizer#tokenizers.CompiledTokenizer.encode) to turn a string into an [`Encoding`](../api/python/tokenizer#tokenizers.Encoding):
 
@@ -92,7 +93,7 @@ print(tokens)  # ['Hello', ',', 'Ġworld', '!']
 
 See [Encoding, padding, and truncation](../guides/encoding) for padding, truncation, and passing token IDs to PyTorch, NumPy, or JAX without a Python list.
 
-## Decoding tokens to text
+## Decode tokens to text
 
 Call [`CompiledTokenizer.decode`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode) to turn token IDs back into readable text:
 
@@ -118,8 +119,5 @@ See [Decoding and streaming](../guides/decoding) for token-by-token streaming ou
 ## Next steps
 
 - Learn how text flows through a tokenizer in [The tokenization pipeline](../guides/pipeline).
-- Edit components, add tokens, and save in [Build and edit a tokenizer](../guides/build).
-- Configure padding, truncation, and DLPack in [Encoding, padding, and truncation](../guides/encoding).
-- Decode LLM output token by token in [Decoding and streaming](../guides/decoding).
-- Tune threading and multiprocessing in [Parallelism and multiprocessing](../guides/parallelism).
+- Edit components, add tokens, and save in [Build and edit a custom tokenizer](../guides/build).
 - Browse the full [Python API Reference](../api/python/tokenizer).

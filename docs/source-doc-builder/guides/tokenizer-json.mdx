@@ -1,6 +1,9 @@
 # The tokenizer.json format
 
-A `tokenizer.json` file holds everything needed to rebuild a tokenizer: the model and its vocabulary, the pipeline components, the added tokens, and the default padding and truncation. Tokenizers v1 reads one canonical version of this format, `2.0`. Files written by `0.x` releases are version `1.0`, and v1 upgrades them to `2.0` when it loads them.
+A `tokenizer.json` file holds everything needed to rebuild a tokenizer: the model and its
+vocabulary, the pipeline components, the added tokens, and the default padding and truncation.
+Tokenizers v1 reads one canonical version of this format, `2.0`. Files written by `0.x` releases
+are version `1.0`, and v1 upgrades them to `2.0` when it loads them.
 
 This page explains what changes between the two versions, where the upgrade runs, and which `1.0` files can't be upgraded.
 
@@ -32,14 +35,14 @@ The upgrade is a JSON-to-JSON rewrite. It produces the same tokenizer in the `2.
 Every binding runs the upgrade when it loads a file, so you don't call it yourself:
 
 - In Python, [`Tokenizer.from_file`](../api/python/tokenizer#tokenizers.Tokenizer.from_file), [`Tokenizer.from_str`](../api/python/tokenizer#tokenizers.Tokenizer.from_str), and [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained) upgrade the file.
-- In Node.js and WebAssembly, `Tokenizer.fromJson` and `Tokenizer.fromPretrained` upgrade the file, and so does `Tokenizer.fromFile` in Node.js.
+- In JavaScript (`tokenizers`) and WebAssembly (`tokenizers-wasm`), `Tokenizer.fromJson` and `Tokenizer.fromPretrained` upgrade the file, and so does `Tokenizer.fromFile` in native JavaScript.
 - In Rust, `tokenizers::from_file`, `from_str`, `from_bytes`, and `from_pretrained` upgrade the file when the `convert` feature is on, which it is by default. Without `convert`, these loaders only accept `2.0` files.
 
 The upgrade happens in memory and doesn't change the file on disk.
 
 ## Convert a file ahead of time
 
-Convert a file ahead of time when you want to ship only `2.0` files, for example to build Rust without the `convert` feature. In Python, load the file and save it again. [`save`](../api/python/tokenizer#tokenizers.Tokenizer.save) always writes `2.0`:
+Convert a file ahead of time when you want to ship only `2.0` files, for example to [build Rust without the `convert` feature](rust-binary#drop-legacy-file-support). In Python, load the file and save it again. [`save`](../api/python/tokenizer#tokenizers.Tokenizer.save) always writes `2.0`:
 
 ```python
 from tokenizers import Tokenizer
@@ -66,3 +69,9 @@ The most common cases are:
 See [`ConvertError`](https://github.com/huggingface/tokenizers/blob/main/tokenizers/tk-convert/src/convert.rs) for every error the upgrade can raise.
 
 To use one of these tokenizers, edit the `tokenizer.json` so the pipeline has a `2.0` equivalent, then check that the new file encodes your text to the same token IDs as the original under `0.x`.
+
+## Next steps
+
+- Edit components and save a `2.0` file in [Build and edit a custom tokenizer](build).
+- Shrink your Rust binary by disabling `convert` in [Rust features and binary size](rust-binary#drop-legacy-file-support).
+- Review every breaking change in [Migrating to Tokenizers v1](../migration).
