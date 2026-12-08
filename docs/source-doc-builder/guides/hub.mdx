@@ -106,7 +106,7 @@ using tokenizer = await Tokenizer.fromPretrained("meta-llama/Llama-3.2-1B", {
 </hfoptions>
 
 > [!WARNING]
-> In the browser, a token passed to `fromPretrained` is visible to anyone who can read your page's JavaScript. Only load public repos from client-side code.
+> Don't use your Hugging Face access token in client-side browser code; anyone who can inspect your page's JavaScript can read it. To load a private or gated repo in a browser app, proxy `tokenizer.json` through your backend instead.
 
 ## Pin a revision or read a subfolder
 
