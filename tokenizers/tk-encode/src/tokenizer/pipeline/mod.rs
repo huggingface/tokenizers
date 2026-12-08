@@ -9,6 +9,7 @@ use crate::models::unigram::{Unigram, UnigramScratch};
 use crate::models::wordlevel::WordLevel;
 #[cfg(feature = "wordpiece")]
 use crate::models::wordpiece::{WordPiece, WordPieceScratch};
+pub use crate::pipeline::decode_options::DecodeOptions;
 pub use crate::pipeline::encode_options::EncodeOptions;
 pub use crate::pipeline::encode_options::Override;
 use crate::utils::truncation::truncate_pair;
@@ -27,6 +28,7 @@ use parallel::StreamingIter;
 
 use super::Result;
 
+pub mod decode_options;
 pub mod encode_options;
 #[cfg(feature = "parallelism")]
 mod parallel;
@@ -718,8 +720,11 @@ impl Tokenizer {
         }
     }
 
-    /// Decode a slice of token ids to a Vec of the tokens' string representation
-    pub fn decode_tokens(&self, ids: &[u32], skip_special_tokens: bool) -> Vec<String> {
+    /// Converts token ids to their vocabulary strings, without running the decoder.
+    ///
+    /// Ids not in the vocabulary are dropped. See [`DecodeOptions`] for special tokens.
+    pub fn decode_tokens(&self, ids: &[u32], options: &DecodeOptions) -> Vec<String> {
+        let skip_special_tokens = options.skip_special_tokens;
         ids.iter()
             .filter_map(|&id| {
                 if id >= self.inner.added_id_min
@@ -894,15 +899,12 @@ impl Tokenizer {
     ///
     /// Two routes, picked by what the model's vocab store actually holds:
     ///
-    /// * **byte-level BPE** -- [`byte_level::transform_vocab`] already replaced every entry with
-    ///   its decoded raw bytes when the model was built, so decoding is a concatenation of
-    ///   borrowed slices. See [`Self::decode_byte_level`].
+    /// * **byte-level BPE** -- the vocab already holds decoded raw bytes from when the model was
+    ///   built, so decoding is a concatenation of borrowed slices.
     /// * **everything else** -- the store holds the token strings as written, so the configured
-    ///   [`DecoderWrapper`] still has to invert whatever the pre-tokenizer did. Same shape as the
+    ///   [`Decoder`] still has to invert whatever the pre-tokenizer did. Same shape as the
     ///   released `Tokenizer::decode`.
-    ///
-    /// [`byte_level::transform_vocab`]: crate::utils::byte_level::transform_vocab
-    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+    pub fn decode(&self, ids: &[u32], options: &DecodeOptions) -> Result<String> {
         // Irrefutable in a `bpe`-only build, where `Model` has exactly one variant, and
         // nightly lints a leading irrefutable pattern in a let chain. Nesting the `if` instead
         // would trade this for `collapsible_if` on every build that has more than one model.
@@ -910,9 +912,9 @@ impl Tokenizer {
         if let Model::BPE(bpe) = &self.inner.model
             && bpe.is_byte_level()
         {
-            return Ok(self.decode_byte_level(bpe, ids, skip_special_tokens));
+            return Ok(self.decode_byte_level(bpe, ids, options));
         }
-        let tokens = self.decode_tokens(ids, skip_special_tokens);
+        let tokens = self.decode_tokens(ids, options);
         match &self.inner.decoder {
             Some(decoder) => decoder.decode(tokens),
             None => Ok(tokens.join(" ")),
@@ -920,7 +922,8 @@ impl Tokenizer {
     }
 
     /// Decode for a byte-level BPE, whose vocab entries are already decoded raw bytes.
-    fn decode_byte_level(&self, bpe: &BPE, ids: &[u32], skip_special_tokens: bool) -> String {
+    fn decode_byte_level(&self, bpe: &BPE, ids: &[u32], options: &DecodeOptions) -> String {
+        let skip_special_tokens = options.skip_special_tokens;
         // Byte-level tokens average ~4 bytes
         let mut out: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
@@ -945,25 +948,26 @@ impl Tokenizer {
         }
     }
 
-    /// Decode several id sequences at once, one `String` per input. Mirrors the
-    /// released `decode_batch`; sequential (KISS), behavior-identical to a
+    /// Decode several id sequences at once, one `String` per input, using the same `options`.
+    ///
+    /// Mirrors the released `decode_batch`; sequential (KISS), behavior-identical to a
     /// parallel map, since each [`decode`](Self::decode) is independent.
     pub fn decode_batch(
         &self,
         sentences: &[&[u32]],
-        skip_special_tokens: bool,
+        options: &DecodeOptions,
     ) -> Result<Vec<String>> {
         sentences
             .iter()
-            .map(|ids| self.decode(ids, skip_special_tokens))
+            .map(|ids| self.decode(ids, options))
             .collect()
     }
 
     /// Creates a [`DecodeStream`] bound to this tokenizer.
     ///
     /// The first steps decode `prompt` as context, without returning its text.
-    pub fn decode_stream(&self, prompt: Vec<u32>, skip_special_tokens: bool) -> DecodeStream {
-        DecodeStream::new(self.clone(), prompt, skip_special_tokens)
+    pub fn decode_stream(&self, prompt: Vec<u32>, options: DecodeOptions) -> DecodeStream {
+        DecodeStream::new(self.clone(), prompt, options)
     }
 }
 
@@ -979,7 +983,7 @@ impl Tokenizer {
 #[derive(Clone)]
 pub struct DecodeStream {
     tokenizer: Tokenizer,
-    skip_special_tokens: bool,
+    options: DecodeOptions,
     ids: Vec<u32>,
     /// The text of `ids[..prefix_index]`. Each decode of `ids` must start with it, and the
     /// text after it is new.
@@ -992,10 +996,10 @@ impl DecodeStream {
     /// Creates a stream bound to `tokenizer` that continues `prompt`.
     ///
     /// The first steps decode the prompt ids as context, but never return their text.
-    pub fn new(tokenizer: Tokenizer, prompt: Vec<u32>, skip_special_tokens: bool) -> Self {
+    pub fn new(tokenizer: Tokenizer, prompt: Vec<u32>, options: DecodeOptions) -> Self {
         Self {
             tokenizer,
-            skip_special_tokens,
+            options,
             ids: prompt,
             prefix: String::new(),
             prefix_index: 0,
@@ -1009,7 +1013,7 @@ impl DecodeStream {
     pub fn step(&mut self, ids: &[u32]) -> Result<Option<String>> {
         // Decode the prompt lazily on the first step so construction stays infallible.
         if self.prefix.is_empty() && !self.ids.is_empty() {
-            let new_prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            let new_prefix = self.tokenizer.decode(&self.ids, &self.options)?;
             if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
                 self.prefix = new_prefix;
                 self.prefix_index = self.ids.len();
@@ -1017,7 +1021,7 @@ impl DecodeStream {
         }
 
         self.ids.extend_from_slice(ids);
-        let decoded = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+        let decoded = self.tokenizer.decode(&self.ids, &self.options)?;
         if decoded.len() <= self.prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
             Ok(None)
         } else {
@@ -1032,7 +1036,7 @@ impl DecodeStream {
             };
             let new_text = new_text.to_owned();
             self.ids.drain(..self.prefix_index);
-            self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            self.prefix = self.tokenizer.decode(&self.ids, &self.options)?;
             self.prefix_index = self.ids.len();
             Ok(Some(new_text))
         }
@@ -1855,7 +1859,10 @@ mod tests {
     fn decode_tokens_drops_ids_outside_the_vocabulary() {
         let pipeline = hello_pipeline();
 
-        assert_eq!(pipeline.decode_tokens(&[7, 99, 4], false), ["hello", "he"]);
+        assert_eq!(
+            pipeline.decode_tokens(&[7, 99, 4], &DecodeOptions::keep_specials()),
+            ["hello", "he"]
+        );
     }
 
     #[test]
@@ -1884,8 +1891,14 @@ mod tests {
             None,
         );
 
-        assert_eq!(pipeline.decode_tokens(&[8, 7], false), ["<s>", "hello"]);
-        assert_eq!(pipeline.decode_tokens(&[8, 7], true), ["hello"]);
+        assert_eq!(
+            pipeline.decode_tokens(&[8, 7], &DecodeOptions::keep_specials()),
+            ["<s>", "hello"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&[8, 7], &DecodeOptions::default()),
+            ["hello"]
+        );
     }
 
     // 0.23 looks a token up in the added vocabulary first.
@@ -1957,15 +1970,28 @@ mod tests {
         );
 
         let ids = [256, u32::from(b'h'), u32::from(b'i'), 257];
-        assert_eq!(pipeline.decode(&ids, false).unwrap(), "<s>hi<x>");
-        assert_eq!(pipeline.decode(&ids, true).unwrap(), "hi<x>");
+        assert_eq!(
+            pipeline
+                .decode(&ids, &DecodeOptions::keep_specials())
+                .unwrap(),
+            "<s>hi<x>"
+        );
+        assert_eq!(
+            pipeline.decode(&ids, &DecodeOptions::default()).unwrap(),
+            "hi<x>"
+        );
     }
 
     #[test]
     fn decode_without_a_decoder_joins_tokens_with_a_space() {
         let pipeline = hello_pipeline();
 
-        assert_eq!(pipeline.decode(&[7, 4], false).unwrap(), "hello he");
+        assert_eq!(
+            pipeline
+                .decode(&[7, 4], &DecodeOptions::keep_specials())
+                .unwrap(),
+            "hello he"
+        );
     }
 
     #[test]
