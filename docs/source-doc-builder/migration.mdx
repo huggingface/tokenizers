@@ -70,11 +70,8 @@ Some `0.x` features are not in the initial v1 builds yet and are planned to retu
 
 Tokenizers v1 cleans up legacy components that mixed two different responsibilities (for example, rewriting text and splitting it at the same time) or duplicated `TemplateProcessing`.
 
-<Tip>
-
-When you load an older `1.0` `tokenizer.json`, Tokenizers converts it to the canonical `2.0` format in memory. You only need the replacements below when building or editing a tokenizer in code. See [The tokenizer.json format](guides/tokenizer-json) for what the conversion rewrites and which files it can't convert.
-
-</Tip>
+> [!TIP]
+> When you load an older `1.0` `tokenizer.json`, Tokenizers converts it to the canonical `2.0` format in memory. You only need the replacements below when building or editing a tokenizer in code. See [The tokenizer.json format](guides/tokenizer-json) for what the conversion rewrites and which files it can't convert.
 
 | Removed in v1 | Replacement in v1 | Why it changed |
 | --- | --- | --- |

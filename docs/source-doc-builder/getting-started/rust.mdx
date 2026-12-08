@@ -18,11 +18,8 @@ Or in your `Cargo.toml`:
 tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
 ```
 
-<Tip>
-
-By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Rust features and binary size](../guides/rust-binary).
-
-</Tip>
+> [!TIP]
+> By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Rust features and binary size](../guides/rust-binary).
 
 ## Load a tokenizer from the HF Hub
 

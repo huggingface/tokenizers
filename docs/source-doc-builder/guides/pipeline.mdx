@@ -66,11 +66,8 @@ Tokenizers runs this extraction in two passes:
 1. **Step 1, Raw pass (before normalization)**: Matches added tokens with `normalized=False` directly against the original input string. This is the default for special and control tokens (`[MASK]`, `<|im_end|>`, `<|endoftext|>`), so case or punctuation rules never touch them.
 2. **Step 3, Normalized pass (after normalization)**: Matches added tokens with `normalized=True` against the normalized text. This is useful for non-special custom terms you want matched after cleanup (for example, matching regardless of uppercase or accents).
 
-<Tip>
-
-Because added tokens are matched literally before piece normalization and pre-tokenization, regex splitters, digit splitters, and prefix-space rules never see them. If you want a word to go through the pre-tokenizer and be split normally, add it to the **model vocabulary** instead of registering it as an `AddedToken`.
-
-</Tip>
+> [!TIP]
+> Because added tokens are matched literally before piece normalization and pre-tokenization, regex splitters, digit splitters, and prefix-space rules never see them. If you want a word to go through the pre-tokenizer and be split normally, add it to the **model vocabulary** instead of registering it as an `AddedToken`.
 
 ## Normalization
 

@@ -154,11 +154,8 @@ Keep these operations off latency-sensitive event loops or background threads if
 
 ## Multiprocessing and `fork()` in Python
 
-<Tip>
-
-**Prefer `encode_batch` in a single process first.** Because `encode_batch` already runs multi-threaded in Rust without the GIL, it is usually faster and uses far less memory than Python `multiprocessing`.
-
-</Tip>
+> [!TIP]
+> Prefer `encode_batch` in a single process first. Because `encode_batch` already runs multi-threaded in Rust without the GIL, it's usually faster and uses far less memory than Python `multiprocessing`.
 
 If your pipeline already uses worker processes (such as `multiprocessing.Pool`, a PyTorch `DataLoader(num_workers=...)`, or `datasets.map(num_proc=...)`), two behaviors matter: **lazy pool ownership across `fork()`** and **compilation cost when pickling**.
 

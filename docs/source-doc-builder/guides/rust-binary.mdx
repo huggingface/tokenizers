@@ -16,11 +16,8 @@ By default, the `tokenizers` crate enables every model and inference feature so 
 tokenizers = { version = "1.0.0-rc.5", default-features = false, features = ["bpe"] }
 ```
 
-<Tip>
-
-If you compile out a model or component (for example, `wordpiece` or `normalizers`), loading a `tokenizer.json` that requires it fails cleanly at load time rather than silently mis-tokenizing.
-
-</Tip>
+> [!TIP]
+> If you compile out a model or component (for example, `wordpiece` or `normalizers`), loading a `tokenizer.json` that requires it fails cleanly at load time rather than silently mis-tokenizing.
 
 ### Cargo feature flags
 

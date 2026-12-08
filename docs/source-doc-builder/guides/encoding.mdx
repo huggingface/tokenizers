@@ -130,11 +130,8 @@ raw = compiled.encode("Hello, world!", add_special_tokens=False)
 literal = compiled.encode("The tag is <|endoftext|>", encode_special_tokens=True)
 ```
 
-<Tip>
-
-Setting `encode_special_tokens=True` is useful when tokenizing untrusted user text so users cannot inject control tokens like `<|endoftext|>` into a prompt.
-
-</Tip>
+> [!TIP]
+> Setting `encode_special_tokens=True` is useful when tokenizing untrusted user text so users can't inject control tokens like `<|endoftext|>` into a prompt.
 
 ## Padding
 
@@ -284,11 +281,8 @@ const unpadded = tokenizer.encode("Hello", { padding: false });
 </hfoption>
 </hfoptions>
 
-<Tip>
-
-A per-call `padding` argument replaces the tokenizer's configured padding **as a whole**. Any field you leave out in the per-call `Padding` takes its default value (`direction="right"`, `pad_id=0`, `length=None`, etc.), not the value configured on the tokenizer.
-
-</Tip>
+> [!TIP]
+> A per-call `padding` argument replaces the tokenizer's configured padding **as a whole**. Any field you leave out in the per-call `Padding` takes its default value (`direction="right"`, `pad_id=0`, `length=None`, etc.), not the value configured on the tokenizer.
 
 Every padding option and its default is listed in the [`Padding`] reference for Python, and in the [JavaScript](../api/node#padding) and [WebAssembly](../api/wasm#encodeoptions-padding-and-truncation) references.
 
