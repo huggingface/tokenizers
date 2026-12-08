@@ -50,7 +50,7 @@ Turning text into token IDs happens in a fixed sequence of small, focused steps 
 During **encoding**, text moves through seven steps to produce token IDs, and **decoding** reverses the process back into readable text:
 
 <div class="my-6 not-prose">
-  <img class="w-full h-auto rounded-xl border border-gray-200 dark:border-gray-800 shadow-sm" style="max-width: 100% !important; width: 100%;" width="2000" height="1194" loading="lazy" src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/tokenizers/tokenization-pipeline.jpg" alt="Diagram of the 8-step tokenization pipeline: raw added-token extraction, normalization, normalized added-token extraction, piece normalization, pre-tokenization, model, post-processing, and decoding" />
+  <img class="w-full h-auto rounded-xl border border-gray-200 dark:border-gray-800 shadow-sm" style="max-width: 100% !important; width: 100%;" width="2000" height="1194" loading="lazy" src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/tokenizers/tokenization-pipeline.webp" alt="Diagram of the 8-step tokenization pipeline: raw added-token extraction, normalization, normalized added-token extraction, piece normalization, pre-tokenization, model, post-processing, and decoding" />
 </div>
 
 Every step except the **Model** is optional. Each step has one clear job so components stay simple and predictable.
