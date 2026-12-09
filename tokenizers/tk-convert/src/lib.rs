@@ -19,7 +19,4 @@
 pub mod convert;
 mod regex;
 
-pub use convert::{
-    ConvertError, canonicalize_file, canonicalize_post_processor, canonicalize_str,
-    canonicalize_value,
-};
+pub use convert::{ConvertError, canonicalize_file, canonicalize_str, canonicalize_value};
