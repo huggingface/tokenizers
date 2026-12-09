@@ -1,5 +1,5 @@
 use crate::pipeline;
-use crate::utils::{Grammar, SysRegex, recognize};
+use crate::utils::{Grammar, RegexPattern, SysRegex, recognize};
 use bitcannon::literal::Literal;
 
 use crate::tokenizer::{
@@ -9,12 +9,12 @@ use crate::tokenizer::{
 
 /// Represents the different patterns that `Split` can use
 ///
-/// Written down externally tagged: `{"String":"..."}` / `{"Regex":"..."}`.
+/// Written down as `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SplitPattern {
     String(String),
-    Regex(String),
+    Regex(RegexPattern),
 }
 
 impl From<String> for SplitPattern {
@@ -83,7 +83,7 @@ impl Split {
         let pattern: SplitPattern = pattern.into();
         let fsm = match &pattern {
             SplitPattern::String(_) => None,
-            SplitPattern::Regex(r) => recognize(r),
+            SplitPattern::Regex(r) => recognize(&r.pattern),
         };
         let search = match &pattern {
             SplitPattern::String(s) => Search::Literal(Literal::new(s.as_bytes())?),
@@ -120,7 +120,7 @@ impl Split {
     ) -> Result<Self> {
         let fsm = match &pattern {
             SplitPattern::String(_) => None,
-            SplitPattern::Regex(r) => recognize(r),
+            SplitPattern::Regex(r) => recognize(&r.pattern),
         };
         let search = match &pattern {
             SplitPattern::String(s) => Search::Literal(Literal::new(s.as_bytes())?),
@@ -212,7 +212,7 @@ mod tests {
 
         for pattern in DEEPSEEK_PATTERNS {
             let split = Split::native(
-                SplitPattern::Regex(pattern.to_string()),
+                SplitPattern::Regex(pattern.into()),
                 SplitDelimiterBehavior::Isolated,
                 false,
             )
@@ -228,7 +228,7 @@ mod tests {
         for pattern in DEEPSEEK_PATTERNS {
             assert!(
                 Split::new(
-                    SplitPattern::Regex(pattern.to_string()),
+                    SplitPattern::Regex(pattern.into()),
                     SplitDelimiterBehavior::Isolated,
                     false,
                 )
@@ -239,7 +239,7 @@ mod tests {
 
         // A recognised pattern still reports its family, so a caller can route it natively.
         let gpt2 = Split::native(
-            SplitPattern::Regex(bitcannon::regexes::GPT2.to_string()),
+            SplitPattern::Regex(bitcannon::regexes::GPT2.into()),
             SplitDelimiterBehavior::Isolated,
             false,
         )

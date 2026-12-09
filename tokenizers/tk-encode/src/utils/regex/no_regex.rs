@@ -15,7 +15,9 @@ pub struct SysRegex {
 }
 
 impl SysRegex {
-    pub fn new(_regex_str: &str) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
+    pub fn new(
+        _regex: &crate::utils::RegexPattern,
+    ) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
         Err(
             "no system-regex backend compiled: enable the `fancy-regex` feature to use a regex \
              pattern in a `Split` pre-tokenizer or a `Replace` normalizer (a plain string pattern \

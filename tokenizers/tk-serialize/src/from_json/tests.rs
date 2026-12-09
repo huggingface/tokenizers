@@ -59,7 +59,7 @@ fn ids(text: &str, input: &str) -> Vec<u32> {
 fn kimi_han_categories_preserve_encoded_ids() {
     let pre = serde_json::json!({
         "type": "Split",
-        "pattern": {"Regex": bitcannon::regexes::KIMI_K2},
+        "pattern": {"Regex": {"pattern": bitcannon::regexes::KIMI_K2, "syntax": "fancy_regex"}},
         "behavior": "Isolated",
         "invert": false
     })
@@ -97,10 +97,24 @@ fn generic_regex_split_encodes_from_json() {
         ),
         (
             "pre_tokenizer",
-            r#"{"type": "Split", "pattern": {"Regex": " +"}, "behavior": "Removed", "invert": false}"#,
+            r#"{"type": "Split", "pattern": {"Regex": {"pattern": " +", "syntax": "fancy_regex"}}, "behavior": "Removed", "invert": false}"#,
         ),
     ]);
     assert_eq!(ids(&json, "a    b"), [0, 1]);
+}
+
+/// The reader does not guess a syntax. A `"1.0"` file gets one from tk-convert.
+#[test]
+fn refuses_a_regex_that_does_not_state_its_syntax() {
+    for pattern in [
+        r#"{"Regex": " +"}"#,
+        r#"{"Regex": {"pattern": " +"}}"#,
+        r#"{"Regex": {"pattern": " +", "syntax": "Oniguruma"}}"#,
+    ] {
+        let split = format!(r#"{{"type": "Split", "pattern": {pattern}, "behavior": "Removed"}}"#);
+        let error = read_err(&config(&[("pre_tokenizer", &split)]));
+        assert!(error.contains("syntax"), "{pattern}: {error}");
+    }
 }
 
 /// `(slot, json, text, ids)`: what a component does to an encode, which is the only thing a caller

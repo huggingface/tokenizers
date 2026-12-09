@@ -86,9 +86,14 @@ macro_rules! sample_values {
         }
         values
     }};
-    (Pattern) => {
-        vec![json!({"String": "a"}), json!({"Regex": "b"})]
-    };
+    // A regex in every syntax, so a misspelled `json` string fails to load.
+    (Pattern) => {{
+        let mut values = vec![json!({"String": "a"})];
+        for syntax in crate::schemas::REGEX_SYNTAXES {
+            values.push(json!({"Regex": {"pattern": "b", "syntax": syntax.json}}));
+        }
+        values
+    }};
     // A charsmap with an empty trie and no normalized text.
     (Base64Bytes) => {
         vec![json!("AAAAAA==")]

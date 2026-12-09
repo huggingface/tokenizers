@@ -7,6 +7,7 @@ use tk_encode::normalizers::replace::{Replace, ReplacePattern};
 use tk_encode::piece_normalizers::metaspace::{PrependScheme, WhitespaceMatch};
 use tk_encode::pipeline::{Normalizer, PieceNormalizer};
 use tk_encode::tokenizer::Result;
+use tk_encode::utils::{RegexPattern, RegexSyntax};
 
 pub(super) fn prepend_scheme_name(scheme: PrependScheme) -> Result<&'static str> {
     match scheme {
@@ -159,13 +160,28 @@ pub(super) fn write_replace(out: &mut Out, replace: &Replace) -> Result<()> {
     Ok(())
 }
 
-/// `{"String": "..."}` or `{"Regex": "..."}`: externally tagged, as the reader expects.
+/// `"Regex": {"pattern": "...", "syntax": "..."}`, inside a pattern.
+pub(super) fn write_regex(out: &mut Out, regex: &RegexPattern) -> Result<()> {
+    let syntax = match regex.syntax {
+        RegexSyntax::Oniguruma => "oniguruma",
+        RegexSyntax::FancyRegex => "fancy_regex",
+        other => return Err(format!("to_json cannot write the regex syntax {other:?}").into()),
+    };
+    out.key("Regex");
+    out.obj_open();
+    out.field_str("pattern", &regex.pattern);
+    out.field_str("syntax", syntax);
+    out.obj_close();
+    Ok(())
+}
+
+/// `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}`, as the reader expects.
 pub(super) fn write_replace_pattern(out: &mut Out, pattern: &ReplacePattern) -> Result<()> {
     out.key("pattern");
     out.obj_open();
     match pattern {
         ReplacePattern::String(s) => out.field_str("String", s),
-        ReplacePattern::Regex(r) => out.field_str("Regex", r),
+        ReplacePattern::Regex(regex) => write_regex(out, regex)?,
         other => return Err(format!("to_json cannot write the Replace pattern {other:?}").into()),
     }
     out.obj_close();
