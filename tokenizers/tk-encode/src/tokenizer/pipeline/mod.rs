@@ -14,11 +14,11 @@ pub use crate::pipeline::encode_options::EncodeOptions;
 pub use crate::pipeline::encode_options::Override;
 use crate::utils::truncation::truncate_pair;
 use crate::{
-    Decoder, PaddingParams, TruncationParams,
+    PaddingParams, TruncationParams,
+    decoders::{Decode as _, Decoder},
     models::bpe::{BPE, BpeScratch},
     pad_encodings,
     pipeline::scratch_pool::{EncodeScratch, ScratchPool},
-    tokenizer::Decode as _,
     vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary,
 };
 #[cfg(feature = "parallelism")]
@@ -28,8 +28,8 @@ use parallel::StreamingIter;
 
 use super::Result;
 
-pub mod decode_options;
-pub mod encode_options;
+pub(crate) mod decode_options;
+pub(crate) mod encode_options;
 #[cfg(feature = "parallelism")]
 mod parallel;
 mod scratch_pool;

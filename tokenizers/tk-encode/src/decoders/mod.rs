@@ -5,7 +5,7 @@ pub mod ctc;
 pub mod fuse;
 pub mod metaspace;
 pub mod replace;
-pub mod runtime;
+pub(crate) mod runtime;
 pub mod strip;
 pub mod wordpiece;
 

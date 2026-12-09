@@ -112,7 +112,7 @@ pub mod models;
 pub mod normalizers;
 pub mod piece_normalizers;
 pub mod pre_tokenizers;
-pub mod tokenizer;
+mod tokenizer;
 pub mod vocab;
 
 #[cfg(all(test, unix))]
@@ -121,6 +121,5 @@ mod test_utils;
 // Re-export from tokenizer
 pub use tokenizer::*;
 
-// Re-export also parallelism utils
 #[cfg(feature = "parallelism")]
-pub use utils::parallelism;
+pub mod parallelism;

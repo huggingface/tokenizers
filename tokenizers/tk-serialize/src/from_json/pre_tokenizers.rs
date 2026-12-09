@@ -15,8 +15,8 @@ use tk_encode::pre_tokenizers::split::{Split as SplitPretok, SplitPattern};
 #[cfg(feature = "unicode-scripts")]
 use tk_encode::pre_tokenizers::unicode_scripts::UnicodeScripts;
 use tk_encode::pre_tokenizers::whitespace::{Whitespace, WhitespaceSplit};
-use tk_encode::tokenizer::{Result, SplitDelimiterBehavior};
 use tk_encode::utils::{RegexPattern, RegexSyntax};
+use tk_encode::{Result, SplitDelimiterBehavior};
 
 pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PreTokenizer> {
     let Some(cfg) = cfg else {

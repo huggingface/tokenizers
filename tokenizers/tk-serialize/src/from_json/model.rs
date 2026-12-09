@@ -1,9 +1,9 @@
 use super::unsupported;
 use crate::json::Json;
+use tk_encode::Result;
 use tk_encode::models::bpe::{BpeConfig, Merges, Vocab};
 #[cfg(feature = "wordpiece")]
 use tk_encode::models::wordpiece::WordPieceConfig;
-use tk_encode::tokenizer::Result;
 
 pub(super) fn read_bpe(cfg: &Json<'_>) -> Result<(Vocab, Merges, BpeConfig)> {
     // Stated on the model, not inferred from a `ByteLevel` pre-tokenizer: it describes how the

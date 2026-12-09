@@ -28,6 +28,12 @@ The implementation is split across crates (each built on internal engines — `t
   rewrites a `tokenizer.json` written by an older version into the canonical form that reader
   accepts.
 
+[`Normalizer`]: pipeline::Normalizer
+[`PreTokenizer`]: pipeline::PreTokenizer
+[`Model`]: pipeline::Model
+[`PostProcessor`]: pipeline::PostProcessor
+[`Decoder`]: decoders::Decoder
+
 This `tokenizers` crate re-exports them under `tokenizers::…` and adds single-step loaders:
 [`from_file`], [`from_str`], [`from_bytes`], and (with `http`) `from_pretrained`. By default
 they accept both legacy `1.0` and canonical `2.0` files; disable `convert` for a smaller,

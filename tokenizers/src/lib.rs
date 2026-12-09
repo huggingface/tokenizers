@@ -15,6 +15,12 @@
 //!   rewrites a `tokenizer.json` written by an older version into the canonical form that reader
 //!   accepts.
 //!
+//! [`Normalizer`]: pipeline::Normalizer
+//! [`PreTokenizer`]: pipeline::PreTokenizer
+//! [`Model`]: pipeline::Model
+//! [`PostProcessor`]: pipeline::PostProcessor
+//! [`Decoder`]: decoders::Decoder
+//!
 //! This `tokenizers` crate re-exports them under `tokenizers::…` and adds single-step loaders:
 //! [`from_file`], [`from_str`], [`from_bytes`], and (with `http`) `from_pretrained`. By default
 //! they accept both legacy `1.0` and canonical `2.0` files; disable `convert` for a smaller,
@@ -90,17 +96,19 @@ mod from_pretrained;
 // Inference — re-exported from `tk-encode`.
 // ---------------------------------------------------------------------------
 pub use tk_encode::{
-    decoders, models, normalizers, piece_normalizers, pipeline, pre_tokenizers, tokenizer, utils,
-    vocab,
+    decoders, models, normalizers, piece_normalizers, pipeline, pre_tokenizers, utils, vocab,
 };
 
-// Mirror the v1 top-level re-exports (`pub use tokenizer::*;` etc.).
+// Mirror the tk-encode top-level re-exports.
+#[cfg(feature = "parallelism")]
+pub use tk_encode::parallelism;
 pub use tk_encode::pipeline::{
     DecodeOptions, DecodeStream, EncodeOptions, Encoding, Input, Inputs, Override, Token, Tokenizer,
 };
-pub use tk_encode::tokenizer::*;
-#[cfg(feature = "parallelism")]
-pub use tk_encode::utils::parallelism;
+pub use tk_encode::{
+    Error, PaddingDirection, PaddingParams, PaddingStrategy, Result, SplitDelimiterBehavior,
+    TruncationDirection, TruncationParams, TruncationStrategy, pad_encodings, truncate_pair,
+};
 
 // ---------------------------------------------------------------------------
 // The reader and the writer — re-exported from `tk-serialize`.

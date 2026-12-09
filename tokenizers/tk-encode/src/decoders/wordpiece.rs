@@ -1,4 +1,5 @@
-use crate::tokenizer::{Decode, Result};
+use crate::decoders::Decode;
+use crate::tokenizer::Result;
 
 #[derive(Clone, Debug)]
 /// The WordPiece decoder takes care of decoding a list of wordpiece tokens

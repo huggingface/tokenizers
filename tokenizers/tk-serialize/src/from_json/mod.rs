@@ -32,11 +32,11 @@ use self::pre_tokenizers::read_pre_tokenizer;
 use self::truncation::read_truncation;
 use crate::json::Json;
 use std::collections::BTreeMap;
+use tk_encode::Result;
 use tk_encode::models::bpe::BPE;
 #[cfg(feature = "wordpiece")]
 use tk_encode::models::wordpiece::WordPiece;
 use tk_encode::pipeline::{Model, Normalizer, NormalizerChain, PreTokenizer, Tokenizer};
-use tk_encode::tokenizer::Result;
 use tk_encode::vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary;
 
 fn unsupported(what: &str) -> tk_encode::Error {
@@ -85,13 +85,13 @@ pub fn post_processor_from_json(text: &str) -> Result<tk_encode::pipeline::PostP
 }
 
 /// Read a lone `padding`, the value of that one key. `null` means no padding.
-pub fn padding_from_json(text: &str) -> Result<Option<tk_encode::tokenizer::PaddingParams>> {
+pub fn padding_from_json(text: &str) -> Result<Option<tk_encode::PaddingParams>> {
     let doc = Json::parse(text)?;
     read_padding(Some(&doc).filter(|doc| !doc.is_null()))
 }
 
 /// Read a lone `truncation`, the value of that one key. `null` means no truncation.
-pub fn truncation_from_json(text: &str) -> Result<Option<tk_encode::tokenizer::TruncationParams>> {
+pub fn truncation_from_json(text: &str) -> Result<Option<tk_encode::TruncationParams>> {
     let doc = Json::parse(text)?;
     read_truncation(Some(&doc).filter(|doc| !doc.is_null()))
 }

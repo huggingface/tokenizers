@@ -4,6 +4,7 @@ use super::normalizers::{read_prepend_scheme, read_replace_fields};
 use super::pre_tokenizers::read_char;
 use super::unsupported;
 use crate::json::Json;
+use tk_encode::Result;
 use tk_encode::decoders::Decoder;
 use tk_encode::decoders::bpe::BPEDecoder;
 use tk_encode::decoders::byte_fallback::ByteFallback;
@@ -14,7 +15,6 @@ use tk_encode::decoders::metaspace::MetaspaceDecoder;
 use tk_encode::decoders::replace::ReplaceDecoder;
 use tk_encode::decoders::strip::Strip as StripDecoder;
 use tk_encode::decoders::wordpiece::WordPiece as WordPieceDecoder;
-use tk_encode::tokenizer::Result;
 
 pub(super) fn read_replace_decoder(cfg: &Json<'_>) -> Result<ReplaceDecoder> {
     let (pattern, content) = read_replace_fields(cfg)?;

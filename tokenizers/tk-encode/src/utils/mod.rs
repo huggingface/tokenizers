@@ -10,12 +10,10 @@ pub use unrolled_regex::DEEPSEEK_PATTERNS;
 pub(crate) use unrolled_regex::{Grammar, is_deepseek, recognize};
 
 pub mod byte_level;
-pub mod padding;
-#[cfg(feature = "parallelism")]
-pub mod parallelism;
+pub(crate) mod padding;
 pub(crate) mod perfect_hash;
 pub mod search;
-pub mod truncation;
+pub(crate) mod truncation;
 
 #[cfg(feature = "normalizers")]
 pub(crate) mod unicode;

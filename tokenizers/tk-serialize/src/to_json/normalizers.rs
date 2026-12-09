@@ -3,10 +3,10 @@
 use super::writer::Out;
 #[cfg(feature = "normalizers")]
 use base64::Engine as _;
-use tk_encode::normalizers::replace::{Replace, ReplacePattern};
-use tk_encode::piece_normalizers::metaspace::{PrependScheme, WhitespaceMatch};
+use tk_encode::Result;
+use tk_encode::normalizers::{Replace, ReplacePattern};
+use tk_encode::piece_normalizers::{PrependScheme, WhitespaceMatch};
 use tk_encode::pipeline::{Normalizer, PieceNormalizer};
-use tk_encode::tokenizer::Result;
 use tk_encode::utils::{RegexPattern, RegexSyntax};
 
 pub(super) fn prepend_scheme_name(scheme: PrependScheme) -> Result<&'static str> {

@@ -1,5 +1,6 @@
+use crate::decoders::Decode;
 use crate::decoders::wordpiece;
-use crate::tokenizer::{Decode, Result};
+use crate::tokenizer::Result;
 
 #[derive(Debug, Clone)]
 /// The CTC (Connectionist Temporal Classification) decoder takes care

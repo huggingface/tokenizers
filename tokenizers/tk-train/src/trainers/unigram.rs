@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::convert::Infallible;
 use std::convert::TryInto;
 use tk_encode::Result;
-use tk_encode::models::unigram::{lattice::Lattice, model::Unigram};
+use tk_encode::models::unigram::{Lattice, Unigram};
 use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
 
 // A token and a score
