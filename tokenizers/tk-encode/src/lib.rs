@@ -105,6 +105,8 @@
 #[macro_use]
 extern crate log;
 
+// Public for the Python bindings, which validate `Regex` patterns with `SysRegex`.
+#[doc(hidden)]
 #[macro_use]
 pub mod utils;
 pub mod decoders;
