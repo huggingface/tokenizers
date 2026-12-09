@@ -5,16 +5,16 @@ use super::needs_feature;
 use super::unsupported;
 use crate::json::Json;
 use tk_encode::pipeline::PreTokenizer;
-use tk_encode::pre_tokenizers::bert::BertPreTokenizer;
-use tk_encode::pre_tokenizers::delimiter::CharDelimiterSplit;
-use tk_encode::pre_tokenizers::digits::Digits;
-use tk_encode::pre_tokenizers::fixed_length::FixedLength;
-use tk_encode::pre_tokenizers::punctuation::Punctuation;
-use tk_encode::pre_tokenizers::sequence::Sequence;
-use tk_encode::pre_tokenizers::split::{Split as SplitPretok, SplitPattern};
+use tk_encode::pre_tokenizers::BertPreTokenizer;
+use tk_encode::pre_tokenizers::CharDelimiterSplit;
+use tk_encode::pre_tokenizers::Digits;
+use tk_encode::pre_tokenizers::FixedLength;
+use tk_encode::pre_tokenizers::Punctuation;
+use tk_encode::pre_tokenizers::Sequence;
 #[cfg(feature = "unicode-scripts")]
-use tk_encode::pre_tokenizers::unicode_scripts::UnicodeScripts;
-use tk_encode::pre_tokenizers::whitespace::{Whitespace, WhitespaceSplit};
+use tk_encode::pre_tokenizers::UnicodeScripts;
+use tk_encode::pre_tokenizers::{Split as SplitPretok, SplitPattern};
+use tk_encode::pre_tokenizers::{Whitespace, WhitespaceSplit};
 use tk_encode::utils::{RegexPattern, RegexSyntax};
 use tk_encode::{Result, SplitDelimiterBehavior};
 

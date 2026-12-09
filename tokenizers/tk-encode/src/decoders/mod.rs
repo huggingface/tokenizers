@@ -1,15 +1,24 @@
-pub mod bpe;
-pub mod byte_fallback;
-pub mod byte_level;
-pub mod ctc;
-pub mod fuse;
-pub mod metaspace;
-pub mod replace;
+pub(crate) mod bpe;
+pub(crate) mod byte_fallback;
+pub(crate) mod byte_level;
+pub(crate) mod ctc;
+pub(crate) mod fuse;
+pub(crate) mod metaspace;
+pub(crate) mod replace;
 pub(crate) mod runtime;
-pub mod strip;
-pub mod wordpiece;
+pub(crate) mod strip;
+pub(crate) mod wordpiece;
 
+pub use bpe::BPEDecoder;
+pub use byte_fallback::ByteFallback;
+pub use byte_level::ByteLevelDecoder;
+pub use ctc::CTC;
+pub use fuse::Fuse;
+pub use metaspace::MetaspaceDecoder;
+pub use replace::ReplaceDecoder;
 pub use runtime::Decoder;
+pub use strip::Strip;
+pub use wordpiece::WordPiece;
 
 use crate::tokenizer::Result;
 

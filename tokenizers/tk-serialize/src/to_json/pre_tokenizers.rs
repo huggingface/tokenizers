@@ -4,7 +4,7 @@ use super::normalizers::write_regex;
 use super::writer::Out;
 use tk_encode::Result;
 use tk_encode::pipeline::PreTokenizer;
-use tk_encode::pre_tokenizers::split::SplitPattern;
+use tk_encode::pre_tokenizers::SplitPattern;
 
 /// The `pre_tokenizer` value.
 pub(super) fn write_pre_tokenizer(out: &mut Out, pretok: &PreTokenizer) -> Result<()> {
