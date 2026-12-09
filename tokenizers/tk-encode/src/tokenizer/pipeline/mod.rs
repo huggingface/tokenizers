@@ -36,10 +36,12 @@ pub use bitcannon::Span;
 
 mod aligned_normalizer;
 mod normalizer;
+mod piece_normalizer;
 mod post_processor;
 mod pre_tokenizer;
 
 pub use normalizer::{Normalize, Normalizer, NormalizerChain, normalize_all};
+pub use piece_normalizer::PieceNormalizer;
 pub use post_processor::{ByteLevelFrame, ByteLevelTrim, PostProcessor, Template};
 pub use pre_tokenizer::{PreTokenize, PreTokenizer, PreTokenizerScratch, PreTokens};
 pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
@@ -214,6 +216,7 @@ impl<'a, 'b, M: PatternMatcher> Iterator for SpecialSegmentIterator<'a, 'b, M> {
 struct TokenizerInner {
     added_vocabulary: BucketAddedVocabulary,
     normalizers: Vec<Normalizer>,
+    piece_normalizer: Option<PieceNormalizer>,
     pre_tokenizer: PreTokenizer,
     model: Model,
     post_processor: PostProcessor,
@@ -258,6 +261,7 @@ impl Tokenizer {
     pub fn from_parts(
         added_vocabulary: BucketAddedVocabulary,
         normalizers: Vec<Normalizer>,
+        piece_normalizer: Option<PieceNormalizer>,
         pre_tokenizer: PreTokenizer,
         model: Model,
         post_processor: PostProcessor,
@@ -282,6 +286,7 @@ impl Tokenizer {
             inner: Arc::new(TokenizerInner {
                 added_vocabulary,
                 normalizers,
+                piece_normalizer,
                 pre_tokenizer,
                 model,
                 post_processor,
@@ -606,8 +611,8 @@ impl Encoding {
         self.ids.len()
     }
 
-    pub fn ids(&self) -> &[Token] {
-        &self.ids
+    pub fn ids(&self) -> &[u32] {
+        Token::cast_slice(&self.ids)
     }
 
     pub fn type_ids(&self) -> Option<&[u8]> {
@@ -767,6 +772,11 @@ impl Tokenizer {
         &self.inner.normalizers
     }
 
+    /// The step that rewrites each piece of text between added tokens, if the config declared one.
+    pub fn get_piece_normalizer(&self) -> Option<&PieceNormalizer> {
+        self.inner.piece_normalizer.as_ref()
+    }
+
     /// The decoder, if the config declared one.
     pub fn get_decoder(&self) -> Option<&Decoder> {
         self.inner.decoder.as_ref()
@@ -842,7 +852,8 @@ impl Tokenizer {
     ///  2. then on each segment after normalization
     ///
     /// This way, special / added tokens declared on raw or normalized text are both caught.
-    /// The remaining text is pre-tokenized and run through the model span by span.
+    /// Each piece of text left between them goes through the piece normalizer, then is
+    /// pre-tokenized and run through the model span by span.
     ///
     /// When offsets are requested, each input is processed whole and the handle is ready when
     /// this method returns. Batch inputs can still be processed in parallel.
@@ -1099,8 +1110,7 @@ impl Tokenizer {
                     text: chunk,
                     input_offset,
                 } => {
-                    let normalized =
-                        normalize_all(&self.inner.normalizers, chunk, offset + input_offset)?;
+                    let normalized = normalize_all(&self.inner.normalizers, chunk)?;
 
                     // Extract special tokens from the normalized input
                     for segment in SpecialSegmentIterator::new(
@@ -1114,18 +1124,36 @@ impl Tokenizer {
                                 output.push(Token::from(token));
                             }
                             Segment::Text {
-                                text: normalized_chunk,
-                                ..
+                                text: piece,
+                                input_offset: piece_offset,
                             } => {
-                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
-                                // so the length limit of `pre_tokens` applies to the normalized chunk.
                                 let EncodeScratch {
                                     model: model_scratch,
                                     pre_tokens,
                                     split: pre_tokenizer_scratch,
+                                    normalized_piece,
                                 } = &mut *scratch;
+                                let piece = match &self.inner.piece_normalizer {
+                                    None => piece,
+                                    Some(piece_normalizer) => {
+                                        let opens_sequence =
+                                            offset == 0 && input_offset == 0 && piece_offset == 0;
+                                        normalized_piece.clear();
+                                        // The pre-tokenizer's buffers are free until it runs on the result.
+                                        piece_normalizer.normalize_into(
+                                            piece,
+                                            opens_sequence,
+                                            pre_tokenizer_scratch,
+                                            pre_tokens,
+                                            normalized_piece,
+                                        );
+                                        normalized_piece.as_str()
+                                    }
+                                };
+                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
+                                // so the length limit of `pre_tokens` applies to the normalized chunk.
                                 let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
-                                    normalized_chunk,
+                                    piece,
                                     pre_tokenizer_scratch,
                                     pre_tokens,
                                 )?;
@@ -1173,8 +1201,7 @@ impl Tokenizer {
                 }
                 Segment::Text { text, input_offset } => (text, input_offset),
             };
-            let aligned =
-                aligned_normalizer::normalize_aligned(&self.inner.normalizers, text, input_offset)?;
+            let aligned = aligned_normalizer::normalize_aligned(&self.inner.normalizers, text)?;
             let normalized = aligned.text.as_ref();
             let project = |start, end| {
                 let (start, end) = aligned.map_range(start, end);
@@ -1195,7 +1222,24 @@ impl Tokenizer {
                         });
                         word += 1;
                     }
-                    Segment::Text { text, input_offset } => {
+                    Segment::Text {
+                        text,
+                        input_offset: piece_offset,
+                    } => {
+                        let piece = self.inner.piece_normalizer.as_ref().map(|normalizer| {
+                            // The aligned path encodes a whole sequence, so the chunk and
+                            // piece offsets are the only prefix conditions to check.
+                            let opens_sequence = input_offset == 0 && piece_offset == 0;
+                            aligned_normalizer::normalize_piece_aligned(
+                                normalizer,
+                                &aligned,
+                                piece_offset..piece_offset + text.len(),
+                                opens_sequence,
+                                &mut scratch.split,
+                                &mut scratch.pre_tokens,
+                            )
+                        });
+                        let text = piece.as_ref().map_or(text, |piece| piece.text.as_ref());
                         // Normalization can grow the text, so pre-token limits apply to this chunk.
                         let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
                             text,
@@ -1212,12 +1256,20 @@ impl Tokenizer {
                             )?;
                             debug_assert_eq!(ids.len(), offsets.len());
                             debug_assert!(whitespace.is_empty() || whitespace.len() == ids.len());
-                            let base = input_offset + span.start as usize;
+                            let base = span.start as usize;
                             let mut matched_whitespace = whitespace.drain(..);
                             for (id, (start, end)) in ids.drain(..).zip(offsets.drain(..)) {
+                                let (start, end) = (base + start, base + end);
+                                let offsets = match &piece {
+                                    Some(piece) => {
+                                        let (start, end) = piece.map_range(start, end);
+                                        (input_offset + start, input_offset + end)
+                                    }
+                                    None => project(piece_offset + start, piece_offset + end),
+                                };
                                 tokens.push(AlignedToken {
                                     id,
-                                    offsets: project(base + start, base + end),
+                                    offsets,
                                     word,
                                     matched_whitespace: matched_whitespace.next(),
                                 });
@@ -1271,7 +1323,7 @@ impl Tokenizer {
             return self.encode_sequence_into(input, 0, options, &mut scratch, out);
         }
         let encoding = self.encode_one(Input::Single(input.to_owned()), options, &mut scratch)?;
-        out.extend_from_slice(encoding.ids());
+        out.extend_from_slice(&encoding.ids);
         Ok(())
     }
 
@@ -1769,7 +1821,7 @@ mod tests {
 
         let ids = |options: &EncodeOptions| -> Vec<u32> {
             let encodings = pipeline.encode("lolhello", options).wait().unwrap();
-            encodings[0].ids().iter().map(|t| t.id()).collect()
+            encodings[0].ids().to_vec()
         };
 
         assert_eq!(ids(&carved), vec![8, 7]);
@@ -1832,7 +1884,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1844,7 +1896,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7]
         );
     }
@@ -1863,7 +1915,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &EncodeOptions::default());
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1881,7 +1933,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &options);
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1897,7 +1949,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1911,7 +1963,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1928,7 +1980,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1944,7 +1996,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7, PAD, PAD]
         );
     }
@@ -1960,7 +2012,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     // Released 0.23.1 subtracts the specials from `max_length` only when it is about to add them
@@ -1977,7 +2029,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::no_specials())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3, 4, 5]);
+        assert_eq!(encoding.ids(), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -1991,7 +2043,7 @@ mod tests {
             .post_process(tokens(1..=3), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     #[test]
@@ -2002,7 +2054,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -2020,7 +2072,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -2038,7 +2090,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 1, 1, 1, 1]);
     }
 
@@ -2057,7 +2109,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 0, 0, 1, 1]);
     }
 
@@ -2095,7 +2147,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP]);
     }
 
     // Same case for a pair: the pair template places sequence B, so an emptied B still has to be
@@ -2115,7 +2167,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 1]);
     }
 
@@ -2132,7 +2184,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
     }
 
     // A single template that retags its sequence carries type ids, which rules out the fast path.
@@ -2158,7 +2210,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
         assert_eq!(encoding.type_ids().unwrap(), [1, 1, 1]);
     }
 
@@ -2174,7 +2226,7 @@ mod tests {
             .post_process(sequence, None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(encoding.ids().as_ptr(), address);
+        assert_eq!(encoding.ids().as_ptr(), address.cast());
     }
 
     // `encode_into` has a shortcut of its own for a template that adds nothing, and it skips
@@ -2210,10 +2262,6 @@ mod tests {
 
     fn tokens(sequence_ids: impl IntoIterator<Item = u32>) -> Vec<Token> {
         sequence_ids.into_iter().map(Token::from).collect()
-    }
-
-    fn ids(encoding: &Encoding) -> Vec<u32> {
-        encoding.ids().iter().copied().map(u32::from).collect()
     }
 
     /// `[CLS] $A [SEP]` and `[CLS] $A [SEP] $B:1 [SEP]:1`, the arrangement BERT's config declares.
@@ -2258,6 +2306,7 @@ mod tests {
         Tokenizer::from_parts(
             BucketAddedVocabulary::new(),
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(hello_bpe()),
             post_processor,
@@ -2291,6 +2340,7 @@ mod tests {
         let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(hello_bpe()),
             PostProcessor::default(),
@@ -2362,6 +2412,7 @@ mod tests {
         let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(bpe),
             PostProcessor::default(),
@@ -2381,6 +2432,22 @@ mod tests {
         let pipeline = hello_pipeline();
 
         assert_eq!(pipeline.decode(&[7, 4], false).unwrap(), "hello he");
+    }
+
+    #[test]
+    fn fluent_options_reach_truncation_and_padding() {
+        let pipeline = hello_pipeline();
+
+        let encodings = pipeline
+            .encode(
+                SIX_TOKENS,
+                &EncodeOptions::no_specials()
+                    .with_truncation(TruncationParams::new(2))
+                    .with_padding(PaddingParams::fixed(5).with_pad_id(PAD)),
+            )
+            .wait()
+            .unwrap();
+        assert_eq!(encodings[0].ids(), [0, 0, PAD, PAD, PAD]);
     }
 
     fn hello_bpe() -> BPE {
@@ -2430,6 +2497,7 @@ mod tests {
         Tokenizer::from_parts(
             added_vocabulary,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(hello_bpe()),
             PostProcessor::default(),
@@ -2505,6 +2573,7 @@ mod tests {
             let pipeline = Tokenizer::from_parts(
                 added.clone(),
                 Vec::new(),
+                None,
                 PreTokenizer::None,
                 Model::BPE(hello_bpe()),
                 PostProcessor::default().with_byte_level_trim(Box::new([trim])),

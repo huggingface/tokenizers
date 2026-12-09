@@ -48,8 +48,8 @@ impl PrecompiledNormalizer {
 }
 
 impl pipeline::Normalize for PrecompiledNormalizer {
-    fn normalize<'a>(&self, input: &'a str, offset: usize) -> Result<Cow<'a, str>> {
-        pipeline::Normalize::normalize(&self.parsed, input, offset)
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
+        pipeline::Normalize::normalize(&self.parsed, input)
     }
 }
 
@@ -75,7 +75,7 @@ fn for_each_replacement(
 }
 
 impl pipeline::Normalize for Precompiled {
-    fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         let mut transformed: Option<String> = None;
         let mut previous = 0;
         for_each_replacement(self, input, |start, end, replacement| {

@@ -14,6 +14,7 @@ napi        = "3"
 napi-derive = "3"
 # No `serialize`: nothing here writes a config back out.
 tokenizers = { path = "../../tokenizers", default-features = false, features = [
+  "convert",
   "parallelism",
   "normalizers",
   "bpe",

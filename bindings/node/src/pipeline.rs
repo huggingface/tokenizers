@@ -1,8 +1,9 @@
 //! The Node surface: a [`Tokenizer`] loaded from a `tokenizer.json`, and its [`Encoding`].
 
+use crate::hub::{self, PretrainedOptions};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use tokenizers::pipeline::{self, Input, Inputs, Override, Token};
+use tokenizers::pipeline::{self, Input, Inputs, Override};
 use tokenizers::{
   PaddingDirection, PaddingParams, PaddingStrategy, TruncationDirection, TruncationParams,
   TruncationStrategy,
@@ -173,7 +174,7 @@ impl Encoding {
   /// The id of each token.
   #[napi(getter)]
   pub fn ids(&self) -> Uint32Array {
-    Uint32Array::new(self.0.ids().iter().map(|token| token.id()).collect())
+    Uint32Array::new(self.0.ids().to_vec())
   }
 
   /// The type id of each token: 0 for the first sequence of a pair, 1 for the second.
@@ -223,13 +224,27 @@ pub struct Tokenizer(pipeline::Tokenizer);
 
 #[napi]
 impl Tokenizer {
-  /// Read a `tokenizer.json`. The file is put through the legacy "1.0" -> canonical "2.0"
-  /// upgrade first, so the tokenizers already on disk keep loading; `tk_serialize` itself only
-  /// reads the canonical form.
+  /// Read a `tokenizer.json` (upgrading legacy "1.0" configs to canonical "2.0" automatically).
   #[napi(factory)]
   pub fn from_file(path: String) -> Result<Self> {
-    let canonical = tokenizers::canonicalize_file(&path).map_err(err)?;
-    Ok(Self(tokenizers::from_json(&canonical).map_err(err)?))
+    Ok(Self(tokenizers::from_file(&path).map_err(err)?))
+  }
+
+  /// Loads a tokenizer from the contents of a `tokenizer.json` (upgrading legacy "1.0" configs to
+  /// canonical "2.0" automatically).
+  #[napi(factory)]
+  pub fn from_json(json: String) -> Result<Self> {
+    Ok(Self(tokenizers::from_str(&json).map_err(err)?))
+  }
+
+  /// Downloads `tokenizer.json` from a repo on the Hugging Face Hub and loads it.
+  #[napi]
+  pub fn from_pretrained<'env>(
+    env: &'env Env,
+    identifier: String,
+    options: Option<PretrainedOptions<'env>>,
+  ) -> Result<PromiseRaw<'env, Tokenizer>> {
+    hub::from_pretrained(env, &identifier, options)
   }
 
   /// Encodes the given text, or pair of texts, to token ids. The post-processor joins a pair,
@@ -263,7 +278,7 @@ impl Tokenizer {
     options: Option<EncodeOptions>,
   ) -> Result<Vec<String>> {
     let encoding = self.encode(input, options)?;
-    Ok(self.decode_tokens(Token::cast_slice(encoding.0.ids()), None))
+    Ok(self.decode_tokens(encoding.0.ids(), None))
   }
 
   /// Encodes a batch of texts, or pairs of texts. A batch can mix both. The encodings come back
@@ -309,9 +324,7 @@ impl Tokenizer {
         dst.len()
       )));
     }
-    for (d, t) in dst.iter_mut().zip(ids) {
-      *d = t.id();
-    }
+    dst[..ids.len()].copy_from_slice(ids);
     Ok(ids.len() as u32)
   }
 

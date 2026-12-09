@@ -243,3 +243,142 @@ test('tokenize is decodeTokens of encode, with the same options', () => {
   assert.deepStrictEqual(tok.tokenize(['Hello', 'there']), ['[CLS]', 'hello', '[SEP]', 'there', '[SEP]'])
   assert.deepStrictEqual(tok.tokenize(['Hello', 'there'], { addSpecialTokens: false }), ['hello', 'there'])
 })
+
+const BERT_JSON = readFileSync(BERT, 'utf8')
+
+test('fromJson reads a legacy tokenizer.json string', () => {
+  const fromFile = Tokenizer.fromFile(BERT)
+  const fromJson = Tokenizer.fromJson(BERT_JSON)
+  assert.ok(fromJson instanceof Tokenizer)
+  assert.deepStrictEqual(fromJson.encode('Hello there').ids, fromFile.encode('Hello there').ids)
+})
+
+test('fromJson rejects invalid JSON or non-tokenizer objects', () => {
+  assert.throws(() => Tokenizer.fromJson('not json'))
+  assert.throws(() => Tokenizer.fromJson('{}'))
+})
+
+async function withEnv(vars: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
+  const previous = new Map<string, string | undefined>()
+  for (const [key, value] of Object.entries(vars)) {
+    previous.set(key, process.env[key])
+    if (value === undefined) {
+      delete process.env[key]
+    } else {
+      process.env[key] = value
+    }
+  }
+  try {
+    await fn()
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) {
+        delete process.env[key]
+      } else {
+        process.env[key] = value
+      }
+    }
+  }
+}
+
+test('fromPretrained fetches tokenizer.json with default Hub URL and revision', async () => {
+  await withEnv({ HF_TOKEN: undefined, HF_ENDPOINT: undefined, HF_HUB_USER_AGENT_ORIGIN: 'ci-test/1.0' }, async () => {
+    let seenUrl: string | undefined
+    let seenAuth: string | null = null
+    let seenUserAgent: string | null = null
+    const tok = await Tokenizer.fromPretrained('google-bert/bert-base-uncased', {
+      fetch: async (url, init) => {
+        const headers = new Headers(init?.headers)
+        seenUrl = String(url)
+        seenAuth = headers.get('Authorization')
+        seenUserAgent = headers.get('User-Agent')
+        return new Response(BERT_JSON)
+      },
+    })
+    assert.strictEqual(seenUrl, 'https://huggingface.co/google-bert/bert-base-uncased/resolve/main/tokenizer.json')
+    assert.strictEqual(seenAuth, null)
+    assert.match(seenUserAgent ?? '', /^tokenizers\/[^;]+; bindings\/node; ci-test\/1\.0$/)
+    assert.ok(tok instanceof Tokenizer)
+    assert.deepStrictEqual(tok.encode('Hello there').ids, Tokenizer.fromFile(BERT).encode('Hello there').ids)
+  })
+})
+
+test('fromPretrained honours hubUrl, revision, subfolder and token', async () => {
+  let seenUrl: string | undefined
+  let seenAuth: string | null = null
+  const tok = await Tokenizer.fromPretrained('google-bert/bert-base-uncased', {
+    hubUrl: 'https://hub.test/',
+    revision: 'refs/pr/1',
+    subfolder: '/tok/',
+    token: 'hf_secret',
+    fetch: async (url, init) => {
+      seenUrl = String(url)
+      seenAuth = new Headers(init?.headers).get('Authorization')
+      return new Response(BERT_JSON)
+    },
+  })
+  assert.strictEqual(seenUrl, 'https://hub.test/google-bert/bert-base-uncased/resolve/refs%2Fpr%2F1/tok/tokenizer.json')
+  assert.strictEqual(seenAuth, 'Bearer hf_secret')
+  assert.ok(tok instanceof Tokenizer)
+})
+
+test('fromPretrained falls back to HF_ENDPOINT and HF_TOKEN without leaking HF_TOKEN to a custom hubUrl', async () => {
+  await withEnv({ HF_TOKEN: 'hf_env_secret', HF_ENDPOINT: 'https://mirror.example.com/' }, async () => {
+    let seenUrl: string | undefined
+    let seenAuth: string | null = null
+    const fakeFetch: typeof globalThis.fetch = async (url, init) => {
+      seenUrl = String(url)
+      seenAuth = new Headers(init?.headers).get('Authorization')
+      return new Response(BERT_JSON)
+    }
+
+    await Tokenizer.fromPretrained('google-bert/bert-base-uncased', { fetch: fakeFetch })
+    assert.strictEqual(seenUrl, 'https://mirror.example.com/google-bert/bert-base-uncased/resolve/main/tokenizer.json')
+    assert.strictEqual(seenAuth, 'Bearer hf_env_secret')
+
+    // Explicit empty token suppresses HF_TOKEN.
+    await Tokenizer.fromPretrained('google-bert/bert-base-uncased', { token: '', fetch: fakeFetch })
+    assert.strictEqual(seenAuth, null)
+
+    // Explicit custom hubUrl must not receive ambient HF_TOKEN.
+    await Tokenizer.fromPretrained('google-bert/bert-base-uncased', {
+      hubUrl: 'https://other.test',
+      fetch: fakeFetch,
+    })
+    assert.strictEqual(seenUrl, 'https://other.test/google-bert/bert-base-uncased/resolve/main/tokenizer.json')
+    assert.strictEqual(seenAuth, null)
+  })
+})
+
+test('fromPretrained rejects on HTTP error, network error, sync throw, or invalid JSON', async () => {
+  await assert.rejects(
+    Tokenizer.fromPretrained('missing/repo', {
+      hubUrl: 'https://hub.test',
+      fetch: async () => new Response('not found', { status: 404 }),
+    }),
+    /404 fetching https:\/\/hub\.test\/missing\/repo\/resolve\/main\/tokenizer\.json/,
+  )
+
+  await assert.rejects(
+    Tokenizer.fromPretrained('missing/repo', {
+      fetch: async () => {
+        throw new Error('network down')
+      },
+    }),
+    /network down/,
+  )
+
+  const syncRejected = Tokenizer.fromPretrained('missing/repo', {
+    fetch: () => {
+      throw new Error('sync failure')
+    },
+  })
+  assert.ok(syncRejected instanceof Promise)
+  await assert.rejects(syncRejected, /sync failure/)
+
+  await assert.rejects(
+    Tokenizer.fromPretrained('bad/json', {
+      fetch: async () => new Response('not json'),
+    }),
+  )
+})

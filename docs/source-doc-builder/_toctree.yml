@@ -1,42 +1,66 @@
-- sections: 
+- title: Getting started
+  sections:
   - local: index
     title: 🤗 Tokenizers
-  - local: quicktour
-    title: Quicktour
-  - local: installation
-    title: Installation
-  - local: pipeline
+  - local: getting-started/python
+    title: Python
+  - local: getting-started/rust
+    title: Rust
+  - local: getting-started/javascript
+    title: JavaScript (Node.js & Browser)
+  - local: migration
+    title: Migrating to v1
+
+- title: Use a tokenizer
+  sections:
+  - local: guides/hub
+    title: Load from the Hub
+  - local: guides/encoding
+    title: Encoding, padding, and truncation
+  - local: guides/decoding
+    title: Decoding and streaming
+
+- title: Customize a tokenizer
+  sections:
+  - local: guides/pipeline
     title: The tokenization pipeline
-  - local: components
-    title: Components
-  - local: training_from_memory
-    title: Training from memory
-  - local: node
-    title: Node
-  title: Getting started
-- sections:
-  - local: api/input-sequences
-    title: Input Sequences
-  - local: api/encode-inputs
-    title: Encode Inputs
-  - local: api/tokenizer
-    title: Tokenizer
-  - local: api/encoding
-    title: Encoding
-  - local: api/added-tokens
-    title: Added Tokens
-  - local: api/models
-    title: Models
-  - local: api/normalizers
-    title: Normalizers
-  - local: api/pre-tokenizers
-    title: Pre-tokenizers
-  - local: api/post-processors
-    title: Post-processors
-  - local: api/trainers
-    title: Trainers
-  - local: api/decoders
-    title: Decoders
-  - local: api/visualizer
-    title: Visualizer
-  title: API
+  - local: guides/compiled-tokenizer
+    title: Tokenizer and CompiledTokenizer
+  - local: guides/build
+    title: Build and edit a tokenizer
+  - local: guides/tokenizer-json
+    title: The tokenizer.json format
+
+- title: Performance and deployment
+  sections:
+  - local: guides/parallelism
+    title: Parallelism and multiprocessing
+  - local: guides/rust-binary
+    title: Rust features and binary size
+  - local: guides/wasm
+    title: WebAssembly in the browser
+
+- title: API Reference
+  sections:
+  - title: Python
+    sections:
+    - local: api/python/tokenizer
+      title: Tokenizer and Encoding
+    - local: api/python/models
+      title: Models
+    - local: api/python/normalizers
+      title: Normalizers
+    - local: api/python/piece-normalizers
+      title: Piece normalizers
+    - local: api/python/pre-tokenizers
+      title: Pre-tokenizers
+    - local: api/python/post-processors
+      title: Post-processors
+    - local: api/python/decoders
+      title: Decoders
+  - local: api/rust
+    title: Rust
+  - local: api/node
+    title: JavaScript (Node.js)
+  - local: api/wasm
+    title: JavaScript (WebAssembly)

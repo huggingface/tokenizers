@@ -1,0 +1,159 @@
+# Getting started with JavaScript (Node.js & Browser)
+
+🤗 Tokenizers ships two JavaScript/TypeScript packages backed by the same Rust engine:
+
+| Package | Runtime | How it runs |
+| --- | --- | --- |
+| **`tokenizers`** | Node.js | Native compiled Rust addon (NAPI-RS) with multi-threading and zero-copy typed arrays |
+| **`tokenizers-wasm`** | Browser (and WebAssembly runtimes) | WebAssembly with SIMD128 acceleration |
+
+`tokenizers-wasm` needs a browser with WebAssembly SIMD support. See [WebAssembly in the browser](../guides/wasm) for the minimum browser versions.
+
+## Installation
+
+<hfoptions id="js-runtime">
+<hfoption id="Node.js">
+
+```bash
+npm install tokenizers@next
+```
+
+</hfoption>
+<hfoption id="WebAssembly (Browser)">
+
+```bash
+npm install tokenizers-wasm@next
+```
+
+</hfoption>
+</hfoptions>
+
+## Load a tokenizer
+
+<hfoptions id="js-runtime">
+<hfoption id="Node.js">
+
+Download and load a `tokenizer.json` directly from the Hugging Face Hub with `Tokenizer.fromPretrained`, or load a local file or JSON string with `Tokenizer.fromFile` / `Tokenizer.fromJson`. Legacy `1.0` files are upgraded automatically on load:
+
+```ts
+import { Tokenizer } from "tokenizers";
+
+// Load directly from the Hugging Face Hub (uses HF_TOKEN if set)
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+
+// Or pin a revision / pass an access token for private or gated repos
+const pinned = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
+  revision: "main",
+  // token: "hf_...",
+});
+
+// Or load from disk or a JSON string you already have in memory
+// const tokenizer = Tokenizer.fromFile("tokenizer.json");
+// const tokenizer = Tokenizer.fromJson(jsonString);
+```
+
+</hfoption>
+<hfoption id="WebAssembly (Browser)">
+
+Download and load a `tokenizer.json` directly from the Hugging Face Hub with `Tokenizer.fromPretrained`, or load JSON text you already fetched with `Tokenizer.fromJson`:
+
+```ts
+import { Tokenizer } from "tokenizers-wasm";
+
+// Load directly from the Hugging Face Hub
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+
+// Or pin a revision / pass an access token for private or gated repos
+const pinned = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
+  revision: "main",
+  // token: "hf_...",
+});
+
+// Or load from a JSON string you already have in memory
+// const tokenizer = Tokenizer.fromJson(jsonString);
+```
+
+The WebAssembly module initializes automatically on import. Garbage collection frees the tokenizer once it becomes unreachable, or you can release WebAssembly memory immediately with `tokenizer.free()` or a `using` declaration:
+
+```ts
+using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+```
+
+</hfoption>
+</hfoptions>
+
+## Encoding text to tokens
+
+Both packages expose the same core encoding API. `encode` accepts a single string or a pair `[first, second]` and returns an `Encoding` whose fields (`ids`, `typeIds`, `attentionMask`) are `Uint32Array`s:
+
+<hfoptions id="js-runtime">
+<hfoption id="Node.js">
+
+```ts
+const encoding = tokenizer.encode("Hello, world!");
+console.log(encoding.ids);           // Uint32Array of token IDs
+console.log(encoding.typeIds);       // 0 for first text, 1 for second in a pair
+console.log(encoding.attentionMask); // 1 for real tokens, 0 for padding
+
+// Encode a pair of texts
+const pair = tokenizer.encode(["What is a tokenizer?", "It turns text into numbers."]);
+
+// Encode a batch (can mix single texts and pairs) with padding enabled
+const batch = tokenizer.encodeBatch(
+  ["Hello, world!", ["First sentence.", "Second sentence."]],
+  { padding: {} },
+);
+
+// Get the token strings directly
+const tokens = tokenizer.tokenize("Hello, world!");
+```
+
+</hfoption>
+<hfoption id="WebAssembly (Browser)">
+
+```ts
+const encoding = tokenizer.encode("Hello, world!");
+console.log(encoding.ids);           // Uint32Array [9707, 11, 1879, 0]
+console.log(encoding.typeIds);       // Uint32Array [0, 0, 0, 0]
+console.log(encoding.attentionMask); // Uint32Array [1, 1, 1, 1]
+
+// Encode a pair of texts
+const pair = tokenizer.encode(["What is a tokenizer?", "It turns text into numbers."]);
+
+// Encode a batch with padding enabled
+const batch = tokenizer.encodeBatch(
+  ["Hello, world!", ["First sentence.", "Second sentence."]],
+  { padding: {} },
+);
+
+// Get the token strings directly
+const tokens = tokenizer.tokenize("Hello, world!");
+```
+
+</hfoption>
+</hfoptions>
+
+## Decoding tokens to text
+
+Use `decode` to turn token IDs back into readable text (skipping special tokens by default), or `decodeTokens` to inspect the raw vocabulary string for each ID (keeping special tokens by default):
+
+```ts
+const text = tokenizer.decode(encoding.ids);
+console.log(text); // "Hello, world!"
+
+// Keep special tokens in the output
+const withSpecials = tokenizer.decode(encoding.ids, false);
+
+// Raw vocabulary tokens without running the decoder
+const rawTokens = tokenizer.decodeTokens(encoding.ids);
+console.log(rawTokens); // ["Hello", ",", "Ġworld", "!"]
+```
+
+## Next steps
+
+- Learn how tokenization works step by step in [The tokenization pipeline](../guides/pipeline).
+- Explore padding and truncation options in [Encoding, padding, and truncation](../guides/encoding).
+- Control thread counts in Node.js in [Parallelism and multiprocessing](../guides/parallelism).
+- Manage WebAssembly memory in [WebAssembly in the browser](../guides/wasm).
+- Load private repos or pin a revision in [Load a tokenizer from the Hub](../guides/hub).
+- Read the full [Node.js API Reference](../api/node) or [WebAssembly API Reference](../api/wasm).

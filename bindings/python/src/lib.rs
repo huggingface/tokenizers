@@ -11,6 +11,7 @@ mod encoding;
 mod error;
 mod input;
 mod options;
+mod parallelism;
 mod regex;
 mod repr;
 mod tokenizer;
@@ -39,6 +40,8 @@ mod tokenizers {
     #[pymodule_export]
     use crate::options::Truncation;
     #[pymodule_export]
+    use crate::parallelism::{get_max_threads, set_max_threads};
+    #[pymodule_export]
     use crate::regex::Regex;
     #[pymodule_export]
     use crate::tokenizer::Tokenizer;
@@ -49,6 +52,8 @@ mod tokenizers {
     use crate::components::models::models;
     #[pymodule_export]
     use crate::components::normalizers::normalizers;
+    #[pymodule_export]
+    use crate::components::piece_normalizers::piece_normalizers;
     #[pymodule_export]
     use crate::components::pre_tokenizers::pre_tokenizers;
     #[pymodule_export]

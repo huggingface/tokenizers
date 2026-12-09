@@ -21,13 +21,13 @@ jobs:
     # `tests/documentation` files that the v1 rework deleted in all three languages, so there is
     # nothing here to build yet. Drop this together with the `branches-ignore` filter.
     if: github.head_ref != 'feat/train_encode_split'
-    uses: huggingface/doc-builder/.github/workflows/build_pr_documentation.yml@07d98817a2624c1fe067d4268e1f80d1988cfe71  # main
+    uses: huggingface/doc-builder/.github/workflows/build_pr_documentation.yml@d26805ec5ec7ff41528e68d4fccbafe495388713  # main
     with:
       commit_sha: ${{ github.event.pull_request.head.sha }}
       pr_number: ${{ github.event.number }}
       package: tokenizers
       path_to_docs: tokenizers/docs/source-doc-builder/
       package_path: tokenizers/bindings/python/
-      version_tag_suffix: bindings/python/py_src/
+      version_tag_suffix: bindings/python/python/
       install_rust: true
       python_version: "3.11"

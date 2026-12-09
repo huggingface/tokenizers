@@ -1,6 +1,7 @@
 //! Byte provenance for encoding calls that request alignment metadata.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 #[cfg(feature = "normalizers")]
 use unicode_categories::UnicodeCategories;
@@ -15,6 +16,7 @@ use unicode_normalization::{
 };
 
 use super::normalizer::{Normalize, Normalizer};
+use super::{PieceNormalizer, PreTokenizerScratch, Span};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
 
@@ -77,7 +79,6 @@ impl AlignedText<'_> {
 pub(super) fn normalize_aligned<'a>(
     normalizers: &[Normalizer],
     input: &'a str,
-    offset: usize,
 ) -> Result<AlignedText<'a>> {
     let mut aligned = AlignedText::from(Cow::Borrowed(input));
     for normalizer in normalizers {
@@ -86,7 +87,7 @@ pub(super) fn normalize_aligned<'a>(
             text: String::new(),
             sources: Vec::new(),
         };
-        if rewrite.apply(normalizer, offset)? {
+        if rewrite.apply(normalizer)? {
             let Rewrite { text, sources, .. } = rewrite;
             aligned = AlignedText {
                 text: Cow::Owned(text),
@@ -97,6 +98,41 @@ pub(super) fn normalize_aligned<'a>(
     Ok(aligned)
 }
 
+/// Rewrite one piece after added-token extraction. Its source ranges are still
+/// relative to the original chunk, like the ranges in `input`.
+pub(super) fn normalize_piece_aligned<'a>(
+    normalizer: &PieceNormalizer,
+    input: &'a AlignedText<'_>,
+    piece: Range<usize>,
+    opens_sequence: bool,
+    scratch: &mut PreTokenizerScratch,
+    words: &mut Vec<Span>,
+) -> AlignedText<'a> {
+    let piece_start = piece.start;
+    let mut rewrite = Rewrite {
+        input,
+        text: String::new(),
+        sources: Vec::new(),
+    };
+    normalizer.rewrite(
+        &input.text[piece],
+        opens_sequence,
+        scratch,
+        words,
+        |range, character| {
+            let start = piece_start + range.start;
+            match character {
+                Some(character) => rewrite.character(character, input.source_byte(start)),
+                None => rewrite.copy(start, piece_start + range.end),
+            }
+        },
+    );
+    AlignedText {
+        text: Cow::Owned(rewrite.text),
+        sources: Some(rewrite.sources),
+    }
+}
+
 /// Emits normalized text together with the source range of each byte.
 struct Rewrite<'a, 'input> {
     input: &'a AlignedText<'input>,
@@ -105,12 +141,12 @@ struct Rewrite<'a, 'input> {
 }
 
 impl Rewrite<'_, '_> {
-    fn apply(&mut self, normalizer: &Normalizer, offset: usize) -> Result<bool> {
+    fn apply(&mut self, normalizer: &Normalizer) -> Result<bool> {
         let input = self.input;
         let text = input.text.as_ref();
         match normalizer {
             Normalizer::Strip(strip) => {
-                let trimmed = strip.normalize(text, offset)?;
+                let trimmed = strip.normalize(text)?;
                 if trimmed.len() == text.len() {
                     return Ok(false);
                 }
@@ -121,7 +157,7 @@ impl Rewrite<'_, '_> {
             }
             Normalizer::Lowercase(_) => return Ok(self.map_characters(char::to_lowercase)),
             Normalizer::Prepend(prepend) => {
-                let normalized = prepend.normalize(text, offset)?;
+                let normalized = prepend.normalize(text)?;
                 if normalized.len() == text.len() {
                     return Ok(false);
                 }
@@ -140,15 +176,6 @@ impl Rewrite<'_, '_> {
                         self.input.source_byte(position),
                     );
                 }
-            }
-            Normalizer::Metaspace(metaspace) => {
-                if text.is_empty() {
-                    return Ok(false);
-                }
-                metaspace.rewrite(text, offset, |range, delimiter| match delimiter {
-                    Some(delimiter) => self.character(delimiter, input.source_byte(range.start)),
-                    None => self.copy(range.start, range.end),
-                });
             }
             Normalizer::Replace(replace) => {
                 let mut previous = None;
@@ -386,4 +413,53 @@ fn recompose_unicode(decomposed: Vec<(char, isize)>) -> Vec<(char, isize)> {
         last_class = class;
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::normalizers::utils::Lowercase;
+    use crate::piece_normalizers::metaspace::{Metaspace, PrependScheme, WhitespaceMatch};
+
+    #[test]
+    fn piece_normalization_composes_source_offsets() {
+        let input =
+            normalize_aligned(&[Normalizer::Lowercase(Lowercase)], "Xİ A B\u{a0}C ").unwrap();
+        let piece = input.text.find('a').unwrap()..input.text.len();
+        let mut scratch = PreTokenizerScratch::default();
+        let mut words = Vec::new();
+        for (whitespace, text, ranges) in [
+            (
+                WhitespaceMatch::OnlySpace,
+                "a▁b\u{a0}c▁",
+                [(1..4, (5, 6)), (8..11, (10, 11))],
+            ),
+            (
+                WhitespaceMatch::AnyUnicode,
+                "a▁b▁c",
+                [(1..4, (6, 7)), (5..8, (9, 10))],
+            ),
+        ] {
+            let normalizer =
+                PieceNormalizer::Metaspace(Metaspace::new('▁', PrependScheme::Never, whitespace));
+            let aligned = normalize_piece_aligned(
+                &normalizer,
+                &input,
+                piece.clone(),
+                false,
+                &mut scratch,
+                &mut words,
+            );
+            assert_eq!(aligned.text, text);
+            for (range, source) in ranges {
+                assert_eq!(aligned.map_range(range.start, range.end), source);
+            }
+        }
+
+        let normalizer = PieceNormalizer::PrefixSpace(Default::default());
+        let aligned =
+            normalize_piece_aligned(&normalizer, &input, piece, false, &mut scratch, &mut words);
+        assert_eq!(aligned.text, " a b\u{a0}c ");
+        assert_eq!(aligned.map_range(0, 2), (4, 5));
+    }
 }

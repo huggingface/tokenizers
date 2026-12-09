@@ -65,14 +65,11 @@ impl Encoding {
         encoding.map_offsets(|sequence, offset| positions.character_range(sequence, offset));
         Self::from(encoding)
     }
-
-    pub(crate) fn get_ids(&self) -> &[u32] {
-        Token::cast_slice(self.inner.ids())
-    }
 }
 
-// Compare type IDs and attention masks by their Python values. The core may store
-// their defaults as `None`. Sequence provenance also affects the alignment lookups.
+// The core stores "all zeros" type ids and an "all ones" mask as `None`, so equality compares
+// the values Python sees, not the core's storage or which caches were filled.
+// Sequence provenance also affects the alignment lookups.
 impl PartialEq for Encoding {
     fn eq(&self, other: &Self) -> bool {
         self.ids() == other.ids()
@@ -91,7 +88,7 @@ impl Encoding {
     /// The id of each token, as a list of ints.
     #[getter]
     pub(crate) fn ids(&self) -> &[u32] {
-        self.get_ids()
+        self.inner.ids()
     }
 
     /// The type id of each token, as a list of ints.

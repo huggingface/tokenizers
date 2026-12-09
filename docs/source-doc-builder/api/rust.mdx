@@ -1,0 +1,20 @@
+# Rust API Reference
+
+The full Rust API documentation is generated directly from the crate sources and published on **docs.rs**:
+
+👉 **[docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/)**
+
+## Workspace crates
+
+The Rust implementation is split into focused crates so you can depend on the umbrella `tokenizers` crate by default, or pick only the crates your deployment needs:
+
+| Crate | docs.rs | Purpose |
+| --- | --- | --- |
+| **`tokenizers`** | [docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/) | Umbrella crate with one-line loaders (`from_file`, `from_str`, `from_bytes`, `from_pretrained`) and re-exports of `tk-encode`, `tk-serialize`, and `tk-convert`. Start here unless you need a narrower dependency. |
+| **`tk-encode`** | [docs.rs/tk-encode](https://docs.rs/tk-encode/latest/tk_encode/) | Core inference engine: `pipeline::Tokenizer`, models (`BPE`, `WordPiece`, `Unigram`, `WordLevel`), normalizers, piece normalizers, pre-tokenizers, post-processors, decoders, `DecodeStream`, and parallel batching. |
+| **`tk-serialize`** | [docs.rs/tk-serialize](https://docs.rs/tk-serialize/latest/tk_serialize/) | Serde-free reader and writer for the canonical `2.0` `tokenizer.json` format (`from_json`, `from_json_file`, `to_json`). |
+| **`tk-convert`** | [docs.rs/tk-convert](https://docs.rs/tk-convert/latest/tk_convert/) | Pure JSON-to-JSON upgrade pass (`canonicalize_file`, `canonicalize_str`) converting legacy `1.0` `tokenizer.json` files to canonical `2.0`. |
+| **`bitcannon`** | [docs.rs/bitcannon](https://docs.rs/bitcannon/latest/bitcannon/) | SIMD-accelerated bitstream pre-tokenization engine for GPT-2, cl100k, o200k, Tekken, DeepSeek, and Kimi-K2 grammars. |
+| **`tk-train`** *(0.x, unstable)* | [docs.rs/tk-train](https://docs.rs/tk-train/latest/tk_train/) | Experimental standalone training crate. **Not re-exported by `tokenizers`; its API is unstable and expected to break** before being integrated into the stable crate. |
+
+See [Rust features and binary size](../guides/rust-binary) for the full Cargo feature-flag table and minimal edge builds.

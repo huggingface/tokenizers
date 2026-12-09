@@ -1,28 +1,160 @@
 <!-- DISABLE-FRONTMATTER-SECTIONS -->
 
-# Tokenizers
+# 🤗 Tokenizers
 
-<Tip warning={true}>
+<p align="center">
+  <img src="https://huggingface.co/landing/assets/tokenizers/tokenizers-logo.png" alt="Hugging Face Tokenizers" width="420" />
+</p>
 
-Not supported by the rc0 bindings yet. rc0 loads a `tokenizer.json` and encodes and
-decodes with it — building a tokenizer from its components, editing one, saving one
-and training are not exposed. They are coming soon, along with the other bindings.
-See [`REQUIRED_FOR_V1.md`](https://github.com/huggingface/tokenizers/blob/main/REQUIRED_FOR_V1.md) for the full list.
+Fast, lightweight, state-of-the-art tokenization for AI models, running everywhere.
 
-</Tip>
+<hfoptions id="hero-lang">
+<hfoption id="Python">
 
-Fast State-of-the-art tokenizers, optimized for both research and
-production
+```python
+from tokenizers import Tokenizer
 
-[🤗 Tokenizers](https://github.com/huggingface/tokenizers) provides an
-implementation of today's most used tokenizers, with a focus on
-performance and versatility. These tokenizers are also used in [🤗 Transformers](https://github.com/huggingface/transformers).
+compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
+encoding = compiled.encode("Hello, world!")
+print(encoding.ids)                  # [9707, 11, 1879, 0]
+print(compiled.decode(encoding.ids)) # "Hello, world!"
+```
 
-# Main features:
+</hfoption>
+<hfoption id="Rust">
 
-- Train new vocabularies and tokenize, using today's most used tokenizers.
-- Extremely fast (both training and tokenization), thanks to the Rust implementation. Takes less than 20 seconds to tokenize a GB of text on a server's CPU.
-- Easy to use, but also extremely versatile.
-- Designed for both research and production.
-- Full alignment tracking. Even with destructive normalization, it's always possible to get the part of the original sentence that corresponds to any token.
-- Does all the pre-processing: Truncation, Padding, add the special tokens your model needs.
+```rust
+use tokenizers::EncodeOptions;
+
+let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
+let enc = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+let text = tokenizer.decode(enc[0].ids(), true)?;
+```
+
+</hfoption>
+<hfoption id="Node.js">
+
+```ts
+import { Tokenizer } from "tokenizers";
+
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+const encoding = tokenizer.encode("Hello, world!");
+console.log(encoding.ids);                  // Uint32Array [9707, 11, 1879, 0]
+console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
+```
+
+</hfoption>
+<hfoption id="WebAssembly">
+
+```ts
+import { Tokenizer } from "tokenizers-wasm";
+
+using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+const encoding = tokenizer.encode("Hello, world!");
+console.log(encoding.ids);                  // Uint32Array [9707, 11, 1879, 0]
+console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
+```
+
+</hfoption>
+</hfoptions>
+
+## Highlights
+
+<div class="grid grid-cols-1 md:grid-cols-2 gap-4 my-6 not-prose">
+  <div class="overview-card-wrapper white p-5">
+    <div class="flex items-center gap-3 mb-2">
+      <div class="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 bg-yellow-50 text-yellow-600 dark:bg-yellow-900/30 dark:text-yellow-400">
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      </div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Built for speed</div>
+    </div>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">
+      High-throughput tokenization across languages and models, using built-in CPU and browser optimizations out of the box.
+    </p>
+  </div>
+  <div class="overview-card-wrapper white p-5">
+    <div class="flex items-center gap-3 mb-2">
+      <div class="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 bg-green-50 text-green-600 dark:bg-green-900/30 dark:text-green-400">
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+      </div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Tiny footprint</div>
+    </div>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">
+      Lightweight core with minimal dependencies, suitable for edge and browser apps.
+    </p>
+  </div>
+  <div class="overview-card-wrapper white p-5">
+    <div class="flex items-center gap-3 mb-2">
+      <div class="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 bg-indigo-50 text-indigo-600 dark:bg-indigo-900/30 dark:text-indigo-400">
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+      </div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Direct ML interop via DLPack</div>
+    </div>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">
+      Immediate and fast interop with main ML frameworks (<strong>PyTorch</strong>, <strong>NumPy</strong>, <strong>JAX</strong>) without slow Python loops.
+    </p>
+  </div>
+  <div class="overview-card-wrapper white p-5">
+    <div class="flex items-center gap-3 mb-2">
+      <div class="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 bg-blue-50 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400">
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
+      </div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Multi-threaded &amp; cross-language</div>
+    </div>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">
+      Automatically leverages your CPU cores to speed up encoding, with official packages for Python, Rust, Node.js, and WebAssembly.
+    </p>
+  </div>
+</div>
+
+## Performance
+
+<div class="my-6 rounded-xl border border-gray-200 dark:border-gray-800 p-4 bg-white dark:bg-gray-950">
+  <img class="w-full h-auto m-0" style="max-width: 100% !important; width: 100%;" alt="Tokenizers throughput benchmarks" src="https://github.com/user-attachments/assets/49c672aa-f7c3-4eb5-a89c-99703f8ee38f" />
+</div>
+
+Explore the full interactive benchmarks across models, languages, and corpora on the [Tokenizers Benchmark Dashboard](https://huggingface-tokenizers-v1.static.hf.space/index.html).
+
+## Get started
+
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-4 my-6 not-prose">
+  <a href="getting-started/python" class="overview-card-wrapper white block p-5 no-underline transition-colors hover:border-blue-400 dark:hover:border-blue-600">
+    <div class="flex items-center gap-3 mb-1.5">
+      <div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800">
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M15.84.5a16.4,16.4,0,0,0-3.57.32C9.1,1.39,8.53,2.53,8.53,4.64V7.48H16v1H5.77a4.73,4.73,0,0,0-4.7,3.74,14.82,14.82,0,0,0,0,7.54c.57,2.28,1.86,3.82,4,3.82h2.6V20.14a4.73,4.73,0,0,1,4.63-4.63h7.38a3.72,3.72,0,0,0,3.73-3.73V4.64A4.16,4.16,0,0,0,19.65.82,20.49,20.49,0,0,0,15.84.5ZM11.78,2.77a1.39,1.39,0,0,1,1.38,1.46,1.37,1.37,0,0,1-1.38,1.38A1.42,1.42,0,0,1,10.4,4.23,1.44,1.44,0,0,1,11.78,2.77Z" fill="#5a9fd4"/><path d="M16.16,31.5a16.4,16.4,0,0,0,3.57-.32c3.17-.57,3.74-1.71,3.74-3.82V24.52H16v-1H26.23a4.73,4.73,0,0,0,4.7-3.74,14.82,14.82,0,0,0,0-7.54c-.57-2.28-1.86-3.82-4-3.82h-2.6v3.41a4.73,4.73,0,0,1-4.63,4.63H12.35a3.72,3.72,0,0,0-3.73,3.73v7.14a4.16,4.16,0,0,0,3.73,3.82A20.49,20.49,0,0,0,16.16,31.5Zm4.06-2.27a1.39,1.39,0,0,1-1.38-1.46,1.37,1.37,0,0,1,1.38-1.38,1.42,1.42,0,0,1,1.38,1.38A1.44,1.44,0,0,1,20.22,29.23Z" fill="#ffd43b"/></svg>
+      </div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Python</div>
+    </div>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">Install <code>tokenizers</code>, load from the Hub, encode, and decode.</p>
+  </a>
+  <a href="getting-started/rust" class="overview-card-wrapper white block p-5 no-underline transition-colors hover:border-blue-400 dark:hover:border-blue-600">
+    <div class="flex items-center gap-3 mb-1.5">
+      <div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 text-gray-900 dark:text-gray-100">
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M31.77,15.61l-1.34-.83c0-.13,0-.26,0-.39l1.16-1.08a.46.46,0,0,0,.14-.43.44.44,0,0,0-.29-.34L29.92,12l-.12-.38.92-1.28a.46.46,0,0,0,.06-.45.47.47,0,0,0-.36-.28l-1.55-.25L28.68,9l.66-1.44a.48.48,0,0,0,0-.45.46.46,0,0,0-.4-.2L27.32,7l-.25-.3.36-1.54a.46.46,0,0,0-.12-.43.46.46,0,0,0-.43-.13l-1.54.37L25,4.68l.06-1.58a.44.44,0,0,0-.21-.4.45.45,0,0,0-.45,0L23,3.32l-.35-.19L22.4,1.57a.46.46,0,0,0-.28-.35.48.48,0,0,0-.45.05l-1.28.92L20,2.08,19.46.6a.44.44,0,0,0-.34-.29.46.46,0,0,0-.43.14L17.62,1.6l-.39,0L16.39.22a.46.46,0,0,0-.78,0l-.83,1.34-.39,0L13.31.45a.46.46,0,0,0-.43-.14.44.44,0,0,0-.34.29L12,2.08l-.38.11-1.28-.92a.48.48,0,0,0-.45-.05.5.5,0,0,0-.28.35L9.35,3.13,9,3.32,7.57,2.66a.45.45,0,0,0-.45,0,.49.49,0,0,0-.21.4L7,4.68l-.31.25L5.13,4.56a.48.48,0,0,0-.44.13.46.46,0,0,0-.12.43l.36,1.54L4.68,7l-1.58,0a.46.46,0,0,0-.4.2.48.48,0,0,0,0,.45L3.32,9l-.19.35L1.57,9.6a.47.47,0,0,0-.35.28.48.48,0,0,0,.05.45l.92,1.28c0,.12-.07.25-.11.38L.6,12.54a.44.44,0,0,0-.29.34.46.46,0,0,0,.14.43L1.6,14.39l0,.39-1.35.83a.47.47,0,0,0,0,.78l1.35.84,0,.39L.45,18.69a.46.46,0,0,0-.14.43.44.44,0,0,0,.29.34L2.08,20c0,.13.07.26.11.39l-.92,1.28a.46.46,0,0,0-.05.44.45.45,0,0,0,.36.28l1.55.25.19.35-.65,1.44a.45.45,0,0,0,.43.65L4.68,25l.25.3-.36,1.54a.46.46,0,0,0,.12.43.48.48,0,0,0,.44.12l1.54-.36.3.25L6.91,28.9a.49.49,0,0,0,.21.4.48.48,0,0,0,.45,0L9,28.68l.35.19.26,1.56a.46.46,0,0,0,.27.35.48.48,0,0,0,.45-.05l1.28-.92.38.12.55,1.47a.47.47,0,0,0,.34.29.46.46,0,0,0,.43-.13l1.08-1.16.39,0,.83,1.34A.46.46,0,0,0,16,32a.47.47,0,0,0,.4-.22l.83-1.34.39,0,1.08,1.16a.46.46,0,0,0,.43.13.47.47,0,0,0,.34-.29L20,29.93l.38-.12,1.28.92a.48.48,0,0,0,.45.05.45.45,0,0,0,.27-.35l.26-1.56.35-.19,1.43.66a.48.48,0,0,0,.45,0,.49.49,0,0,0,.21-.4L25,27.32l.3-.25,1.54.36a.48.48,0,0,0,.44-.12.46.46,0,0,0,.12-.43l-.36-1.54.25-.3,1.58.05a.45.45,0,0,0,.43-.65L28.69,23l.19-.35,1.55-.25a.45.45,0,0,0,.36-.28.43.43,0,0,0-.06-.44l-.92-1.28.12-.39,1.48-.55a.44.44,0,0,0,.29-.34.46.46,0,0,0-.14-.43L30.4,17.62c0-.13,0-.26,0-.39l1.34-.84a.46.46,0,0,0,0-.78Zm-9,11.16A1,1,0,1,1,23.92,26a.95.95,0,0,1-1.14.73Zm-.45-3.09a.87.87,0,0,0-1,.67l-.48,2.22a11.74,11.74,0,0,1-9.75,0l-.48-2.23a.85.85,0,0,0-1-.66l-2,.42a14.67,14.67,0,0,1-1-1.2h9.58c.1,0,.18,0,.18-.12V19.35c0-.1-.08-.12-.18-.12h-2.8V17.08h3a1.9,1.9,0,0,1,1.86,1.62c.12.47.39,2,.57,2.5s.91,1.65,1.69,1.65h4.77l.17,0a11,11,0,0,1-1.08,1.27l-2-.43Zm-13.24,3A.94.94,0,0,1,8,26a1,1,0,1,1,1.13.73ZM5.45,12a1,1,0,0,1-1.74.77,1,1,0,0,1,.49-1.26A1,1,0,0,1,5.45,12ZM4.33,14.66l2.05-.91a.87.87,0,0,0,.44-1.15l-.42-.95H8.06v7.46H4.73a11.37,11.37,0,0,1-.45-3.21,10.41,10.41,0,0,1,.07-1.26Zm9-.73v-2.2h3.95c.2,0,1.44.24,1.44,1.16,0,.77-.95,1-1.73,1H13.32Zm14.34,2q0,.45,0,.87h-1.2c-.12,0-.17.08-.17.2v.55c0,1.3-.73,1.58-1.37,1.65s-1.29-.25-1.37-.63a4.13,4.13,0,0,0-1.91-3.21C22.79,14.59,24,13.49,24,12a3.76,3.76,0,0,0-1.83-3.09,5.22,5.22,0,0,0-2.52-.83H7.25a11.79,11.79,0,0,1,6.54-3.7l1.47,1.54a.87.87,0,0,0,1.22,0l1.64-1.57a11.69,11.69,0,0,1,8,5.72L25,12.64a.87.87,0,0,0,.44,1.14l2.16,1a11.46,11.46,0,0,1,.06,1.17ZM15.25,3.1a1,1,0,0,1,1.34,0,1,1,0,0,1,0,1.35,1,1,0,0,1-1.34,0,1,1,0,0,1,0-1.35Zm11.13,9a.94.94,0,0,1,1.25-.48,1,1,0,1,1-1.25.48Z" fill="currentColor"/></svg>
+      </div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Rust</div>
+    </div>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">Use the reference Rust crate directly with full control over features and binary size.</p>
+  </a>
+  <a href="getting-started/javascript" class="overview-card-wrapper white block p-5 no-underline transition-colors hover:border-blue-400 dark:hover:border-blue-600">
+    <div class="flex items-center gap-3 mb-1.5">
+      <div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800">
+        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="5" fill="#f7df1e"/><path d="M21.5,25a3.27,3.27,0,0,0,3,1.83c1.25,0,2-.63,2-1.49,0-1-.81-1.39-2.19-2L23.56,23C21.39,22.1,20,20.94,20,18.49c0-2.25,1.72-4,4.41-4a4.44,4.44,0,0,1,4.27,2.41l-2.34,1.5a2,2,0,0,0-1.93-1.29,1.31,1.31,0,0,0-1.44,1.29c0,.9.56,1.27,1.85,1.83l.75.32c2.55,1.1,4,2.21,4,4.72,0,2.71-2.12,4.19-5,4.19a5.78,5.78,0,0,1-5.48-3.07Zm-10.63.26c.48.84.91,1.55,1.94,1.55s1.61-.39,1.61-1.89V14.69h3V25c0,3.11-1.83,4.53-4.49,4.53a4.66,4.66,0,0,1-4.51-2.75Z" fill="#111827"/></svg>
+      </div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">JavaScript (Node.js &amp; Browser)</div>
+    </div>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">Run native NAPI-RS bindings in Node.js (<code>tokenizers</code>) or SIMD WebAssembly in the browser (<code>tokenizers-wasm</code>).</p>
+  </a>
+  <a href="migration" class="overview-card-wrapper white block p-5 no-underline transition-colors hover:border-blue-400 dark:hover:border-blue-600">
+    <div class="flex items-center gap-3 mb-1.5">
+      <div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-purple-50 text-purple-600 dark:bg-purple-900/30 dark:text-purple-400">
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" x2="17" y1="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
+      </div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Migrating to v1</div>
+    </div>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">Upgrading from <code>0.x</code>? See every breaking change, removed component, and its replacement.</p>
+  </a>
+</div>
+
+> [!TIP]
+> New to tokenization? Read [The tokenization pipeline](guides/pipeline) for an introduction to what a tokenizer does and how each step works.

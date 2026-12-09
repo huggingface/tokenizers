@@ -77,7 +77,7 @@ impl Replace {
 }
 
 impl pipeline::Normalize for Replace {
-    fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         let mut replaced: Option<String> = None;
         let mut last_end = 0;
         self.for_each_match(input, |start, end| {
@@ -108,7 +108,7 @@ mod tests {
     fn assert_pipeline(n: &Replace, cases: &[(&str, &str)]) {
         for &(input, expected) in cases {
             assert_eq!(
-                &*pipeline::Normalize::normalize(n, input, 0).unwrap(),
+                &*pipeline::Normalize::normalize(n, input).unwrap(),
                 expected,
                 "input={input:?}"
             );

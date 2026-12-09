@@ -73,6 +73,41 @@ def test_alignment_maps_original_characters_in_a_pair(bert):
     assert encoding.word_to_tokens(1) == (2, 6)
 
 
+@pytest.mark.parametrize(("prepend", "last_id"), [("first", 2), ("always", 4)])
+def test_alignment_applies_piece_normalization_after_added_tokens(prepend, last_id):
+    config = {
+        "version": "2.0",
+        "normalizer": {"type": "Lowercase"},
+        "piece_normalizer": {
+            "type": "Metaspace",
+            "replacement": "▁",
+            "prepend": prepend,
+            "whitespace_match": "only_space",
+        },
+        "model": {
+            "type": "WordLevel",
+            "unk_token": "[UNK]",
+            "vocab": {"[UNK]": 0, "▁i\u0307": 1, "ü": 2, "<tag>": 3, "▁ü": 4},
+        },
+        "added_tokens": [
+            {
+                "id": 3,
+                "content": "<tag>",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": True,
+                "special": True,
+            }
+        ],
+    }
+    tokenizer = Tokenizer.from_str(json.dumps(config)).compile()
+    aligned = tokenizer.encode("İ<TAG>Ü", return_offsets=True)
+    assert aligned.ids == tokenizer.encode("İ<TAG>Ü").ids == [1, 3, last_id]
+    assert aligned.offsets == [(0, 1), (1, 6), (6, 7)]
+    assert aligned.word_ids == [0, 1, 2]
+
+
 @pytest.mark.parametrize("model_type", ["WordLevel", "WordPiece"])
 def test_trim_uses_the_matched_spelling_when_tokens_share_an_id(model_type):
     model = {
