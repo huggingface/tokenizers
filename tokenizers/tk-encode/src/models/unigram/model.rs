@@ -144,6 +144,7 @@ impl Unigram {
         self.vocab.is_empty()
     }
 
+    // Public for tk-train, which fills its own lattices.
     #[doc(hidden)]
     pub fn populate_nodes(&self, lattice: &mut Lattice) {
         let unk_score = self.min_score - K_UNK_PENALTY;
@@ -339,12 +340,14 @@ impl Unigram {
     }
 
     /// The id [`Lattice`] gives its start node.
+    // Public for tk-train, which builds its own lattices.
     #[doc(hidden)]
     pub fn bos_id(&self) -> usize {
         self.bos_id
     }
 
     /// The id [`Lattice`] gives its end node.
+    // Public for tk-train, which builds its own lattices.
     #[doc(hidden)]
     pub fn eos_id(&self) -> usize {
         self.eos_id
@@ -377,6 +380,7 @@ impl Unigram {
     }
 }
 
+// The `Tokenize::Scratch` of `Unigram`, public with `Tokenize`.
 #[doc(hidden)]
 pub struct UnigramScratch {
     /// Outlives the encode call that fills it, or it would never see a word twice.

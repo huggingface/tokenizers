@@ -21,6 +21,7 @@ use crate::{
     pipeline::scratch_pool::{EncodeScratch, ScratchPool},
     vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary,
 };
+// Public for tk-convert's oracle test, which sizes its input to cross it.
 #[cfg(feature = "parallelism")]
 #[doc(hidden)]
 pub use parallel::PARALLEL_MIN_BYTES;
@@ -35,6 +36,7 @@ pub(crate) mod encode_options;
 mod parallel;
 mod scratch_pool;
 
+// Public for tk-serialize's encode bench, which runs the pre-tokenizer on its own.
 #[doc(hidden)]
 pub use bitcannon::Span;
 
@@ -44,11 +46,13 @@ mod post_processor;
 mod pre_tokenizer;
 
 pub use normalizer::{Normalize, Normalizer};
+// Public for tk-serialize: its reader uses `NormalizerChain`, its encode bench `normalize_all`.
 #[doc(hidden)]
 pub use normalizer::{NormalizerChain, normalize_all};
 pub use piece_normalizer::PieceNormalizer;
 pub use post_processor::{PostProcessor, Template};
 pub use pre_tokenizer::PreTokenizer;
+// Public for tk-serialize's encode bench. `PreTokens` is also in the `Tokenize` signature.
 #[doc(hidden)]
 pub use pre_tokenizer::{PreTokenize, PreTokenizerScratch, PreTokens};
 pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
@@ -102,6 +106,7 @@ impl PartialEq<Token> for u32 {
 
 /// Finds special/added tokens in a text segment so the pipeline can carve them
 /// out before running the model.
+// The bound of `SpecialSegmentIterator`, public with it.
 #[doc(hidden)]
 pub trait PatternMatcher {
     /// Return the first special or added token in `input` as `Some(((start, end), id))`, where
@@ -122,6 +127,7 @@ pub trait PatternMatcher {
 }
 
 /// A piece of the input produced by [`SpecialSegmentIterator`].
+// The item of `SpecialSegmentIterator`, public with it.
 #[doc(hidden)]
 pub enum Segment<'a> {
     /// Ordinary text still to be (optonally normalized), pre-tokenized and run through the model.
@@ -143,6 +149,7 @@ pub enum Segment<'a> {
 ///     }
 /// }
 /// ```
+// Public for tk-serialize's encode bench, which splits out special tokens on its own.
 #[doc(hidden)]
 pub struct SpecialSegmentIterator<'a, 'b, M: PatternMatcher> {
     /// The chunk of text from which we want to extract special tokens
@@ -1060,6 +1067,7 @@ impl DecodeStream {
 }
 
 /// Turns pre-tokens into tokens. Every model (BPE, Unigram, WordPiece, WordLevel) implements it.
+// Public for tk-serialize's encode bench and tokbench's binsize, which run a model on its own.
 #[doc(hidden)]
 pub trait Tokenize {
     type Scratch;
@@ -1236,6 +1244,7 @@ impl Tokenize for Model {
 
 #[derive(Default)]
 #[non_exhaustive]
+// The `Tokenize::Scratch` of `Model`, public with `Tokenize`.
 #[doc(hidden)]
 pub enum ModelScratch {
     BPE(BpeScratch),

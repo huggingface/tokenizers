@@ -95,6 +95,7 @@ mod from_pretrained;
 // ---------------------------------------------------------------------------
 // Inference — re-exported from `tk-encode`.
 // ---------------------------------------------------------------------------
+// Public for the Python bindings, which validate `Regex` patterns with `SysRegex`.
 #[doc(hidden)]
 pub use tk_encode::utils;
 pub use tk_encode::{
@@ -115,18 +116,22 @@ pub use tk_encode::{
 // ---------------------------------------------------------------------------
 // The reader and the writer — re-exported from `tk-serialize`.
 // ---------------------------------------------------------------------------
+// Public for the Python bindings, which encode `precompiled_charsmap` with it.
 #[cfg(feature = "normalizers")]
 #[doc(hidden)]
 pub use tk_serialize::BASE64;
 #[cfg(feature = "serialize")]
 pub use tk_serialize::to_json;
+// Public for the Python bindings, which generate their component classes from these.
 #[doc(hidden)]
 pub use tk_serialize::{
     decoder_schemas, normalizer_schemas, piece_normalizer_schemas, pre_tokenizer_schemas, schemas,
 };
 pub use tk_serialize::{from_json, from_json_file};
+// Public for the Python bindings, which keep padding and truncation as JSON in their spec.
 #[doc(hidden)]
 pub use tk_serialize::{padding_from_json, truncation_from_json};
+// Public for the Python bindings: their spec and their reprs.
 #[cfg(feature = "serialize")]
 #[doc(hidden)]
 pub use tk_serialize::{padding_to_json, str_to_json, truncation_to_json};
@@ -134,6 +139,7 @@ pub use tk_serialize::{padding_to_json, str_to_json, truncation_to_json};
 // ---------------------------------------------------------------------------
 // The legacy-config upgrade pass — all that is left of the config layer.
 // ---------------------------------------------------------------------------
+// Public for the Python bindings, which upgrade a `tokenizer.json` before building their spec.
 #[cfg(feature = "convert")]
 #[doc(hidden)]
 pub use tk_convert::canonicalize_value;

@@ -158,6 +158,7 @@ pub const WHITESPACE_MATCHES: &[Choice] = &[
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! normalizer_schemas {
@@ -218,6 +219,7 @@ macro_rules! normalizer_schemas {
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! piece_normalizer_schemas {
@@ -257,6 +259,7 @@ macro_rules! piece_normalizer_schemas {
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! pre_tokenizer_schemas {
@@ -311,6 +314,7 @@ macro_rules! pre_tokenizer_schemas {
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! decoder_schemas {
