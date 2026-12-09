@@ -1,7 +1,7 @@
 #![allow(clippy::map_entry)]
 
 #[cfg(feature = "parity-aware-bpe")]
-pub mod parity_trainer;
+pub(crate) mod parity_trainer;
 mod word;
 #[cfg(feature = "parity-aware-bpe")]
 pub use parity_trainer::{ParityBpeTrainer, ParityBpeTrainerBuilder, ParityVariant};

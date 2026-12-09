@@ -2,13 +2,13 @@
 //! them, paired with [`crate::ModelWrapper`] on the model side.
 
 #[cfg(feature = "bpe")]
-pub mod bpe;
+pub(crate) mod bpe;
 #[cfg(feature = "unigram")]
-pub mod unigram;
+pub(crate) mod unigram;
 #[cfg(feature = "wordlevel")]
-pub mod wordlevel;
+pub(crate) mod wordlevel;
 #[cfg(feature = "wordpiece")]
-pub mod wordpiece;
+pub(crate) mod wordpiece;
 
 #[cfg(feature = "bpe")]
 pub use bpe::*;
