@@ -62,6 +62,7 @@ impl Default for WordPieceConfig {
     }
 }
 
+#[doc(hidden)]
 pub struct WordPieceScratch {
     candidate: Vec<u8>,
     /// Outlives the encode call that fills it, or it would never see a word twice.

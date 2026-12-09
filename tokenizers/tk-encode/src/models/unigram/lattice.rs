@@ -50,6 +50,7 @@ impl Ord for Hypothesis {
 /// Structure to implement Viterbi algorithm to find the best encoding, or sample
 /// from all possible encodings of a given sentence.
 #[derive(Debug)]
+#[doc(hidden)]
 pub struct Lattice<'a> {
     pub(super) sentence: &'a str,
     len: usize,
@@ -83,6 +84,7 @@ impl std::fmt::Display for Lattice<'_> {
 
 /// A node from the lattice, that helps reconstruct the underlying `String`
 #[derive(Debug, Clone)]
+#[doc(hidden)]
 pub struct Node {
     // Vocabulary id
     pub id: usize,

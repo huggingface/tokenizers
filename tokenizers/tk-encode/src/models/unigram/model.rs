@@ -144,6 +144,7 @@ impl Unigram {
         self.vocab.is_empty()
     }
 
+    #[doc(hidden)]
     pub fn populate_nodes(&self, lattice: &mut Lattice) {
         let unk_score = self.min_score - K_UNK_PENALTY;
 
@@ -376,6 +377,7 @@ impl Unigram {
     }
 }
 
+#[doc(hidden)]
 pub struct UnigramScratch {
     /// Outlives the encode call that fills it, or it would never see a word twice.
     pub(crate) word_cache: WordCache,

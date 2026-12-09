@@ -207,6 +207,7 @@ impl BPE {
 
 /// Per-thread scratch for BPE. Every buffer here is cleared, never reallocated, so tokenizing a
 /// sequence does not allocate.
+#[doc(hidden)]
 pub struct BpeScratch {
     /// Symbols of the word being merged.
     pub(crate) symbols: Vec<u32>,

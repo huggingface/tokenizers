@@ -22,6 +22,7 @@ use crate::{
     vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary,
 };
 #[cfg(feature = "parallelism")]
+#[doc(hidden)]
 pub use parallel::PARALLEL_MIN_BYTES;
 #[cfg(feature = "parallelism")]
 use parallel::StreamingIter;
@@ -34,6 +35,7 @@ pub(crate) mod encode_options;
 mod parallel;
 mod scratch_pool;
 
+#[doc(hidden)]
 pub use bitcannon::Span;
 
 mod normalizer;
@@ -41,10 +43,14 @@ mod piece_normalizer;
 mod post_processor;
 mod pre_tokenizer;
 
-pub use normalizer::{Normalize, Normalizer, NormalizerChain, normalize_all};
+pub use normalizer::{Normalize, Normalizer};
+#[doc(hidden)]
+pub use normalizer::{NormalizerChain, normalize_all};
 pub use piece_normalizer::PieceNormalizer;
 pub use post_processor::{PostProcessor, Template};
-pub use pre_tokenizer::{PreTokenize, PreTokenizer, PreTokenizerScratch, PreTokens};
+pub use pre_tokenizer::PreTokenizer;
+#[doc(hidden)]
+pub use pre_tokenizer::{PreTokenize, PreTokenizerScratch, PreTokens};
 pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
 
 /// An output token. Carries only the vocabulary `id`, since offsets and the token
@@ -96,6 +102,7 @@ impl PartialEq<Token> for u32 {
 
 /// Finds special/added tokens in a text segment so the pipeline can carve them
 /// out before running the model.
+#[doc(hidden)]
 pub trait PatternMatcher {
     /// Return the first special or added token in `input` as `Some(((start, end), id))`, where
     /// `start..end` is its byte range.
@@ -115,6 +122,7 @@ pub trait PatternMatcher {
 }
 
 /// A piece of the input produced by [`SpecialSegmentIterator`].
+#[doc(hidden)]
 pub enum Segment<'a> {
     /// Ordinary text still to be (optonally normalized), pre-tokenized and run through the model.
     /// input_offset is the start position of `text` in the input
@@ -135,6 +143,7 @@ pub enum Segment<'a> {
 ///     }
 /// }
 /// ```
+#[doc(hidden)]
 pub struct SpecialSegmentIterator<'a, 'b, M: PatternMatcher> {
     /// The chunk of text from which we want to extract special tokens
     input: &'a str,
@@ -1051,6 +1060,7 @@ impl DecodeStream {
 }
 
 /// Turns pre-tokens into tokens. Every model (BPE, Unigram, WordPiece, WordLevel) implements it.
+#[doc(hidden)]
 pub trait Tokenize {
     type Scratch;
 
@@ -1226,6 +1236,7 @@ impl Tokenize for Model {
 
 #[derive(Default)]
 #[non_exhaustive]
+#[doc(hidden)]
 pub enum ModelScratch {
     BPE(BpeScratch),
     #[cfg(feature = "wordlevel")]
