@@ -43,6 +43,18 @@ const CASES: &[(&str, &str)] = &[
     (r"(?<!\n)^ ", " a\n b"),
     // Redundant trailing lookahead on Laguna's newline splitter.
     (r"(?:\r?\n)+(?!\r?\n)", "a\n\nb\r\n\r\nc\r\rd\n"),
+    // `\w` covers `²³¹¼½¾` and not the zero-width joiner, and inside a class not `²³¹¼½¾` either.
+    // robertuito, Cohere, dictabert, hishab.
+    (r"\w+", "a²b a\u{200d}b"),
+    (r"\W+", "a²b a\u{200d}b"),
+    (r"[\w-]+", "a²-b a\u{200d}b"),
+    (r"[^\w\s]+", "a² a\u{200d}b"),
+    (r"\b", "1234² a\u{200d}b"),
+    (r"(\W)url(\W)", " url² "),
+    (r"\d{1,3}(?=(?:\d{3})*\b)", "1234²"),
+    // Inside a class, `$` is a dollar sign and `\b` a backspace.
+    (r"[$)]|a$", "$)a\n(?m:a"),
+    ("[\\b]", "a\u{8}b"),
 ];
 
 #[test]

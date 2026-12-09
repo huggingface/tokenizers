@@ -21,11 +21,11 @@
 //!   the lookahead holds, and dropping it keeps the pattern off the backtracking engine.
 //! - **`\p{Nd}{3}+` and `\p{N}{1,3}+`** repeat the quantified atom in Oniguruma. fancy-regex
 //!   would read `{3}+` as possessive, so they become `(?:\p{Nd}{3})+` and `(?:\p{N}{1,3})+`.
+//! - **`\w`** takes `²³¹¼½¾` in Oniguruma and leaves out the zero-width joiner and non-joiner.
+//!   Inside a character class, it leaves out only the joiners. `\W` and `\b` follow `\w`.
 //!
 //! # What stays different
 //!
-//! - **`\w`, `\W` and `\b`**: Oniguruma's `\w` takes `²³¹¼½¾` and leaves out the zero-width
-//!   joiner and non-joiner.
 //! - **A leading `^` before something that can match nothing**, such as `^a*`: `(?m:^)` also
 //!   matches after a final newline.
 //! - **Constructs no Hub tokenizer ships**: a `^` or `$` elsewhere, other stacked quantifiers,
@@ -47,6 +47,14 @@ const SPELLINGS: [(&str, &str); 3] = [
 const LINE_START: &str = "(?m:^)";
 const LINE_END: &str = "(?m:$)";
 
+/// Oniguruma's `\w` and `\W`, spelled for fancy-regex.
+const WORD: &str = r"[\w\x{B2}\x{B3}\x{B9}\x{BC}-\x{BE}&&[^\x{200C}\x{200D}]]";
+const NOT_WORD: &str = r"[^\w\x{B2}\x{B3}\x{B9}\x{BC}-\x{BE}&&[^\x{200C}\x{200D}]]";
+
+/// Oniguruma's `\w` and `\W` inside a character class, which leave out `²³¹¼½¾` again.
+const WORD_IN_CLASS: &str = r"[\w&&[^\x{200C}\x{200D}]]";
+const NOT_WORD_IN_CLASS: &str = r"[^\w&&[^\x{200C}\x{200D}]]";
+
 /// `pattern`, read as Oniguruma reads it, spelled for fancy-regex.
 pub(crate) fn oniguruma_to_fancy(pattern: &str) -> String {
     for (oniguruma, fancy) in WHOLE_PATTERNS {
@@ -61,23 +69,56 @@ pub(crate) fn oniguruma_to_fancy(pattern: &str) -> String {
     if let Some(rest) = fancy.strip_prefix('^') {
         fancy = format!("{LINE_START}{rest}");
     }
-    match_line_ends(&fancy)
+    translate_word_classes_and_line_ends(&fancy)
 }
 
-/// `pattern` with every unescaped `$` that ends the pattern, a group or an alternative written
-/// as `(?m:$)`.
-fn match_line_ends(pattern: &str) -> String {
+/// `pattern` with `\w`, `\W`, `\b` and every `$` that ends the pattern, a group or an alternative
+/// written for fancy-regex.
+///
+/// A character class changes their meaning: inside one, `$` is a dollar sign, `\b` a backspace,
+/// and `\w` leaves out only the zero-width joiner and non-joiner.
+fn translate_word_classes_and_line_ends(pattern: &str) -> String {
     let mut fancy = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
-    let mut escaped = false;
+    let mut class_depth = 0;
     while let Some(c) = chars.next() {
-        let ends_a_branch = matches!(chars.peek(), None | Some(')' | '|'));
-        if c == '$' && !escaped && ends_a_branch {
-            fancy.push_str(LINE_END);
-        } else {
-            fancy.push(c);
+        let in_class = class_depth > 0;
+        match c {
+            '\\' => {
+                let Some(escaped) = chars.next() else {
+                    fancy.push(c);
+                    break;
+                };
+                match (escaped, in_class) {
+                    ('w', false) => fancy.push_str(WORD),
+                    ('W', false) => fancy.push_str(NOT_WORD),
+                    ('b', false) => fancy.push_str(&word_boundary()),
+                    ('w', true) => fancy.push_str(WORD_IN_CLASS),
+                    ('W', true) => fancy.push_str(NOT_WORD_IN_CLASS),
+                    _ => {
+                        fancy.push(c);
+                        fancy.push(escaped);
+                    }
+                }
+            }
+            '[' => {
+                class_depth += 1;
+                fancy.push(c);
+            }
+            ']' if in_class => {
+                class_depth -= 1;
+                fancy.push(c);
+            }
+            '$' if !in_class && matches!(chars.peek(), None | Some(')' | '|')) => {
+                fancy.push_str(LINE_END);
+            }
+            c => fancy.push(c),
         }
-        escaped = c == '\\' && !escaped;
     }
     fancy
+}
+
+/// Oniguruma's `\b`: a position between a [`WORD`] character and anything else.
+fn word_boundary() -> String {
+    format!("(?:(?<={WORD})(?!{WORD})|(?<!{WORD})(?={WORD}))")
 }
