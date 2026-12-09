@@ -37,7 +37,7 @@ use tk_encode::models::bpe::BPE;
 #[cfg(feature = "wordpiece")]
 use tk_encode::models::wordpiece::WordPiece;
 use tk_encode::pipeline::{Model, Normalizer, NormalizerChain, PreTokenizer, Tokenizer};
-use tk_encode::vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary;
+use tk_encode::vocab::AddedVocabulary as BucketAddedVocabulary;
 
 fn unsupported(what: &str) -> tk_encode::Error {
     format!(

@@ -1,6 +1,6 @@
 use crate::json::Json;
 use tk_encode::Result;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken as BucketAddedToken;
+use tk_encode::vocab::AddedToken as BucketAddedToken;
 
 /// The added tokens of a config, in the order of the config.
 ///

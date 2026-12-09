@@ -9,7 +9,7 @@ use std::convert::Infallible;
 use std::convert::TryInto;
 use tk_encode::Result;
 use tk_encode::models::unigram::{Lattice, Unigram};
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 // A token and a score
 type SentencePiece = (String, f64);

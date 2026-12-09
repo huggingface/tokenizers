@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ModelWrapper;
 use tk_encode::Result;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 use crate::Trainer;
 

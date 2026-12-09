@@ -2,7 +2,7 @@
 
 use pyo3::PyResult;
 use serde_json::Value;
-use tk::vocab::bucket_added_vocabulary::AddedToken;
+use tk::vocab::AddedToken;
 
 use crate::JsonObject;
 use crate::options::{Padding, Truncation};
