@@ -118,25 +118,16 @@ pub use tk_serialize::BASE64;
 pub use tk_serialize::{
     decoder_schemas, normalizer_schemas, piece_normalizer_schemas, pre_tokenizer_schemas, schemas,
 };
-pub use tk_serialize::{
-    from_json, from_json_file, json, padding_from_json, post_processor_from_json,
-    truncation_from_json,
-};
+pub use tk_serialize::{from_json, from_json_file, padding_from_json, truncation_from_json};
 #[cfg(feature = "serialize")]
-pub use tk_serialize::{
-    padding_to_json, piece_normalizer_to_json, post_processor_to_json, str_to_json, to_json,
-    truncation_to_json,
-};
+pub use tk_serialize::{padding_to_json, str_to_json, to_json, truncation_to_json};
 
 // ---------------------------------------------------------------------------
 // The legacy-config upgrade pass — all that is left of the config layer.
 // ---------------------------------------------------------------------------
 #[cfg(feature = "convert")]
 #[cfg_attr(docsrs, doc(cfg(feature = "convert")))]
-pub use tk_convert::{
-    ConvertError, canonicalize_file, canonicalize_post_processor, canonicalize_str,
-    canonicalize_value, convert,
-};
+pub use tk_convert::{ConvertError, canonicalize_file, canonicalize_str, canonicalize_value};
 
 // ---------------------------------------------------------------------------
 // Single-step loaders (auto-canonicalizing legacy 1.0 -> 2.0 when `convert` is on).
