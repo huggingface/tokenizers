@@ -109,17 +109,15 @@ def test_alignment_applies_piece_normalization_after_added_tokens(prepend, last_
 
 
 @pytest.mark.parametrize(
-    ("use_regex", "individual_digits", "remove_ascii_digits", "word_ids", "numeric_span"),
+    ("use_regex", "individual_digits", "remove_ascii_digits", "word_ids"),
     [
-        (False, False, False, [0, 1, 1, 1, 2], (1, 4)),
-        (True, False, False, [0, 1, 2, 2, 3], (1, 2)),
-        (False, True, False, [0, 1, 2, 3, 4], (1, 2)),
-        (False, False, True, [0, 1, 2], (1, 2)),
+        (False, False, False, [0, 1, 1, 1, 2]),
+        (True, False, False, [0, 1, 2, 2, 3]),
+        (False, True, False, [0, 1, 2, 3, 4]),
+        (False, False, True, [0, 1, 2]),
     ],
 )
-def test_alignment_preserves_byte_level_digit_boundaries(
-    use_regex, individual_digits, remove_ascii_digits, word_ids, numeric_span
-):
+def test_alignment_preserves_byte_level_digit_boundaries(use_regex, individual_digits, remove_ascii_digits, word_ids):
     pretokenizers = [
         {"type": "ByteLevel", "use_regex": use_regex, "trim_offsets": True, "add_prefix_space": False},
         {"type": "Digits", "individual_digits": individual_digits},
@@ -139,7 +137,7 @@ def test_alignment_preserves_byte_level_digit_boundaries(
     assert aligned.ids == tokenizer.encode("β12x").ids == ids
     assert aligned.offsets == offsets
     assert aligned.word_ids == word_ids
-    assert aligned.word_to_tokens(1) == numeric_span
+    assert aligned.word_to_tokens(1) == (1, 1 + word_ids.count(1))
 
 
 @pytest.mark.parametrize("model_type", ["WordLevel", "WordPiece"])

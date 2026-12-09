@@ -1265,7 +1265,7 @@ impl Tokenizer {
                             &mut scratch.split,
                             &mut scratch.pre_tokens,
                         )?;
-                        for (span, pre_token) in pre_tokens.iter() {
+                        for (index, (span, pre_token)) in pre_tokens.iter().enumerate() {
                             self.inner.model.tokenize_with_offsets(
                                 pre_token,
                                 &mut scratch.model,
@@ -1279,27 +1279,21 @@ impl Tokenizer {
                             let mut matched_whitespace = whitespace.drain(..);
                             for (id, (start, end)) in ids.drain(..).zip(offsets.drain(..)) {
                                 let (start, end) = (base + start, base + end);
-                                // A legacy Digits boundary can fall inside one source character.
-                                // Assign the word while the original byte starts are still distinct.
+                                // Legacy digit cuts can fall inside a UTF-8 character.
                                 let token_word = if let Some(spans) = &word_spans {
-                                    while spans
+                                    word_index += spans[word_index..]
+                                        .iter()
+                                        .take_while(|span| span.end <= start)
+                                        .count();
+                                    spans
                                         .get(word_index)
-                                        .is_some_and(|span| span.end <= start)
-                                    {
-                                        word_index += 1;
-                                    }
-                                    if !spans
-                                        .get(word_index)
-                                        .is_some_and(|span| span.contains(&start))
-                                    {
-                                        return Err(
-                                            "token falls outside the legacy ByteLevel digit splits"
-                                                .into(),
-                                        );
-                                    }
+                                        .filter(|span| span.contains(&start))
+                                        .ok_or(
+                                            "token falls outside the legacy ByteLevel digit splits",
+                                        )?;
                                     word + word_index as u32
                                 } else {
-                                    word
+                                    word + index as u32
                                 };
                                 let offsets = match &piece {
                                     Some(piece) => {
@@ -1315,13 +1309,11 @@ impl Tokenizer {
                                     matched_whitespace: matched_whitespace.next(),
                                 });
                             }
-                            if word_spans.is_none() {
-                                word += 1;
-                            }
                         }
-                        if let Some(spans) = word_spans {
-                            word += spans.len() as u32;
-                        }
+                        word += word_spans
+                            .as_ref()
+                            .map_or(pre_tokens.spans().len(), Vec::len)
+                            as u32;
                     }
                 }
             }

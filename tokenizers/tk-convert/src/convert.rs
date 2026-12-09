@@ -652,7 +652,7 @@ fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
             Some(tagged(
                 "Split",
                 &[
-                    ("pattern", serde_json::json!({ "Regex": "[0-9]" })),
+                    ("pattern", serde_json::json!({ "Regex": bitcannon::regexes::ASCII_DIGIT })),
                     ("behavior", Value::String(behavior.to_string())),
                     ("byte_level_digits", Value::Bool(true)),
                 ],
@@ -665,12 +665,11 @@ fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
 /// Returns whether `member` is a regex `Split` matching only one or more `[0-9]` (e.g. `[0-9]`,
 /// `[0-9][0-9]`).
 fn is_ascii_digit_pattern(member: &Value) -> bool {
-    let pattern = member
+    member
         .get("pattern")
         .and_then(|p| p.get("Regex"))
         .and_then(Value::as_str)
-        .unwrap_or("");
-    !pattern.is_empty() && pattern.replace("[0-9]", "").is_empty()
+        .is_some_and(bitcannon::regexes::is_ascii_digit_pattern)
 }
 
 /// The only non-ASCII characters in the 256-symbol byte-map alphabet that Unicode considers
