@@ -18,6 +18,10 @@
 //! `WhitespaceSplit`, and the two shapes convert differently. mistral-7b-v0.1 sets
 //! `prepend_scheme: first` with `split: false`.
 //!
+//! inclusively-reformulation-it5 follows its `Metaspace` with `Digits` and `Punctuation`.
+//! falcon-h1-0.5b-base puts a `Split` on `[0-9]` after its `ByteLevel`, falcon-7b and
+//! falcon3-1b-base a `Digits`.
+//!
 //! smollm2-135m and bloomz-560m are byte-level BPE with no token for some bytes that valid UTF-8
 //! can contain.
 //!
@@ -114,6 +118,10 @@ const TEXTS: &[&str] = &[
     "a\u{4}b\u{b}c",
     "\u{4}\u{b}",
     "a\u{40000}b",
+    // Numeric characters outside ASCII. `Digits` cuts them, `[0-9]` does not.
+    "x² ½ ١٢٣ 4,5",
+    // The last byte of `β`, `в` and `²` is one that `Digits` matches after the byte map.
+    "β12345 в1 1²3 αβγ",
     // A digit and a symbol new in Unicode 17.
     " \u{11DE0}",
     " \u{1FAEA}",
@@ -472,5 +480,34 @@ fn hyperclovax_seed_text_instruct_0_5b() {
     assert_matches_released(
         "naver-hyperclovax/HyperCLOVAX-SEED-Text-Instruct-0.5B",
         "fixtures/models/hyperclovax-seed-text-instruct-0.5b.json",
+    );
+}
+
+#[test]
+fn inclusively_reformulation_it5() {
+    assert_matches_released(
+        "E-MIMIC/inclusively-reformulation-it5",
+        "fixtures/models/inclusively-reformulation-it5.json",
+    );
+}
+
+#[test]
+fn falcon_h1_0_5b_base() {
+    assert_matches_released(
+        "tiiuae/Falcon-H1-0.5B-Base",
+        "fixtures/models/falcon-h1-0.5b-base.json",
+    );
+}
+
+#[test]
+fn falcon_7b() {
+    assert_matches_released("tiiuae/falcon-7b", "fixtures/models/falcon-7b.json");
+}
+
+#[test]
+fn falcon3_1b_base() {
+    assert_matches_released(
+        "tiiuae/Falcon3-1B-Base",
+        "fixtures/models/falcon3-1b-base.json",
     );
 }

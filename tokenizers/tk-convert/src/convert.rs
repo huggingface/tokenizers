@@ -3,6 +3,7 @@
 //! `serde_json::Value`; it builds no component and names no wrapper enum.
 
 use std::path::{Path, PathBuf};
+use std::slice;
 
 use serde_json::{Map, Value};
 
@@ -82,12 +83,14 @@ pub enum ConvertError {
     MetaspaceDropWhitespaceScheme { scheme: String },
 
     #[error(
-        "tokenizers v1 cannot represent this pipeline: a `ByteLevel` pre-tokenizer with `add_prefix_space: true` after other pre-tokenizers"
+        "tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `ByteLevel` with `add_prefix_space: true` combined with other pre-tokenizers"
     )]
     ByteLevelAddPrefixSpace,
 
-    #[error("a `ByteLevel` pre-tokenizer must be the last member of its `Sequence`")]
-    ByteLevelNotLast,
+    #[error(
+        "tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `{member}` after a `ByteLevel`"
+    )]
+    ByteLevelNotLast { member: String },
 
     #[error("a `ByteLevel` pre-tokenizer needs a BPE model, found {model}")]
     ByteLevelOnNonBpeModel { model: String },
@@ -153,7 +156,7 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
         canonicalize_merges(model)?;
     }
 
-    // Both read the `pre_tokenizer` slot and write elsewhere -- the normalizer chain, the model --
+    // Both read the `pre_tokenizer` slot and write elsewhere -- `piece_normalizer`, the model --
     // so they run before the per-component fill below sees either.
     lower_metaspace_pre_tokenizer(root)?;
     lower_byte_level_pre_tokenizer(root)?;
@@ -424,8 +427,15 @@ fn kind_of(value: &Value) -> &'static str {
 /// - a `Split` pre-tokenizer on the metaspace delimiter
 ///
 /// `Sequence[Metaspace]` is equivalent to a single, root-level `Metaspace`.
-/// `Sequence[WhitespaceSplit, Metaspace]` (eg, t5 or albert) additionally set a flag on the piece normalizer
-/// to collapse contiguous runs of whitespaces
+///
+/// `Sequence[WhitespaceSplit, Metaspace]` (eg, t5 or albert) becomes the same `Metaspace`, set to
+/// treat any Unicode whitespace as a space and to collapse each run of it into one delimiter.
+///
+/// Members after the `Metaspace` (it5 puts `Digits` and `Punctuation` there) stay behind the
+/// `Split`. They cut the rewritten text, and that is the text the piece normalizer hands them.
+///
+/// `split: false` leaves this slot empty. The reader reads a null `pre_tokenizer` as one span
+/// covering the whole text, which is what not cutting means.
 fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), ConvertError> {
     let Some(pretokenizer) = root.get("pre_tokenizer") else {
         return Ok(());
@@ -438,16 +448,19 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
     } else {
         std::slice::from_ref(pretokenizer)
     };
-    let (metaspace, drop_whitespace) = match members {
-        [metaspace] if component_type(metaspace) == Some("Metaspace") => (metaspace, false),
-        [split, metaspace]
+    let (metaspace, drop_whitespace, after) = match members {
+        [metaspace, after @ ..] if component_type(metaspace) == Some("Metaspace") => {
+            (metaspace, false, after)
+        }
+        [split, metaspace, after @ ..]
             if component_type(split) == Some("WhitespaceSplit")
                 && component_type(metaspace) == Some("Metaspace") =>
         {
-            (metaspace, true)
+            (metaspace, true, after)
         }
         _ => return Ok(()),
     };
+    let after: Vec<Value> = after.to_vec();
 
     let mut metaspace = metaspace
         .as_object()
@@ -498,8 +511,7 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
         ],
     );
     root.insert("piece_normalizer".to_string(), metaspace);
-    // No cut means an empty pre-tokenizer slot.
-    let cut = if split {
+    let metaspace_split = split.then(|| {
         tagged(
             "Split",
             &[
@@ -508,89 +520,81 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
                 ("invert", Value::Bool(false)),
             ],
         )
+    });
+    // No `metaspace_split` means an empty pre-tokenizer slot.
+    let pre_tokenizer = if after.is_empty() {
+        metaspace_split.unwrap_or(Value::Null)
     } else {
-        Value::Null
+        let members: Vec<Value> = metaspace_split.into_iter().chain(after).collect();
+        tagged("Sequence", &[("pretokenizers", Value::Array(members))])
     };
-    root.insert("pre_tokenizer".to_string(), cut);
+    root.insert("pre_tokenizer".to_string(), pre_tokenizer);
     Ok(())
 }
 
-/// A `ByteLevel` pre-tokenizer says two things, and only one of them is about splitting.
+/// Unpacks a legacy `ByteLevel` pre-tokenizer into v1's separate pieces.
 ///
-/// The byte map is a property of the vocabulary, so it becomes `"byte_level": true` on the model.
-/// What is left is the split it asked for: the GPT-2 regex when `use_regex` (the default), and
-/// nothing at all when not.
+/// In the old format, `ByteLevel` bundled three jobs into one pre-tokenizer:
+/// 1. Byte-mapping raw UTF-8 bytes into a fixed alphabet of 256 printable characters, which moves
+///    onto the BPE model as `"byte_level": true` and always runs last (after all pre-tokenizers).
+/// 2. Splitting with the GPT-2 regex when `use_regex` is true (the default), which becomes a plain
+///    `Split` pre-tokenizer.
+/// 3. Optionally prepending a leading space (`add_prefix_space`), which becomes a `PrefixSpace`
+///    piece normalizer.
+///
+/// Because byte-mapping now runs last, any pre-tokenizer that came *after* `ByteLevel` has to move
+/// *before* it and run on raw text instead of byte-mapped text. We only allow that when
+/// [`raw_text_cut`] can guarantee identical output.
 fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), ConvertError> {
-    let Some(pretok) = root.get_mut("pre_tokenizer") else {
+    let Some(pretok) = root.get("pre_tokenizer") else {
         return Ok(());
     };
-    let is_byte_level = |v: &Value| component_type(v) == Some("ByteLevel");
-
-    // `use_regex` defaults to true, which is what gpt2 and roberta rely on.
-    let split_for = |bl: &Value| -> Option<Value> {
-        match bl.get("use_regex").and_then(Value::as_bool).unwrap_or(true) {
-            true => Some(tagged(
-                "Split",
-                &[(
-                    "pattern",
-                    serde_json::json!({ "Regex": bitcannon::regexes::GPT2 }),
-                )],
-            )),
-            false => None,
+    let in_sequence = component_type(pretok) == Some("Sequence");
+    let members: &[Value] = match pretok.get("pretokenizers").and_then(Value::as_array) {
+        Some(members) if in_sequence => members,
+        _ => slice::from_ref(pretok),
+    };
+    let Some(at) = members
+        .iter()
+        .position(|m| component_type(m) == Some("ByteLevel"))
+    else {
+        return Ok(());
+    };
+    let model = match root.get("model") {
+        Some(model) if component_type(model) == Some("BPE") => model,
+        model => {
+            let kind = model.and_then(component_type).unwrap_or("an untyped model");
+            return Err(ConvertError::ByteLevelOnNonBpeModel {
+                model: kind.to_string(),
+            });
         }
     };
 
-    let prefix_space = is_byte_level(pretok) && adds_prefix_space(pretok);
-    let replacement = if is_byte_level(pretok) {
-        Some(split_for(pretok))
-    } else if component_type(pretok) == Some("Sequence") {
-        let members = pretok
-            .get_mut("pretokenizers")
-            .and_then(Value::as_array_mut);
-        match members {
-            Some(members) if members.last().is_some_and(is_byte_level) => {
-                let bl = members.pop().expect("checked by `last`");
-                if adds_prefix_space(&bl) {
-                    return Err(ConvertError::ByteLevelAddPrefixSpace);
-                }
-                if let Some(split) = split_for(&bl) {
-                    members.push(split);
-                }
-                // A `Sequence` whose only member was the dropped `ByteLevel` is not an empty
-                // sequence, it is no pre-tokenizer at all -- which is what `use_regex: false`
-                // lowered to before.
-                if members.is_empty() {
-                    Some(None)
-                } else {
-                    None // the `Sequence` was edited in place
-                }
-            }
-            // A `ByteLevel` anywhere but last never loaded: the byte map has to apply after every
-            // split, and guessing an order would produce a different tokenizer rather than an error.
-            Some(members) if members.iter().any(is_byte_level) => {
-                return Err(ConvertError::ByteLevelNotLast);
-            }
-            _ => return Ok(()),
-        }
-    } else {
-        return Ok(());
+    let byte_level = &members[at];
+    let prefix_space = adds_prefix_space(byte_level);
+    // `PrefixSpace` adds one space to the whole input, whereas `ByteLevel` added one to every
+    // chunk already split by other pre-tokenizers. If `ByteLevel` isn't alone, those diverge.
+    if prefix_space && members.len() > 1 {
+        return Err(ConvertError::ByteLevelAddPrefixSpace);
+    }
+    let mut rewritten: Vec<Value> = members[..at].to_vec();
+    rewritten.extend(regex_split_of(byte_level));
+    for member in &members[at + 1..] {
+        let cut = raw_text_cut(member, model).ok_or_else(|| ConvertError::ByteLevelNotLast {
+            member: component_type(member).unwrap_or("untyped").to_string(),
+        })?;
+        rewritten.push(cut);
+    }
+
+    let pre_tokenizer = match rewritten.len() {
+        0 => None,
+        1 if !in_sequence => rewritten.pop(),
+        _ => Some(serde_json::json!({"type": "Sequence", "pretokenizers": rewritten})),
     };
-
-    let kind = root
-        .get("model")
-        .and_then(component_type)
-        .unwrap_or("an untyped model")
-        .to_string();
-    if kind != "BPE" {
-        return Err(ConvertError::ByteLevelOnNonBpeModel { model: kind });
-    }
-
-    if let Some(split) = replacement {
-        match split {
-            Some(split) => root.insert("pre_tokenizer".to_string(), split),
-            None => root.remove("pre_tokenizer"),
-        };
-    }
+    match pre_tokenizer {
+        Some(pre_tokenizer) => root.insert("pre_tokenizer".to_string(), pre_tokenizer),
+        None => root.remove("pre_tokenizer"),
+    };
     set_model_flag(root, "byte_level", true)?;
     if prefix_space {
         root.insert("piece_normalizer".to_string(), tagged("PrefixSpace", &[]));
@@ -600,6 +604,116 @@ fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), C
 
 fn adds_prefix_space(byte_level: &Value) -> bool {
     byte_level.get("add_prefix_space").and_then(Value::as_bool) == Some(true)
+}
+
+/// Returns the GPT-2 regex `Split` that `ByteLevel` ran before byte-mapping, if any.
+///
+/// `use_regex` defaults to true (used by GPT-2, RoBERTa, etc.). When false, `ByteLevel` did no
+/// splitting of its own.
+fn regex_split_of(byte_level: &Value) -> Option<Value> {
+    match byte_level
+        .get("use_regex")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        true => Some(tagged(
+            "Split",
+            &[(
+                "pattern",
+                serde_json::json!({ "Regex": bitcannon::regexes::GPT2 }),
+            )],
+        )),
+        false => None,
+    }
+}
+
+/// Rewrites a pre-tokenizer that ran *after* `ByteLevel` (on byte-mapped text) into one that runs
+/// *before* byte-mapping (on raw text) with the same effect, if possible.
+///
+/// Two cases are safe:
+/// - A `Split` matching only ASCII `[0-9]` sequences: the byte map leaves `'0'`–`'9'` untouched
+///   and never maps any other byte into them, so it cuts in the exact same places on raw text.
+/// - A `Digits` pre-tokenizer: can be rewritten into a `[0-9]` `Split` whenever
+///   [`vocab_joins_across_numeric_bytes`] confirms the model's vocab cannot merge across the few
+///   extra non-ASCII cuts `Digits` would make on byte-mapped text.
+fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
+    match component_type(member) {
+        Some("Split") if is_ascii_digit_pattern(member) => Some(member.clone()),
+        Some("Digits") => {
+            let individual = member
+                .get("individual_digits")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if vocab_joins_across_numeric_bytes(model, individual) {
+                return None;
+            }
+            let behavior = if individual { "Isolated" } else { "Contiguous" };
+            Some(tagged(
+                "Split",
+                &[
+                    ("pattern", serde_json::json!({ "Regex": "[0-9]" })),
+                    ("behavior", Value::String(behavior.to_string())),
+                ],
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Returns whether `member` is a regex `Split` matching only one or more `[0-9]` (e.g. `[0-9]`,
+/// `[0-9][0-9]`).
+fn is_ascii_digit_pattern(member: &Value) -> bool {
+    let pattern = member
+        .get("pattern")
+        .and_then(|p| p.get("Regex"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    !pattern.is_empty() && pattern.replace("[0-9]", "").is_empty()
+}
+
+/// The only non-ASCII characters in the 256-symbol byte-map alphabet that Unicode considers
+/// numeric (and thus that `Digits` matches).
+///
+/// They come from raw UTF-8 bytes `0xB2`, `0xB3`, `0xB9`, `0xBC`, `0xBD`, `0xBE`, which only ever
+/// appear inside multi-byte UTF-8 characters (such as accented letters, emojis, or CJK text).
+const NUMERIC_MAPPED_BYTES: [char; 6] = ['²', '³', '¹', '¼', '½', '¾'];
+
+/// Returns whether skipping `Digits`'s cuts around [`NUMERIC_MAPPED_BYTES`] could change BPE's
+/// output token IDs.
+///
+/// Because those 6 bytes only appear inside multi-byte UTF-8 characters, `Digits` running after
+/// `ByteLevel` slices right through the middle of those characters—something a raw-text `[0-9]`
+/// `Split` cannot do. However, a cut only changes BPE's output if BPE could actually merge across
+/// it. If no token in the vocab pairs one of these 6 symbols with a neighbor across a `Digits`
+/// boundary (any neighbor when `individual`, or any character outside those 6 otherwise), BPE
+/// produces the exact same token IDs without those cuts.
+fn vocab_joins_across_numeric_bytes(model: &Value, individual: bool) -> bool {
+    // Word-boundary markers (like `##` or `</w>`) are injected at every pre-tokenizer cut, so
+    // dropping any cut changes the tokens even if BPE never merges across it.
+    let has_affix = ["continuing_subword_prefix", "end_of_word_suffix"]
+        .iter()
+        .any(|key| model.get(key).is_some_and(|v| !v.is_null()));
+    if has_affix {
+        return true;
+    }
+    let Some(vocab) = model.get("vocab").and_then(Value::as_object) else {
+        return true;
+    };
+    for token in vocab.keys() {
+        for (left, right) in token.chars().zip(token.chars().skip(1)) {
+            let left_numeric = NUMERIC_MAPPED_BYTES.contains(&left);
+            let right_numeric = NUMERIC_MAPPED_BYTES.contains(&right);
+            let cut = if individual {
+                left_numeric || right_numeric
+            } else {
+                left_numeric != right_numeric
+            };
+            if cut {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Set a boolean on the `model` object.
