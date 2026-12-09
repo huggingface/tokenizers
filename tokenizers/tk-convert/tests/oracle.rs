@@ -512,3 +512,11 @@ fn falcon3_1b_base() {
         "fixtures/models/falcon3-1b-base.json",
     );
 }
+
+#[test]
+fn bamibert() {
+    assert_matches_released(
+        "Qualcomm-AI-Research/BamiBERT",
+        "fixtures/models/bamibert.json",
+    );
+}

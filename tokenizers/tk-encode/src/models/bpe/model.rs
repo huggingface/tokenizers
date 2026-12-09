@@ -51,6 +51,7 @@ const _: () = assert!(align_of::<Token>() == align_of::<u32>());
 
 pub struct BPE {
     pub(super) atoms: Atoms,
+    pub(super) unk: Option<Unk>,
     pub(super) tables: BpeTables,
     pub(super) affixes: Option<Affixes>,
     pub(super) vocab: BucketVocabStore,
@@ -66,9 +67,15 @@ pub(super) enum Atoms {
     Bytes,
     Chars {
         byte_fallback: Option<[u32; 256]>,
-        unk_token: Option<u32>,
-        fuse_unk: bool,
     },
+}
+
+/// The symbol an atom without a token becomes.
+#[derive(Clone, Copy)]
+pub(super) struct Unk {
+    pub(super) symbol: u32,
+    /// Consecutive atoms without a token become a single `unk`.
+    pub(super) fuse: bool,
 }
 
 impl BPE {
