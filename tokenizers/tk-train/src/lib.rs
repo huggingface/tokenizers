@@ -18,7 +18,7 @@
 )))]
 compile_error!("tk-train needs at least one model feature: bpe, unigram, wordpiece or wordlevel");
 
-pub mod added_token_serde;
+mod added_token_serde;
 mod progress;
 mod trainable;
 mod trainer;
