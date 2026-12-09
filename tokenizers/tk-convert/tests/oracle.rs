@@ -34,8 +34,9 @@
 //! hyperclovax-seed-text-instruct-0.5b is byte-level BPE with single-character multi-byte vocab
 //! entries (`무`, `초`, `중`) that no merge sequence can reach (`ignore_merges = false`).
 //!
-//! ernie-5.5-flash-base and wemm-embedding-2b ship regexes written for Oniguruma: a stacked
-//! quantifier and `$`.
+//! ernie-5.5-flash-base, wemm-embedding-2b, laguna-xs-2 and llm-jp-3-150m ship regexes written
+//! for Oniguruma: a stacked quantifier, `$`, and lookarounds that hit fancy-regex's backtrack
+//! limit on long documents.
 //!
 //! Decode is fed the release's *own* ids, so it is judged on decode alone even where encode
 //! legitimately diverges.
@@ -329,6 +330,21 @@ fn assert_matches_released(repo: &str, file: &str) {
         "{repo} diverges from the released crate:\n{}",
         diverged.join("\n")
     );
+
+    // fancy-regex gives up on a lookaround after a fixed number of backtracking steps or a stack
+    // depth, which ~500k plain characters or ~1M `\n`s exceed. Oniguruma has no such limit.
+    for text in ["word ".repeat(110_000), "\n".repeat(1_050_000)] {
+        let encodings = pipeline
+            .encode(text.as_str(), &EncodeOptions::no_specials())
+            .wait()
+            .unwrap_or_else(|e| panic!("{repo}: encode failed on {} chars: {e}", text.len()));
+        pipeline
+            .decode(
+                encodings[0].ids(),
+                &DecodeOptions::default().with_skip_special_tokens(false),
+            )
+            .unwrap_or_else(|e| panic!("{repo}: decode failed on {} chars: {e}", text.len()));
+    }
 }
 
 #[test]
@@ -543,3 +559,14 @@ fn wemm_embedding_2b() {
         "fixtures/models/wemm-embedding-2b.json",
     );
 }
+
+#[test]
+fn laguna_xs_2() {
+    assert_matches_released("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
+}
+
+#[test]
+fn llm_jp_3_150m() {
+    assert_matches_released("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
+}
+
