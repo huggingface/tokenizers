@@ -1,8 +1,14 @@
 # The tokenization pipeline
 
+Every Hugging Face tokenizer turns raw text into token IDs through a fixed sequence of modular
+stages: added-token extraction, normalization, piece normalization, pre-tokenization, the core model
+(**BPE**, **WordPiece**, **Unigram**, or **WordLevel**), post-processing, and decoding. This page
+explains what each stage does so you can inspect unexpected tokens, debug a `tokenizer.json`, or
+assemble a custom pipeline.
+
 ## What is a tokenizer?
 
-AI language models cannot read raw text directly. They only work with numbers.
+AI language models can't read raw text directly. They only work with numbers.
 
 A **tokenizer** translates between human text and model numbers:
 
@@ -44,7 +50,7 @@ Turning text into token IDs happens in a fixed sequence of small, focused steps 
 During **encoding**, text moves through seven steps to produce token IDs, and **decoding** reverses the process back into readable text:
 
 <div class="my-6 not-prose">
-  <img class="w-full h-auto rounded-xl border border-gray-200 dark:border-gray-800 shadow-sm" style="max-width: 100% !important; width: 100%;" src="/imgs/tokenization-pipeline.jpg" alt="Diagram of the 8-step tokenization pipeline: raw added-token extraction, normalization, normalized added-token extraction, piece normalization, pre-tokenization, model, post-processing, and decoding" />
+  <img class="w-full h-auto rounded-xl border border-gray-200 dark:border-gray-800 shadow-sm" style="max-width: 100% !important; width: 100%;" width="2000" height="1194" loading="lazy" src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/tokenizers/tokenization-pipeline.webp" alt="Diagram of the 8-step tokenization pipeline: raw added-token extraction, normalization, normalized added-token extraction, piece normalization, pre-tokenization, model, post-processing, and decoding" />
 </div>
 
 Every step except the **Model** is optional. Each step has one clear job so components stay simple and predictable.
@@ -60,11 +66,8 @@ Tokenizers runs this extraction in two passes:
 1. **Step 1, Raw pass (before normalization)**: Matches added tokens with `normalized=False` directly against the original input string. This is the default for special and control tokens (`[MASK]`, `<|im_end|>`, `<|endoftext|>`), so case or punctuation rules never touch them.
 2. **Step 3, Normalized pass (after normalization)**: Matches added tokens with `normalized=True` against the normalized text. This is useful for non-special custom terms you want matched after cleanup (for example, matching regardless of uppercase or accents).
 
-<Tip>
-
-Because added tokens are matched literally before piece normalization and pre-tokenization, regex splitters, digit splitters, and prefix-space rules never see them. If you want a word to go through the pre-tokenizer and be split normally, add it to the **model vocabulary** instead of registering it as an `AddedToken`.
-
-</Tip>
+> [!TIP]
+> Because added tokens are matched literally before piece normalization and pre-tokenization, regex splitters, digit splitters, and prefix-space rules never see them. If you want a word to go through the pre-tokenizer and be split normally, add it to the **model vocabulary** instead of registering it as an `AddedToken`.
 
 ## Normalization
 
@@ -84,7 +87,7 @@ After added tokens are cut out, what remains is a sequence of ordinary text **pi
 Why keep this separate from whole-text normalization? Some tokenizers prepend a marker at the start of text or replace spaces with a special symbol:
 
 - **`Metaspace`** (used by SentencePiece models such as T5, ALBERT, XLM-R, and Mistral): replaces spaces (or runs of Unicode whitespace when `whitespace_match="any_unicode"`) with `▁` (`U+2581`) and optionally prepends `▁` to each piece (`"always"`, `"first"`, or `"never"`).
-- **`PrefixSpace`** (used by RoBERTa and other `add_prefix_space=True` byte-level tokenizers): adds a leading space to each piece that does not already start with one.
+- **`PrefixSpace`** (used by RoBERTa and other `add_prefix_space=True` byte-level tokenizers): adds a leading space to each piece that doesn't already start with one.
 
 Running these rules per piece guarantees the prefix always lands at the start of a text piece and never in front of an added token. Legacy `1.0` `tokenizer.json` files using `Metaspace` or `ByteLevel(add_prefix_space=True)` pre-tokenizers are converted to the corresponding piece normalizer automatically on load.
 

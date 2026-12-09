@@ -2,8 +2,6 @@
 //! Building it from a vocabulary and a merge list, and recovering the config back out of it, live
 //! in `serialization`. Conversion to symbols lives in `convert`; the merge engines are
 //! `merge_multipass` and `merge_hot_cold_queue`.
-use std::collections::HashMap;
-
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{
@@ -156,11 +154,9 @@ impl BPE {
         self.vocab.get_bytes(&bytes)
     }
 
-    /// `{token: id}`, with each token as [`Self::id_to_token`] spells it.
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
-        let ids = 0..self.vocab.id_space() as u32;
-        ids.filter_map(|id| Some((self.id_to_token(id)?, id)))
-            .collect()
+    /// Iterate over `(token, id)` entries, with each token as [`Self::id_to_token`] spells it.
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        (0..self.vocab.id_space() as u32).filter_map(|id| Some((self.id_to_token(id)?, id)))
     }
 
     pub(crate) fn get_vocab_size(&self) -> usize {
@@ -178,9 +174,10 @@ impl BPE {
         let mut proven = vec![false; len];
         let mut symbols = Vec::with_capacity(64);
         let mut scratch = QueueScratch::default();
-        // With an `end_of_word_suffix`, a one-character word is looked up as `char + suffix`, so
-        // a bare single-character entry is not its own encoding.
+        // With an `end_of_word_suffix`, a single-atom word is looked up as `atom + suffix`, so a
+        // bare single-atom entry is not its own encoding.
         let has_suffix = self.affixes.as_ref().is_some_and(|a| !a.suffix.is_empty());
+        let byte_level = self.is_byte_level();
         for id in 0..len as u32 {
             let Some(bytes) = self.vocab.id_to_token_bytes(id) else {
                 continue;
@@ -190,8 +187,15 @@ impl BPE {
             let Ok(text) = std::str::from_utf8(bytes) else {
                 continue;
             };
-            let chars = text.chars().count();
-            let foldable = if chars == 0 || (chars == 1 && !has_suffix) {
+            // In a byte-level model the atoms are individual bytes, not Unicode characters: a
+            // multi-byte single character (e.g. a 3-byte Hangul syllable) still has to assemble
+            // through the merge rules and may be unreachable.
+            let is_single_atom = if byte_level {
+                bytes.len() == 1
+            } else {
+                text.chars().count() == 1
+            };
+            let foldable = if bytes.is_empty() || (is_single_atom && !has_suffix) {
                 // A single atom has no pair to merge and is trivially its own encoding.
                 true
             } else {

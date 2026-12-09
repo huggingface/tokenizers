@@ -1,6 +1,8 @@
 # Encoding, padding, and truncation
 
-Encoding turns text into the numerical arrays an AI model expects: token `ids`, `type_ids`, and `attention_mask`. This guide covers single texts, pairs, batches, special token flags, padding, truncation, and fast tensor interoperability via **DLPack**.
+Encoding turns text into the numerical arrays an AI model expects: token `ids`, `type_ids`, and
+`attention_mask`. This guide covers single texts, pairs, batches, special token flags, padding,
+truncation, and fast tensor interoperability via **DLPack**.
 
 ## Single texts, pairs, and batches
 
@@ -57,7 +59,7 @@ let batch = tokenizer
 ```
 
 </hfoption>
-<hfoption id="JavaScript (Node.js & WASM)">
+<hfoption id="JavaScript & WebAssembly">
 
 ```ts
 // Single text
@@ -79,7 +81,39 @@ const tokens = tokenizer.tokenize("Hello, world!");
 </hfoption>
 </hfoptions>
 
-## Controlling special tokens
+## Count tokens
+
+To count how many tokens a prompt uses (for example, to check an LLM context window limit), encode the text and read the length of `ids`:
+
+<hfoptions id="encode-lang">
+<hfoption id="Python">
+
+```python
+token_count = len(compiled.encode("Hello, world!").ids)
+# Exclude automatic framing special tokens if you only want content tokens
+raw_count = len(compiled.encode("Hello, world!", add_special_tokens=False).ids)
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+```rust
+let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+let token_count = encodings[0].ids().len();
+```
+
+</hfoption>
+<hfoption id="JavaScript & WebAssembly">
+
+```ts
+const tokenCount = tokenizer.encode("Hello, world!").length;
+const rawCount = tokenizer.encode("Hello, world!", { addSpecialTokens: false }).length;
+```
+
+</hfoption>
+</hfoptions>
+
+## Control special tokens
 
 Two boolean flags control how special tokens behave during encoding. They do different things, so it helps to keep them distinct:
 
@@ -96,11 +130,8 @@ raw = compiled.encode("Hello, world!", add_special_tokens=False)
 literal = compiled.encode("The tag is <|endoftext|>", encode_special_tokens=True)
 ```
 
-<Tip>
-
-Setting `encode_special_tokens=True` is useful when tokenizing untrusted user text so users cannot inject control tokens like `<|endoftext|>` into a prompt.
-
-</Tip>
+> [!TIP]
+> Setting `encode_special_tokens=True` is useful when tokenizing untrusted user text so users can't inject control tokens like `<|endoftext|>` into a prompt.
 
 ## Padding
 
@@ -222,7 +253,7 @@ let unpadded = tokenizer
 ```
 
 </hfoption>
-<hfoption id="JavaScript (Node.js & WASM)">
+<hfoption id="JavaScript & WebAssembly">
 
 ```ts
 // Pad a batch to its longest item
@@ -250,13 +281,10 @@ const unpadded = tokenizer.encode("Hello", { padding: false });
 </hfoption>
 </hfoptions>
 
-<Tip>
+> [!TIP]
+> A per-call `padding` argument replaces the tokenizer's configured padding **as a whole**. Any field you leave out in the per-call `Padding` takes its default value (`direction="right"`, `pad_id=0`, `length=None`, etc.), not the value configured on the tokenizer.
 
-A per-call `padding` argument replaces the tokenizer's configured padding **as a whole**. Any field you leave out in the per-call `Padding` takes its default value (`direction="right"`, `pad_id=0`, `length=None`, etc.), not the value configured on the tokenizer.
-
-</Tip>
-
-Every padding option and its default is listed in the [`Padding`] reference for Python, and in the [Node.js](../api/node#padding) and [WebAssembly](../api/wasm#encodeoptions-padding-and-truncation) references.
+Every padding option and its default is listed in the [`Padding`] reference for Python, and in the [JavaScript](../api/node#padding) and [WebAssembly](../api/wasm#encodeoptions-padding-and-truncation) references.
 
 ## Truncation
 
@@ -302,7 +330,7 @@ let full = tokenizer
 ```
 
 </hfoption>
-<hfoption id="JavaScript (Node.js & WASM)">
+<hfoption id="JavaScript & WebAssembly">
 
 ```ts
 const short = tokenizer.encode("A very long document...", {
@@ -404,14 +432,8 @@ type_ids_np = np.from_dlpack(encoding.type_ids_dlpack)
 
 Each DLPack read copies the underlying Rust buffer into a contiguous `int64` array owned by the target library, avoiding Python object boxing completely.
 
-## Upcoming encoding features
+## Next steps
 
-<Tip>
-
-The following encoding features are on the roadmap and coming soon:
-
-- **Offsets / alignment tracking**: Mapping each output token back to its exact character span in the original input string.
-- **Windowing / stride**: Splitting long documents into overlapping windows instead of discarding truncated tokens.
-- **2D flat batch buffers**: Exporting an entire padded batch as a single 2D DLPack tensor in one step.
-
-</Tip>
+- Turn token IDs back into text or stream LLM output in [Decoding and streaming](decoding).
+- Tune CPU threading and Python `multiprocessing` in [Parallelism and multiprocessing](parallelism).
+- See all encoding parameters in the [Python Tokenizer and Encoding API](../api/python/tokenizer), [JavaScript API](../api/node), or [WebAssembly API](../api/wasm).

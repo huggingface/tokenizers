@@ -88,7 +88,15 @@ impl Padding {
     };
     params.pad_to_multiple_of = self.pad_to_multiple_of.map(|n| n as usize);
     params.pad_id = self.pad_id.unwrap_or(0);
-    params.pad_type_id = self.pad_type_id.unwrap_or(0);
+    params.pad_type_id = match self.pad_type_id {
+      Some(id) => u8::try_from(id).map_err(|_| {
+        err(format!(
+          "pad_type_id must be between 0 and {}, got {id}",
+          u8::MAX
+        ))
+      })?,
+      None => 0,
+    };
     params.pad_token = self.pad_token.unwrap_or_else(|| "[PAD]".to_owned());
     Ok(params)
   }
@@ -333,10 +341,9 @@ impl Tokenizer {
   /// `skipSpecialTokens` drops special tokens from the text. `true` when left out.
   #[napi]
   pub fn decode(&self, ids: &[u32], skip_special_tokens: Option<bool>) -> Result<String> {
-    self
-      .0
-      .decode(ids, skip_special_tokens.unwrap_or(true))
-      .map_err(err)
+    let options = pipeline::DecodeOptions::default()
+      .with_skip_special_tokens(skip_special_tokens.unwrap_or(true));
+    self.0.decode(ids, &options).map_err(err)
   }
 
   /// Converts token ids to their tokens. This does not run the decoder, so each token keeps its
@@ -346,8 +353,8 @@ impl Tokenizer {
   /// are dropped.
   #[napi]
   pub fn decode_tokens(&self, ids: &[u32], skip_special_tokens: Option<bool>) -> Vec<String> {
-    self
-      .0
-      .decode_tokens(ids, skip_special_tokens.unwrap_or(false))
+    let options = pipeline::DecodeOptions::default()
+      .with_skip_special_tokens(skip_special_tokens.unwrap_or(false));
+    self.0.decode_tokens(ids, &options)
   }
 }

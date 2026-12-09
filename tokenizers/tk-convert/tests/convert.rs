@@ -276,6 +276,40 @@ fn a_metaspace_pre_tokenizer_becomes_a_piece_normalizer_and_a_split() {
 }
 
 #[test]
+fn a_metaspace_sequence_keeps_the_members_after_the_metaspace() {
+    // it5's shape. Upstream runs the later members on the text the `Metaspace` rewrote, which is
+    // the text the piece normalizer now hands them, so they carry over unchanged.
+    let v = done(
+        UNIGRAM,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "Metaspace", "replacement": "▁"},
+             {"type": "Digits", "individual_digits": true},
+             {"type": "Punctuation", "behavior": "Isolated"}]}"#,
+    );
+    assert_eq!(v["piece_normalizer"]["type"], "Metaspace");
+    assert_eq!(
+        v["pre_tokenizer"],
+        serde_json::json!({"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"String": "▁"},
+             "behavior": "MergedWithNext", "invert": false},
+            {"type": "Digits", "individual_digits": true},
+            {"type": "Punctuation", "behavior": "Isolated"}]})
+    );
+
+    // `split: false` leaves only the later members.
+    let v = done(
+        UNIGRAM,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "Metaspace", "replacement": "▁", "split": false},
+             {"type": "Punctuation", "behavior": "Isolated"}]}"#,
+    );
+    assert_eq!(
+        v["pre_tokenizer"]["pretokenizers"],
+        serde_json::json!([{"type": "Punctuation", "behavior": "Isolated"}])
+    );
+}
+
+#[test]
 fn a_singleton_metaspace_sequence_lowers_like_a_bare_metaspace() {
     let bare = r#"{"type": "Metaspace", "replacement": "▁"}"#;
     let wrapped = format!(r#"{{"type": "Sequence", "pretokenizers": [{bare}]}}"#);
@@ -318,6 +352,15 @@ fn a_byte_level_pre_tokenizer_becomes_a_model_flag_and_a_split() {
         v["piece_normalizer"],
         serde_json::json!({"type": "PrefixSpace"})
     );
+    let v = done(
+        BPE,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "ByteLevel", "add_prefix_space": true}]}"#,
+    );
+    assert_eq!(
+        v["piece_normalizer"],
+        serde_json::json!({"type": "PrefixSpace"})
+    );
 
     // Guards the canonical reader no longer carries: it reads `byte_level` only off a BPE, so
     // one anywhere else would be silently ignored rather than refused.
@@ -336,9 +379,90 @@ fn a_byte_level_pre_tokenizer_becomes_a_model_flag_and_a_split() {
             r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
              {"type": "ByteLevel"}, {"type": "WhitespaceSplit"}]}"#
         )
-        .contains("last member")
+        .contains("a `WhitespaceSplit` after a `ByteLevel`")
     );
     assert!(err(UNIGRAM, bl).contains("needs a BPE model"));
+}
+
+#[test]
+fn a_byte_level_before_digit_cuts_leaves_its_regex_in_place_and_moves_its_byte_map_last() {
+    // The original Falcon's shape. Falcon3 has `individual_digits` and no three-digit `Split`.
+    let v = done(
+        BPE,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "Punctuation", "behavior": "Contiguous"},
+             {"type": "ByteLevel", "add_prefix_space": false},
+             {"type": "Digits", "individual_digits": false},
+             {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated"}]}"#,
+    );
+    assert_eq!(v["model"]["byte_level"], true);
+    assert_eq!(
+        v["pre_tokenizer"]["pretokenizers"],
+        serde_json::json!([
+            {"type": "Punctuation", "behavior": "Contiguous"},
+            {"type": "Split", "pattern": {"Regex": bitcannon::regexes::GPT2}},
+            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Contiguous"},
+            {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated"}])
+    );
+
+    // Falcon3's shape.
+    let v = done(
+        BPE,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "ByteLevel"}, {"type": "Digits", "individual_digits": true}]}"#,
+    );
+    assert_eq!(
+        v["pre_tokenizer"]["pretokenizers"],
+        serde_json::json!([
+            {"type": "Split", "pattern": {"Regex": bitcannon::regexes::GPT2}},
+            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}])
+    );
+
+    // Falcon-H1's shape.
+    let v = done(
+        BPE,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "ByteLevel", "use_regex": false},
+             {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}]}"#,
+    );
+    assert_eq!(
+        v["pre_tokenizer"]["pretokenizers"],
+        serde_json::json!([{"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}])
+    );
+}
+
+#[test]
+fn a_byte_level_before_cuts_it_would_change_is_refused() {
+    let digits = |individual: bool| {
+        format!(
+            r#", "pre_tokenizer": {{"type": "Sequence", "pretokenizers": [
+                 {{"type": "ByteLevel", "use_regex": false}},
+                 {{"type": "Digits", "individual_digits": {individual}}}]}}"#
+        )
+    };
+    // After the byte map, `Digits` cuts `β` (`Î²`) inside the character, which v1 cannot do.
+    // Without the cut, BPE would build this token.
+    let joins_a_letter = r#"{"vocab": {"Î": 0, "²": 1, "Î²": 2}, "merges": [["Î", "²"]]}"#;
+    assert!(err(joins_a_letter, &digits(false)).contains("a `Digits` after a `ByteLevel`"));
+    // Individual digits also cut between two of these bytes.
+    let joins_two_digits = r#"{"vocab": {"²": 0, "³": 1, "²³": 2}, "merges": [["²", "³"]]}"#;
+    assert!(err(joins_two_digits, &digits(true)).contains("a `Digits` after a `ByteLevel`"));
+    done(joins_two_digits, &digits(false));
+    // A prefix marks which pieces start a word, so every cut shows in the ids.
+    let with_prefix = r#"{"vocab": {"a": 0}, "merges": [], "continuing_subword_prefix": "_"}"#;
+    assert!(err(with_prefix, &digits(false)).contains("a `Digits` after a `ByteLevel`"));
+
+    // BabyLM's gpt-bert: the chunks count bytes after the byte map, so they end inside characters.
+    let byte_chunks = r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "ByteLevel", "use_regex": false},
+             {"type": "Split", "pattern": {"Regex": ".{1,24}"}, "behavior": "Isolated"}]}"#;
+    assert!(err(BPE, byte_chunks).contains("a `Split` after a `ByteLevel`"));
+
+    // `add_prefix_space` would add a space to each piece the `[0-9]` split cuts.
+    let prefix_space = r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+             {"type": "ByteLevel", "use_regex": false, "add_prefix_space": true},
+             {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}]}"#;
+    assert!(err(BPE, prefix_space).contains("add_prefix_space"));
 }
 
 // ---- the post-processor ------------------------------------------------------------------------

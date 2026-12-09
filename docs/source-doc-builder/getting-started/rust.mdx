@@ -1,6 +1,7 @@
-# Getting started with Rust
+# Getting started with Tokenizers in Rust
 
-`tokenizers` is written in Rust, so the Rust crate is the reference implementation with full control over features, memory, and binary size.
+`tokenizers` is written in Rust, so the Rust crate is the reference implementation with full control
+over features, memory, and binary size.
 
 ## Installation
 
@@ -17,13 +18,10 @@ Or in your `Cargo.toml`:
 tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
 ```
 
-<Tip>
+> [!TIP]
+> By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Rust features and binary size](../guides/rust-binary).
 
-By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Rust features and binary size](../guides/rust-binary).
-
-</Tip>
-
-## Load a tokenizer from the HF Hub
+## Load a tokenizer
 
 With the `http` feature enabled, `from_pretrained` downloads, caches, and loads a model's `tokenizer.json` from the Hugging Face Hub:
 
@@ -47,7 +45,7 @@ Older `1.0` `tokenizer.json` files are upgraded automatically on load. If you di
 
 To load a private or gated repo or pin a revision, see [Load a tokenizer from the Hub](../guides/hub).
 
-## Encoding text to tokens
+## Encode text to tokens
 
 Call `tokenizer.encode(inputs, &EncodeOptions::default()).wait()?` to encode a single string, a pair of strings, or a batch:
 
@@ -82,24 +80,24 @@ fn main() -> tokenizers::Result<()> {
 
 `encode` returns an `EncodeHandle`. Calling `.wait()?` collects all encodings in input order; you can also iterate over the handle directly to stream completed encodings as worker threads finish them.
 
-## Decoding tokens to text
+## Decode tokens to text
 
-Turn token IDs back into readable text with `decode`, `decode_batch`, or inspect raw vocabulary strings with `decode_tokens`:
+Turn token IDs back into readable text with `decode`, `decode_batch`, or inspect raw vocabulary strings with `decode_tokens`, passing a `DecodeOptions`:
 
 ```rust
-let text = tokenizer.decode(ids, true)?; // true = skip special tokens
+use tokenizers::DecodeOptions;
+
+let text = tokenizer.decode(ids, &DecodeOptions::default())?; // skips special tokens
 println!("Decoded: {text}");
 
-let tokens = tokenizer.decode_tokens(ids, false); // false = keep special tokens
+let tokens = tokenizer.decode_tokens(ids, &DecodeOptions::keep_specials()); // keeps special tokens
 println!("Tokens: {tokens:?}");
 ```
 
-For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizers::DecodeStream`. See [Decoding and streaming](../guides/decoding).
+For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizer.decode_stream(...)` (which returns a `tokenizers::DecodeStream`). See [Decoding and streaming](../guides/decoding).
 
 ## Next steps
 
-- Understand every stage of tokenization in [The tokenization pipeline](../guides/pipeline).
 - Configure padding and truncation in [Encoding, padding, and truncation](../guides/encoding).
-- Learn how work is split across threads in [Parallelism and multiprocessing](../guides/parallelism).
 - Shrink your binary with Cargo feature flags in [Rust features and binary size](../guides/rust-binary).
-- Browse the full Rust API documentation on [docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/) (or see the [Rust API overview](../api/rust)).
+- Browse the [Rust API Reference](../api/rust) or full rustdoc on [docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/).

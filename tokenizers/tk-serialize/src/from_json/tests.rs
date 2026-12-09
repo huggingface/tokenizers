@@ -3,7 +3,7 @@
 
 use super::decoders::read_one_decoder;
 use super::*;
-use tk_encode::pipeline::EncodeOptions;
+use tk_encode::pipeline::{DecodeOptions, EncodeOptions};
 use tk_encode::tokenizer::{PaddingDirection, PaddingStrategy};
 
 /// A minimal BPE that needs no data files: two merges over a four-token vocab.
@@ -344,7 +344,11 @@ fn a_decoder_reads_back_what_the_slim_path_wired_up() {
     )]);
     let tok = from_json(&json).expect("the config reads");
     // `abab` is id 3; without a decoder the ids would join with a space instead.
-    assert_eq!(tok.decode(&[3, 0], false).unwrap(), "ababa");
+    assert_eq!(
+        tok.decode(&[3, 0], &DecodeOptions::keep_specials())
+            .unwrap(),
+        "ababa"
+    );
 }
 
 /// A Unigram score is read as `serde_json`'s `f64`, not the correctly-rounded one: `t5-base` spells
@@ -371,4 +375,22 @@ fn a_unigram_score_is_serdes_f64_one_ulp_off_the_correctly_rounded_one() {
         1,
         "the score must sit exactly one ULP from the f32 the file encodes"
     );
+}
+
+#[test]
+fn invalid_json_error_downcasts_to_json_error() {
+    let Err(err) = from_json("{not valid json") else {
+        panic!("expected invalid JSON to fail");
+    };
+    assert!(
+        err.is::<crate::json::Error>(),
+        "expected crate::json::Error, got: {err}"
+    );
+}
+
+#[test]
+fn padding_rejects_pad_type_id_above_u8_max() {
+    let json = r#"{"strategy": "BatchLongest", "direction": "Right",
+        "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 256, "pad_token": "[PAD]"}"#;
+    assert!(padding_from_json(json).is_err());
 }

@@ -5,6 +5,7 @@ Encode text to token ids and decode token ids back to text
 """
 
 from . import decoders, models, normalizers, piece_normalizers, pre_tokenizers, processors
+from .decoders import DecodeStream
 from .tokenizers import (
     AddedToken,
     CompiledTokenizer,
@@ -25,6 +26,7 @@ __all__ = [
     "CompiledTokenizer",
     "Component",
     "DLPackExporter",
+    "DecodeStream",
     "Encoding",
     "Padding",
     "Regex",

@@ -757,7 +757,7 @@ mod tests {
 
         // Vocab should contain all of the characters from the `word_counts` mapping
         // as well as three merges: 're', 'are', and 'is'.
-        let expected_vocab: AHashMap<String, u32> = [
+        let expected_vocab: super::Vocab = [
             ("-".into(), 0),
             ("2".into(), 1),
             ("B".into(), 2),
@@ -869,7 +869,7 @@ mod tests {
             .build();
         let (trained_vocab, _merges, _special_tokens) =
             trainer.do_train(&long_word_counts).unwrap();
-        let expected_vocab: AHashMap<String, u32> = [
+        let expected_vocab: super::Vocab = [
             ("短", 12),
             ("n", 6),
             ("i", 5),

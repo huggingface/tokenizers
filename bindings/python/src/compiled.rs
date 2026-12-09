@@ -6,12 +6,14 @@ use pyo3::types::{PyBytes, PyDict};
 use tk::PaddingParams;
 use tk::TruncationParams;
 use tk::pipeline;
+use tk::pipeline::DecodeOptions;
 use tk::pipeline::EncodeOptions;
 use tk::pipeline::Input;
 use tk::pipeline::Inputs;
 use tk::pipeline::Tokenizer;
 
 use crate::added_token::AddedToken;
+use crate::decode_stream::DecodeStream;
 use crate::encoding::{CharacterPositions, Encoding};
 use crate::error::err;
 use crate::input::PyInput;
@@ -174,7 +176,9 @@ impl CompiledTokenizer {
         // py.detach releases the GIL while the Rust code runs.
         py.detach(|| -> tk::Result<Vec<String>> {
             let encoding = self.encode_one(input, &options)?;
-            Ok(self.pipeline.decode_tokens(encoding.ids(), false))
+            Ok(self
+                .pipeline
+                .decode_tokens(encoding.ids(), &DecodeOptions::keep_specials()))
         })
         .map_err(err)
     }
@@ -264,8 +268,9 @@ impl CompiledTokenizer {
         skip_special_tokens: bool,
     ) -> PyResult<String> {
         let ids = ids.as_slice();
+        let options = DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
         // py.detach releases the GIL while the Rust code runs.
-        py.detach(|| self.pipeline.decode(ids, skip_special_tokens))
+        py.detach(|| self.pipeline.decode(ids, &options))
             .map_err(err)
     }
 
@@ -287,8 +292,25 @@ impl CompiledTokenizer {
         skip_special_tokens: bool,
     ) -> PyResult<Vec<String>> {
         let ids = ids.as_slice();
+        let options = DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
         // py.detach releases the GIL while the Rust code runs.
-        Ok(py.detach(|| self.pipeline.decode_tokens(ids, skip_special_tokens)))
+        Ok(py.detach(|| self.pipeline.decode_tokens(ids, &options)))
+    }
+
+    /// Creates a `DecodeStream` bound to this tokenizer.
+    ///
+    /// Args:
+    ///     ids:
+    ///         The prompt ids that come before the stream. `step` decodes them as context, but
+    ///         never returns their text.
+    ///     skip_special_tokens: bool
+    ///         Whether to leave special tokens out of the text.
+    ///
+    /// Returns:
+    ///     DecodeStream
+    #[pyo3(signature = (ids=None, skip_special_tokens=false))]
+    fn decode_stream(&self, ids: Option<TokenIds<'_>>, skip_special_tokens: bool) -> DecodeStream {
+        DecodeStream::from_parts(self.pipeline.clone(), ids, skip_special_tokens)
     }
 
     /// The added tokens, indexed by their token id, in ascending id order.
@@ -301,11 +323,9 @@ impl CompiledTokenizer {
                 .pipeline
                 .get_added_vocabulary()
                 .get_added_tokens_decoder();
-            // The core returns a HashMap, which has no order. A BTreeMap sorts it by id.
-            let by_id: BTreeMap<u32, AddedToken> = decoder
-                .into_iter()
-                .map(|(id, token)| (id, token.into()))
-                .collect();
+            // Collect into a BTreeMap so the dict is sorted by id.
+            let by_id: BTreeMap<u32, AddedToken> =
+                decoder.map(|(id, token)| (id, token.into())).collect();
             PyResult::Ok(by_id.into_pyobject(py)?.unbind())
         })?;
         Ok(AddedTokens(added_tokens.bind(py).copy()?))
@@ -331,7 +351,7 @@ impl CompiledTokenizer {
     #[pyo3(signature = (with_added_tokens=true))]
     fn get_vocab(&self, py: Python<'_>, with_added_tokens: bool) -> HashMap<String, u32> {
         // py.detach releases the GIL while the Rust code runs.
-        py.detach(|| self.pipeline.get_vocab(with_added_tokens))
+        py.detach(|| self.pipeline.get_vocab(with_added_tokens).collect())
     }
 
     /// Returns the size of the vocabulary.

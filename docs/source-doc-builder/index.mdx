@@ -1,12 +1,16 @@
 <!-- DISABLE-FRONTMATTER-SECTIONS -->
 
-# 🤗 Tokenizers
+# Hugging Face Tokenizers
 
-<p align="center">
-  <img src="https://huggingface.co/landing/assets/tokenizers/tokenizers-logo.png" alt="Hugging Face Tokenizers" width="420" />
-</p>
+<div class="flex justify-center my-6 not-prose">
+  <img class="block dark:hidden" src="https://huggingface.co/landing/assets/tokenizers/tokenizers-logo.png" alt="Hugging Face Tokenizers" width="420" height="61" />
+  <img class="hidden dark:block" src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/tokenizers/tokenizers-logo-dark.png" alt="Hugging Face Tokenizers" width="420" height="61" />
+</div>
 
-Fast, lightweight, state-of-the-art tokenization for AI models, running everywhere.
+**Fast, lightweight, state-of-the-art tokenization for AI models, running everywhere.**
+
+Built in Rust with official packages for Python, Rust, JavaScript, and WebAssembly, ready to load any
+`tokenizer.json` from the [Hugging Face Hub](https://huggingface.co/models).
 
 <hfoptions id="hero-lang">
 <hfoption id="Python">
@@ -24,15 +28,15 @@ print(compiled.decode(encoding.ids)) # "Hello, world!"
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::EncodeOptions;
+use tokenizers::{DecodeOptions, EncodeOptions};
 
 let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
 let enc = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
-let text = tokenizer.decode(enc[0].ids(), true)?;
+let text = tokenizer.decode(enc[0].ids(), &DecodeOptions::default())?;
 ```
 
 </hfoption>
-<hfoption id="Node.js">
+<hfoption id="JavaScript">
 
 ```ts
 import { Tokenizer } from "tokenizers";
@@ -102,18 +106,93 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
       <div class="font-semibold text-base text-gray-900 dark:text-gray-100">Multi-threaded &amp; cross-language</div>
     </div>
     <p class="text-sm text-gray-600 dark:text-gray-400 m-0">
-      Automatically leverages your CPU cores to speed up encoding, with official packages for Python, Rust, Node.js, and WebAssembly.
+      Automatically leverages your CPU cores to speed up encoding, with official packages for Python, Rust, JavaScript, and WebAssembly.
     </p>
   </div>
 </div>
 
 ## Performance
 
-<div class="my-6 rounded-xl border border-gray-200 dark:border-gray-800 p-4 bg-white dark:bg-gray-950">
-  <img class="w-full h-auto m-0" style="max-width: 100% !important; width: 100%;" alt="Tokenizers throughput benchmarks" src="https://github.com/user-attachments/assets/49c672aa-f7c3-4eb5-a89c-99703f8ee38f" />
+<div class="my-6 not-prose overview-card-wrapper white overflow-hidden">
+  <div class="grid grid-cols-2 md:grid-cols-5 border-b border-gray-200 dark:border-gray-800 md:divide-x divide-gray-200 dark:divide-gray-800">
+    <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
+      <div class="font-mono text-xl font-bold text-amber-700 dark:text-amber-400 whitespace-nowrap">Up to 30×</div>
+      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">single-thread throughput vs 0.23</div>
+    </div>
+    <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
+      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">Up to 28×</div>
+      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">faster p99 encode latency vs 0.23</div>
+    </div>
+    <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
+      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">76%</div>
+      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">linear scaling across 8 cores</div>
+    </div>
+    <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
+      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">2.8×</div>
+      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">lower heap memory vs 0.23</div>
+    </div>
+    <div class="p-4 col-span-2 md:col-span-1">
+      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">4.1×</div>
+      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">smaller minimal binary vs 0.23</div>
+    </div>
+  </div>
+  <div class="grid grid-cols-1 md:grid-cols-2 md:divide-x divide-gray-200 dark:divide-gray-800">
+    <div class="p-5 space-y-3 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
+      <div class="space-y-1">
+        <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Fast on all scripts</div>
+        <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">Throughput speedup vs tokenizers 0.23</div>
+      </div>
+      <div class="space-y-2.5 font-mono text-xs">
+        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Amharic</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 100%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">14.6×</span></div>
+        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Hindi</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 86%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">12.5×</span></div>
+        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Bengali</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 82%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">11.9×</span></div>
+        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Arabic</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 77%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">11.3×</span></div>
+        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Korean</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 64%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">9.3×</span></div>
+        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Japanese</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 49%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">7.1×</span></div>
+        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300">Chinese</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 47%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">6.8×</span></div>
+      </div>
+    </div>
+    <div class="divide-y divide-gray-200 dark:divide-gray-800 flex flex-col">
+      <div class="p-5 space-y-2.5">
+        <div class="space-y-1">
+          <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Microsecond time to first token</div>
+          <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">Median p99 encode latency, 512-byte English (lower is better)</div>
+        </div>
+        <div class="space-y-2 font-mono text-xs">
+          <div class="flex items-center gap-3"><span class="w-12 shrink-0 text-gray-900 dark:text-gray-100 font-semibold whitespace-nowrap">v1</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 6.4%"></div></div><span class="w-16 text-right text-gray-900 dark:text-gray-100 font-semibold whitespace-nowrap">7.0 µs</span></div>
+          <div class="flex items-center gap-3"><span class="w-12 shrink-0 text-gray-500 dark:text-gray-400 whitespace-nowrap">0.23</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-gray-400 dark:bg-gray-600" style="width: 100%"></div></div><span class="w-16 text-right text-gray-500 dark:text-gray-400 whitespace-nowrap">110.0 µs</span></div>
+        </div>
+        <p class="text-[11px] text-gray-500 dark:text-gray-400 m-0">
+          Across 8 model families on an Apple M4 Max.
+        </p>
+      </div>
+      <div class="p-5 space-y-2.5">
+        <div class="space-y-1">
+          <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Speedups across every model family</div>
+          <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">Throughput speedup vs tokenizers 0.23</div>
+        </div>
+        <div class="space-y-2 font-mono text-xs">
+          <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300">BPE</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 100%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">18.0×</span></div>
+          <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300">WordPiece</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 37%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">6.7×</span></div>
+          <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300">Unigram</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 18%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">3.3×</span></div>
+        </div>
+        <p class="text-[11px] text-gray-500 dark:text-gray-400 m-0">
+          BPE: headline LLMs; WordPiece: BERT; Unigram: T5.
+        </p>
+      </div>
+    </div>
+  </div>
 </div>
 
-Explore the full interactive benchmarks across models, languages, and corpora on the [Tokenizers Benchmark Dashboard](https://huggingface-tokenizers-v1.static.hf.space/index.html).
+SIMD pre-tokenization accelerates GPT-2, cl100k, o200k, Tekken, DeepSeek, and Kimi-K2 out of the
+box. Explore every model, language, and corpus on the
+[Tokenizers Benchmark Dashboard](https://huggingface-tokenizers-v1.static.hf.space/index.html).
+
+> [!TIP]
+> Measured with [`tokbench`](https://github.com/huggingface/tokbench) on an Apple M4 Max against
+> `tokenizers 0.23` using distinct-document corpora at commit
+> [`199d9a13`](https://github.com/huggingface/tokenizers/commit/199d9a1338b1ffe672549f4dd80be49af13fab92)
+> (2026-09-18, `1.0.0-rc0`).
 
 ## Get started
 
@@ -141,9 +220,9 @@ Explore the full interactive benchmarks across models, languages, and corpora on
       <div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800">
         <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="5" fill="#f7df1e"/><path d="M21.5,25a3.27,3.27,0,0,0,3,1.83c1.25,0,2-.63,2-1.49,0-1-.81-1.39-2.19-2L23.56,23C21.39,22.1,20,20.94,20,18.49c0-2.25,1.72-4,4.41-4a4.44,4.44,0,0,1,4.27,2.41l-2.34,1.5a2,2,0,0,0-1.93-1.29,1.31,1.31,0,0,0-1.44,1.29c0,.9.56,1.27,1.85,1.83l.75.32c2.55,1.1,4,2.21,4,4.72,0,2.71-2.12,4.19-5,4.19a5.78,5.78,0,0,1-5.48-3.07Zm-10.63.26c.48.84.91,1.55,1.94,1.55s1.61-.39,1.61-1.89V14.69h3V25c0,3.11-1.83,4.53-4.49,4.53a4.66,4.66,0,0,1-4.51-2.75Z" fill="#111827"/></svg>
       </div>
-      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">JavaScript (Node.js &amp; Browser)</div>
+      <div class="font-semibold text-base text-gray-900 dark:text-gray-100">JavaScript &amp; WebAssembly</div>
     </div>
-    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">Run native NAPI-RS bindings in Node.js (<code>tokenizers</code>) or SIMD WebAssembly in the browser (<code>tokenizers-wasm</code>).</p>
+    <p class="text-sm text-gray-600 dark:text-gray-400 m-0">Run native NAPI-RS bindings in Node.js, Bun, or Deno (<code>tokenizers</code>), or SIMD WebAssembly in the browser (<code>tokenizers-wasm</code>).</p>
   </a>
   <a href="migration" class="overview-card-wrapper white block p-5 no-underline transition-colors hover:border-blue-400 dark:hover:border-blue-600">
     <div class="flex items-center gap-3 mb-1.5">
@@ -158,3 +237,24 @@ Explore the full interactive benchmarks across models, languages, and corpora on
 
 > [!TIP]
 > New to tokenization? Read [The tokenization pipeline](guides/pipeline) for an introduction to what a tokenizer does and how each step works.
+
+## Guides and API reference
+
+- **Use a tokenizer**
+  - [Load from the Hugging Face Hub](guides/hub)
+  - [Encoding, padding, and truncation](guides/encoding)
+  - [Decoding and streaming](guides/decoding)
+- **Customize a tokenizer**
+  - [The tokenization pipeline](guides/pipeline)
+  - [Tokenizer and CompiledTokenizer](guides/compiled-tokenizer)
+  - [Build and edit a custom tokenizer](guides/build)
+  - [The tokenizer.json format](guides/tokenizer-json)
+- **Performance and deployment**
+  - [Parallelism and multiprocessing](guides/parallelism)
+  - [Rust features and binary size](guides/rust-binary)
+  - [Tokenizers in the browser with WASM](guides/wasm)
+- **API Reference**
+  - [Python API Reference](api/python/tokenizer)
+  - [Rust API Reference](api/rust)
+  - [JavaScript API Reference](api/node)
+  - [WebAssembly API Reference](api/wasm)

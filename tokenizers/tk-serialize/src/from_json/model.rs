@@ -124,7 +124,7 @@ pub(super) fn read_unigram(cfg: &Json<'_>) -> Result<tk_encode::models::unigram:
     }
     // `field`, so an explicit `"unk_id": null` reads as "no unk", which is what it means.
     let unk_id = match cfg.field("unk_id") {
-        Some(v) => Some(v.as_usize().ok_or_else(|| -> tk_encode::Error {
+        Some(v) => Some(v.as_u32().ok_or_else(|| -> tk_encode::Error {
             "Unigram `unk_id` is not a usable index".into()
         })?),
         None => None,
