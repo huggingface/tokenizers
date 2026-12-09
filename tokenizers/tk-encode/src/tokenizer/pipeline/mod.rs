@@ -12,12 +12,12 @@ use crate::models::wordpiece::{WordPiece, WordPieceScratch};
 pub use crate::pipeline::decode_options::DecodeOptions;
 pub use crate::pipeline::encode_options::EncodeOptions;
 pub use crate::pipeline::encode_options::Override;
+use crate::utils::padding::pad_encodings;
 use crate::utils::truncation::truncate_pair;
 use crate::{
     PaddingParams, TruncationParams,
     decoders::{Decode as _, Decoder},
     models::bpe::{BPE, BpeScratch},
-    pad_encodings,
     pipeline::scratch_pool::{EncodeScratch, ScratchPool},
     vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary,
 };
@@ -62,7 +62,7 @@ impl Token {
         self.0
     }
 
-    pub const fn cast_slice(slice: &[Self]) -> &[u32] {
+    pub(crate) const fn cast_slice(slice: &[Self]) -> &[u32] {
         // SAFETY: `Token` is `repr(transparent)` over u32
         unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u32>(), slice.len()) }
     }

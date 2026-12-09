@@ -7,10 +7,8 @@
 pub(crate) mod pattern;
 pub mod pipeline;
 
-pub use crate::utils::padding::{PaddingDirection, PaddingParams, PaddingStrategy, pad_encodings};
-pub use crate::utils::truncation::{
-    TruncationDirection, TruncationParams, TruncationStrategy, truncate_pair,
-};
+pub use crate::utils::padding::{PaddingDirection, PaddingParams, PaddingStrategy};
+pub use crate::utils::truncation::{TruncationDirection, TruncationParams, TruncationStrategy};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

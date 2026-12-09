@@ -15,7 +15,7 @@ pub(crate) mod utils;
 pub use crate::normalizers::bert::BertNormalizer;
 pub use crate::normalizers::byte_level::ByteLevel;
 #[cfg(feature = "normalizers")]
-pub use crate::normalizers::precompiled::{Precompiled, PrecompiledNormalizer};
+pub use crate::normalizers::precompiled::PrecompiledNormalizer;
 pub use crate::normalizers::prepend::Prepend;
 pub use crate::normalizers::replace::{Replace, ReplacePattern};
 pub use crate::normalizers::strip::Strip;

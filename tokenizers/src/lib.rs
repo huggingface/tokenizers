@@ -107,7 +107,7 @@ pub use tk_encode::pipeline::{
 };
 pub use tk_encode::{
     Error, PaddingDirection, PaddingParams, PaddingStrategy, Result, SplitDelimiterBehavior,
-    TruncationDirection, TruncationParams, TruncationStrategy, pad_encodings, truncate_pair,
+    TruncationDirection, TruncationParams, TruncationStrategy,
 };
 
 // ---------------------------------------------------------------------------

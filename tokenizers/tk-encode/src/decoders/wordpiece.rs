@@ -26,7 +26,7 @@ impl Default for WordPiece {
         }
     }
 }
-pub fn cleanup(dirty_input: &str) -> String {
+pub(crate) fn cleanup(dirty_input: &str) -> String {
     dirty_input
         .replace(" .", ".")
         .replace(" ?", "?")
