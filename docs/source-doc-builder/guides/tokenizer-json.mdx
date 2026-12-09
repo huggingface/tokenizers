@@ -1,0 +1,78 @@
+# The tokenizer.json format
+
+A `tokenizer.json` file holds everything needed to rebuild a tokenizer: the model and its
+vocabulary, the pipeline components, the added tokens, and the default padding and truncation.
+Tokenizers v1 reads one canonical version of this format, `2.0`. Files written by `0.x` releases
+are version `1.0`, and v1 upgrades them to `2.0` when it loads them.
+
+This page explains what changes between the two versions, where the upgrade runs, and which `1.0` files can't be upgraded.
+
+## Why v1 has a canonical format
+
+Over the `0.x` releases, `tokenizer.json` collected several ways to write the same thing. Merges could be a `"a b"` string or an `["a", "b"]` pair. Byte-level encoding was a pre-tokenizer, a post-processor, and a decoder at once. `BertProcessing` and `RobertaProcessing` were fixed spellings of what `TemplateProcessing` already expresses.
+
+The `2.0` format keeps one spelling for each of these. The reader in `tk-serialize` only accepts `2.0`, which keeps it small and free of `serde`. Everything needed to read older files lives in a separate pass, `tk-convert`, that rewrites `1.0` JSON into `2.0` JSON before the reader sees it.
+
+## What the upgrade rewrites
+
+The upgrade is a JSON-to-JSON rewrite. It produces the same tokenizer in the `2.0` spelling:
+
+| In a `1.0` file | In the `2.0` file |
+| --- | --- |
+| No `version`, or `"version": "1.0"` | `"version": "2.0"` |
+| Merges written as `"a b"` | Merges written as `["a", "b"]` |
+| A `Metaspace` pre-tokenizer | A `Metaspace` piece normalizer, plus a `Split` on `▁` when `split` is `true` |
+| A `ByteLevel` pre-tokenizer | `byte_level: true` on the `BPE` model, plus a `Split` with the GPT-2 regex when `use_regex` is `true` |
+| A `ByteLevel` pre-tokenizer with `add_prefix_space: true` | The same as above, plus a `PrefixSpace` piece normalizer |
+| A `ByteLevel` pre-tokenizer followed by `Digits` or a `Split` on `[0-9]`, as in Falcon | The same as above, with the digit splits moved in front of the byte-level mapping. `Digits` becomes a `Split` on `[0-9]` |
+| A `BertProcessing` or `RobertaProcessing` post-processor | A `TemplateProcessing` post-processor |
+| A `ByteLevel` post-processor | Removed |
+| A `Sequence` post-processor | The one member that adds tokens, or the first member if none do |
+
+[Migrating to v1](../migration#removed-and-replaced-components) explains why each component changed, and [The tokenization pipeline](pipeline#piece-normalization) explains what a piece normalizer does.
+
+## Where the upgrade runs
+
+Every binding runs the upgrade when it loads a file, so you don't call it yourself:
+
+- In Python, [`Tokenizer.from_file`](../api/python/tokenizer#tokenizers.Tokenizer.from_file), [`Tokenizer.from_str`](../api/python/tokenizer#tokenizers.Tokenizer.from_str), and [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained) upgrade the file.
+- In JavaScript (`tokenizers`) and WebAssembly (`tokenizers-wasm`), `Tokenizer.fromJson` and `Tokenizer.fromPretrained` upgrade the file, and so does `Tokenizer.fromFile` in native JavaScript.
+- In Rust, `tokenizers::from_file`, `from_str`, `from_bytes`, and `from_pretrained` upgrade the file when the `convert` feature is on, which it is by default. Without `convert`, these loaders only accept `2.0` files.
+
+The upgrade happens in memory and doesn't change the file on disk.
+
+## Convert a file ahead of time
+
+Convert a file ahead of time when you want to ship only `2.0` files, for example to [build Rust without the `convert` feature](rust-binary#drop-legacy-file-support). In Python, load the file and save it again. [`save`](../api/python/tokenizer#tokenizers.Tokenizer.save) always writes `2.0`:
+
+```python
+from tokenizers import Tokenizer
+
+Tokenizer.from_file("tokenizer.json").save("tokenizer-v2.json")
+```
+
+In Rust, `tokenizers::canonicalize_file` and `tokenizers::canonicalize_str` return the upgraded JSON as a string.
+
+## Files that can't be upgraded
+
+The upgrade refuses a file when the `1.0` pipeline has no exact `2.0` equivalent, rather than guessing and producing a tokenizer that encodes differently. Loading the file raises an error that names the problem. In Python the error is a `ValueError`.
+
+The most common cases are:
+
+| Error message | Cause |
+| --- | --- |
+| tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `Split` after a `ByteLevel` | A `Sequence` pre-tokenizer has another pre-tokenizer after `ByteLevel`, and the message names it. v1 applies the byte-level mapping after every pre-tokenizer. It can move a `Split` on `[0-9]` and most `Digits` in front of the mapping, but no other pre-tokenizer. |
+| tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `ByteLevel` with `add_prefix_space: true` combined with other pre-tokenizers | A `Sequence` pre-tokenizer has a `ByteLevel` that adds a prefix space, and other pre-tokenizers before or after it. |
+| a `ByteLevel` pre-tokenizer needs a BPE model | A `ByteLevel` pre-tokenizer is used with a `WordPiece`, `Unigram`, or `WordLevel` model. |
+| a `Sequence` post-processor with more than one member that adds tokens is not supported | Two post-processors in a `Sequence` both insert special tokens, so there's no single template. |
+| unknown keys in the tokenizer.json | The file has a top-level key that its version doesn't define. |
+
+See [`ConvertError`](https://github.com/huggingface/tokenizers/blob/main/tokenizers/tk-convert/src/convert.rs) for every error the upgrade can raise.
+
+To use one of these tokenizers, edit the `tokenizer.json` so the pipeline has a `2.0` equivalent, then check that the new file encodes your text to the same token IDs as the original under `0.x`.
+
+## Next steps
+
+- Edit components and save a `2.0` file in [Build and edit a custom tokenizer](build).
+- Shrink your Rust binary by disabling `convert` in [Rust features and binary size](rust-binary#drop-legacy-file-support).
+- Review every breaking change in [Migrating to Tokenizers v1](../migration).

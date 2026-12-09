@@ -1,0 +1,439 @@
+# Encoding, padding, and truncation
+
+Encoding turns text into the numerical arrays an AI model expects: token `ids`, `type_ids`, and
+`attention_mask`. This guide covers single texts, pairs, batches, special token flags, padding,
+truncation, and fast tensor interoperability via **DLPack**.
+
+## Single texts, pairs, and batches
+
+Every binding supports encoding a single text, a pair of texts (such as a question and context), or a batch mixing both:
+
+<hfoptions id="encode-lang">
+<hfoption id="Python">
+
+```python
+from tokenizers import Tokenizer
+
+compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
+
+# Single text
+single = compiled.encode("Hello, world!")
+
+# Pair of texts (tuple or 2-element list)
+pair = compiled.encode(("What is a tokenizer?", "It turns text into numbers."))
+
+# Batch (runs in parallel across CPU cores on large inputs)
+batch = compiled.encode_batch([
+    "First sentence.",
+    ("Question?", "Answer."),
+])
+
+# Shorthand if you only need token strings (not IDs)
+tokens = compiled.tokenize("Hello, world!")
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+```rust
+use tokenizers::pipeline::{EncodeOptions, Input, Inputs, Token};
+
+// Single text
+let single = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+
+// Pair of texts
+let pair = tokenizer
+    .encode(("What is a tokenizer?", "It turns text into numbers."), &EncodeOptions::default())
+    .wait()?;
+
+// Mixed batch
+let batch = tokenizer
+    .encode(
+        Inputs::Batch(vec![
+            Input::Single("First sentence.".into()),
+            Input::Pair("Question?".into(), "Answer.".into()),
+        ]),
+        &EncodeOptions::default(),
+    )
+    .wait()?;
+```
+
+</hfoption>
+<hfoption id="JavaScript & WebAssembly">
+
+```ts
+// Single text
+const single = tokenizer.encode("Hello, world!");
+
+// Pair of texts
+const pair = tokenizer.encode(["What is a tokenizer?", "It turns text into numbers."]);
+
+// Mixed batch
+const batch = tokenizer.encodeBatch([
+  "First sentence.",
+  ["Question?", "Answer."],
+]);
+
+// Token strings only
+const tokens = tokenizer.tokenize("Hello, world!");
+```
+
+</hfoption>
+</hfoptions>
+
+## Count tokens
+
+To count how many tokens a prompt uses (for example, to check an LLM context window limit), encode the text and read the length of `ids`:
+
+<hfoptions id="encode-lang">
+<hfoption id="Python">
+
+```python
+token_count = len(compiled.encode("Hello, world!").ids)
+# Exclude automatic framing special tokens if you only want content tokens
+raw_count = len(compiled.encode("Hello, world!", add_special_tokens=False).ids)
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+```rust
+let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+let token_count = encodings[0].ids().len();
+```
+
+</hfoption>
+<hfoption id="JavaScript & WebAssembly">
+
+```ts
+const tokenCount = tokenizer.encode("Hello, world!").length;
+const rawCount = tokenizer.encode("Hello, world!", { addSpecialTokens: false }).length;
+```
+
+</hfoption>
+</hfoptions>
+
+## Control special tokens
+
+Two boolean flags control how special tokens behave during encoding. They do different things, so it helps to keep them distinct:
+
+| Option (Python / Rust / JS) | Default | What it controls |
+| --- | --- | --- |
+| `add_special_tokens` / `addSpecialTokens` | `True` | Whether the **post-processor** adds automatic framing tokens such as `[CLS]`, `[SEP]`, or `<|begin_of_text|>`. |
+| `encode_special_tokens` / `encodeSpecialTokens` | `False` | What happens when a special token appears **inside your input text** (e.g., `"<\|endoftext\|>"`). `False` matches it as its single special token ID; `True` treats it as ordinary text and splits it through the model. |
+
+```python
+# Omit automatic [CLS] / [SEP] or BOS tokens
+raw = compiled.encode("Hello, world!", add_special_tokens=False)
+
+# Treat "<|endoftext|>" written in user input as plain text instead of a special token
+literal = compiled.encode("The tag is <|endoftext|>", encode_special_tokens=True)
+```
+
+> [!TIP]
+> Setting `encode_special_tokens=True` is useful when tokenizing untrusted user text so users can't inject control tokens like `<|endoftext|>` into a prompt.
+
+## Padding
+
+Neural networks process batches as rectangular tensors, which means every sequence in a batch must have the same length. **Padding** adds a filler token (`pad_id`) to shorter sequences and sets their `attention_mask` entries to `0` so the model ignores them.
+
+<div class="overview-card-wrapper white p-4 my-5 not-prose space-y-4">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <span class="font-semibold text-sm text-gray-900 dark:text-gray-100">Right vs. left padding</span>
+    <div class="flex flex-wrap items-center gap-3 text-xs text-gray-500 dark:text-gray-400">
+      <span class="inline-flex items-center gap-1.5">
+        <span class="inline-block w-3 h-3 rounded border bg-gray-100 border-gray-300 dark:bg-gray-800 dark:border-gray-600"></span>
+        Real token (mask = 1)
+      </span>
+      <span class="inline-flex items-center gap-1.5">
+        <span class="inline-block w-3 h-3 rounded border border-dashed bg-gray-50 border-gray-300 dark:bg-gray-900 dark:border-gray-700"></span>
+        Padding token (mask = 0)
+      </span>
+    </div>
+  </div>
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 font-mono text-xs">
+    <div class="rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 p-3 space-y-2">
+      <div class="font-sans font-medium text-gray-600 dark:text-gray-300"><code>direction="right"</code> (default)</div>
+      <div class="grid grid-cols-6 gap-1">
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Hello</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>!</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border border-dashed bg-gray-100/70 dark:bg-gray-900 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-700"><span>[PAD]</span><span class="text-[10px]">0</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border border-dashed bg-gray-100/70 dark:bg-gray-900 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-700"><span>[PAD]</span><span class="text-[10px]">0</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border border-dashed bg-gray-100/70 dark:bg-gray-900 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-700"><span>[PAD]</span><span class="text-[10px]">0</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border border-dashed bg-gray-100/70 dark:bg-gray-900 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-700"><span>[PAD]</span><span class="text-[10px]">0</span></span>
+      </div>
+      <div class="grid grid-cols-6 gap-1">
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Hello</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>,</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Ġhow</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Ġare</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Ġyou</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>?</span><span class="text-[10px] text-gray-400">1</span></span>
+      </div>
+    </div>
+    <div class="rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 p-3 space-y-2">
+      <div class="font-sans font-medium text-gray-600 dark:text-gray-300"><code>direction="left"</code> (common for causal LLMs)</div>
+      <div class="grid grid-cols-6 gap-1">
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border border-dashed bg-gray-100/70 dark:bg-gray-900 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-700"><span>[PAD]</span><span class="text-[10px]">0</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border border-dashed bg-gray-100/70 dark:bg-gray-900 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-700"><span>[PAD]</span><span class="text-[10px]">0</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border border-dashed bg-gray-100/70 dark:bg-gray-900 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-700"><span>[PAD]</span><span class="text-[10px]">0</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border border-dashed bg-gray-100/70 dark:bg-gray-900 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-700"><span>[PAD]</span><span class="text-[10px]">0</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Hello</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>!</span><span class="text-[10px] text-gray-400">1</span></span>
+      </div>
+      <div class="grid grid-cols-6 gap-1">
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Hello</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>,</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Ġhow</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Ġare</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>Ġyou</span><span class="text-[10px] text-gray-400">1</span></span>
+        <span class="flex flex-col items-center justify-center px-1 py-1 rounded border bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700"><span>?</span><span class="text-[10px] text-gray-400">1</span></span>
+      </div>
+    </div>
+  </div>
+</div>
+
+You can configure default padding before compiling (or in `tokenizer.json`), or override it for a single call:
+
+<hfoptions id="pad-lang">
+<hfoption id="Python">
+
+```python
+from tokenizers import Padding, Tokenizer
+
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+
+# Option 1: Set default padding on the spec before compiling
+tokenizer.padding = Padding(
+    direction="left",          # "right" (default) or "left" (common for causal LLMs)
+    pad_id=151643,
+    pad_token="<|endoftext|>",
+    pad_to_multiple_of=8,      # Helpful for GPU Tensor Core alignment
+)
+compiled = tokenizer.compile()
+
+# Uses the configured default padding
+padded = compiled.encode_batch(["Short", "A much longer sentence here."])
+
+# Override for one call (replaces the default Padding as a whole)
+fixed = compiled.encode("Hello", padding=Padding(length=16, pad_id=151643))
+
+# Disable padding for one call
+unpadded = compiled.encode("Hello", padding=None)
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+```rust
+use tokenizers::pipeline::EncodeOptions;
+use tokenizers::{PaddingDirection, PaddingParams};
+
+// Pad a batch to its longest item (rounded up to a multiple of 8)
+let options = EncodeOptions::default().with_padding(
+    PaddingParams::batch_longest()
+        .with_direction(PaddingDirection::Left)
+        .with_pad_id(151643)
+        .with_pad_token("<|endoftext|>")
+        .with_pad_to_multiple_of(8),
+);
+let batch = tokenizer
+    .encode(vec!["Short", "A much longer sentence here."], &options)
+    .wait()?;
+
+// Pad a single sequence to an exact length
+let fixed_opts = EncodeOptions::default()
+    .with_padding(PaddingParams::fixed(16).with_pad_id(151643));
+let fixed = tokenizer.encode("Hello", &fixed_opts).wait()?;
+
+// Disable the tokenizer's configured padding for one call
+let unpadded = tokenizer
+    .encode("Hello", &EncodeOptions::default().without_padding())
+    .wait()?;
+```
+
+</hfoption>
+<hfoption id="JavaScript & WebAssembly">
+
+```ts
+// Pad a batch to its longest item
+const batch = tokenizer.encodeBatch(
+  ["Short", "A much longer sentence here."],
+  {
+    padding: {
+      direction: "left",
+      padId: 151643,
+      padToken: "<|endoftext|>",
+      padToMultipleOf: 8,
+    },
+  },
+);
+
+// Pad a single sequence to an exact length
+const fixed = tokenizer.encode("Hello", {
+  padding: { length: 16, padId: 151643 },
+});
+
+// Disable the tokenizer's configured padding for one call
+const unpadded = tokenizer.encode("Hello", { padding: false });
+```
+
+</hfoption>
+</hfoptions>
+
+> [!TIP]
+> A per-call `padding` argument replaces the tokenizer's configured padding **as a whole**. Any field you leave out in the per-call `Padding` takes its default value (`direction="right"`, `pad_id=0`, `length=None`, etc.), not the value configured on the tokenizer.
+
+Every padding option and its default is listed in the [`Padding`] reference for Python, and in the [JavaScript](../api/node#padding) and [WebAssembly](../api/wasm#encodeoptions-padding-and-truncation) references.
+
+## Truncation
+
+Most models have a maximum context window. **Truncation** trims sequences that exceed `max_length` tokens (counting any special tokens added by the post-processor):
+
+<hfoptions id="trunc-lang">
+<hfoption id="Python">
+
+```python
+from tokenizers import Tokenizer, Truncation
+
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+tokenizer.truncation = Truncation(
+    max_length=512,
+    strategy="longest_first",  # "longest_first" (default), "only_first", or "only_second"
+    direction="right",         # "right" (default) or "left"
+)
+compiled = tokenizer.compile()
+
+# Override or disable for a single call
+short = compiled.encode("A very long document...", truncation=Truncation(max_length=32))
+full = compiled.encode("A very long document...", truncation=None)
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+```rust
+use tokenizers::pipeline::EncodeOptions;
+use tokenizers::{TruncationDirection, TruncationParams, TruncationStrategy};
+
+let options = EncodeOptions::default().with_truncation(
+    TruncationParams::new(32)
+        .with_strategy(TruncationStrategy::LongestFirst)
+        .with_direction(TruncationDirection::Right),
+);
+let short = tokenizer.encode("A very long document...", &options).wait()?;
+
+// Disable the tokenizer's configured truncation for one call
+let full = tokenizer
+    .encode("A very long document...", &EncodeOptions::default().without_truncation())
+    .wait()?;
+```
+
+</hfoption>
+<hfoption id="JavaScript & WebAssembly">
+
+```ts
+const short = tokenizer.encode("A very long document...", {
+  truncation: {
+    maxLength: 32,
+    strategy: "longest_first",
+    direction: "right",
+  },
+});
+
+// Disable the tokenizer's configured truncation for one call
+const full = tokenizer.encode("A very long document...", { truncation: false });
+```
+
+</hfoption>
+</hfoptions>
+
+When encoding a **pair of texts**, `strategy` chooses which sequence loses tokens:
+
+- **`"longest_first"`** (default): Trims tokens one by one from whichever sequence is longer, keeping both halves balanced.
+- **`"only_first"`**: Only trims the first sequence (raises an error if the second sequence alone plus special tokens already exceeds `max_length`).
+- **`"only_second"`**: Only trims the second sequence (useful when keeping a fixed system prompt or question intact while trimming a long retrieved document).
+
+<div class="overview-card-wrapper white p-4 my-5 not-prose space-y-3">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <span class="font-semibold text-sm text-gray-900 dark:text-gray-100">Pair truncation strategies (<code>max_length=5</code>, <code>direction="right"</code>)</span>
+    <div class="flex items-center gap-3 text-xs text-gray-500 dark:text-gray-400">
+      <span class="inline-flex items-center gap-1.5"><span class="inline-block w-3 h-3 rounded border bg-gray-100 border-gray-300 dark:bg-gray-800 dark:border-gray-600"></span>Kept</span>
+      <span class="inline-flex items-center gap-1.5"><span class="inline-block w-3 h-3 rounded border border-dashed bg-red-50 border-red-200 dark:bg-red-900/30 dark:border-red-800"></span>Dropped</span>
+    </div>
+  </div>
+  <div class="space-y-2 font-mono text-xs">
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="w-28 font-sans text-gray-500 dark:text-gray-400"><code>longest_first</code></span>
+      <div class="flex flex-wrap items-center gap-1">
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A1</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A2</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A3</span>
+        <span class="px-1.5 py-0.5 rounded border border-dashed bg-red-50/70 text-red-400 border-red-200 dark:bg-red-900/20 dark:border-red-800 line-through">A4</span>
+        <span class="text-gray-300 dark:text-gray-600 px-1">|</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">B1</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">B2</span>
+        <span class="px-1.5 py-0.5 rounded border border-dashed bg-red-50/70 text-red-400 border-red-200 dark:bg-red-900/20 dark:border-red-800 line-through">B3</span>
+      </div>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="w-28 font-sans text-gray-500 dark:text-gray-400"><code>only_first</code></span>
+      <div class="flex flex-wrap items-center gap-1">
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A1</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A2</span>
+        <span class="px-1.5 py-0.5 rounded border border-dashed bg-red-50/70 text-red-400 border-red-200 dark:bg-red-900/20 dark:border-red-800 line-through">A3</span>
+        <span class="px-1.5 py-0.5 rounded border border-dashed bg-red-50/70 text-red-400 border-red-200 dark:bg-red-900/20 dark:border-red-800 line-through">A4</span>
+        <span class="text-gray-300 dark:text-gray-600 px-1">|</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">B1</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">B2</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">B3</span>
+      </div>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="w-28 font-sans text-gray-500 dark:text-gray-400"><code>only_second</code></span>
+      <div class="flex flex-wrap items-center gap-1">
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A1</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A2</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A3</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">A4</span>
+        <span class="text-gray-300 dark:text-gray-600 px-1">|</span>
+        <span class="px-1.5 py-0.5 rounded border bg-gray-50 text-gray-800 border-gray-200 dark:bg-gray-900 dark:text-gray-200 dark:border-gray-700">B1</span>
+        <span class="px-1.5 py-0.5 rounded border border-dashed bg-red-50/70 text-red-400 border-red-200 dark:bg-red-900/20 dark:border-red-800 line-through">B2</span>
+        <span class="px-1.5 py-0.5 rounded border border-dashed bg-red-50/70 text-red-400 border-red-200 dark:bg-red-900/20 dark:border-red-800 line-through">B3</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+## DLPack interoperability with ML libraries
+
+Converting thousands of token IDs into a Python `list[int]` allocates a separate Python integer object for every single token. Every Python `Encoding` exposes **DLPack** exporters (`ids_dlpack`, `type_ids_dlpack`, `attention_mask_dlpack`) so numerical and deep learning libraries can ingest token buffers directly as `int64` arrays:
+
+```python
+import numpy as np
+import torch
+from tokenizers import Tokenizer
+
+compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
+encoding = compiled.encode("Hello, world!")
+
+# PyTorch (2.6+): creates an int64 tensor directly via DLPack
+input_ids = torch.tensor(encoding.ids_dlpack)
+attention_mask = torch.tensor(encoding.attention_mask_dlpack)
+
+# NumPy: creates an int64 ndarray via DLPack
+ids_np = np.from_dlpack(encoding.ids_dlpack)
+type_ids_np = np.from_dlpack(encoding.type_ids_dlpack)
+
+# JAX: also supports the standard DLPack protocol
+# import jax.dlpack
+# ids_jax = jax.dlpack.from_dlpack(encoding.ids_dlpack)
+```
+
+Each DLPack read copies the underlying Rust buffer into a contiguous `int64` array owned by the target library, avoiding Python object boxing completely.
+
+## Next steps
+
+- Turn token IDs back into text or stream LLM output in [Decoding and streaming](decoding).
+- Tune CPU threading and Python `multiprocessing` in [Parallelism and multiprocessing](parallelism).
+- See all encoding parameters in the [Python Tokenizer and Encoding API](../api/python/tokenizer), [JavaScript API](../api/node), or [WebAssembly API](../api/wasm).

@@ -12,8 +12,6 @@ type Vocab = AHashMap<String, u32>;
 pub enum Error {
     #[error("WordLevel error: Missing [UNK] token from the vocabulary")]
     MissingUnkToken,
-    #[error("Bad vocabulary json file")]
-    BadVocabulary,
 }
 
 struct Config {

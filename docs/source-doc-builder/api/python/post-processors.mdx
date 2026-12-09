@@ -1,0 +1,38 @@
+# Tokenizers Python API: Post-processors
+
+Post-processors insert framing special tokens (such as `[CLS]` and `[SEP]`) and assign `type_ids` to
+single sequences and pairs. See [Post-processing](../../guides/pipeline#post-processing) for how
+this stage finishes an `Encoding`.
+
+Every post-processor is expressed as a `TemplateProcessing`. Legacy post-processors (`BertProcessing`, `RobertaProcessing`, `ByteLevel`, and `Sequence`) were alternate spellings of templates, so legacy `tokenizer.json` files using them are automatically rewritten into `TemplateProcessing` on load.
+
+Each entry in `single` or `pair` is a piece dictionary:
+
+- `{"seq": "A"}` or `{"seq": "B"}` inserts the first or second input sequence (optional `"type_id"`, defaults to `0`).
+- `{"ids": [101]}` inserts one or more literal token IDs (optional `"type_id"`, defaults to `0`).
+
+```python
+from tokenizers.processors import TemplateProcessing
+
+# BERT-style framing: [CLS] A [SEP] for singles, [CLS] A [SEP] B [SEP] for pairs
+post_processor = TemplateProcessing(
+    single=[{"ids": [101]}, {"seq": "A"}, {"ids": [102]}],
+    pair=[
+        {"ids": [101]},
+        {"seq": "A"},
+        {"ids": [102]},
+        {"seq": "B", "type_id": 1},
+        {"ids": [102], "type_id": 1},
+    ],
+)
+```
+
+## PostProcessor
+
+[[autodoc]] tokenizers.processors.PostProcessor
+    - all
+
+## TemplateProcessing
+
+[[autodoc]] tokenizers.processors.TemplateProcessing
+    - all

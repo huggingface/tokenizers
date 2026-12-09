@@ -1,0 +1,183 @@
+# Load a tokenizer from the Hugging Face Hub
+
+Each binding has a loader that downloads a model repo's `tokenizer.json` from the
+[Hugging Face Hub](https://huggingface.co/models) and loads it: `from_pretrained` in Python and
+Rust, and `fromPretrained` in JavaScript. The loaders differ in how they authenticate, where they
+cache the file, and which options they take. This guide covers private and gated repos, pinned
+revisions, subfolders, caching, and offline use.
+
+The repo must contain a `tokenizer.json`. Legacy `1.0` files are upgraded on load, as described in [The tokenizer.json format](tokenizer-json).
+
+## Load a public tokenizer
+
+Pass the repo ID:
+
+<hfoptions id="hub-lang">
+<hfoption id="Python">
+
+```python
+from tokenizers import Tokenizer
+
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+compiled = tokenizer.compile()
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+`from_pretrained` needs the `http` Cargo feature, which is off by default:
+
+```bash
+cargo add tokenizers@1.0.0-rc.5 --features http
+```
+
+```rust
+let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
+```
+
+</hfoption>
+<hfoption id="JavaScript">
+
+```ts
+import { Tokenizer } from "tokenizers";
+
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+```
+
+</hfoption>
+<hfoption id="WebAssembly">
+
+```ts
+import { Tokenizer } from "tokenizers-wasm";
+
+using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+```
+
+</hfoption>
+</hfoptions>
+
+## Load a private or gated repo
+
+A private or gated repo needs an access token. Each binding finds a token differently:
+
+| Binding | Token it uses by default | Pass a token explicitly |
+| --- | --- | --- |
+| Python | The token stored by `hf auth login` or set in `HF_TOKEN`, if there is one | `token="hf_..."`. `token=True` requires the stored token, and `token=False` sends none. |
+| Rust | `HF_TOKEN`, or the token stored by `hf auth login` | `FromPretrainedParameters::default().with_token("hf_...")` |
+| JavaScript (Node.js, Bun, Deno) | `HF_TOKEN`, but only when you don't set `hubUrl` | `token: "hf_..."`. An empty string sends none. |
+| WebAssembly | None | `token: "hf_..."` |
+
+<hfoptions id="hub-lang">
+<hfoption id="Python">
+
+```python
+tokenizer = Tokenizer.from_pretrained("meta-llama/Llama-3.2-1B", token="hf_...")
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+```rust
+use tokenizers::FromPretrainedParameters;
+
+let params = FromPretrainedParameters::default().with_token("hf_...");
+let tokenizer = tokenizers::from_pretrained("meta-llama/Llama-3.2-1B", Some(params))?;
+```
+
+</hfoption>
+<hfoption id="JavaScript">
+
+```ts
+const tokenizer = await Tokenizer.fromPretrained("meta-llama/Llama-3.2-1B", {
+  token: "hf_...",
+});
+```
+
+</hfoption>
+<hfoption id="WebAssembly">
+
+```ts
+using tokenizer = await Tokenizer.fromPretrained("meta-llama/Llama-3.2-1B", {
+  token: "hf_...",
+});
+```
+
+</hfoption>
+</hfoptions>
+
+> [!WARNING]
+> Don't use your Hugging Face access token in client-side browser code; anyone who can inspect your page's JavaScript can read it. To load a private or gated repo in a browser app, proxy `tokenizer.json` through your backend instead.
+
+## Pin a revision or read a subfolder
+
+Every binding downloads from the `main` branch by default. Pin a branch, tag, or commit ID with `revision` so a later change to the repo doesn't change your tokenizer. If the repo keeps `tokenizer.json` in a subfolder, pass `subfolder`. The Rust loader has no `subfolder` option.
+
+<hfoptions id="hub-lang">
+<hfoption id="Python">
+
+```python
+tokenizer = Tokenizer.from_pretrained(
+    "Qwen/Qwen3-0.6B",
+    revision="c1899de289a04d12100db370d81485cdf75e47ca",
+)
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+```rust
+use tokenizers::FromPretrainedParameters;
+
+let params = FromPretrainedParameters::default()
+    .with_revision("c1899de289a04d12100db370d81485cdf75e47ca");
+let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", Some(params))?;
+```
+
+</hfoption>
+<hfoption id="JavaScript">
+
+```ts
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
+  revision: "c1899de289a04d12100db370d81485cdf75e47ca",
+});
+```
+
+</hfoption>
+<hfoption id="WebAssembly">
+
+```ts
+using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
+  revision: "c1899de289a04d12100db370d81485cdf75e47ca",
+});
+```
+
+</hfoption>
+</hfoptions>
+
+## Caching and offline use
+
+Python and Rust cache the downloaded file and reuse it on later calls. The JavaScript (`tokenizers`) and WebAssembly (`tokenizers-wasm`) packages don't keep a cache of their own.
+
+- Python downloads through [`huggingface_hub.hf_hub_download`](https://huggingface.co/docs/huggingface_hub/package_reference/file_download#huggingface_hub.hf_hub_download), so the file lands in the standard Hugging Face cache. Pass `cache_dir` to use another directory, `force_download=True` to download again, or `local_files_only=True` to read only from the cache without contacting the Hub.
+- Rust caches through the `hf-hub` crate. It reads the cache location from `HF_HOME` and the Hub URL from `HF_ENDPOINT`.
+- JavaScript (`tokenizers`) and WebAssembly (`tokenizers-wasm`) call `fetch` on every `fromPretrained` call. Load the tokenizer once and reuse it. To work offline, save the `tokenizer.json` and load it with `Tokenizer.fromFile` (native JavaScript) or `Tokenizer.fromJson`.
+
+## Use a mirror or a custom fetch
+
+To download from a Hub mirror, set `HF_ENDPOINT` (Python, Rust, and native JavaScript) or pass `hubUrl` (JavaScript and WebAssembly). The native JavaScript package doesn't send `HF_TOKEN` to a URL you set with `hubUrl`, so pass `token` explicitly if the mirror needs one.
+
+Both JavaScript packages also accept a `fetch` option, which replaces the global `fetch` for the download. Use it to add headers, route through a proxy, or serve the file from your own cache.
+
+## Common loading errors
+
+| Error | Cause | How to fix |
+| --- | --- | --- |
+| `401 Unauthorized` / `403 Forbidden` (Python: `GatedRepoError`, JS: `401 fetching ...` / `403 fetching ...`) | The repo is private or gated, your token is missing/expired, or you haven't accepted the repo's access terms. | Log in with `hf auth login`, set `HF_TOKEN`, or pass `token` explicitly. For gated models, accept the license on the repo page first. |
+| `404 Not Found` (Python: `EntryNotFoundError`, JS: `404 fetching ...`) | The repo ID or `revision` doesn't exist, the repo has no `tokenizer.json`, or the file lives in a subfolder. | Check the repo's **Files** tab on the Hub, verify `revision`, and pass `subfolder` if `tokenizer.json` isn't at the repo root. |
+| `Model "..." contains invalid characters` / `Revision "..." contains invalid characters` (Rust) | The repo ID or revision contains characters other than letters, digits, `/`, `-`, `_`, or `.`. | Pass a plain `owner/model` repo ID and valid git branch, tag, or commit hash. |
+| Network or offline errors | The environment has no Hub access or sits behind a proxy/mirror. | Pass `local_files_only=True` in Python, set `HF_ENDPOINT` / `hubUrl`, or load a saved file with `from_file` / `fromFile` / `fromJson`. |
+
+## Next steps
+
+- See every option in the [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained), [JavaScript `PretrainedOptions`](../api/node#pretrainedoptions), and [WebAssembly `PretrainedOptions`](../api/wasm#pretrainedoptions) references.
+- Learn what happens to legacy files on load in [The tokenizer.json format](tokenizer-json).

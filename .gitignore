@@ -11,6 +11,7 @@ tokenizers/data
 bindings/python/tests/data
 bindings/node/data
 docs/build/
+docs/.venv/
 docs/make.bat
 
 __pycache__

@@ -61,9 +61,7 @@ fn ids(pipe: &Tokenizer, text: &str) -> Vec<u32> {
         .unwrap()
         .remove(0)
         .ids()
-        .iter()
-        .map(|t| t.id())
-        .collect()
+        .to_vec()
 }
 
 #[test]
