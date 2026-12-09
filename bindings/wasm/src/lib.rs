@@ -1,6 +1,4 @@
-use tokenizers::canonicalize_str;
-use tokenizers::from_json;
-use tokenizers::pipeline::{self, Inputs, Token};
+use tokenizers::pipeline::{self, Inputs};
 use tsify::Ts;
 
 use wasm_bindgen::prelude::*;
@@ -39,8 +37,7 @@ impl Tokenizer {
     /// @throws If `json` is not valid JSON or does not describe a tokenizer.
     #[wasm_bindgen(js_name = fromJson)]
     pub fn from_json(json: &str) -> Result<Self, JsError> {
-        let canonical = canonicalize_str(json)?;
-        let tok = from_json(&canonical).map_err(js_err)?;
+        let tok = tokenizers::from_str(json).map_err(js_err)?;
         Ok(Self(tok))
     }
 
@@ -105,7 +102,7 @@ impl Tokenizer {
         options: Option<Ts<EncodeOptions>>,
     ) -> Result<Vec<String>, JsError> {
         let encoding = self.encode(input, options)?;
-        Ok(self.decode_tokens(Token::cast_slice(encoding.0.ids()), None))
+        Ok(self.decode_tokens(encoding.0.ids(), None))
     }
 
     /// Encodes a batch of texts, or pairs of texts.
@@ -144,9 +141,9 @@ impl Tokenizer {
         ids: &[u32],
         #[wasm_bindgen(js_name = skipSpecialTokens)] skip_special_tokens: Option<bool>,
     ) -> Result<String, JsError> {
-        self.0
-            .decode(ids, skip_special_tokens.unwrap_or(true))
-            .map_err(js_err)
+        let options = pipeline::DecodeOptions::default()
+            .with_skip_special_tokens(skip_special_tokens.unwrap_or(true));
+        self.0.decode(ids, &options).map_err(js_err)
     }
 
     /// Converts token ids to their tokens. This does not run the decoder, so each token keeps its
@@ -161,8 +158,9 @@ impl Tokenizer {
         ids: &[u32],
         #[wasm_bindgen(js_name = skipSpecialTokens)] skip_special_tokens: Option<bool>,
     ) -> Vec<String> {
-        self.0
-            .decode_tokens(ids, skip_special_tokens.unwrap_or(false))
+        let options = pipeline::DecodeOptions::default()
+            .with_skip_special_tokens(skip_special_tokens.unwrap_or(false));
+        self.0.decode_tokens(ids, &options)
     }
 }
 

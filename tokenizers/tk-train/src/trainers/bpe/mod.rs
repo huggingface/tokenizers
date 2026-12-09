@@ -21,9 +21,9 @@ use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
 use word::{WithFirstLastIterator, Word};
 
 use crate::progress::{ProgressBar, ProgressFormat, ProgressStyle};
+use rayon::prelude::*;
 use tk_encode::Result;
 use tk_encode::models::bpe::{BPE, BpeConfig, Merges, Pair, Vocab};
-use tk_encode::parallelism::*;
 
 #[derive(Debug, Eq)]
 struct Merge {
@@ -433,7 +433,7 @@ impl BpeTrainer {
         p: &Option<ProgressBar>,
     ) -> (AHashMap<Pair, i32>, AHashMap<Pair, AHashSet<usize>>) {
         words
-            .maybe_par_iter()
+            .par_iter()
             .enumerate()
             .map(|(i, word)| {
                 let mut pair_counts = AHashMap::new();
@@ -604,7 +604,7 @@ impl BpeTrainer {
             let word_start = WordPtr(words.as_mut_ptr());
 
             let changes = pos
-                .maybe_par_iter()
+                .par_iter()
                 .flat_map(|&i| {
                     // We can merge each of these words in parallel here because each position
                     // can be there only once (AHashSet). So this is safe.
@@ -700,7 +700,7 @@ impl Trainer for BpeTrainer {
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
         let words: Result<AHashMap<CompactString, u64>> = iterator
-            .maybe_par_bridge()
+            .par_bridge()
             .map(|sequence| {
                 let words = process(sequence.as_ref())?;
                 let mut map = AHashMap::new();
@@ -757,7 +757,7 @@ mod tests {
 
         // Vocab should contain all of the characters from the `word_counts` mapping
         // as well as three merges: 're', 'are', and 'is'.
-        let expected_vocab: AHashMap<String, u32> = [
+        let expected_vocab: super::Vocab = [
             ("-".into(), 0),
             ("2".into(), 1),
             ("B".into(), 2),
@@ -869,7 +869,7 @@ mod tests {
             .build();
         let (trained_vocab, _merges, _special_tokens) =
             trainer.do_train(&long_word_counts).unwrap();
-        let expected_vocab: AHashMap<String, u32> = [
+        let expected_vocab: super::Vocab = [
             ("短", 12),
             ("n", 6),
             ("i", 5),

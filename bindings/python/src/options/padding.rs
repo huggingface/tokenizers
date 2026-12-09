@@ -97,7 +97,7 @@ impl<'py> IntoPyObject<'py> for Direction {
 }
 
 /// What `Padding.__reduce__` gives pickle: every argument of the constructor, in its order.
-type UnpickleArguments = (Direction, u32, u32, String, Option<usize>, Option<usize>);
+type UnpickleArguments = (Direction, u32, u8, String, Option<usize>, Option<usize>);
 
 #[pymethods]
 impl Padding {
@@ -121,7 +121,7 @@ impl Padding {
     fn new(
         direction: Direction,
         pad_id: u32,
-        pad_type_id: u32,
+        pad_type_id: u8,
         pad_token: &str,
         length: Option<usize>,
         pad_to_multiple_of: Option<usize>,
@@ -151,7 +151,7 @@ impl Padding {
 
     /// The type id of the padding token.
     #[getter]
-    fn pad_type_id(&self) -> u32 {
+    fn pad_type_id(&self) -> u8 {
         self.0.pad_type_id
     }
 

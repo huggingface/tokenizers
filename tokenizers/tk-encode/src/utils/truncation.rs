@@ -39,6 +39,36 @@ impl Default for TruncationParams {
     }
 }
 
+impl TruncationParams {
+    /// Truncate sequences to at most `max_length` tokens (special tokens included).
+    pub fn new(max_length: usize) -> Self {
+        Self {
+            max_length,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_max_length(mut self, max_length: usize) -> Self {
+        self.max_length = max_length;
+        self
+    }
+
+    pub fn with_direction(mut self, direction: TruncationDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    pub fn with_strategy(mut self, strategy: TruncationStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    pub fn with_stride(mut self, stride: usize) -> Self {
+        self.stride = stride;
+        self
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum TruncationError {
     /// We are supposed to truncate the pair sequence, but it has not been provided.
@@ -504,5 +534,19 @@ mod tests {
             &[3, 4],
             Some(&[3, 4, 5]),
         );
+    }
+
+    #[test]
+    fn fluent_builders_set_all_fields() {
+        let params = TruncationParams::new(128)
+            .with_direction(TruncationDirection::Left)
+            .with_strategy(TruncationStrategy::OnlyFirst)
+            .with_stride(16)
+            .with_max_length(64);
+
+        assert_eq!(params.max_length, 64);
+        assert_eq!(params.direction, TruncationDirection::Left);
+        assert_eq!(params.strategy, TruncationStrategy::OnlyFirst);
+        assert_eq!(params.stride, 16);
     }
 }

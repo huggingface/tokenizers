@@ -653,3 +653,102 @@ fn byte_level_drops_bytes_real_text_can_contain() {
     let want: Vec<u32> = "ab".repeat(64).bytes().map(u32::from).collect();
     assert_eq!(pipeline_ids(&pipeline, &long), want);
 }
+
+#[test]
+fn byte_level_does_not_fold_unreachable_single_multibyte_char() {
+    let proj = |bytes: &[u8]| -> String {
+        bytes
+            .iter()
+            .map(|&b| BYTES_CHAR_LOOKUP[b as usize])
+            .collect()
+    };
+    let build = |ignore_merges: bool| -> BPE {
+        let mut vocab: Vocab = (0..=255u8)
+            .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
+            .collect();
+        // "무" (EB AC B4): only AC+B4 merges, no merge produces EB AC B4.
+        vocab.insert(proj(&[0xAC, 0xB4]), 300);
+        vocab.insert(proj("무".as_bytes()), 301);
+        // "초" (EC B4 88): B4+88 merges before EC+B4, so (EC B4, 88) is unreachable.
+        vocab.insert(proj(&[0xB4, 0x88]), 310);
+        vocab.insert(proj(&[0xEC, 0xB4]), 311);
+        vocab.insert(proj("초".as_bytes()), 312);
+        // "고" (EA B3 A0): reachable in rank order, so it must still fold.
+        vocab.insert(proj(&[0xEA, 0xB3]), 320);
+        vocab.insert(proj("고".as_bytes()), 321);
+
+        let merges: Merges = vec![
+            (proj(&[0xAC]), proj(&[0xB4])),
+            (proj(&[0xB4]), proj(&[0x88])),
+            (proj(&[0xEC]), proj(&[0xB4])),
+            (proj(&[0xEC, 0xB4]), proj(&[0x88])),
+            (proj(&[0xEA]), proj(&[0xB3])),
+            (proj(&[0xEA, 0xB3]), proj(&[0xA0])),
+        ];
+        BPE::from_config(BpeConfig {
+            vocab,
+            merges,
+            ignore_merges,
+            byte_level: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+
+    let model = build(false);
+    let proven = model.prove_fold();
+    assert!(!proven[301], "unreachable single char '무' must not fold");
+    assert!(!proven[312], "rank-blocked single char '초' must not fold");
+    assert!(proven[321], "reachable single char '고' should still fold");
+
+    assert_eq!(pipeline_ids(&model, "무"), vec![0xEB, 300]);
+    assert_eq!(pipeline_ids(&model, "초"), vec![0xEC, 310]);
+    assert_eq!(pipeline_ids(&model, "고"), vec![321]);
+
+    // When `ignore_merges` is explicitly enabled, whole-pretoken lookup still folds them.
+    let ignore = build(true);
+    assert_eq!(pipeline_ids(&ignore, "무"), vec![301]);
+    assert_eq!(pipeline_ids(&ignore, "초"), vec![312]);
+    assert_eq!(pipeline_ids(&ignore, "고"), vec![321]);
+}
+
+#[test]
+fn byte_level_rejects_unk_token_missing_from_vocab() {
+    let err = BPE::from_config(BpeConfig {
+        vocab: v(&[("a", 0)]),
+        byte_level: true,
+        unk_token: Some("<unk>".into()),
+        ..Default::default()
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::UnkTokenOutOfVocabulary(name)) if name == "<unk>"
+    ));
+}
+
+#[test]
+fn byte_level_ignores_out_of_vocab_unk_when_all_bytes_exist() {
+    let vocab: Vocab = (0..=255u8)
+        .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
+        .collect();
+    let model = BPE::from_config(BpeConfig {
+        vocab,
+        byte_level: true,
+        unk_token: Some("<unk>".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        pipeline_ids(&model, "héllo"),
+        vec![
+            u32::from(b'h'),
+            0xC3,
+            0xA9,
+            u32::from(b'l'),
+            u32::from(b'l'),
+            u32::from(b'o'),
+        ]
+    );
+}

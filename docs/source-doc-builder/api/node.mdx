@@ -1,0 +1,191 @@
+# Tokenizers JavaScript API reference
+
+API specification for the native JavaScript package (`npm install tokenizers@next`) for Node.js,
+Bun, and Deno, built with NAPI-RS over the Rust `tokenizers` engine. For examples, see
+[Getting started with JavaScript](../getting-started/javascript),
+[Encoding, padding, and truncation](../guides/encoding), and
+[Parallelism and multiprocessing](../guides/parallelism). For browser environments, see the
+[WebAssembly API reference](wasm).
+
+## `Tokenizer`
+
+Loads a `tokenizer.json`, encodes text into token IDs, and decodes IDs back into text. Legacy `1.0` `tokenizer.json` files are automatically upgraded to canonical `2.0` on load.
+
+```ts
+export declare class Tokenizer {
+  static fromFile(path: string): Tokenizer;
+
+  static fromJson(json: string): Tokenizer;
+
+  static fromPretrained(
+    identifier: string,
+    options?: PretrainedOptions | null,
+  ): Promise<Tokenizer>;
+
+  encode(
+    input: string | [string, string],
+    options?: EncodeOptions | null,
+  ): Encoding;
+
+  tokenize(
+    input: string | [string, string],
+    options?: EncodeOptions | null,
+  ): Array<string>;
+
+  encodeBatch(
+    inputs: Array<string | [string, string]>,
+    options?: EncodeOptions | null,
+  ): Array<Encoding>;
+
+  encodeBytesInto(
+    text: Uint8Array,
+    out: Uint32Array,
+    options?: EncodeOptions | null,
+  ): number;
+
+  decode(ids: Uint32Array, skipSpecialTokens?: boolean | null): string;
+
+  decodeTokens(
+    ids: Uint32Array,
+    skipSpecialTokens?: boolean | null,
+  ): Array<string>;
+}
+```
+
+### Methods
+
+- **`Tokenizer.fromFile(path)`**: Reads a `tokenizer.json` from `path` (upgrading legacy `1.0` configs automatically).
+- **`Tokenizer.fromJson(json)`**: Loads a `tokenizer.json` string (upgrading legacy `1.0` configs automatically).
+- **`Tokenizer.fromPretrained(identifier, options?)`**: Downloads `tokenizer.json` from a Hugging Face Hub repository (e.g., `"Qwen/Qwen3-0.6B"`) using the runtime's `fetch` and loads it asynchronously.
+- **`encode(input, options?)`**: Encodes a single string or pair `[first, second]` into an `Encoding`.
+- **`tokenize(input, options?)`**: Shorthand for `decodeTokens(encode(input, options).ids)`. Returns the vocabulary token string for each ID (including special tokens).
+- **`encodeBatch(inputs, options?)`**: Encodes a batch of strings and/or pairs in parallel, returning `Encoding[]` in input order.
+- **`encodeBytesInto(text, out, options?)`**: Encodes UTF-8 bytes directly into a caller-owned `Uint32Array` and returns the number of token IDs written. Avoids both the JS string → UTF-8 copy and per-call `ArrayBuffer` allocation in tight loops.
+- **`decode(ids, skipSpecialTokens = true)`**: Runs the decoder to turn token IDs back into readable text. Skips special tokens by default.
+- **`decodeTokens(ids, skipSpecialTokens = false)`**: Maps each ID to its raw vocabulary string without running the decoder (for example, `Ġworld` instead of ` world`). Keeps special tokens by default; unknown IDs are dropped.
+
+## `Encoding`
+
+Each array getter returns a `Uint32Array` rather than a plain JS `Array` to avoid per-token NAPI allocation overhead.
+
+```ts
+export declare class Encoding {
+  get ids(): Uint32Array;
+  get typeIds(): Uint32Array;
+  get attentionMask(): Uint32Array;
+  get length(): number;
+}
+```
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `ids` | `Uint32Array` | The token ID for each token. |
+| `typeIds` | `Uint32Array` | `0` for the first sequence of a pair, `1` for the second. |
+| `attentionMask` | `Uint32Array` | `1` for real tokens, `0` for padding tokens. |
+| `length` | `number` | Number of tokens in the encoding. |
+
+## `PretrainedOptions`
+
+```ts
+export interface PretrainedOptions {
+  revision?: string;
+  token?: string;
+  subfolder?: string;
+  hubUrl?: string;
+  fetch?: typeof globalThis.fetch;
+}
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `revision` | `"main"` | Git branch, tag, or commit ID on the Hub. |
+| `token` | `process.env.HF_TOKEN` (when `hubUrl` isn't set) | Hugging Face access token (`hf_...`) for private or gated repositories. |
+| `subfolder` | Repo root | Subfolder inside the repository containing `tokenizer.json`. |
+| `hubUrl` | `process.env.HF_ENDPOINT` or `"https://huggingface.co"` | Base Hub URL to download from. |
+| `fetch` | `globalThis.fetch` | Optional custom `fetch` implementation. |
+
+```ts
+import { Tokenizer } from "tokenizers";
+
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
+  revision: "main",
+  token: process.env.MY_HF_TOKEN,
+});
+```
+
+## `EncodeOptions`
+
+Optional per-call overrides passed as the final argument to `encode`, `tokenize`, `encodeBatch`, and `encodeBytesInto`.
+
+```ts
+export interface EncodeOptions {
+  addSpecialTokens?: boolean;
+  encodeSpecialTokens?: boolean;
+  padding?: false | Padding;
+  truncation?: false | Truncation;
+}
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `addSpecialTokens` | `true` | Whether the post-processor adds framing special tokens (such as `[CLS]` and `[SEP]`). |
+| `encodeSpecialTokens` | `false` | Whether special tokens written inside the input text go through the model (`true`) or are matched as added token IDs (`false`). |
+| `padding` | Tokenizer config | Padding for this call, replacing configured padding as a whole. Pass `false` to disable padding. |
+| `truncation` | Tokenizer config | Truncation for this call, replacing configured truncation as a whole. Pass `false` to disable truncation. |
+
+## `Padding`
+
+Replaces the tokenizer's configured padding as a whole for one call; omitted fields take the defaults below.
+
+```ts
+export interface Padding {
+  direction?: "left" | "right";
+  padId?: number;
+  padTypeId?: number;
+  padToken?: string;
+  length?: number;
+  padToMultipleOf?: number;
+}
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `direction` | `"right"` | Append pad tokens on the `"right"` or prepend on the `"left"`. |
+| `padId` | `0` | Token ID of the padding token. |
+| `padTypeId` | `0` | Type ID of the padding token. |
+| `padToken` | `"[PAD]"` | String text of the padding token. |
+| `length` | Batch longest | Pad every encoding to exactly this many tokens. |
+| `padToMultipleOf` | None | Round the padded length up to a multiple of this value. |
+
+## `Truncation`
+
+Replaces the tokenizer's configured truncation as a whole for one call.
+
+```ts
+export interface Truncation {
+  maxLength: number;
+  strategy?: "longest_first" | "only_first" | "only_second";
+  direction?: "left" | "right";
+}
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `maxLength` | *(required)* | Maximum number of tokens to keep, including special tokens. |
+| `strategy` | `"longest_first"` | Which sequence of a pair to trim: `"longest_first"`, `"only_first"`, or `"only_second"`. |
+| `direction` | `"right"` | Trim tokens from the end (`"right"`) or beginning (`"left"`). |
+
+## Parallelism
+
+Large inputs and batches encode in parallel across threads in Rust. Control the process-wide thread limit with `getMaxThreads` and `setMaxThreads`:
+
+```ts
+export declare function getMaxThreads(): number;
+
+export declare function setMaxThreads(
+  maxThreads?: number | undefined | null,
+): void;
+```
+
+- **`getMaxThreads()`**: Returns the maximum number of threads a single encode call uses, the calling thread included (`1` means serial encoding). Defaults to the number of available CPU cores, or the value set with `setMaxThreads`. A child process forked after the worker pool has already been created encodes serially regardless of this setting.
+- **`setMaxThreads(maxThreads?)`**: Sets the process-wide maximum number of threads a single encode call uses, including the calling thread. Pass `1` to disable the worker pool and encode serially, or pass `null`, `undefined`, or omit the argument to restore the default (every available CPU core). Throws if `maxThreads` isn't a positive integer (`>= 1`).

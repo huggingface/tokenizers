@@ -1,0 +1,124 @@
+# Migrating to Tokenizers v1 (from 0.x)
+
+Tokenizers v1 is a ground-up redesign focused on speed, smaller binaries, cleaner APIs, and
+cross-language consistency. Most existing `tokenizer.json` files continue to load automatically,
+but the Python, Rust, and JavaScript APIs have changed in important ways.
+
+This page lists every breaking change, removed component, and replacement so you can upgrade smoothly.
+
+## Python API changes
+
+### `Tokenizer` (editable) vs. `CompiledTokenizer` (read-only)
+
+In `0.x`, a single `Tokenizer` object was both editable and used for encoding. In v1, those roles are split:
+
+- **`Tokenizer`** is the editable configuration (components, padding, truncation, added tokens, saving).
+- **`tokenizer.compile()`** builds an immutable **`CompiledTokenizer`** that runs `encode`, `encode_batch`, `tokenize`, `decode`, `decode_tokens`, and `decode_stream`.
+
+```python
+# Before (0.x)
+from tokenizers import Tokenizer
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+encoding = tokenizer.encode("Hello, world!")
+
+# After (v1)
+from tokenizers import Tokenizer
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+compiled = tokenizer.compile()
+encoding = compiled.encode("Hello, world!")
+```
+
+Editing a `Tokenizer` after calling `.compile()` does **not** affect the compiled tokenizer. Call `.compile()` again if you change its settings. See [Tokenizer and CompiledTokenizer](guides/compiled-tokenizer) for how the two objects relate.
+
+### Padding and truncation
+
+`enable_padding()`, `no_padding()`, `enable_truncation()`, and `no_truncation()` are replaced by [`Padding`](api/python/tokenizer#tokenizers.Padding) and [`Truncation`](api/python/tokenizer#tokenizers.Truncation) objects. Set them on `Tokenizer` as defaults, or pass them directly to a single `encode` / `encode_batch` call:
+
+```python
+from tokenizers import Padding, Tokenizer, Truncation
+
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+tokenizer.padding = Padding(direction="left", pad_id=151643, pad_token="<|endoftext|>")
+tokenizer.truncation = Truncation(max_length=512)
+
+compiled = tokenizer.compile()
+
+# Uses the defaults set before compile()
+enc = compiled.encode("Hello, world!")
+
+# Override or disable for a single call
+unpadded = compiled.encode("Hello, world!", padding=None)
+short = compiled.encode("Hello, world!", truncation=Truncation(max_length=16))
+```
+
+### Vocabulary, added tokens, DLPack, and parallelism
+
+- `get_added_tokens_decoder()` is deprecated in favor of the `compiled.added_tokens` property.
+- `Encoding` now provides `ids_dlpack`, `type_ids_dlpack`, and `attention_mask_dlpack` for PyTorch, NumPy, and JAX. See [DLPack interoperability](guides/encoding#dlpack-interoperability-with-ml-libraries).
+- `TOKENIZERS_PARALLELISM` no longer controls encoding. See the table below.
+
+### Bound `DecodeStream`
+
+`DecodeStream` is now bound to a `CompiledTokenizer` at construction, so `step()` takes only the next token ID (or list of IDs):
+
+```python
+# Before (0.x)
+from tokenizers.decoders import DecodeStream
+stream = DecodeStream(skip_special_tokens=True)
+chunk = stream.step(tokenizer, token_id)
+
+# After (v1)
+stream = compiled.decode_stream(skip_special_tokens=True)
+chunk = stream.step(token_id)
+```
+
+You can also construct it directly with `DecodeStream(compiled, ids=..., skip_special_tokens=...)`. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
+
+### 0.x features not in v1
+
+These `0.x` features aren't included in v1:
+
+- **Offsets / alignment tracking** (`encoding.offsets`, `word_ids`, `sequence_ids`)
+- **Windowing / stride** in truncation (`stride` and overflowing tokens)
+- **Training bindings** in Python (`tokenizers.trainers`)
+- **🤗 Transformers integration**
+
+## Removed and replaced components
+
+Tokenizers v1 cleans up legacy components that mixed two different responsibilities (for example, rewriting text and splitting it at the same time) or duplicated `TemplateProcessing`.
+
+> [!TIP]
+> When you load an older `1.0` `tokenizer.json`, Tokenizers converts it to the canonical `2.0` format in memory. You only need the replacements below when building or editing a tokenizer in code. See [The tokenizer.json format](guides/tokenizer-json) for what the conversion rewrites and which files it can't convert.
+
+| Removed in v1 | Replacement in v1 | Why it changed |
+| --- | --- | --- |
+| `pre_tokenizers.Metaspace` | `piece_normalizers.Metaspace` + `pre_tokenizers.Split(pattern="▁", behavior="merged_with_next")` (when `split=True`) | Separates rewriting whitespace into `▁` (piece normalization, after added-token extraction) from splitting on `▁` (pre-tokenization). Use `whitespace_match="any_unicode"` for legacy `Sequence([WhitespaceSplit(), Metaspace()])`. See [Piece normalizers](api/python/piece-normalizers). |
+| `pre_tokenizers.ByteLevel` | `models.BPE(..., byte_level=True)` + `pre_tokenizers.Split` (GPT-2 regex when `use_regex=True`) + `piece_normalizers.PrefixSpace()` (when `add_prefix_space=True`) | Byte-level encoding is a property of the BPE vocabulary, prefix spacing is a piece normalizer, and regex splitting is a plain `Split`. |
+| `processors.BertProcessing` | `processors.TemplateProcessing` | Expresses `[CLS] $A [SEP]` and pairs directly via token IDs. |
+| `processors.RobertaProcessing` | `processors.TemplateProcessing` | Expresses `<s> $A </s>` and pairs directly via token IDs. |
+| `processors.ByteLevel` | *(Removed, no replacement needed)* | Previously only adjusted offsets. |
+| `processors.Sequence` | Single `processors.TemplateProcessing` | `TemplateProcessing` is the single canonical post-processor in v1. |
+| `TOKENIZERS_PARALLELISM` env var | `set_max_threads` (Python and Rust), `setMaxThreads` (JavaScript) | The v1 encode path uses its own lazy thread pool and no longer reads `TOKENIZERS_PARALLELISM`. See [Control parallelism](guides/parallelism#control-parallelism). |
+
+## Rust crate changes
+
+- **Modular workspace**: The engine is split into `tk-encode` (inference), `tk-serialize` (serde-free canonical `2.0` JSON reader/writer), `tk-convert` (`1.0 → 2.0` JSON upgrade), and `bitcannon` (SIMD pre-tokenization). The `tokenizers` umbrella crate re-exports the inference, serialization, and conversion APIs.
+- **Read-only pipeline & free-function loaders**: `tokenizers::Tokenizer` is immutable after loading. Load a `tokenizer.json` with `tokenizers::from_file`, `tokenizers::from_str`, `tokenizers::from_bytes`, or `tokenizers::from_pretrained` (behind `http`) instead of `Tokenizer::from_*` methods. All four upgrade legacy `1.0` files automatically by default.
+- **Opt-in features**: Downloading from the Hub (`http`) and fallback regex matching (`regex`) are opt-in Cargo features. See [Rust features and binary size](guides/rust-binary).
+- **Parallelism**: `tokenizers::parallelism::set_max_threads` and `max_threads` replace `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits. See [Control parallelism](guides/parallelism#control-parallelism).
+- **Tighter ID types**: `PaddingParams.pad_type_id` is `u8` (matching `Encoding::type_ids()`) instead of `u32`, and `Unigram::unk_id` / `Unigram::from` use `Option<u32>` instead of `Option<usize>`.
+- **`DecodeOptions`**: `decode`, `decode_batch`, `decode_tokens`, `decode_stream`, and `DecodeStream::new` take a `DecodeOptions` instead of a bare `skip_special_tokens: bool` (matching `EncodeOptions`). `DecodeOptions::default()` skips special tokens (`skip_special_tokens = true`), and `DecodeOptions::keep_specials()` keeps them. See [Decoding and streaming](guides/decoding).
+- **Bound `DecodeStream`**: `DecodeStream` holds its `Tokenizer` from construction (`tokenizer.decode_stream(prompt, DecodeOptions::default())` or `DecodeStream::new(tokenizer.clone(), ...)`), so `step(&[id])` no longer takes a `&Tokenizer` argument. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
+- **Iterator-based vocabulary getters**: `Tokenizer::get_vocab`, `Tokenizer::get_role_to_token`, `AddedVocabulary::get_added_tokens_decoder`, `WordLevel::vocab`, and `WordPiece::vocab` return iterators instead of maps or vectors. Call `.collect::<HashMap<_, _>>()` (or any collection) when you need a map. Public vocabulary config maps use `std::collections::HashMap` rather than `ahash::AHashMap`.
+- **Training**: Training isn't re-exported by the `tokenizers` v1 crate. A separate `tk-train` (`0.x`) crate exists, but its API is unstable and expected to break.
+
+## JavaScript changes
+
+- **Native JavaScript (`tokenizers` for Node.js, Bun, Deno)**: Load from the Hub with `await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B")`, which returns a `Promise`. `Tokenizer.fromString` is renamed `Tokenizer.fromJson`. `Encoding` properties (`ids`, `typeIds`, `attentionMask`) are now `Uint32Array`s instead of plain JS arrays, options use camelCase (`addSpecialTokens`, `padId`, `maxLength`), and thread-pool parallelism is controlled with [`getMaxThreads` / `setMaxThreads`](api/node#parallelism).
+- **WebAssembly (`tokenizers-wasm`)**: Brand-new browser package with SIMD128 acceleration, `Tokenizer.fromPretrained`, and explicit memory cleanup via `using` / `.free()`.
+
+## Next steps
+
+- Follow the v1 quickstart for [Python](getting-started/python), [Rust](getting-started/rust), or [JavaScript](getting-started/javascript).
+- Understand the two-object Python API in [Tokenizer and CompiledTokenizer](guides/compiled-tokenizer).
+- Learn how legacy `1.0` files upgrade to `2.0` in [The tokenizer.json format](guides/tokenizer-json).

@@ -1,5 +1,5 @@
 use ahash::AHashMap;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::iter::Enumerate;
 use std::sync::Arc;
 use std::vec::IntoIter;
@@ -10,6 +10,7 @@ use crate::models::unigram::{Unigram, UnigramScratch};
 use crate::models::wordlevel::WordLevel;
 #[cfg(feature = "wordpiece")]
 use crate::models::wordpiece::{WordPiece, WordPieceScratch};
+pub use crate::pipeline::decode_options::DecodeOptions;
 pub use crate::pipeline::encode_options::EncodeOptions;
 pub use crate::pipeline::encode_options::Override;
 use crate::utils::truncation::truncate_pair;
@@ -28,6 +29,7 @@ use parallel::StreamingIter;
 
 use super::Result;
 
+pub mod decode_options;
 pub mod encode_options;
 #[cfg(feature = "parallelism")]
 mod parallel;
@@ -36,10 +38,12 @@ mod scratch_pool;
 pub use bitcannon::Span;
 
 mod normalizer;
+mod piece_normalizer;
 mod post_processor;
 mod pre_tokenizer;
 
 pub use normalizer::{Normalize, Normalizer, NormalizerChain, normalize_all};
+pub use piece_normalizer::PieceNormalizer;
 pub use post_processor::{PostProcessor, Template};
 pub use pre_tokenizer::{PreTokenize, PreTokenizer, PreTokenizerScratch, PreTokens};
 pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
@@ -214,6 +218,7 @@ impl<'a, 'b, M: PatternMatcher> Iterator for SpecialSegmentIterator<'a, 'b, M> {
 struct TokenizerInner {
     added_vocabulary: BucketAddedVocabulary,
     normalizers: Vec<Normalizer>,
+    piece_normalizer: Option<PieceNormalizer>,
     pre_tokenizer: PreTokenizer,
     model: Model,
     post_processor: PostProcessor,
@@ -261,6 +266,7 @@ impl Tokenizer {
     pub fn from_parts(
         added_vocabulary: BucketAddedVocabulary,
         normalizers: Vec<Normalizer>,
+        piece_normalizer: Option<PieceNormalizer>,
         pre_tokenizer: PreTokenizer,
         model: Model,
         post_processor: PostProcessor,
@@ -269,19 +275,22 @@ impl Tokenizer {
         padding: Option<PaddingParams>,
         truncation: Option<TruncationParams>,
     ) -> Self {
-        let added_tokens = added_vocabulary.get_added_tokens_decoder();
-        let added_id_min = added_tokens.keys().copied().min().unwrap_or(u32::MAX);
-        let special_aliases = special_aliases(added_tokens, &model);
+        let added_id_min = added_vocabulary
+            .get_added_tokens_decoder()
+            .map(|(id, _)| id)
+            .min()
+            .unwrap_or(u32::MAX);
+        let special_aliases = special_aliases(added_vocabulary.get_added_tokens_decoder(), &model);
         let added_outside_model = added_vocabulary
-            .get_vocab()
-            .keys()
-            .filter(|token| model.token_to_id(token).is_none())
+            .vocab_iter()
+            .filter(|(token, _)| model.token_to_id(token).is_none())
             .count();
         let total_vocab_size = model.get_vocab_size() + added_outside_model;
         Self {
             inner: Arc::new(TokenizerInner {
                 added_vocabulary,
                 normalizers,
+                piece_normalizer,
                 pre_tokenizer,
                 model,
                 post_processor,
@@ -324,9 +333,11 @@ impl Tokenizer {
 ///
 /// `skip_special_tokens` drops a token whose text is special, whatever its id. CamemBERT lists
 /// `<unk>` at 3, its unk id, and at 4, the special added token, so unknown characters encode to 3.
-fn special_aliases(added_tokens: AHashMap<u32, AddedToken>, model: &Model) -> Box<[u32]> {
+fn special_aliases(
+    added_tokens: impl Iterator<Item = (u32, AddedToken)>,
+    model: &Model,
+) -> Box<[u32]> {
     let specials: AHashMap<String, u32> = added_tokens
-        .into_iter()
         .filter(|(_, token)| token.special)
         .map(|(id, token)| (token.content, id))
         .collect();
@@ -551,8 +562,8 @@ impl Encoding {
         self.ids.len()
     }
 
-    pub fn ids(&self) -> &[Token] {
-        &self.ids
+    pub fn ids(&self) -> &[u32] {
+        Token::cast_slice(&self.ids)
     }
 
     pub fn type_ids(&self) -> Option<&[u8]> {
@@ -610,6 +621,11 @@ impl Tokenizer {
         &self.inner.normalizers
     }
 
+    /// The step that rewrites each piece of text between added tokens, if the config declared one.
+    pub fn get_piece_normalizer(&self) -> Option<&PieceNormalizer> {
+        self.inner.piece_normalizer.as_ref()
+    }
+
     /// The decoder, if the config declared one.
     pub fn get_decoder(&self) -> Option<&Decoder> {
         self.inner.decoder.as_ref()
@@ -620,9 +636,12 @@ impl Tokenizer {
         &self.inner.added_vocabulary
     }
 
-    /// Which token plays which role, as the config declared it. Empty when it declared none.
-    pub fn get_role_to_token(&self) -> &BTreeMap<String, String> {
-        &self.inner.role_to_token
+    /// Iterate over `(role, token)` pairs as the config declared them. Empty when it declared none.
+    pub fn get_role_to_token(&self) -> impl ExactSizeIterator<Item = (&str, &str)> + '_ {
+        self.inner
+            .role_to_token
+            .iter()
+            .map(|(role, token)| (role.as_str(), token.as_str()))
     }
 
     /// The token a role points at, e.g. `get_token_for_role("eos_token")`.
@@ -658,15 +677,21 @@ impl Tokenizer {
         }
     }
 
-    /// Each token of the model with its id, plus the added vocabulary when `with_added_tokens`.
+    /// Iterate over each `(token, id)` of the model, plus the added vocabulary when
+    /// `with_added_tokens` is `true`.
     ///
-    /// A token in both the added vocabulary and the model gets the added vocabulary's id.
-    pub fn get_vocab(&self, with_added_tokens: bool) -> HashMap<String, u32> {
-        let mut vocab = self.inner.model.get_vocab();
-        if with_added_tokens {
-            vocab.extend(self.inner.added_vocabulary.get_vocab());
-        }
-        vocab
+    /// A token in both the added vocabulary and the model is yielded once with the added
+    /// vocabulary's id.
+    pub fn get_vocab(&self, with_added_tokens: bool) -> impl Iterator<Item = (String, u32)> + '_ {
+        let include_added = with_added_tokens && !self.inner.added_vocabulary.is_empty();
+        let model_vocab = self.inner.model.vocab_iter().filter(move |(token, _)| {
+            !include_added || !self.inner.added_vocabulary.contains_declared_token(token)
+        });
+        let added_vocab = include_added
+            .then(|| self.inner.added_vocabulary.vocab_iter())
+            .into_iter()
+            .flatten();
+        model_vocab.chain(added_vocab)
     }
 
     /// The length of [`Self::get_vocab`], without building the model's vocabulary.
@@ -685,7 +710,8 @@ impl Tokenizer {
     ///  2. then on each segment after normalization
     ///
     /// This way, special / added tokens declared on raw or normalized text are both caught.
-    /// The remaining text is pre-tokenized and run through the model span by span.
+    /// Each piece of text left between them goes through the piece normalizer, then is
+    /// pre-tokenized and run through the model span by span.
     pub fn encode(&self, inputs: impl Into<Inputs>, options: &EncodeOptions) -> EncodeHandle {
         let inputs = inputs.into();
         assert!(
@@ -738,8 +764,11 @@ impl Tokenizer {
         }
     }
 
-    /// Decode a slice of token ids to a Vec of the tokens' string representation
-    pub fn decode_tokens(&self, ids: &[u32], skip_special_tokens: bool) -> Vec<String> {
+    /// Converts token ids to their vocabulary strings, without running the decoder.
+    ///
+    /// Ids not in the vocabulary are dropped. See [`DecodeOptions`] for special tokens.
+    pub fn decode_tokens(&self, ids: &[u32], options: &DecodeOptions) -> Vec<String> {
+        let skip_special_tokens = options.skip_special_tokens;
         ids.iter()
             .filter_map(|&id| {
                 if id >= self.inner.added_id_min
@@ -811,8 +840,7 @@ impl Tokenizer {
                     text: chunk,
                     input_offset,
                 } => {
-                    let normalized =
-                        normalize_all(&self.inner.normalizers, chunk, offset + input_offset)?;
+                    let normalized = normalize_all(&self.inner.normalizers, chunk)?;
 
                     // Extract special tokens from the normalized input
                     for segment in SpecialSegmentIterator::new(
@@ -826,18 +854,36 @@ impl Tokenizer {
                                 output.push(Token::from(token));
                             }
                             Segment::Text {
-                                text: normalized_chunk,
-                                ..
+                                text: piece,
+                                input_offset: piece_offset,
                             } => {
-                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
-                                // so the length limit of `pre_tokens` applies to the normalized chunk.
                                 let EncodeScratch {
                                     model: model_scratch,
                                     pre_tokens,
                                     split: pre_tokenizer_scratch,
+                                    normalized_piece,
                                 } = &mut *scratch;
+                                let piece = match &self.inner.piece_normalizer {
+                                    None => piece,
+                                    Some(piece_normalizer) => {
+                                        let opens_sequence =
+                                            offset == 0 && input_offset == 0 && piece_offset == 0;
+                                        normalized_piece.clear();
+                                        // The pre-tokenizer's buffers are free until it runs on the result.
+                                        piece_normalizer.normalize_into(
+                                            piece,
+                                            opens_sequence,
+                                            pre_tokenizer_scratch,
+                                            pre_tokens,
+                                            normalized_piece,
+                                        );
+                                        normalized_piece.as_str()
+                                    }
+                                };
+                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
+                                // so the length limit of `pre_tokens` applies to the normalized chunk.
                                 let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
-                                    normalized_chunk,
+                                    piece,
                                     pre_tokenizer_scratch,
                                     pre_tokens,
                                 )?;
@@ -892,7 +938,7 @@ impl Tokenizer {
             return self.encode_sequence_into(input, 0, options, &mut scratch, out);
         }
         let encoding = self.encode_one(Input::Single(input.to_owned()), options, &mut scratch)?;
-        out.extend_from_slice(encoding.ids());
+        out.extend_from_slice(&encoding.ids);
         Ok(())
     }
 
@@ -900,15 +946,12 @@ impl Tokenizer {
     ///
     /// Two routes, picked by what the model's vocab store actually holds:
     ///
-    /// * **byte-level BPE** -- [`byte_level::transform_vocab`] already replaced every entry with
-    ///   its decoded raw bytes when the model was built, so decoding is a concatenation of
-    ///   borrowed slices. See [`Self::decode_byte_level`].
+    /// * **byte-level BPE** -- the vocab already holds decoded raw bytes from when the model was
+    ///   built, so decoding is a concatenation of borrowed slices.
     /// * **everything else** -- the store holds the token strings as written, so the configured
-    ///   [`DecoderWrapper`] still has to invert whatever the pre-tokenizer did. Same shape as the
+    ///   [`Decoder`] still has to invert whatever the pre-tokenizer did. Same shape as the
     ///   released `Tokenizer::decode`.
-    ///
-    /// [`byte_level::transform_vocab`]: crate::utils::byte_level::transform_vocab
-    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+    pub fn decode(&self, ids: &[u32], options: &DecodeOptions) -> Result<String> {
         // Irrefutable in a `bpe`-only build, where `Model` has exactly one variant, and
         // nightly lints a leading irrefutable pattern in a let chain. Nesting the `if` instead
         // would trade this for `collapsible_if` on every build that has more than one model.
@@ -916,9 +959,9 @@ impl Tokenizer {
         if let Model::BPE(bpe) = &self.inner.model
             && bpe.is_byte_level()
         {
-            return Ok(self.decode_byte_level(bpe, ids, skip_special_tokens));
+            return Ok(self.decode_byte_level(bpe, ids, options));
         }
-        let tokens = self.decode_tokens(ids, skip_special_tokens);
+        let tokens = self.decode_tokens(ids, options);
         match &self.inner.decoder {
             Some(decoder) => decoder.decode(tokens),
             None => Ok(tokens.join(" ")),
@@ -926,7 +969,8 @@ impl Tokenizer {
     }
 
     /// Decode for a byte-level BPE, whose vocab entries are already decoded raw bytes.
-    fn decode_byte_level(&self, bpe: &BPE, ids: &[u32], skip_special_tokens: bool) -> String {
+    fn decode_byte_level(&self, bpe: &BPE, ids: &[u32], options: &DecodeOptions) -> String {
+        let skip_special_tokens = options.skip_special_tokens;
         // Two instantiations, chosen here, so a tokenizer without aliases runs the loop without
         // the alias check.
         if skip_special_tokens && !self.inner.special_aliases.is_empty() {
@@ -970,18 +1014,26 @@ impl Tokenizer {
         }
     }
 
-    /// Decode several id sequences at once, one `String` per input. Mirrors the
-    /// released `decode_batch`; sequential (KISS), behavior-identical to a
+    /// Decode several id sequences at once, one `String` per input, using the same `options`.
+    ///
+    /// Mirrors the released `decode_batch`; sequential (KISS), behavior-identical to a
     /// parallel map, since each [`decode`](Self::decode) is independent.
     pub fn decode_batch(
         &self,
         sentences: &[&[u32]],
-        skip_special_tokens: bool,
+        options: &DecodeOptions,
     ) -> Result<Vec<String>> {
         sentences
             .iter()
-            .map(|ids| self.decode(ids, skip_special_tokens))
+            .map(|ids| self.decode(ids, options))
             .collect()
+    }
+
+    /// Creates a [`DecodeStream`] bound to this tokenizer.
+    ///
+    /// The first steps decode `prompt` as context, without returning its text.
+    pub fn decode_stream(&self, prompt: Vec<u32>, options: DecodeOptions) -> DecodeStream {
+        DecodeStream::new(self.clone(), prompt, options)
     }
 }
 
@@ -996,7 +1048,8 @@ impl Tokenizer {
 /// ends with one.
 #[derive(Clone)]
 pub struct DecodeStream {
-    skip_special_tokens: bool,
+    tokenizer: Tokenizer,
+    options: DecodeOptions,
     ids: Vec<u32>,
     /// The text of `ids[..prefix_index]`. Each decode of `ids` must start with it, and the
     /// text after it is new.
@@ -1006,12 +1059,13 @@ pub struct DecodeStream {
 }
 
 impl DecodeStream {
-    /// Creates a stream that continues `prompt`.
+    /// Creates a stream bound to `tokenizer` that continues `prompt`.
     ///
     /// The first steps decode the prompt ids as context, but never return their text.
-    pub fn new(prompt: Vec<u32>, skip_special_tokens: bool) -> Self {
+    pub fn new(tokenizer: Tokenizer, prompt: Vec<u32>, options: DecodeOptions) -> Self {
         Self {
-            skip_special_tokens,
+            tokenizer,
+            options,
             ids: prompt,
             prefix: String::new(),
             prefix_index: 0,
@@ -1022,10 +1076,10 @@ impl DecodeStream {
     ///
     /// Returns `None` while the text ends with an incomplete character. Fails when the decode
     /// changes text that an earlier step already returned.
-    pub fn step(&mut self, tokenizer: &Tokenizer, ids: &[u32]) -> Result<Option<String>> {
-        // `new` has no tokenizer, so the first step decodes the prompt.
+    pub fn step(&mut self, ids: &[u32]) -> Result<Option<String>> {
+        // Decode the prompt lazily on the first step so construction stays infallible.
         if self.prefix.is_empty() && !self.ids.is_empty() {
-            let new_prefix = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            let new_prefix = self.tokenizer.decode(&self.ids, &self.options)?;
             if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
                 self.prefix = new_prefix;
                 self.prefix_index = self.ids.len();
@@ -1033,7 +1087,7 @@ impl DecodeStream {
         }
 
         self.ids.extend_from_slice(ids);
-        let decoded = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+        let decoded = self.tokenizer.decode(&self.ids, &self.options)?;
         if decoded.len() <= self.prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
             Ok(None)
         } else {
@@ -1048,7 +1102,7 @@ impl DecodeStream {
             };
             let new_text = new_text.to_owned();
             self.ids.drain(..self.prefix_index);
-            self.prefix = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            self.prefix = self.tokenizer.decode(&self.ids, &self.options)?;
             self.prefix_index = self.ids.len();
             Ok(Some(new_text))
         }
@@ -1130,15 +1184,15 @@ impl Model {
         }
     }
 
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
+    pub(crate) fn vocab_iter(&self) -> Box<dyn Iterator<Item = (String, u32)> + '_> {
         match self {
-            Self::BPE(model) => model.get_vocab(),
+            Self::BPE(model) => Box::new(model.vocab_iter()),
             #[cfg(feature = "unigram")]
-            Self::Unigram(model) => model.get_vocab(),
+            Self::Unigram(model) => Box::new(model.vocab_iter()),
             #[cfg(feature = "wordlevel")]
-            Self::WordLevel(model) => model.get_vocab(),
+            Self::WordLevel(model) => Box::new(model.vocab_iter()),
             #[cfg(feature = "wordpiece")]
-            Self::WordPiece(model) => model.get_vocab(),
+            Self::WordPiece(model) => Box::new(model.vocab_iter()),
         }
     }
 
@@ -1376,7 +1430,7 @@ mod tests {
 
         let ids = |options: &EncodeOptions| -> Vec<u32> {
             let encodings = pipeline.encode("lolhello", options).wait().unwrap();
-            encodings[0].ids().iter().map(|t| t.id()).collect()
+            encodings[0].ids().to_vec()
         };
 
         assert_eq!(ids(&carved), vec![8, 7]);
@@ -1439,7 +1493,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1451,7 +1505,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7]
         );
     }
@@ -1470,7 +1524,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &EncodeOptions::default());
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1488,7 +1542,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &options);
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1504,7 +1558,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1518,7 +1572,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1535,7 +1589,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1551,7 +1605,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7, PAD, PAD]
         );
     }
@@ -1567,7 +1621,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     // Released 0.23.1 subtracts the specials from `max_length` only when it is about to add them
@@ -1584,7 +1638,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::no_specials())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3, 4, 5]);
+        assert_eq!(encoding.ids(), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -1598,7 +1652,7 @@ mod tests {
             .post_process(tokens(1..=3), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     #[test]
@@ -1609,7 +1663,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -1627,7 +1681,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -1645,7 +1699,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 1, 1, 1, 1]);
     }
 
@@ -1664,7 +1718,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 0, 0, 1, 1]);
     }
 
@@ -1702,7 +1756,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP]);
     }
 
     // Same case for a pair: the pair template places sequence B, so an emptied B still has to be
@@ -1722,7 +1776,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 1]);
     }
 
@@ -1739,7 +1793,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
     }
 
     // A single template that retags its sequence carries type ids, which rules out the fast path.
@@ -1765,7 +1819,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
         assert_eq!(encoding.type_ids().unwrap(), [1, 1, 1]);
     }
 
@@ -1781,7 +1835,7 @@ mod tests {
             .post_process(sequence, None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(encoding.ids().as_ptr(), address);
+        assert_eq!(encoding.ids().as_ptr(), address.cast());
     }
 
     // `encode_into` has a shortcut of its own for a template that adds nothing, and it skips
@@ -1812,10 +1866,6 @@ mod tests {
 
     fn tokens(sequence_ids: impl IntoIterator<Item = u32>) -> Vec<Token> {
         sequence_ids.into_iter().map(Token::from).collect()
-    }
-
-    fn ids(encoding: &Encoding) -> Vec<u32> {
-        encoding.ids().iter().copied().map(u32::from).collect()
     }
 
     /// `[CLS] $A [SEP]` and `[CLS] $A [SEP] $B:1 [SEP]:1`, the arrangement BERT's config declares.
@@ -1860,6 +1910,7 @@ mod tests {
         Tokenizer::from_parts(
             BucketAddedVocabulary::new(),
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(hello_bpe()),
             post_processor,
@@ -1874,7 +1925,10 @@ mod tests {
     fn decode_tokens_drops_ids_outside_the_vocabulary() {
         let pipeline = hello_pipeline();
 
-        assert_eq!(pipeline.decode_tokens(&[7, 99, 4], false), ["hello", "he"]);
+        assert_eq!(
+            pipeline.decode_tokens(&[7, 99, 4], &DecodeOptions::keep_specials()),
+            ["hello", "he"]
+        );
     }
 
     #[test]
@@ -1893,6 +1947,7 @@ mod tests {
         let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(hello_bpe()),
             PostProcessor::default(),
@@ -1902,8 +1957,14 @@ mod tests {
             None,
         );
 
-        assert_eq!(pipeline.decode_tokens(&[8, 7], false), ["<s>", "hello"]);
-        assert_eq!(pipeline.decode_tokens(&[8, 7], true), ["hello"]);
+        assert_eq!(
+            pipeline.decode_tokens(&[8, 7], &DecodeOptions::keep_specials()),
+            ["<s>", "hello"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&[8, 7], &DecodeOptions::default()),
+            ["hello"]
+        );
     }
 
     // 0.23 looks a token up in the added vocabulary first.
@@ -1917,8 +1978,13 @@ mod tests {
         assert_eq!(pipeline.id_to_token(8).as_deref(), Some("hello"));
         assert_eq!(pipeline.id_to_token(7).as_deref(), Some("hello"));
         assert_eq!(pipeline.id_to_token(9), None);
-        assert_eq!(pipeline.get_vocab(true)["hello"], 8);
-        assert_eq!(pipeline.get_vocab(false)["hello"], 7);
+        let vocab_with_added: std::collections::HashMap<_, _> = pipeline.get_vocab(true).collect();
+        let vocab_without_added: std::collections::HashMap<_, _> =
+            pipeline.get_vocab(false).collect();
+        assert_eq!(vocab_with_added["hello"], 8);
+        assert_eq!(vocab_without_added["hello"], 7);
+        // Overlapping token must be yielded once, not duplicated.
+        assert_eq!(pipeline.get_vocab(true).count(), 8);
     }
 
     // 0.23 counts a token found in both vocabularies once.
@@ -1931,8 +1997,58 @@ mod tests {
         assert_eq!(overlapping.get_vocab_size(true), 8);
         assert_eq!(distinct.get_vocab_size(false), 8);
         assert_eq!(distinct.get_vocab_size(true), 9);
-        assert_eq!(distinct.get_vocab(true).len(), 9);
-        assert!(!distinct.get_vocab(false).contains_key("lol"));
+        assert_eq!(distinct.get_vocab(true).count(), 9);
+        assert!(!distinct.get_vocab(false).any(|(tok, _)| tok == "lol"));
+    }
+
+    #[test]
+    fn vocab_iter_dedups_normalized_added_token_by_declared_content() {
+        use crate::models::bpe::{BPE, BpeConfig};
+        use crate::normalizers::Lowercase;
+
+        let bpe = BPE::from_config(BpeConfig {
+            vocab: [
+                ("hello".to_string(), 0u32),
+                ("Hello".to_string(), 1u32),
+                ("world".to_string(), 2u32),
+            ]
+            .into_iter()
+            .collect(),
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        added
+            .add_tokens(
+                [AddedToken::from("Hello", false)],
+                3,
+                |_| None,
+                Some(&Lowercase),
+            )
+            .unwrap();
+        let tokenizer = Tokenizer::from_parts(
+            added,
+            vec![Normalizer::Lowercase(Lowercase)],
+            None,
+            PreTokenizer::None,
+            Model::BPE(bpe),
+            PostProcessor::default(),
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+        );
+
+        let entries: Vec<_> = tokenizer.get_vocab(true).collect();
+        let map: std::collections::HashMap<_, _> = entries.iter().cloned().collect();
+        assert_eq!(
+            entries.len(),
+            3,
+            "each token yielded exactly once: {entries:?}"
+        );
+        assert_eq!(map["hello"], 0);
+        assert_eq!(map["Hello"], 3);
+        assert_eq!(map["world"], 2);
     }
 
     #[test]
@@ -1964,6 +2080,7 @@ mod tests {
         let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(bpe),
             PostProcessor::default(),
@@ -1974,8 +2091,16 @@ mod tests {
         );
 
         let ids = [256, u32::from(b'h'), u32::from(b'i'), 257];
-        assert_eq!(pipeline.decode(&ids, false).unwrap(), "<s>hi<x>");
-        assert_eq!(pipeline.decode(&ids, true).unwrap(), "hi<x>");
+        assert_eq!(
+            pipeline
+                .decode(&ids, &DecodeOptions::keep_specials())
+                .unwrap(),
+            "<s>hi<x>"
+        );
+        assert_eq!(
+            pipeline.decode(&ids, &DecodeOptions::default()).unwrap(),
+            "hi<x>"
+        );
     }
 
     // The model has its own `<mask>`, and the special added token takes another id.
@@ -2006,6 +2131,7 @@ mod tests {
         let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(bpe),
             PostProcessor::default(),
@@ -2016,8 +2142,16 @@ mod tests {
         );
 
         let ids = [256, u32::from(b'h'), u32::from(b'i'), 257];
-        assert_eq!(pipeline.decode(&ids, false).unwrap(), "<mask>hi<mask>");
-        assert_eq!(pipeline.decode(&ids, true).unwrap(), "hi");
+        assert_eq!(
+            pipeline
+                .decode(&ids, &DecodeOptions::keep_specials())
+                .unwrap(),
+            "<mask>hi<mask>"
+        );
+        assert_eq!(
+            pipeline.decode(&ids, &DecodeOptions::default()).unwrap(),
+            "hi"
+        );
     }
 
     // CamemBERT lists `<unk>` twice: at 3, its unk id, and at 4, which the special added token
@@ -2043,6 +2177,7 @@ mod tests {
         let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::Unigram(unigram),
             PostProcessor::default(),
@@ -2057,21 +2192,30 @@ mod tests {
             .wait()
             .unwrap()[0]
             .ids()
-            .iter()
-            .map(|token| token.id())
-            .collect::<Vec<_>>();
+            .to_vec();
         assert_eq!(ids, [2, 3, 2]);
-        assert_eq!(pipeline.decode_tokens(&ids, false), ["a", "<unk>", "a"]);
-        assert_eq!(pipeline.decode_tokens(&ids, true), ["a", "a"]);
         assert_eq!(
-            pipeline.decode_tokens(&[3, 4, 5], false),
+            pipeline.decode_tokens(&ids, &DecodeOptions::keep_specials()),
+            ["a", "<unk>", "a"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&ids, &DecodeOptions::default()),
+            ["a", "a"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&[3, 4, 5], &DecodeOptions::keep_specials()),
             ["<unk>", "<unk>", "<unk>"]
         );
         assert_eq!(
-            pipeline.decode_tokens(&[3, 4, 5], true),
+            pipeline.decode_tokens(&[3, 4, 5], &DecodeOptions::default()),
             Vec::<String>::new()
         );
-        assert_eq!(pipeline.decode(&[2, 3, 4, 5, 2], true).unwrap(), "a a");
+        assert_eq!(
+            pipeline
+                .decode(&[2, 3, 4, 5, 2], &DecodeOptions::default())
+                .unwrap(),
+            "a a"
+        );
     }
 
     // The model's own `<mask>` (1) is skipped with the special added `<mask>` (3), while the
@@ -2104,6 +2248,7 @@ mod tests {
         let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(bpe),
             PostProcessor::default(),
@@ -2115,17 +2260,41 @@ mod tests {
 
         let ids = [0, 1, 2, 3, 4];
         assert_eq!(
-            pipeline.decode_tokens(&ids, false),
+            pipeline.decode_tokens(&ids, &DecodeOptions::keep_specials()),
             ["a", "<mask>", "<x>", "<mask>", "<x>"]
         );
-        assert_eq!(pipeline.decode_tokens(&ids, true), ["a", "<x>", "<x>"]);
+        assert_eq!(
+            pipeline.decode_tokens(&ids, &DecodeOptions::default()),
+            ["a", "<x>", "<x>"]
+        );
     }
 
     #[test]
     fn decode_without_a_decoder_joins_tokens_with_a_space() {
         let pipeline = hello_pipeline();
 
-        assert_eq!(pipeline.decode(&[7, 4], false).unwrap(), "hello he");
+        assert_eq!(
+            pipeline
+                .decode(&[7, 4], &DecodeOptions::keep_specials())
+                .unwrap(),
+            "hello he"
+        );
+    }
+
+    #[test]
+    fn fluent_options_reach_truncation_and_padding() {
+        let pipeline = hello_pipeline();
+
+        let encodings = pipeline
+            .encode(
+                SIX_TOKENS,
+                &EncodeOptions::no_specials()
+                    .with_truncation(TruncationParams::new(2))
+                    .with_padding(PaddingParams::fixed(5).with_pad_id(PAD)),
+            )
+            .wait()
+            .unwrap();
+        assert_eq!(encodings[0].ids(), [0, 0, PAD, PAD, PAD]);
     }
 
     fn hello_bpe() -> BPE {
@@ -2175,6 +2344,7 @@ mod tests {
         Tokenizer::from_parts(
             added_vocabulary,
             Vec::new(),
+            None,
             PreTokenizer::None,
             Model::BPE(hello_bpe()),
             PostProcessor::default(),

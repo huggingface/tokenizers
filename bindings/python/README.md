@@ -58,6 +58,25 @@ padded.encode("Hello", padding=None)
 
 `examples/` holds a runnable script for each of these; `make examples` runs them all.
 
+## Parallelism
+
+Large inputs and batches encode in parallel across threads in Rust, using at most `get_max_threads()`
+threads (the calling thread included). By default this equals the number of available CPU cores.
+
+Control the process-wide limit with `set_max_threads`:
+
+```python
+import tokenizers
+
+tokenizers.get_max_threads()  # defaults to the number of available cores
+tokenizers.set_max_threads(4)  # cap encoding to 4 threads (caller + 3 workers)
+tokenizers.set_max_threads(1)  # disable the worker pool (encode serially)
+tokenizers.set_max_threads(None)  # restore the default
+```
+
+A child process forked after the worker pool has already been created encodes serially regardless
+of this setting.
+
 ## multiprocessing and Worker processes
 
 Every class can be pickled, so a tokenizer can be sent to a worker process:
