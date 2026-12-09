@@ -28,8 +28,26 @@ The upgrade is a JSON-to-JSON rewrite. It produces the same tokenizer in the `2.
 | A `BertProcessing` or `RobertaProcessing` post-processor | A `TemplateProcessing` post-processor |
 | A `ByteLevel` post-processor | Removed |
 | A `Sequence` post-processor | The one member that adds tokens, or the first member if none do |
+| A `Split` or `Replace` regex, written for Oniguruma | The same regex, written for fancy-regex. See [How regexes are upgraded](#how-regexes-are-upgraded) |
 
 [Migrating to v1](../migration#removed-and-replaced-components) explains why each component changed, and [The tokenization pipeline](pipeline#piece-normalization) explains what a piece normalizer does.
+
+## How regexes are upgraded
+
+`0.x` releases compiled every `Split` and `Replace` regex with the Oniguruma engine. v1 compiles them with [fancy-regex](https://docs.rs/fancy-regex), which reads a few constructs differently. Read as written, such a regex would split the text in other places, and the tokenizer would return different token IDs than it did in `0.x`. The upgrade rewrites these constructs so that a `1.0` file keeps its `0.x` token IDs:
+
+| In a `1.0` regex (Oniguruma) | In the `2.0` regex (fancy-regex) | Why |
+| --- | --- | --- |
+| `$` at the end of the regex, a group, or an alternative | `(?m:$)` | Oniguruma's `$` matches at the end of every line, fancy-regex's only at the end of the text. |
+| `^` at the start of the regex | `(?m:^)`, or `(?:\A\|(?<=\n)(?!\z))` when the regex is only `^` | Oniguruma's `^` matches at the start of every line. |
+| `(?<!\n)^` | `\A` | Both match only at the start of the text. `\A` doesn't hit fancy-regex's backtracking limit on long documents. |
+| `(?:\r?\n)+(?!\r?\n)` | `(?:\r?\n)+` | Both match the same newline runs. The shorter one doesn't hit the backtracking limit on long documents. |
+| `\p{Nd}{3}+` and `\p{N}{1,3}+` | `(?:\p{Nd}{3})+` and `(?:\p{N}{1,3})+` | Oniguruma repeats the `{3}` group. fancy-regex reads `{3}+` as possessive. |
+| `\w`, `\W`, and `\b` | The same classes, spelled out | Oniguruma's word characters include `²³¹¼½¾` and exclude the zero-width joiner and non-joiner. |
+
+The upgrade doesn't rewrite constructs that no widely used Hub tokenizer ships: `^` or `$` in other positions, other stacked repetitions such as `\d{2}+`, POSIX classes such as `[[:alpha:]]`, and the `(?m)`, `(?s)`, and `(?x)` flags. fancy-regex reads them as written, so check the token IDs of a tokenizer that uses one.
+
+A `2.0` file's regexes, and a `Regex` you build in code, are read as fancy-regex syntax. Write `(?m:$)` when you mean the end of a line.
 
 ## Where the upgrade runs
 

@@ -100,6 +100,10 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 | `processors.Sequence` | Single `processors.TemplateProcessing` | `TemplateProcessing` is the single canonical post-processor in v1. |
 | `TOKENIZERS_PARALLELISM` env var | `set_max_threads` (Python and Rust), `setMaxThreads` (JavaScript) | The v1 encode path uses its own lazy thread pool and no longer reads `TOKENIZERS_PARALLELISM`. See [Control parallelism](guides/parallelism#control-parallelism). |
 
+## Regex syntax
+
+v1 compiles `Split` and `Replace` regexes with fancy-regex instead of Oniguruma. A `Regex` you build in code is read as fancy-regex syntax, where `$` matches only at the end of the text: write `(?m:$)` for the end of a line. Regexes in an older `1.0` `tokenizer.json` are rewritten when the file loads. See [How regexes are upgraded](guides/tokenizer-json#how-regexes-are-upgraded).
+
 ## Rust crate changes
 
 - **Modular workspace**: The engine is split into `tk-encode` (inference), `tk-serialize` (serde-free canonical `2.0` JSON reader/writer), `tk-convert` (`1.0 → 2.0` JSON upgrade), and `bitcannon` (SIMD pre-tokenization). The `tokenizers` umbrella crate re-exports the inference, serialization, and conversion APIs.
