@@ -95,8 +95,10 @@ mod from_pretrained;
 // ---------------------------------------------------------------------------
 // Inference — re-exported from `tk-encode`.
 // ---------------------------------------------------------------------------
+#[doc(hidden)]
+pub use tk_encode::utils;
 pub use tk_encode::{
-    decoders, models, normalizers, piece_normalizers, pipeline, pre_tokenizers, utils, vocab,
+    decoders, models, normalizers, piece_normalizers, pipeline, pre_tokenizers, vocab,
 };
 
 // Mirror the tk-encode top-level re-exports.
@@ -114,20 +116,30 @@ pub use tk_encode::{
 // The reader and the writer — re-exported from `tk-serialize`.
 // ---------------------------------------------------------------------------
 #[cfg(feature = "normalizers")]
+#[doc(hidden)]
 pub use tk_serialize::BASE64;
+#[cfg(feature = "serialize")]
+pub use tk_serialize::to_json;
+#[doc(hidden)]
 pub use tk_serialize::{
     decoder_schemas, normalizer_schemas, piece_normalizer_schemas, pre_tokenizer_schemas, schemas,
 };
-pub use tk_serialize::{from_json, from_json_file, padding_from_json, truncation_from_json};
+pub use tk_serialize::{from_json, from_json_file};
+#[doc(hidden)]
+pub use tk_serialize::{padding_from_json, truncation_from_json};
 #[cfg(feature = "serialize")]
-pub use tk_serialize::{padding_to_json, str_to_json, to_json, truncation_to_json};
+#[doc(hidden)]
+pub use tk_serialize::{padding_to_json, str_to_json, truncation_to_json};
 
 // ---------------------------------------------------------------------------
 // The legacy-config upgrade pass — all that is left of the config layer.
 // ---------------------------------------------------------------------------
 #[cfg(feature = "convert")]
+#[doc(hidden)]
+pub use tk_convert::canonicalize_value;
+#[cfg(feature = "convert")]
 #[cfg_attr(docsrs, doc(cfg(feature = "convert")))]
-pub use tk_convert::{ConvertError, canonicalize_file, canonicalize_str, canonicalize_value};
+pub use tk_convert::{ConvertError, canonicalize_file, canonicalize_str};
 
 // ---------------------------------------------------------------------------
 // Single-step loaders (auto-canonicalizing legacy 1.0 -> 2.0 when `convert` is on).
