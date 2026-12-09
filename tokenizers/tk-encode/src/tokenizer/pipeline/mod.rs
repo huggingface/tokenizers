@@ -1,3 +1,4 @@
+use ahash::AHashMap;
 use std::collections::BTreeMap;
 use std::iter::Enumerate;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use crate::{
     pad_encodings,
     pipeline::scratch_pool::{EncodeScratch, ScratchPool},
     tokenizer::Decode as _,
-    vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary,
+    vocab::bucket_added_vocabulary::{AddedToken, AddedVocabulary as BucketAddedVocabulary},
 };
 #[cfg(feature = "parallelism")]
 pub use parallel::PARALLEL_MIN_BYTES;
@@ -225,6 +226,9 @@ struct TokenizerInner {
     /// Lowest id owned by the added vocabulary, or `u32::MAX` when there is none.
     /// Allows to skip the added vocabulary lookup if the token id is lower than this value.
     added_id_min: u32,
+    /// Model ids whose token is a special token's text under another id, skipped with it by
+    /// `skip_special_tokens`. Empty for almost every tokenizer.
+    special_aliases: Box<[u32]>,
     /// The model + added tokens vocab size
     total_vocab_size: usize,
     /// Which token plays which role (`"eos_token"` -> `"</s>"`), so a `tokenizer.json` can carry
@@ -276,6 +280,7 @@ impl Tokenizer {
             .map(|(id, _)| id)
             .min()
             .unwrap_or(u32::MAX);
+        let special_aliases = special_aliases(added_vocabulary.get_added_tokens_decoder(), &model);
         let added_outside_model = added_vocabulary
             .vocab_iter()
             .filter(|(token, _)| model.token_to_id(token).is_none())
@@ -291,6 +296,7 @@ impl Tokenizer {
                 post_processor,
                 decoder,
                 added_id_min,
+                special_aliases,
                 total_vocab_size,
                 role_to_token,
                 padding,
@@ -322,6 +328,37 @@ impl Tokenizer {
         }
     }
 }
+
+/// The model ids whose token is a special added token's text under another id.
+///
+/// `skip_special_tokens` drops a token whose text is special, whatever its id. CamemBERT lists
+/// `<unk>` at 3, its unk id, and at 4, the special added token, so unknown characters encode to 3.
+fn special_aliases(
+    added_tokens: impl Iterator<Item = (u32, AddedToken)>,
+    model: &Model,
+) -> Box<[u32]> {
+    let specials: AHashMap<String, u32> = added_tokens
+        .filter(|(_, token)| token.special)
+        .map(|(id, token)| (token.content, id))
+        .collect();
+    // A Unigram vocabulary is a list, so a token can be in it under several ids, and
+    // `token_to_id` finds only one of them. Every other model maps each token to a single id.
+    #[cfg(feature = "unigram")]
+    if let Model::Unigram(unigram) = model {
+        return unigram
+            .vocab
+            .iter()
+            .zip(0u32..)
+            .filter(|((token, _), id)| specials.get(token).is_some_and(|added| added != id))
+            .map(|(_, id)| id)
+            .collect();
+    }
+    specials
+        .iter()
+        .filter_map(|(token, &added)| model.token_to_id(token).filter(|&id| id != added))
+        .collect()
+}
+
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Input {
@@ -740,6 +777,9 @@ impl Tokenizer {
                     return (!skip_special_tokens || !flags.special)
                         .then(|| String::from_utf8_lossy(bytes).into_owned());
                 }
+                if skip_special_tokens && self.inner.special_aliases.contains(&id) {
+                    return None;
+                }
                 self.inner.model.id_to_token(id)
             })
             .collect()
@@ -931,8 +971,25 @@ impl Tokenizer {
     /// Decode for a byte-level BPE, whose vocab entries are already decoded raw bytes.
     fn decode_byte_level(&self, bpe: &BPE, ids: &[u32], options: &DecodeOptions) -> String {
         let skip_special_tokens = options.skip_special_tokens;
+        // Two instantiations, chosen here, so a tokenizer without aliases runs the loop without
+        // the alias check.
+        if skip_special_tokens && !self.inner.special_aliases.is_empty() {
+            self.decode_byte_level_with::<true>(bpe, ids, skip_special_tokens)
+        } else {
+            self.decode_byte_level_with::<false>(bpe, ids, skip_special_tokens)
+        }
+    }
+
+    fn decode_byte_level_with<const SKIP_ALIASES: bool>(
+        &self,
+        bpe: &BPE,
+        ids: &[u32],
+        skip_special_tokens: bool,
+    ) -> String {
         // Byte-level tokens average ~4 bytes
         let mut out: Vec<u8> = Vec::with_capacity(ids.len() * 4);
+        // A local, so the loop doesn't reload the slice through `self.inner` for every id.
+        let special_aliases: &[u32] = &self.inner.special_aliases;
         for &id in ids {
             // Fetch added token metadata
             let added = if id >= self.inner.added_id_min {
@@ -940,7 +997,9 @@ impl Tokenizer {
             } else {
                 None
             };
-            if skip_special_tokens && added.is_some_and(|(_, flags)| flags.special) {
+            if (skip_special_tokens && added.is_some_and(|(_, flags)| flags.special))
+                || (SKIP_ALIASES && special_aliases.contains(&id))
+            {
                 continue;
             }
             // Prefer the model vocab's bytes over the added token bytes
@@ -2041,6 +2100,172 @@ mod tests {
         assert_eq!(
             pipeline.decode(&ids, &DecodeOptions::default()).unwrap(),
             "hi<x>"
+        );
+    }
+
+    // The model has its own `<mask>`, and the special added token takes another id.
+    #[test]
+    fn byte_level_decode_skips_a_model_id_that_spells_a_special_token() {
+        use crate::models::bpe::{BpeConfig, Vocab};
+        use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
+
+        let mut vocab: Vocab = (0..=255u8)
+            .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
+            .collect();
+        vocab.insert("<mask>".to_string(), 256);
+        let bpe = BPE::from_config(BpeConfig {
+            vocab,
+            byte_level: true,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        added
+            .add_tokens(
+                [AddedToken::from("<mask>", true)],
+                257,
+                |_| None,
+                None::<&Normalizer>,
+            )
+            .unwrap();
+        let pipeline = Tokenizer::from_parts(
+            added,
+            Vec::new(),
+            None,
+            PreTokenizer::None,
+            Model::BPE(bpe),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let ids = [256, u32::from(b'h'), u32::from(b'i'), 257];
+        assert_eq!(
+            pipeline
+                .decode(&ids, &DecodeOptions::keep_specials())
+                .unwrap(),
+            "<mask>hi<mask>"
+        );
+        assert_eq!(
+            pipeline.decode(&ids, &DecodeOptions::default()).unwrap(),
+            "hi"
+        );
+    }
+
+    // CamemBERT lists `<unk>` twice: at 3, its unk id, and at 4, which the special added token
+    // takes. Unknown characters encode to 3, and 0.23 skips them by their text. This vocabulary
+    // has a third `<unk>`, at 5, so the scan has to find every copy, not only the first.
+    #[cfg(feature = "unigram")]
+    #[test]
+    fn decode_skips_every_unigram_id_that_spells_a_special_token() {
+        let vocab = ["<s>", "</s>", "a", "<unk>", "<unk>", "<unk>"]
+            .into_iter()
+            .map(|token| (token.to_string(), -1.0))
+            .collect();
+        let unigram = Unigram::from(vocab, Some(3), false).unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        added
+            .add_tokens(
+                [AddedToken::from("<unk>", true)],
+                6,
+                |token| (token == "<unk>").then_some(4),
+                None::<&Normalizer>,
+            )
+            .unwrap();
+        let pipeline = Tokenizer::from_parts(
+            added,
+            Vec::new(),
+            None,
+            PreTokenizer::None,
+            Model::Unigram(unigram),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let ids = pipeline
+            .encode("a?a", &EncodeOptions::default())
+            .wait()
+            .unwrap()[0]
+            .ids()
+            .to_vec();
+        assert_eq!(ids, [2, 3, 2]);
+        assert_eq!(
+            pipeline.decode_tokens(&ids, &DecodeOptions::keep_specials()),
+            ["a", "<unk>", "a"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&ids, &DecodeOptions::default()),
+            ["a", "a"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&[3, 4, 5], &DecodeOptions::keep_specials()),
+            ["<unk>", "<unk>", "<unk>"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&[3, 4, 5], &DecodeOptions::default()),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            pipeline
+                .decode(&[2, 3, 4, 5, 2], &DecodeOptions::default())
+                .unwrap(),
+            "a a"
+        );
+    }
+
+    // The model's own `<mask>` (1) is skipped with the special added `<mask>` (3), while the
+    // model's `<x>` (2) is kept, as the added `<x>` (4) is not special.
+    #[test]
+    fn decode_skips_a_model_id_that_spells_a_special_token() {
+        use crate::models::bpe::BpeConfig;
+
+        let vocab = [("a", 0), ("<mask>", 1), ("<x>", 2)]
+            .into_iter()
+            .map(|(token, id)| (token.to_string(), id))
+            .collect();
+        let bpe = BPE::from_config(BpeConfig {
+            vocab,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        added
+            .add_tokens(
+                [
+                    AddedToken::from("<mask>", true),
+                    AddedToken::from("<x>", false),
+                ],
+                3,
+                |_| None,
+                None::<&Normalizer>,
+            )
+            .unwrap();
+        let pipeline = Tokenizer::from_parts(
+            added,
+            Vec::new(),
+            None,
+            PreTokenizer::None,
+            Model::BPE(bpe),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let ids = [0, 1, 2, 3, 4];
+        assert_eq!(
+            pipeline.decode_tokens(&ids, &DecodeOptions::keep_specials()),
+            ["a", "<mask>", "<x>", "<mask>", "<x>"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&ids, &DecodeOptions::default()),
+            ["a", "<x>", "<x>"]
         );
     }
 
