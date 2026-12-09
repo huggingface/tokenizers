@@ -108,15 +108,6 @@ pub enum ConvertError {
 
     #[error("an added token must be an object, found {found}")]
     AddedTokenNotObject { found: &'static str },
-
-    #[error(
-        "the regex {pattern:?} uses {construct}, which v1's regex engine cannot reproduce the way \
-         tokenizers 0.23 read it. Rewrite it for fancy-regex and set \"version\": \"2.0\"."
-    )]
-    UntranslatableRegex {
-        pattern: String,
-        construct: &'static str,
-    },
 }
 
 fn in_backticks(keys: &[String]) -> String {
@@ -159,7 +150,7 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
         // Before the lowering below adds regexes of its own, which are already fancy-regex's.
         for key in COMPONENT_KEYS {
             if let Some(node) = root.get_mut(key) {
-                translate_regexes(node)?;
+                translate_regexes(node);
             }
         }
     }
@@ -251,26 +242,25 @@ fn check_top_level(root: &Map<String, Value>) -> Result<&'static str, ConvertErr
 }
 
 /// Rewrites every `{"Regex": ...}` pattern under `node` from Oniguruma's dialect to fancy-regex's.
-fn translate_regexes(node: &mut Value) -> Result<(), ConvertError> {
+fn translate_regexes(node: &mut Value) {
     match node {
         Value::Object(obj) => {
             for (key, value) in obj.iter_mut() {
                 match value {
                     Value::String(pattern) if key == "Regex" => {
-                        *pattern = regex_dialect::oniguruma_to_fancy(pattern)?;
+                        *pattern = regex_dialect::oniguruma_to_fancy(pattern);
                     }
-                    value => translate_regexes(value)?,
+                    value => translate_regexes(value),
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                translate_regexes(item)?;
+                translate_regexes(item);
             }
         }
         _ => {}
     }
-    Ok(())
 }
 
 /// `{"type": tag, ...fields}`.
