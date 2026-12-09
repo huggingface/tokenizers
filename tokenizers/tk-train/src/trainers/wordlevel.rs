@@ -113,8 +113,7 @@ impl WordLevelTrainer {
                     .filter(|w| seen.insert(w.clone()))
                     .take(self.vocab_size)
                     .enumerate()
-                    .map(|(i, w)| (w, i as u32))
-                    .collect(),
+                    .map(|(i, w)| (w, i as u32)),
             )
             .unk_token(model.unk_token().to_owned())
             .build()?;
@@ -204,7 +203,9 @@ mod tests {
         .iter()
         .cloned()
         .collect();
-        assert_eq!(model.vocab(), &expected_vocab);
+        let actual_vocab: AHashMap<String, u32> =
+            model.vocab().map(|(k, v)| (k.to_owned(), v)).collect();
+        assert_eq!(actual_vocab, expected_vocab);
 
         // If we specify a min_frequency
         trainer.min_frequency = 15;
@@ -220,7 +221,9 @@ mod tests {
         .cloned()
         .collect();
 
-        assert_eq!(model.vocab(), &expected_vocab);
+        let actual_vocab: AHashMap<String, u32> =
+            model.vocab().map(|(k, v)| (k.to_owned(), v)).collect();
+        assert_eq!(actual_vocab, expected_vocab);
     }
 
     #[test]
@@ -267,6 +270,8 @@ mod tests {
         .iter()
         .cloned()
         .collect();
-        assert_eq!(model.vocab(), &expected_vocab);
+        let actual_vocab: AHashMap<String, u32> =
+            model.vocab().map(|(k, v)| (k.to_owned(), v)).collect();
+        assert_eq!(actual_vocab, expected_vocab);
     }
 }

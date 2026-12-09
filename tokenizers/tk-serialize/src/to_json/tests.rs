@@ -527,11 +527,12 @@ fn role_to_token_survives_a_round_trip() {
     // Absent means no roles, and comes back out as `null`.
     let bare = rewrite(&config(&[]));
     assert_eq!(field_of(&bare, "role_to_token"), serde_json::Value::Null);
-    assert!(
+    assert_eq!(
         from_json(&config(&[]))
             .expect("the config reads")
             .get_role_to_token()
-            .is_empty()
+            .len(),
+        0
     );
 }
 
