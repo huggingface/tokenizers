@@ -380,7 +380,7 @@ fn a_unigram_score_is_serdes_f64_one_ulp_off_the_correctly_rounded_one() {
     )]);
     let doc = Json::parse(&json).unwrap();
     let unigram = read_unigram(doc.field("model").unwrap()).unwrap();
-    let (_, score) = unigram.iter().nth(1).expect("the second entry is `▁`");
+    let (_, score) = &unigram.vocab()[1];
     assert_eq!(score.to_bits(), 0xc000_192d_0000_0001, "serde's f64");
     let correctly_rounded = f64::from(*score as f32);
     assert_eq!(
