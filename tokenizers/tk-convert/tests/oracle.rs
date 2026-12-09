@@ -543,6 +543,18 @@ fn tiny_cohere2() {
     );
 }
 
+#[test]
+fn laguna_xs_2() {
+    assert_matches_released("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
+    assert_handles_long_documents("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
+}
+
+#[test]
+fn llm_jp_3_150m() {
+    assert_matches_released("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
+    assert_handles_long_documents("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
+}
+
 /// Long inputs that hit fancy-regex's backtrack count limit (~500k plain chars) or stack limit
 /// (~1M `\n`s) unless lookarounds like `(?<!\n)^` and `(?:\r?\n)+(?!\r?\n)` are rewritten away.
 fn assert_handles_long_documents(repo: &str, file: &str) {
@@ -574,14 +586,3 @@ fn assert_handles_long_documents(repo: &str, file: &str) {
     }
 }
 
-#[test]
-fn laguna_xs_2() {
-    assert_matches_released("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
-    assert_handles_long_documents("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
-}
-
-#[test]
-fn llm_jp_3_150m() {
-    assert_matches_released("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
-    assert_handles_long_documents("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
-}
