@@ -6,6 +6,7 @@ use pyo3::types::{PyBytes, PyDict};
 use tk::PaddingParams;
 use tk::TruncationParams;
 use tk::pipeline;
+use tk::pipeline::DecodeOptions;
 use tk::pipeline::EncodeOptions;
 use tk::pipeline::Input;
 use tk::pipeline::Inputs;
@@ -165,7 +166,9 @@ impl CompiledTokenizer {
         // py.detach releases the GIL while the Rust code runs.
         py.detach(|| -> tk::Result<Vec<String>> {
             let encoding = self.encode_one(input, &options)?;
-            Ok(self.pipeline.decode_tokens(encoding.ids(), false))
+            Ok(self
+                .pipeline
+                .decode_tokens(encoding.ids(), &DecodeOptions::keep_specials()))
         })
         .map_err(err)
     }
@@ -233,8 +236,9 @@ impl CompiledTokenizer {
         skip_special_tokens: bool,
     ) -> PyResult<String> {
         let ids = ids.as_slice();
+        let options = DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
         // py.detach releases the GIL while the Rust code runs.
-        py.detach(|| self.pipeline.decode(ids, skip_special_tokens))
+        py.detach(|| self.pipeline.decode(ids, &options))
             .map_err(err)
     }
 
@@ -256,8 +260,9 @@ impl CompiledTokenizer {
         skip_special_tokens: bool,
     ) -> PyResult<Vec<String>> {
         let ids = ids.as_slice();
+        let options = DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
         // py.detach releases the GIL while the Rust code runs.
-        Ok(py.detach(|| self.pipeline.decode_tokens(ids, skip_special_tokens)))
+        Ok(py.detach(|| self.pipeline.decode_tokens(ids, &options)))
     }
 
     /// Creates a `DecodeStream` bound to this tokenizer.

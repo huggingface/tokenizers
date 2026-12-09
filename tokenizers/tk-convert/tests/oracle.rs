@@ -42,7 +42,7 @@
 #![cfg(feature = "bench-baseline")]
 
 use tk_convert::ConvertError;
-use tk_encode::pipeline::{EncodeOptions, Override};
+use tk_encode::pipeline::{DecodeOptions, EncodeOptions, Override};
 use tk_encode::{
     PaddingDirection, PaddingParams, PaddingStrategy, TruncationDirection, TruncationParams,
     TruncationStrategy,
@@ -310,7 +310,8 @@ fn assert_matches_released(repo: &str, file: &str) {
             }
             for skip in [false, true] {
                 let decoded = released.decode(&ids, skip).unwrap();
-                if pipeline.decode(&ids, skip).unwrap_or_default() != decoded {
+                let decode_options = DecodeOptions::default().with_skip_special_tokens(skip);
+                if pipeline.decode(&ids, &decode_options).unwrap_or_default() != decoded {
                     diverged.push(format!("decode {cell:?} skip={skip} {text:?}"));
                 }
             }

@@ -73,11 +73,11 @@
 //! ## Tokenization example
 //!
 //! ```no_run
-//! use tokenizers::EncodeOptions;
+//! use tokenizers::{DecodeOptions, EncodeOptions};
 //!
 //! let tokenizer = tokenizers::from_file("./tokenizer.json")?;
 //! let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
-//! let text = tokenizer.decode(encodings[0].ids(), true)?;
+//! let text = tokenizer.decode(encodings[0].ids(), &DecodeOptions::default())?;
 //! # Ok::<(), tokenizers::Error>(())
 //! ```
 
@@ -96,7 +96,7 @@ pub use tk_encode::{
 
 // Mirror the v1 top-level re-exports (`pub use tokenizer::*;` etc.).
 pub use tk_encode::pipeline::{
-    DecodeStream, EncodeOptions, Encoding, Input, Inputs, Override, Token, Tokenizer,
+    DecodeOptions, DecodeStream, EncodeOptions, Encoding, Input, Inputs, Override, Token, Tokenizer,
 };
 pub use tk_encode::tokenizer::*;
 #[cfg(feature = "parallelism")]

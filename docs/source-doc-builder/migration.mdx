@@ -107,7 +107,8 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 - **Opt-in features**: Downloading from the Hub (`http`) and fallback regex matching (`regex`) are opt-in Cargo features. See [Rust features and binary size](guides/rust-binary).
 - **Parallelism**: `tokenizers::parallelism::set_max_threads` and `max_threads` replace `set_num_threads`, `current_num_threads`, and the `MaybeParallel*` traits. See [Control parallelism](guides/parallelism#control-parallelism).
 - **Tighter ID types**: `PaddingParams.pad_type_id` is `u8` (matching `Encoding::type_ids()`) instead of `u32`, and `Unigram::unk_id` / `Unigram::from` use `Option<u32>` instead of `Option<usize>`.
-- **Bound `DecodeStream`**: `DecodeStream` holds its `Tokenizer` from construction (`tokenizer.decode_stream(prompt, skip_special_tokens)` or `DecodeStream::new(tokenizer.clone(), ...)`), so `step(&[id])` no longer takes a `&Tokenizer` argument. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
+- **`DecodeOptions`**: `decode`, `decode_batch`, `decode_tokens`, `decode_stream`, and `DecodeStream::new` take a `DecodeOptions` instead of a bare `skip_special_tokens: bool` (matching `EncodeOptions`). `DecodeOptions::default()` skips special tokens (`skip_special_tokens = true`), and `DecodeOptions::keep_specials()` keeps them. See [Decoding and streaming](guides/decoding).
+- **Bound `DecodeStream`**: `DecodeStream` holds its `Tokenizer` from construction (`tokenizer.decode_stream(prompt, DecodeOptions::default())` or `DecodeStream::new(tokenizer.clone(), ...)`), so `step(&[id])` no longer takes a `&Tokenizer` argument. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
 - **Training**: Training isn't re-exported by the `tokenizers` v1 crate. A separate `tk-train` (`0.x`) crate exists, but its API is unstable and expected to break.
 
 ## JavaScript changes

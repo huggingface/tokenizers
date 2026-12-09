@@ -3,7 +3,7 @@
 
 use super::decoders::read_one_decoder;
 use super::*;
-use tk_encode::pipeline::EncodeOptions;
+use tk_encode::pipeline::{DecodeOptions, EncodeOptions};
 use tk_encode::tokenizer::{PaddingDirection, PaddingStrategy};
 
 /// A minimal BPE that needs no data files: two merges over a four-token vocab.
@@ -343,7 +343,11 @@ fn a_decoder_reads_back_what_the_slim_path_wired_up() {
     )]);
     let tok = from_json(&json).expect("the config reads");
     // `abab` is id 3; without a decoder the ids would join with a space instead.
-    assert_eq!(tok.decode(&[3, 0], false).unwrap(), "ababa");
+    assert_eq!(
+        tok.decode(&[3, 0], &DecodeOptions::keep_specials())
+            .unwrap(),
+        "ababa"
+    );
 }
 
 /// A Unigram score is read as `serde_json`'s `f64`, not the correctly-rounded one: `t5-base` spells

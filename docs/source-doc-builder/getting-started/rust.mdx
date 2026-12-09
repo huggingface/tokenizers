@@ -82,13 +82,15 @@ fn main() -> tokenizers::Result<()> {
 
 ## Decode tokens to text
 
-Turn token IDs back into readable text with `decode`, `decode_batch`, or inspect raw vocabulary strings with `decode_tokens`:
+Turn token IDs back into readable text with `decode`, `decode_batch`, or inspect raw vocabulary strings with `decode_tokens`, passing a `DecodeOptions`:
 
 ```rust
-let text = tokenizer.decode(ids, true)?; // true = skip special tokens
+use tokenizers::DecodeOptions;
+
+let text = tokenizer.decode(ids, &DecodeOptions::default())?; // skips special tokens
 println!("Decoded: {text}");
 
-let tokens = tokenizer.decode_tokens(ids, false); // false = keep special tokens
+let tokens = tokenizer.decode_tokens(ids, &DecodeOptions::keep_specials()); // keeps special tokens
 println!("Tokens: {tokens:?}");
 ```
 
