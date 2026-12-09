@@ -9,10 +9,10 @@ use tk::pipeline;
 use tk::pipeline::EncodeOptions;
 use tk::pipeline::Input;
 use tk::pipeline::Inputs;
-use tk::pipeline::Token;
 use tk::pipeline::Tokenizer;
 
 use crate::added_token::AddedToken;
+use crate::decode_stream::DecodeStream;
 use crate::encoding::Encoding;
 use crate::error::err;
 use crate::input::PyInput;
@@ -165,9 +165,7 @@ impl CompiledTokenizer {
         // py.detach releases the GIL while the Rust code runs.
         py.detach(|| -> tk::Result<Vec<String>> {
             let encoding = self.encode_one(input, &options)?;
-            Ok(self
-                .pipeline
-                .decode_tokens(Token::cast_slice(encoding.ids()), false))
+            Ok(self.pipeline.decode_tokens(encoding.ids(), false))
         })
         .map_err(err)
     }
@@ -260,6 +258,22 @@ impl CompiledTokenizer {
         let ids = ids.as_slice();
         // py.detach releases the GIL while the Rust code runs.
         Ok(py.detach(|| self.pipeline.decode_tokens(ids, skip_special_tokens)))
+    }
+
+    /// Creates a `DecodeStream` bound to this tokenizer.
+    ///
+    /// Args:
+    ///     ids:
+    ///         The prompt ids that come before the stream. `step` decodes them as context, but
+    ///         never returns their text.
+    ///     skip_special_tokens: bool
+    ///         Whether to leave special tokens out of the text.
+    ///
+    /// Returns:
+    ///     DecodeStream
+    #[pyo3(signature = (ids=None, skip_special_tokens=false))]
+    fn decode_stream(&self, ids: Option<TokenIds<'_>>, skip_special_tokens: bool) -> DecodeStream {
+        DecodeStream::from_parts(self.pipeline.clone(), ids, skip_special_tokens)
     }
 
     /// The added tokens, indexed by their token id, in ascending id order.
@@ -359,7 +373,8 @@ impl CompiledTokenizer {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
-        let json = self.spec.to_json().map_err(err)?;
+        // py.detach releases the GIL while the Rust code runs.
+        let json = py.detach(|| self.spec.to_json()).map_err(err)?;
         // Bytes, not str, for the same reason as `Tokenizer.__reduce__`.
         let json = PyBytes::new(py, json.as_bytes());
         Ok((py.get_type::<Self>().getattr("_unpickle")?, (json,)))
@@ -367,8 +382,20 @@ impl CompiledTokenizer {
 
     #[staticmethod]
     fn _unpickle(py: Python<'_>, json: &[u8]) -> PyResult<Self> {
-        let json = std::str::from_utf8(json).map_err(err)?;
-        Self::new(py, TokenizerSpec::from_json(json).map_err(err)?)
+        // py.detach releases the GIL while the Rust code runs.
+        let (spec, pipeline) = py
+            .detach(|| -> tk::Result<_> {
+                let json = std::str::from_utf8(json)?;
+                let spec = TokenizerSpec::from_json(json)?;
+                let pipeline = spec.compile()?;
+                Ok((spec, pipeline))
+            })
+            .map_err(err)?;
+        Ok(Self {
+            pipeline,
+            spec,
+            added_tokens: PyOnceLock::new(),
+        })
     }
 
     fn __repr__(&self) -> PyResult<String> {

@@ -24,7 +24,10 @@ impl SysRegex {
         )
     }
 
-    pub fn find_iter(&self, _inside: &str) -> std::iter::Empty<crate::Result<(usize, usize)>> {
+    pub(crate) fn find_iter(
+        &self,
+        _inside: &str,
+    ) -> std::iter::Empty<crate::Result<(usize, usize)>> {
         // Unreachable: no `SysRegex` is ever constructed without a backend.
         std::iter::empty()
     }

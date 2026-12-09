@@ -1,0 +1,131 @@
+# Tokenizers WebAssembly API reference (`tokenizers-wasm`)
+
+API specification for the WebAssembly package (`npm install tokenizers-wasm@next`), compiled with
+WebAssembly SIMD128 for fast in-browser tokenization.
+
+## Browser requirements
+
+`tokenizers-wasm` requires WebAssembly SIMD support. Importing the package in an older browser throws a `WebAssembly.CompileError`. See [Minimum browser versions](../guides/wasm#minimum-browser-versions).
+
+## `Tokenizer`
+
+Lives in WebAssembly memory. Garbage collection frees the tokenizer once unreachable, or you can free it immediately with `tokenizer.free()` or a `using` declaration (`Symbol.dispose`).
+
+```ts
+export type TextInput = string | [string, string];
+
+export declare class Tokenizer {
+  static fromJson(json: string): Tokenizer;
+
+  static fromPretrained(
+    identifier: string,
+    options?: PretrainedOptions | null,
+  ): Promise<Tokenizer>;
+
+  encode(input: TextInput, options?: EncodeOptions | null): Encoding;
+
+  tokenize(input: TextInput, options?: EncodeOptions | null): string[];
+
+  encodeBatch(inputs: TextInput[], options?: EncodeOptions | null): Encoding[];
+
+  decode(ids: Uint32Array, skipSpecialTokens?: boolean | null): string;
+
+  decodeTokens(ids: Uint32Array, skipSpecialTokens?: boolean | null): string[];
+
+  free(): void;
+  [Symbol.dispose](): void;
+}
+```
+
+### Methods
+
+- **`Tokenizer.fromJson(json)`**: Loads a `tokenizer.json` string (upgrading legacy `1.0` configs to canonical `2.0` automatically).
+- **`Tokenizer.fromPretrained(identifier, options?)`**: Downloads `tokenizer.json` from a Hugging Face Hub repository (e.g., `"Qwen/Qwen3-0.6B"`) and loads it asynchronously.
+- **`encode(input, options?)`**: Encodes a string or pair `[first, second]` into an `Encoding`.
+- **`tokenize(input, options?)`**: Shorthand for `decodeTokens(encode(input, options).ids)`.
+- **`encodeBatch(inputs, options?)`**: Encodes an array of strings and/or pairs, returning `Encoding[]` in input order.
+- **`decode(ids, skipSpecialTokens = true)`**: Decodes token IDs back into readable text (skipping special tokens by default).
+- **`decodeTokens(ids, skipSpecialTokens = false)`**: Maps each ID to its raw vocabulary string without running the decoder (keeping special tokens by default).
+- **`free()` / `[Symbol.dispose]()`**: Releases the tokenizer's WebAssembly memory immediately.
+
+## `Encoding`
+
+```ts
+export declare class Encoding {
+  get ids(): Uint32Array;
+  get typeIds(): Uint32Array;
+  get attentionMask(): Uint32Array;
+  get length(): number;
+
+  free(): void;
+  [Symbol.dispose](): void;
+}
+```
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `ids` | `Uint32Array` | The token ID for each token. |
+| `typeIds` | `Uint32Array` | `0` for the first sequence of a pair, `1` for the second. |
+| `attentionMask` | `Uint32Array` | `1` for real tokens, `0` for padding tokens. |
+| `length` | `number` | Number of tokens in the encoding. |
+
+## `PretrainedOptions`
+
+```ts
+export interface PretrainedOptions {
+  revision?: string;
+  token?: string;
+  subfolder?: string;
+  hubUrl?: string;
+  fetch?: typeof globalThis.fetch;
+}
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `revision` | `"main"` | Git branch, tag, or commit ID on the Hub. |
+| `token` | None | Hugging Face access token (`hf_...`) for private or gated repositories. |
+| `subfolder` | Repo root | Subfolder inside the repository containing `tokenizer.json`. |
+| `hubUrl` | `"https://huggingface.co"` | Base Hub URL to download from. |
+| `fetch` | `globalThis.fetch` | Optional custom `fetch` implementation. |
+
+## `EncodeOptions`, `Padding`, and `Truncation`
+
+`tokenizers-wasm` accepts the same per-call `EncodeOptions`, `Padding`, and `Truncation` shapes and defaults as the [JavaScript API](node#encodeoptions):
+
+```ts
+export type Direction = "left" | "right";
+export type Strategy = "longest_first" | "only_first" | "only_second";
+
+export interface EncodeOptions {
+  addSpecialTokens?: boolean;
+  encodeSpecialTokens?: boolean;
+  padding?: false | Padding;
+  truncation?: false | Truncation;
+}
+
+export interface Padding {
+  direction?: Direction;
+  padId?: number;
+  padTypeId?: number;
+  padToken?: string;
+  length?: number;
+  padToMultipleOf?: number;
+}
+
+export interface Truncation {
+  maxLength: number;
+  strategy?: Strategy;
+  direction?: Direction;
+}
+```
+
+See the [JavaScript `EncodeOptions`, `Padding`, and `Truncation` tables](node#encodeoptions) for every field default, and [Encoding, padding, and truncation](../guides/encoding) for usage examples.
+
+## Differences from the native JavaScript package
+
+Compared to the native [`tokenizers` JavaScript package](node) (Node.js, Bun, Deno), `tokenizers-wasm`:
+
+- Adds explicit WebAssembly memory cleanup via `free()` and `[Symbol.dispose]()` (`using`).
+- Runs single-threaded with WebAssembly SIMD128 (no `getMaxThreads` / `setMaxThreads`).
+- Omits filesystem and native buffer APIs (`fromFile`, `encodeBytesInto`) and doesn't read `HF_TOKEN` or `HF_ENDPOINT` environment variables.

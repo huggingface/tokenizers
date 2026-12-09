@@ -25,7 +25,7 @@ use self::model::read_unigram;
 use self::model::read_wordlevel;
 #[cfg(feature = "wordpiece")]
 use self::model::read_wordpiece;
-use self::normalizers::read_normalizers;
+use self::normalizers::{read_normalizers, read_piece_normalizer};
 use self::padding::read_padding;
 use self::post_processors::read_post_processor;
 use self::pre_tokenizers::read_pre_tokenizer;
@@ -59,7 +59,7 @@ fn needs_feature(what: &str, feature: &str) -> tk_encode::Error {
 // reading a `tokenizer.json` is this crate's whole job.
 /// Read a `tokenizer.json` from a string.
 pub fn from_json(text: &str) -> Result<Tokenizer> {
-    let doc = Json::parse(text).map_err(|e| -> tk_encode::Error { e.to_string().into() })?;
+    let doc = Json::parse(text)?;
     from_json_value(&doc)
 }
 
@@ -80,19 +80,19 @@ pub fn post_processor_from_json(text: &str) -> Result<tk_encode::pipeline::PostP
     if text.is_empty() || text == "null" {
         return Ok(tk_encode::pipeline::PostProcessor::default());
     }
-    let doc = Json::parse(text).map_err(|e| -> tk_encode::Error { e.to_string().into() })?;
+    let doc = Json::parse(text)?;
     read_post_processor(Some(&doc))
 }
 
 /// Read a lone `padding`, the value of that one key. `null` means no padding.
 pub fn padding_from_json(text: &str) -> Result<Option<tk_encode::tokenizer::PaddingParams>> {
-    let doc = Json::parse(text).map_err(|e| -> tk_encode::Error { e.to_string().into() })?;
+    let doc = Json::parse(text)?;
     read_padding(Some(&doc).filter(|doc| !doc.is_null()))
 }
 
 /// Read a lone `truncation`, the value of that one key. `null` means no truncation.
 pub fn truncation_from_json(text: &str) -> Result<Option<tk_encode::tokenizer::TruncationParams>> {
-    let doc = Json::parse(text).map_err(|e| -> tk_encode::Error { e.to_string().into() })?;
+    let doc = Json::parse(text)?;
     read_truncation(Some(&doc).filter(|doc| !doc.is_null()))
 }
 
@@ -189,12 +189,7 @@ fn build<M>(
     let added = read_added_tokens(doc.field("added_tokens"))?;
 
     let mut added_vocabulary = BucketAddedVocabulary::new();
-    // TODO: this has nothing to do here.
-    let declared = match normalizers.last() {
-        Some(Normalizer::Metaspace(_)) => &normalizers[..normalizers.len() - 1],
-        _ => &normalizers[..],
-    };
-    let chain = NormalizerChain(declared);
+    let chain = NormalizerChain(&normalizers);
     added_vocabulary.add_tokens(
         added,
         vocab_size(&concrete),
@@ -206,6 +201,7 @@ fn build<M>(
     Ok(Tokenizer::from_parts(
         added_vocabulary,
         normalizers,
+        read_piece_normalizer(doc.field("piece_normalizer"))?,
         pre_tokenizer,
         model,
         read_post_processor(doc.field("post_processor"))?,

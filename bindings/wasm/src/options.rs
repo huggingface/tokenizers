@@ -56,7 +56,7 @@ struct Padding {
     pad_id: Option<u32>,
     /// The type id of the padding token. `0` when left out.
     #[tsify(optional)]
-    pad_type_id: Option<u32>,
+    pad_type_id: Option<u8>,
     /// The text of the padding token. `[PAD]` when left out.
     #[tsify(optional)]
     pad_token: Option<String>,

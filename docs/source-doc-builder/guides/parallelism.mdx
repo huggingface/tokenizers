@@ -1,0 +1,225 @@
+# Parallelism and multiprocessing
+
+Tokenizers is designed to use all available CPU cores automatically when encoding large texts or
+batches. This guide explains how work is split across threads, how the Python GIL behaves, how to
+control thread counts, and how to combine Tokenizers with Python `multiprocessing`.
+
+## How multi-threading works
+
+### Lazy thread pool creation
+
+Tokenizers does **not** spawn worker threads when you import the library or when you call `Tokenizer.compile()`. Instead, it creates its dedicated Rayon thread pool **lazily on the first parallel encode** that is large enough to benefit from multiple threads.
+
+### Serial fast-path for small inputs
+
+Coordinating threads has a small fixed overhead. For tiny inputs, encoding directly on the calling thread is faster:
+
+- A batch with fewer than **8 KiB** of total input text (`PARALLEL_MIN_BYTES`) always runs serially on the calling thread.
+- A single input string shorter than **16 KiB** (`2 × PARALLEL_MIN_BYTES`) also runs serially on the calling thread.
+
+### Splitting work across worker threads
+
+When an encode call crosses those thresholds, the planner divides the work across threads in four steps:
+
+1. **Split large sequences into chunks**: Short sequences stay intact as one chunk. Long sequences (≥ 16 KiB) are split along special-token boundaries into smaller `SequenceChunk`s so even a single huge document can run across multiple cores.
+2. **Schedule large chunks first**: Chunks ≥ 8 KiB are moved to the front of the work list so a single huge chunk doesn't start late and become a tail straggler.
+3. **Group tiny chunks into tasks**: Small chunks are packed into tasks of at least 8 KiB each so worker threads process meaningful batches of bytes instead of contending on an atomic counter for every short sentence.
+4. **Lock-free work pulling + caller participation**: Worker threads pull tasks via a cache-padded atomic cursor, each using its own reusable scratch buffers (`ScratchPool`, skipping busy sub-pools via `try_lock` rather than blocking). The calling thread also pulls and encodes tasks while waiting for results instead of sitting idle.
+
+<div class="overview-card-wrapper white p-4 my-5 not-prose space-y-3 text-xs">
+  <div class="font-semibold text-sm text-gray-900 dark:text-gray-100">How an encode call is scheduled</div>
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+    <div class="rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 p-3 space-y-1.5">
+      <div class="font-semibold text-gray-900 dark:text-gray-100">Small input (&lt; 8 KiB batch, or &lt; 16 KiB single)</div>
+      <p class="text-gray-600 dark:text-gray-400 m-0">Runs directly on the calling thread with zero thread-pool overhead.</p>
+    </div>
+    <div class="rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 p-3 space-y-2">
+      <div class="font-semibold text-gray-900 dark:text-gray-100">Large input (≥ threshold)</div>
+      <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+        <span class="px-1.5 py-0.5 rounded border bg-white dark:bg-gray-950 border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200">Split into chunks</span>
+        <span class="text-gray-400">→</span>
+        <span class="px-1.5 py-0.5 rounded border bg-white dark:bg-gray-950 border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200">Large chunks first</span>
+        <span class="text-gray-400">→</span>
+        <span class="px-1.5 py-0.5 rounded border bg-white dark:bg-gray-950 border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200">Pack ≥ 8 KiB tasks</span>
+      </div>
+      <div class="grid grid-cols-3 gap-1.5 text-center pt-1">
+        <div class="rounded border bg-white dark:bg-gray-950 border-gray-200 dark:border-gray-700 px-2 py-1.5">
+          <div class="font-medium text-gray-900 dark:text-gray-100">Worker 1</div>
+          <div class="text-[11px] text-gray-500 dark:text-gray-400">own scratch</div>
+        </div>
+        <div class="rounded border bg-white dark:bg-gray-950 border-gray-200 dark:border-gray-700 px-2 py-1.5">
+          <div class="font-medium text-gray-900 dark:text-gray-100">Worker 2…N−1</div>
+          <div class="text-[11px] text-gray-500 dark:text-gray-400">own scratch</div>
+        </div>
+        <div class="rounded border bg-white dark:bg-gray-950 border-gray-200 dark:border-gray-700 px-2 py-1.5">
+          <div class="font-medium text-gray-900 dark:text-gray-100">Caller thread</div>
+          <div class="text-[11px] text-gray-500 dark:text-gray-400">helps encode</div>
+        </div>
+      </div>
+      <div class="text-gray-600 dark:text-gray-400 pt-0.5">Outputs are reassembled into <code>Encoding</code>s in original input order.</div>
+    </div>
+  </div>
+</div>
+
+## Control parallelism
+
+By default, Tokenizers uses up to the number of CPU cores available to your process (`std::thread::available_parallelism()`). You can read or change this process-wide limit at runtime across Python, Rust, and native JavaScript (Node.js, Bun, Deno).
+
+The limit **includes the calling thread**:
+
+- **`1`** disables the worker pool and runs everything serially on the calling thread.
+- **Any `n > 1`** runs up to `n` total threads (`n - 1` pool workers plus the calling thread).
+- **Default (`None` in Python, `null`/`undefined`/omitted in JavaScript, `0` in Rust)** restores the limit to every available CPU core.
+
+<hfoptions id="parallelism-lang">
+<hfoption id="Python">
+
+Use [`tokenizers.get_max_threads`](../api/python/tokenizer#tokenizers.get_max_threads) and [`tokenizers.set_max_threads`](../api/python/tokenizer#tokenizers.set_max_threads):
+
+```python
+import tokenizers
+
+tokenizers.get_max_threads()      # defaults to the number of available CPU cores
+tokenizers.set_max_threads(4)     # cap encoding to 4 threads (caller + 3 workers)
+tokenizers.set_max_threads(1)     # disable the worker pool (encode serially)
+tokenizers.set_max_threads(None)  # restore the default
+```
+
+</hfoption>
+<hfoption id="Rust">
+
+Use `tokenizers::parallelism::max_threads` and `tokenizers::parallelism::set_max_threads`:
+
+```rust
+use tokenizers::parallelism;
+
+let current = parallelism::max_threads(); // defaults to available_parallelism()
+parallelism::set_max_threads(4);          // cap encoding to 4 threads (caller + 3 workers)
+parallelism::set_max_threads(1);          // disable the worker pool (encode serially)
+parallelism::set_max_threads(0);          // restore the default
+```
+
+</hfoption>
+<hfoption id="JavaScript">
+
+Use [`getMaxThreads` and `setMaxThreads`](../api/node#parallelism):
+
+```ts
+import { getMaxThreads, setMaxThreads } from "tokenizers";
+
+getMaxThreads();     // defaults to the number of available CPU cores
+setMaxThreads(4);    // cap encoding to 4 threads (caller + 3 workers)
+setMaxThreads(1);    // disable the worker pool (encode serially)
+setMaxThreads(null); // restore the default (undefined or no argument also works)
+```
+
+</hfoption>
+</hfoptions>
+
+### Migrate from `TOKENIZERS_PARALLELISM`
+
+In `0.x`, setting `TOKENIZERS_PARALLELISM=false` disabled multi-threading to silence fork warnings. In v1, **`TOKENIZERS_PARALLELISM` and `RAYON_RS_NUM_THREADS` no longer control encoding**; the encode path uses its own dedicated thread pool rather than Rayon's global pool, and forked processes fall back to serial encoding automatically instead of deadlocking.
+
+To disable or cap multi-threading in v1, call `set_max_threads(1)` (Python / Rust) or `setMaxThreads(1)` (JavaScript).
+
+## Python GIL release mechanics and threading
+
+In Python, [`CompiledTokenizer`](compiled-tokenizer) is immutable and safe to share across as many Python `threading.Thread` workers as you want. It also supports **free-threaded Python (3.13+)** (`Py_GIL_DISABLED`).
+
+### When the GIL is released
+
+Before entering heavy Rust work, the Python bindings call PyO3's `py.detach()`, which **releases the Global Interpreter Lock (GIL)**. While Rust is running, other Python threads can execute freely.
+
+| Operation | Releases GIL? | Notes |
+| --- | --- | --- |
+| `Tokenizer.from_file()`, `Tokenizer.from_str()` | **Yes** | Releases the GIL while reading and parsing `tokenizer.json`. |
+| `Tokenizer.to_str()`, `Tokenizer.save()` | **Mostly yes** | Copies the tokenizer while holding the GIL, then releases it to write the JSON (and the file, for `save`). |
+| `Tokenizer.compile()` | **Yes** | Releases the GIL while building the compiled Rust pipeline. |
+| `CompiledTokenizer.encode()` | **Yes** | Releases the GIL for the entire encode. |
+| `CompiledTokenizer.encode_batch()` | **Mostly yes** | Releases the GIL for all Rust encoding, **but holds the GIL** while copying Python strings into Rust inputs beforehand and wrapping `Encoding` objects afterwards. |
+| `CompiledTokenizer.tokenize()` | **Yes** | Releases the GIL while encoding and decoding tokens. |
+| `CompiledTokenizer.decode()` | **Yes** | Releases the GIL while decoding IDs to a string. |
+| `CompiledTokenizer.decode_tokens()` | **Yes** | Releases the GIL while looking up vocabulary strings. |
+| `CompiledTokenizer.get_vocab()` | **Partially** | Releases the GIL while collecting the Rust map, **but holds the GIL** while building the Python `dict` (which can be noticeable for 100k–250k+ token vocabularies). |
+| `CompiledTokenizer.get_vocab_size()` | **Yes** | Releases the GIL. |
+| `pickle.dumps()`, `pickle.loads()` | **Mostly yes** | Releases the GIL while writing and parsing `tokenizer.json`. Pickling a `Tokenizer` first copies it with the GIL held. Unpickling a `CompiledTokenizer` also compiles it without the GIL. |
+
+### Calls that hold the GIL (and can block other Python threads)
+
+Keep these operations off latency-sensitive event loops or background threads if you have large vocabularies or very large batches:
+
+- **`Encoding.ids`, `Encoding.type_ids`, `Encoding.attention_mask`**: Each property allocates a new Python `list[int]` while holding the GIL. For large sequences or batches going into PyTorch/NumPy/JAX, use the [**DLPack properties**](encoding#dlpack-interoperability-with-ml-libraries) (`ids_dlpack`, `type_ids_dlpack`, `attention_mask_dlpack`) instead.
+- **`CompiledTokenizer.encode_batch()` input/output boundary**: Extremely large batches (tens of thousands of strings in one call) spend time converting Python `str` objects before `py.detach()` and creating Python `Encoding` wrappers afterwards. Splitting into moderate batch chunks keeps GIL hold times short.
+- **`DecodeStream.step()`**: Doesn't release the GIL (typically sub-microsecond per token).
+
+## Multiprocessing and `fork()` in Python
+
+> [!TIP]
+> Prefer `encode_batch` in a single process first. Because `encode_batch` already runs multi-threaded in Rust without the GIL, it's usually faster and uses far less memory than Python `multiprocessing`.
+
+If your pipeline already uses worker processes (such as `multiprocessing.Pool`, a PyTorch `DataLoader(num_workers=...)`, or `datasets.map(num_proc=...)`), two behaviors matter: **lazy pool ownership across `fork()`** and **compilation cost when pickling**.
+
+### Lazy pool creation and `fork()`
+
+Because the Rust thread pool is created lazily on the first large encode (≥ 8 KiB), **whether the parent process encoded before calling `fork()` changes how child processes run**:
+
+> **Rule:** The first process to encode a large input (≥ 8 KiB) owns the thread pool. Any child process forked from it afterwards encodes **serially**, regardless of `set_max_threads`.
+
+Here is what that means in practice:
+
+- **Load and compile in the parent, *then* fork** (for example, a pre-fork web server like Gunicorn): The parent never started the thread pool. Each forked worker inherits the already-compiled tokenizer in memory **and** creates its own thread pool on its first large encode.
+- **Encode a large input in the parent, *then* fork**: The parent already owns the thread pool. Forked children deliberately run **serially** on their own thread instead of trying to start new threads after `fork()`. This guarantees forked children **never deadlock** on locks held by parent threads. When you run many worker processes (for example, 16 to 32 workers), serial encoding inside each worker also avoids thread oversubscription and delivers higher total throughput.
+- **`spawn` or `forkserver`**: Every worker starts as a fresh process with no inherited threads, so every worker gets its own thread pool.
+
+### Avoid repeated compilation when pickling
+
+Every `tokenizers` class can be pickled. However, pickling a `CompiledTokenizer` sends the bytes of `tokenizer.json`, and **unpickling runs `.compile()` again** (which can take a second or more for a large vocabulary).
+
+How you pass the tokenizer to workers determines how many times it compiles:
+
+| How the tokenizer reaches the workers | `fork` | `spawn` / `forkserver` |
+| --- | --- | --- |
+| `CompiledTokenizer` compiled before the pool | **Once**, in the parent | n/a |
+| `Tokenizer` in `initargs`, compiled in `initializer` | Once per worker | **Once per worker** |
+| `CompiledTokenizer` in `initargs` | Once, in the parent | Once in parent + once per worker |
+| `CompiledTokenizer` passed as a task argument | **Once per chunk of tasks (avoid!)** | **Once per chunk of tasks (avoid!)** |
+
+**Never** pass a tokenizer as a per-task argument (such as `pool.imap(partial(encode, compiled), texts)`), because the pool pickles and recompiles it on every single chunk.
+
+Instead, with `"spawn"` or `"forkserver"`, pass the uncompiled `Tokenizer` via `initializer` and compile it once per worker:
+
+```python
+import multiprocessing
+from tokenizers import CompiledTokenizer, Encoding, Tokenizer
+
+COMPILED: CompiledTokenizer
+
+
+def compile_tokenizer(tokenizer: Tokenizer) -> None:
+    """Runs once when each worker process starts."""
+    global COMPILED
+    COMPILED = tokenizer.compile()
+
+
+def encode(text: str) -> Encoding:
+    """Runs in a worker process for each text."""
+    return COMPILED.encode(text)
+
+
+if __name__ == "__main__":
+    tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    texts = ["Hello, world!", "Tokenizers runs fast in worker pools."] * 100
+
+    with multiprocessing.get_context("spawn").Pool(
+        4,
+        initializer=compile_tokenizer,
+        initargs=(tokenizer,),
+    ) as pool:
+        encoded = list(pool.imap(encode, texts, chunksize=32))
+```
+
+## Next steps
+
+- Understand why `compile()` is immutable and thread-safe in [Tokenizer and CompiledTokenizer](compiled-tokenizer).
+- Avoid Python list allocation overhead with DLPack in [Encoding, padding, and truncation](encoding#dlpack-interoperability-with-ml-libraries).
+- Configure Rust Cargo features and SIMD kernels in [Rust features and binary size](rust-binary).

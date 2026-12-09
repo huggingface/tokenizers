@@ -24,20 +24,10 @@ pub(crate) type MergeMap = AHashMap<Pair, (u32, u32)>;
 /// The word cache's default size, which [`BpeConfig::cache_capacity`] starts from.
 pub use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 
-/// Errors that can be encountered while using or constructing a `BPE` model.
+/// Errors that can be encountered while constructing a `BPE` model.
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// An error encountered while reading files mainly.
-    #[error("IoError: {0}")]
-    Io(#[from] std::io::Error),
-    /// When the vocab.json file is in the wrong format
-    #[error("Bad vocabulary json file")]
-    BadVocabulary,
-    /// When the merges.txt file is in the wrong format. This error holds the line
-    /// number of the line that caused the error.
-    #[error("Merges text file invalid at line {0}")]
-    BadMerges(usize),
     /// If a token found in merges, is not in the vocab
     #[error("Token `{0}` out of vocabulary")]
     MergeTokenOutOfVocabulary(String),

@@ -40,7 +40,7 @@ pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
             out.obj_open();
             out.type_tag("Unigram");
             match unigram.unk_id() {
-                Some(id) => out.field_usize("unk_id", id),
+                Some(id) => out.field_u32("unk_id", id),
                 None => out.field_null("unk_id"),
             }
             out.key("vocab");

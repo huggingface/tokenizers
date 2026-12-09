@@ -55,16 +55,11 @@
 //!
 //! # Additional information
 //!
-//! - tokenizers is designed to leverage CPU parallelism when possible. The level of parallelism is determined
-//!   by the total number of core/threads your CPU provides but this can be tuned by setting the `RAYON_RS_NUM_THREADS`
-//!   environment variable. As an example setting `RAYON_RS_NUM_THREADS=4` will allocate a maximum of 4 threads.
-//!   **_Please note this behavior may evolve in the future_**
+//! - Large inputs and batches encode on several threads, at most `parallelism::max_threads()`, the
+//!   calling thread included. It defaults to every available core; change it with
+//!   `parallelism::set_max_threads`.
 //!
 //! # Features
-//!
-//! - **http**: This feature enables downloading the tokenizer via HTTP. It is disabled by default.
-//!   It compiles `utils::from_pretrained`, the download half; the `from_pretrained` *constructor*
-//!   that used to sit on top of it went with the config layer (`REQUIRED_FOR_V1.md` §5).
 //!
 //! - **bpe** / **unigram** / **wordpiece** / **wordlevel**: one per model. Only `bpe` is on by
 //!   default, because none of the current SOTA models use anything else. A `tokenizer.json` naming
@@ -115,9 +110,13 @@ pub mod utils;
 pub mod decoders;
 pub mod models;
 pub mod normalizers;
+pub mod piece_normalizers;
 pub mod pre_tokenizers;
 pub mod tokenizer;
 pub mod vocab;
+
+#[cfg(all(test, unix))]
+mod test_utils;
 
 // Re-export from tokenizer
 pub use tokenizer::*;
@@ -125,7 +124,3 @@ pub use tokenizer::*;
 // Re-export also parallelism utils
 #[cfg(feature = "parallelism")]
 pub use utils::parallelism;
-
-// Re-export for from_pretrained
-#[cfg(feature = "http")]
-pub use utils::from_pretrained::FromPretrainedParameters;
