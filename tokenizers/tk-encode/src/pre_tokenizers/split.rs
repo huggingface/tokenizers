@@ -62,6 +62,16 @@ pub struct Split {
 
 impl Clone for Split {
     fn clone(&self) -> Self {
+        // A native split may have no system regex, even with a valid pattern.
+        if matches!(self.search, Search::Unavailable) {
+            return Self {
+                pattern: self.pattern.clone(),
+                search: Search::Unavailable,
+                behavior: self.behavior,
+                invert: self.invert,
+                fsm: self.fsm,
+            };
+        }
         Self::new(self.pattern.clone(), self.behavior, self.invert).unwrap()
     }
 }
@@ -221,6 +231,7 @@ mod tests {
                 split.fsm.is_none(),
                 "deepseek's patterns are not individually FSM-recognised"
             );
+            assert!(matches!(split.clone().search, Search::Unavailable));
         }
 
         // The premise: with no backend compiled, `Split::new` rejects exactly these.

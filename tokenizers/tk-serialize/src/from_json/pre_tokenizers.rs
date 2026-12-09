@@ -24,6 +24,9 @@ pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PreTokenizer>
     let kind = cfg
         .type_tag()
         .ok_or_else(|| unsupported("a pre-tokenizer with no `type`"))?;
+    if read_byte_level_digits(cfg)? {
+        return Err("pre_tokenizer.byte_level_digits belongs on a Split inside a Sequence".into());
+    }
 
     if kind == "Sequence" {
         let members = cfg
@@ -34,13 +37,27 @@ pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PreTokenizer>
             return Err("Nesting Sequence pre tokenizers is not supported".into());
         }
         let mut built = Vec::with_capacity(members.len());
-        for member in members {
+        let mut indices = Vec::new();
+        for (index, member) in members.iter().enumerate() {
+            if read_byte_level_digits(member)? {
+                indices.push(index);
+            }
             built.push(read_one_pre_tokenizer(member)?);
         }
-        return Ok(PreTokenizer::Sequence(Sequence::new(built)));
+        let sequence = Sequence::new(built).with_byte_level_digits(indices)?;
+        return Ok(PreTokenizer::Sequence(sequence));
     }
 
     read_one_pre_tokenizer(cfg)
+}
+
+fn read_byte_level_digits(cfg: &Json<'_>) -> Result<bool> {
+    match cfg.get("byte_level_digits") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "pre_tokenizer.byte_level_digits must be a boolean".into()),
+        None => Ok(false),
+    }
 }
 
 fn read_one_pre_tokenizer(cfg: &Json<'_>) -> Result<PreTokenizer> {

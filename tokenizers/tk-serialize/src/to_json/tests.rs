@@ -282,6 +282,18 @@ fn components_round_trip_to_their_canonical_spelling() {
     }
 }
 
+#[test]
+fn byte_level_digits_round_trip() {
+    let pre_tokenizer = r#"{"type": "Sequence", "pretokenizers": [
+        {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Contiguous", "invert": false, "byte_level_digits": true},
+        {"type": "Split", "pattern": {"Regex": "[0-9][0-9]"}, "behavior": "Isolated", "invert": false},
+        {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated", "invert": false, "byte_level_digits": true}]}"#;
+    let model = r#"{"type": "BPE", "byte_level": true, "vocab": {"1": 0}, "merges": []}"#;
+    let config = config(&[("pre_tokenizer", pre_tokenizer), ("model", model)]);
+    let written = rewrite(&config);
+    assert_eq!(field_of(&written, "pre_tokenizer"), json(pre_tokenizer));
+}
+
 /// Padding is state the tokenizer carries rather than a component, so no other test here would
 /// catch it being dropped. Both strategies, and `pad_to_multiple_of` in both of its states.
 #[test]

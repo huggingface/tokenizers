@@ -1252,6 +1252,13 @@ impl Tokenizer {
                             )
                         });
                         let text = piece.as_ref().map_or(text, |piece| piece.text.as_ref());
+                        let word_spans = match &self.inner.pre_tokenizer {
+                            PreTokenizer::Sequence(sequence) => {
+                                sequence.byte_level_word_spans(text, &mut scratch.split)?
+                            }
+                            _ => None,
+                        };
+                        let mut word_index = 0;
                         // Normalization can grow the text, so pre-token limits apply to this chunk.
                         let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
                             text,
@@ -1272,6 +1279,28 @@ impl Tokenizer {
                             let mut matched_whitespace = whitespace.drain(..);
                             for (id, (start, end)) in ids.drain(..).zip(offsets.drain(..)) {
                                 let (start, end) = (base + start, base + end);
+                                // A legacy Digits boundary can fall inside one source character.
+                                // Assign the word while the original byte starts are still distinct.
+                                let token_word = if let Some(spans) = &word_spans {
+                                    while spans
+                                        .get(word_index)
+                                        .is_some_and(|span| span.end <= start)
+                                    {
+                                        word_index += 1;
+                                    }
+                                    if !spans
+                                        .get(word_index)
+                                        .is_some_and(|span| span.contains(&start))
+                                    {
+                                        return Err(
+                                            "token falls outside the legacy ByteLevel digit splits"
+                                                .into(),
+                                        );
+                                    }
+                                    word + word_index as u32
+                                } else {
+                                    word
+                                };
                                 let offsets = match &piece {
                                     Some(piece) => {
                                         let (start, end) = piece.map_range(start, end);
@@ -1282,11 +1311,16 @@ impl Tokenizer {
                                 tokens.push(AlignedToken {
                                     id,
                                     offsets,
-                                    word,
+                                    word: token_word,
                                     matched_whitespace: matched_whitespace.next(),
                                 });
                             }
-                            word += 1;
+                            if word_spans.is_none() {
+                                word += 1;
+                            }
+                        }
+                        if let Some(spans) = word_spans {
+                            word += spans.len() as u32;
                         }
                     }
                 }

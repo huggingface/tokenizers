@@ -401,7 +401,8 @@ fn a_byte_level_before_digit_cuts_leaves_its_regex_in_place_and_moves_its_byte_m
         serde_json::json!([
             {"type": "Punctuation", "behavior": "Contiguous"},
             {"type": "Split", "pattern": {"Regex": bitcannon::regexes::GPT2}},
-            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Contiguous"},
+            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Contiguous",
+             "byte_level_digits": true},
             {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated"}])
     );
 
@@ -415,7 +416,8 @@ fn a_byte_level_before_digit_cuts_leaves_its_regex_in_place_and_moves_its_byte_m
         v["pre_tokenizer"]["pretokenizers"],
         serde_json::json!([
             {"type": "Split", "pattern": {"Regex": bitcannon::regexes::GPT2}},
-            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}])
+            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated",
+             "byte_level_digits": true}])
     );
 
     // Falcon-H1's shape.

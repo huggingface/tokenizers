@@ -543,8 +543,8 @@ fn lower_metaspace_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), Co
 ///    piece normalizer.
 ///
 /// Because byte-mapping now runs last, any pre-tokenizer that came *after* `ByteLevel` has to move
-/// *before* it and run on raw text instead of byte-mapped text. We only allow that when
-/// [`raw_text_cut`] can guarantee identical output.
+/// *before* it and run on raw text instead of byte-mapped text. [`raw_text_cut`] checks whether
+/// a pre-tokenizer can be moved and supplies its raw-text form.
 fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), ConvertError> {
     let Some(pretok) = root.get("pre_tokenizer") else {
         return Ok(());
@@ -635,7 +635,8 @@ fn regex_split_of(byte_level: &Value) -> Option<Value> {
 ///   and never maps any other byte into them, so it cuts in the exact same places on raw text.
 /// - A `Digits` pre-tokenizer: can be rewritten into a `[0-9]` `Split` whenever
 ///   [`vocab_joins_across_numeric_bytes`] confirms the model's vocab cannot merge across the few
-///   extra non-ASCII cuts `Digits` would make on byte-mapped text.
+///   extra non-ASCII cuts `Digits` would make on byte-mapped text. The converter marks these
+///   replacements so aligned encoding can recover legacy word boundaries.
 fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
     match component_type(member) {
         Some("Split") if is_ascii_digit_pattern(member) => Some(member.clone()),
@@ -653,6 +654,7 @@ fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
                 &[
                     ("pattern", serde_json::json!({ "Regex": "[0-9]" })),
                     ("behavior", Value::String(behavior.to_string())),
+                    ("byte_level_digits", Value::Bool(true)),
                 ],
             ))
         }

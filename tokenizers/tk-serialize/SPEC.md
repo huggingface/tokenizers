@@ -105,6 +105,13 @@ flag plus that `Split`. Spelling it out beats folding it back: the
 legacy tag could not say `any_unicode` without a wrapping `WhitespaceSplit`, and could not
 sit beside a byte-level model.
 
+A `Split` in a pre-tokenizer `Sequence` carries `"byte_level_digits": true` when lowered from
+legacy `Digits` after `ByteLevel`. Each marked split uses `{"Regex":"[0-9]"}` with `Isolated` or
+`Contiguous` behavior and no inversion. Other members after the first marked split must also be
+`Split`s whose regex consists of one or more `[0-9]` groups. In aligned encoding, a byte-level
+BPE model uses these flags to reproduce word boundaries from the original byte-mapped text.
+Configurations without the field use their declared pre-tokenizers for word boundaries.
+
 ## Model
 
 ```text

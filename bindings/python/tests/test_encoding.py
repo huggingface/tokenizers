@@ -108,6 +108,40 @@ def test_alignment_applies_piece_normalization_after_added_tokens(prepend, last_
     assert aligned.word_ids == [0, 1, 2]
 
 
+@pytest.mark.parametrize(
+    ("use_regex", "individual_digits", "remove_ascii_digits", "word_ids", "numeric_span"),
+    [
+        (False, False, False, [0, 1, 1, 1, 2], (1, 4)),
+        (True, False, False, [0, 1, 2, 2, 3], (1, 2)),
+        (False, True, False, [0, 1, 2, 3, 4], (1, 2)),
+        (False, False, True, [0, 1, 2], (1, 2)),
+    ],
+)
+def test_alignment_preserves_byte_level_digit_boundaries(
+    use_regex, individual_digits, remove_ascii_digits, word_ids, numeric_span
+):
+    pretokenizers = [
+        {"type": "ByteLevel", "use_regex": use_regex, "trim_offsets": True, "add_prefix_space": False},
+        {"type": "Digits", "individual_digits": individual_digits},
+    ]
+    if remove_ascii_digits:
+        pretokenizers.append({"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Removed"})
+    # ByteLevel maps β to Î². Digits sees ² as numeric and can group it with the ASCII digits.
+    config = {
+        "model": {"type": "BPE", "vocab": {"Î": 0, "²": 1, "1": 2, "2": 3, "x": 4}, "merges": []},
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": pretokenizers},
+    }
+    spec = Tokenizer.from_str(json.dumps(config))
+    ids = [0, 1, 4] if remove_ascii_digits else [0, 1, 2, 3, 4]
+    offsets = [(0, 1), (0, 1), (3, 4)] if remove_ascii_digits else [(0, 1), (0, 1), (1, 2), (2, 3), (3, 4)]
+    tokenizer = Tokenizer.from_str(spec.to_str()).compile()
+    aligned = tokenizer.encode("β12x", return_offsets=True)
+    assert aligned.ids == tokenizer.encode("β12x").ids == ids
+    assert aligned.offsets == offsets
+    assert aligned.word_ids == word_ids
+    assert aligned.word_to_tokens(1) == numeric_span
+
+
 @pytest.mark.parametrize("model_type", ["WordLevel", "WordPiece"])
 def test_trim_uses_the_matched_spelling_when_tokens_share_an_id(model_type):
     model = {
