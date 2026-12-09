@@ -4,7 +4,7 @@
 //! pre-tokenization and post-processing are defined by the traits in [`pipeline`]; what stays here
 //! is the input/output vocabulary they are written against.
 
-pub mod pattern;
+pub(crate) mod pattern;
 pub mod pipeline;
 
 pub use crate::decoders::{Decode, Decoder};
