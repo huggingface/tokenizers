@@ -44,7 +44,7 @@ pub(crate) enum Search {
 
 /// Only `pattern`, `behavior` and `invert` are ever written down: `search` and `fsm` are both
 /// *derived* from `pattern` by [`Split::new`], so a config carrying them would be a config that can
-/// disagree with itself. That is also why the serde in [`super::serialization`] goes through the
+/// disagree with itself. That is also why the serde in `super::serialization` goes through the
 /// constructor rather than a struct literal, and why reading one can fail: compiling the pattern
 /// can.
 #[derive(Debug)]

@@ -11,7 +11,7 @@ pub use crate::utils::search::ReplacePattern;
 /// This normalizer will take a `pattern` (for now only a String)
 /// and replace every occurrence with `content`.
 ///
-/// The on-disk shape is in [`super::serialization`]: `search` is derived from `pattern` by a
+/// The on-disk shape is in `super::serialization`: `search` is derived from `pattern` by a
 /// constructor that can fail, so a config can only ever be turned into a `Replace` through
 /// `Replace::new`, never field by field.
 #[derive(Debug)]

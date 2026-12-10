@@ -98,6 +98,8 @@ raw_count = len(compiled.encode("Hello, world!", add_special_tokens=False).ids)
 <hfoption id="Rust">
 
 ```rust
+use tokenizers::pipeline::EncodeOptions;
+
 let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
 let token_count = encodings[0].ids().len();
 ```
@@ -119,8 +121,8 @@ Two boolean flags control how special tokens behave during encoding. They do dif
 
 | Option (Python / Rust / JS) | Default | What it controls |
 | --- | --- | --- |
-| `add_special_tokens` / `addSpecialTokens` | `True` | Whether the **post-processor** adds automatic framing tokens such as `[CLS]`, `[SEP]`, or `<|begin_of_text|>`. |
-| `encode_special_tokens` / `encodeSpecialTokens` | `False` | What happens when a special token appears **inside your input text** (e.g., `"<\|endoftext\|>"`). `False` matches it as its single special token ID; `True` treats it as ordinary text and splits it through the model. |
+| `add_special_tokens` / `with_add_special_tokens` / `addSpecialTokens` | `True` | Whether the **post-processor** adds automatic framing tokens such as `[CLS]`, `[SEP]`, or `<|begin_of_text|>`. |
+| `encode_special_tokens` / `with_encode_special_tokens` / `encodeSpecialTokens` | `False` | What happens when a special token appears **inside your input text** (e.g., `"<\|endoftext\|>"`). `False` matches it as its single special token ID; `True` treats it as ordinary text and splits it through the model. |
 
 ```python
 # Omit automatic [CLS] / [SEP] or BOS tokens

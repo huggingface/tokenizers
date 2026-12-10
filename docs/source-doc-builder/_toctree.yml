@@ -10,6 +10,8 @@
     title: JavaScript quickstart
   - local: migration
     title: Migrating to Tokenizers v1
+  - local: not-in-v1
+    title: Features not in v1
 
 - title: Use a tokenizer
   sections:

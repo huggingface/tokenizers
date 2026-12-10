@@ -181,7 +181,7 @@ impl PreTokenizerScratch {
     }
 }
 
-/// The pre-tokenizers a [`Tokenizer`] can run.
+/// The pre-tokenizers a [`Tokenizer`](super::Tokenizer) can run.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
