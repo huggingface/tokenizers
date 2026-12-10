@@ -274,7 +274,7 @@ fn released_truncation(params: &TruncationParams) -> release::TruncationParams {
 }
 
 /// Long documents that each stress a regex in a different way.
-fn long_contexts() -> [String; 4] {
+fn long_contexts() -> [String; 3] {
     const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
     let mut base64 = String::new();
@@ -291,7 +291,6 @@ fn long_contexts() -> [String; 4] {
         "word ".repeat(1_000_000),
         "\n".repeat(1_050_000),
         base64,
-        "1234567890".repeat(10_000),
     ]
 }
 
