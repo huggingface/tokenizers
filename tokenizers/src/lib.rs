@@ -32,7 +32,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! tokenizers = "1.0.0"
+//! tokenizers = "1.0.0-rc.5"
 //! ```
 //!
 //! The default features cover inference: every model, normalizer and pre-tokenizer,
@@ -42,7 +42,7 @@
 //! Downloading from the Hugging Face Hub is opt-in:
 //!
 //! ```toml
-//! tokenizers = { version = "1.0.0", features = ["http"] }
+//! tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
 //! ```
 //!
 //! Training is not in this crate yet, because its API will still change. To train a model,
@@ -52,7 +52,7 @@
 //! A config that names a component you compiled out fails at load.
 //!
 //! ```toml
-//! tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
+//! tokenizers = { version = "1.0.0-rc.5", default-features = false, features = ["bpe"] }
 //! ```
 //!
 //! | Feature | Default | What it turns on |
@@ -69,12 +69,10 @@
 //! | `http` | no | Loads `tokenizer.json` directly from the Hugging Face Hub (`from_pretrained`). |
 //! | `regex` | no | A regex engine (`fancy-regex`) for `Split` and `Replace` regex patterns that the built-in pre-tokenizer does not cover. Without it, those configs fail at load. Plain-string patterns work either way. |
 //!
-//! ## What rc0 does not have
+//! ## Roadmap
 //!
-//! The mutable authoring surface — `Tokenizer::new`, the component setters, `add_tokens`, and
-//! `save` — is **not** in this release. [`Tokenizer`] is read-only once loaded: it encodes and
-//! decodes what a `tokenizer.json` describes (and can be serialized back out with `to_json`). See
-//! `REQUIRED_FOR_V1.md` at the repository root for the full list and why each one is deferred.
+//! [`Tokenizer`] is read-only once loaded, and some `0.x` features such as offsets and training
+//! are missing. See the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for the full list, what is planned, and what to do in the meantime.
 //!
 //! ## Tokenization example
 //!

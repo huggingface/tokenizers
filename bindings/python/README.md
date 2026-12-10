@@ -13,6 +13,8 @@ pip install --pre tokenizers
 ## Usage
 
 ```python
+import numpy as np
+import torch
 from tokenizers import Padding, Tokenizer
 
 # A `Tokenizer` represents a tokenizer's spec (json) and can be edited.
@@ -20,7 +22,7 @@ from tokenizers import Padding, Tokenizer
 tokenizer = Tokenizer.from_file("tokenizer.json")
 # Or load the `tokenizer.json` of a model repo on the Hub.
 # Downloads go through the `huggingface_hub` package
-tokenizer = Tokenizer.from_pretrained("openai-community/gpt2", revision="main")
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3.5-9B", revision="main")
 
 # `compile()` compiles the specification to an optimized tokenizer in rust.
 # The resulting `CompiledTokenizer` object can encode text to token ids and decode ids back to text.
@@ -28,25 +30,30 @@ tokenizer = Tokenizer.from_pretrained("openai-community/gpt2", revision="main")
 compiled = tokenizer.compile()
 
 encoding = compiled.encode("Hello there, how are you?")
-encoding.ids             # [101, 7592, 2045, 1010, 2129, 2024, 2017, 1029, 102]
-encoding.type_ids        # [0, 0, 0, 0, 0, 0, 0, 0, 0]
-encoding.attention_mask  # [1, 1, 1, 1, 1, 1, 1, 1, 1]
+encoding.ids             # [9419, 1017, 11, 1204, 513, 488, 30]
+encoding.type_ids        # [0, 0, 0, 0, 0, 0, 0]
+encoding.attention_mask  # [1, 1, 1, 1, 1, 1, 1]
 
 # The same fields for array libraries, through DLPack. Each read is an `int64` copy.
-torch.tensor(encoding.ids_dlpack)   # tensor([101, 7592, ...]), torch 2.6 or later
+torch.tensor(encoding.ids_dlpack)   # tensor([9419, 1017, ...]), torch 2.6 or later
 np.from_dlpack(encoding.attention_mask_dlpack)  # array([1, 1, ...])
 
-compiled.encode("Hello", add_special_tokens=False).ids  # no [CLS]/[SEP]
-compiled.decode(encoding.ids)                           # "hello there, how are you?"
-compiled.decode(encoding.ids, skip_special_tokens=False)
+compiled.decode(encoding.ids)  # "Hello there, how are you?"
+
+# Special tokens in the text match as one id, unless `encode_special_tokens=True`.
+chat = compiled.encode("<|im_start|>user")
+chat.ids                                                     # [248045, 846]
+compiled.encode("<|im_start|>user", encode_special_tokens=True).ids  # [27, 91, 316, 4747, 91, 29, 846]
+compiled.decode(chat.ids)                            # "user"
+compiled.decode(chat.ids, skip_special_tokens=False)  # "<|im_start|>user"
 
 # Pad one call. `length=None` pads each batch to its longest item.
 short, long = compiled.encode_batch(
     ["Hello", "Hello there, how are you?"],
-    padding=Padding(direction="left", pad_id=0, pad_token="[PAD]"),
+    padding=Padding(direction="left", pad_id=248044, pad_token="<|endoftext|>"),
 )
 len(short) == len(long)  # True
-short.attention_mask     # [0, 0, 0, 0, 0, 0, 1, 1, 1]
+short.attention_mask     # [0, 0, 0, 0, 0, 0, 1]
 compiled.encode("Hello", padding=Padding(length=16))  # exactly 16 ids
 
 # Padding and truncation can also be set on the spec.
@@ -116,11 +123,11 @@ with multiprocessing.get_context("spawn").Pool(4, initializer=compile_tokenizer,
 
 ## Developers
 
-- `make develop` regenerates the `.pyi` stub, rebuilds the extension (debug) and reinstalls it
-  in editable mode.
+- `make develop` regenerates the `.pyi` stubs, builds the extension in release mode and
+  reinstalls it in editable mode.
 - `make test` does the above, then runs `tests/` with pytest.
 - `make examples` does the above, then runs every script in `examples/`.
-- `make stubs` regenerates `python/tokenizers/tokenizers.pyi`, including the members
+- `make stubs` regenerates the `.pyi` stub of every module, including the members
   `python/tokenizers/__init__.py` attaches to the Rust classes.
 - `make style` / `make check-style` regenerate the stub, then format/lint the Rust and
   Python sides and type-check with `ty`. CI runs `make check-style` and fails if the

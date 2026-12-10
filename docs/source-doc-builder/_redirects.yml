@@ -2,7 +2,7 @@ quicktour: getting-started/python
 installation: getting-started/python
 pipeline: guides/pipeline
 components: guides/pipeline
-training_from_memory: migration
+training_from_memory: roadmap
 node: getting-started/javascript
 api/tokenizer: api/python/tokenizer
 api/encoding: api/python/tokenizer
@@ -14,8 +14,8 @@ api/normalizers: api/python/normalizers
 api/pre-tokenizers: api/python/pre-tokenizers
 api/post-processors: api/python/post-processors
 api/decoders: api/python/decoders
-api/trainers: migration
+api/trainers: roadmap
 api/visualizer: guides/encoding
-guides/training: migration
+guides/training: roadmap
 guides/deployment: guides/rust-binary
 api/c: index

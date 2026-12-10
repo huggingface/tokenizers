@@ -80,7 +80,7 @@ pub(super) struct Unk {
 
 impl BPE {
     /// True when this model was built with `byte_level`, which means
-    /// [`byte_level::transform_vocab`] already turned every vocabulary entry into its
+    /// `byte_level::transform_vocab` already turned every vocabulary entry into its
     /// **decoded raw bytes** at load time. Decoding is then a concatenation, and running a
     /// `ByteLevel` decoder over these entries would decode a second time.
     pub fn is_byte_level(&self) -> bool {

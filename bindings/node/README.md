@@ -20,7 +20,7 @@ train tokenizers.
 ## Installation
 
 ```bash
-npm install tokenizers@latest
+npm install tokenizers@next
 ```
 
 ## Usage

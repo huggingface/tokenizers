@@ -173,7 +173,7 @@ Both JavaScript packages also accept a `fetch` option, which replaces the global
 | Error | Cause | How to fix |
 | --- | --- | --- |
 | `401 Unauthorized` / `403 Forbidden` (Python: `GatedRepoError`, JS: `401 fetching ...` / `403 fetching ...`) | The repo is private or gated, your token is missing/expired, or you haven't accepted the repo's access terms. | Log in with `hf auth login`, set `HF_TOKEN`, or pass `token` explicitly. For gated models, accept the license on the repo page first. |
-| `404 Not Found` (Python: `EntryNotFoundError`, JS: `404 fetching ...`) | The repo ID or `revision` doesn't exist, the repo has no `tokenizer.json`, or the file lives in a subfolder. | Check the repo's **Files** tab on the Hub, verify `revision`, and pass `subfolder` if `tokenizer.json` isn't at the repo root. |
+| `404 Not Found` (Python: `RepositoryNotFoundError`, `RevisionNotFoundError` or `EntryNotFoundError`; JS: `404 fetching ...`) | The repo ID or `revision` doesn't exist, the repo has no `tokenizer.json`, or the file lives in a subfolder. | Check the repo's **Files** tab on the Hub, verify `revision`, and pass `subfolder` if `tokenizer.json` isn't at the repo root. |
 | `Model "..." contains invalid characters` / `Revision "..." contains invalid characters` (Rust) | The repo ID or revision contains characters other than letters, digits, `/`, `-`, `_`, or `.`. | Pass a plain `owner/model` repo ID and valid git branch, tag, or commit hash. |
 | Network or offline errors | The environment has no Hub access or sits behind a proxy/mirror. | Pass `local_files_only=True` in Python, set `HF_ENDPOINT` / `hubUrl`, or load a saved file with `from_file` / `fromFile` / `fromJson`. |
 
