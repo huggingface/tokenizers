@@ -36,7 +36,7 @@ tokens = compiled.tokenize("Hello, world!")
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::{EncodeOptions, Input, Inputs, Token};
+use tokenizers::{EncodeOptions, Input, Inputs, Token};
 
 // Single text
 let single = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
@@ -98,7 +98,7 @@ raw_count = len(compiled.encode("Hello, world!", add_special_tokens=False).ids)
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::EncodeOptions;
+use tokenizers::EncodeOptions;
 
 let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
 let token_count = encodings[0].ids().len();
@@ -228,7 +228,7 @@ unpadded = compiled.encode("Hello", padding=None)
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::EncodeOptions;
+use tokenizers::EncodeOptions;
 use tokenizers::{PaddingDirection, PaddingParams};
 
 // Pad a batch to its longest item (rounded up to a multiple of 8)
@@ -315,7 +315,7 @@ full = compiled.encode("A very long document...", truncation=None)
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::EncodeOptions;
+use tokenizers::EncodeOptions;
 use tokenizers::{TruncationDirection, TruncationParams, TruncationStrategy};
 
 let options = EncodeOptions::default().with_truncation(
