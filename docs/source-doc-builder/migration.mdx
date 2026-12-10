@@ -76,7 +76,7 @@ You can also construct it directly with `DecodeStream(compiled, ids=..., skip_sp
 
 ### 0.x features not in v1
 
-Some `0.x` features, such as offsets, truncation stride and training, aren't in v1. See [Features not in v1](not-in-v1) for the full list and what to do instead.
+Some `0.x` features, such as offsets, truncation stride and training, aren't in v1. See the [roadmap](roadmap) for the full list, what is planned, and what to do in the meantime.
 
 ### Renamed and removed Python APIs
 
@@ -113,7 +113,7 @@ Tokenizers v1 cleans up legacy components that mixed two different responsibilit
 - **`DecodeOptions`**: `decode`, `decode_batch`, `decode_tokens`, `decode_stream`, and `DecodeStream::new` take a `DecodeOptions` instead of a bare `skip_special_tokens: bool` (matching `EncodeOptions`). `DecodeOptions::default()` skips special tokens (`skip_special_tokens = true`), and `DecodeOptions::keep_specials()` keeps them. See [Decoding and streaming](guides/decoding).
 - **Bound `DecodeStream`**: `DecodeStream` holds its `Tokenizer` from construction (`tokenizer.decode_stream(prompt, DecodeOptions::default())` or `DecodeStream::new(tokenizer.clone(), ...)`), so `step(&[id])` no longer takes a `&Tokenizer` argument. See [Decoding and streaming](guides/decoding#stream-decoded-output-decodestream).
 - **Iterator-based vocabulary getters**: `Tokenizer::get_vocab`, `Tokenizer::get_role_to_token`, `AddedVocabulary::get_added_tokens_decoder`, `WordLevel::vocab`, and `WordPiece::vocab` return iterators instead of maps or vectors. Call `.collect::<HashMap<_, _>>()` (or any collection) when you need a map. Public vocabulary config maps use `std::collections::HashMap` rather than `ahash::AHashMap`.
-- **Training**: The `tokenizers` crate doesn't re-export training. See [Features not in v1](not-in-v1#building-and-training).
+- **Training**: The `tokenizers` crate doesn't re-export training. See the [roadmap](roadmap#building-and-training).
 
 ## JavaScript changes
 

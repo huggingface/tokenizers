@@ -48,7 +48,7 @@
 //! built it is read-only: getters, `encode` and `decode`, but no setters, no `save`, and no
 //! `from_pretrained` constructor. Upgrading a config written by an older version is `tk-convert`'s
 //! one remaining job (`canonicalize_file`, re-exported by the `tokenizers` umbrella crate). See
-//! [Features not in v1](https://huggingface.co/docs/tokenizers/not-in-v1) for what is missing.
+//! the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for what is missing.
 //!
 //! Training is not part of this crate either: it lives in `tk-train`, which the `tokenizers`
 //! umbrella crate re-exports behind its `train` feature.

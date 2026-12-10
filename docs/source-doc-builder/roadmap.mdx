@@ -1,0 +1,43 @@
+# Roadmap
+
+Tokenizers v1 doesn't ship every feature of `0.x` yet. This page lists what's missing, which bindings it affects, whether it's planned, and what to do in the meantime. It's for anyone upgrading from `0.x` or checking whether v1 covers their use case.
+
+For APIs that were renamed or moved rather than removed, see [Migrating to Tokenizers v1](migration).
+
+## Encoding
+
+| Feature | Bindings | Status | What to do in the meantime |
+| --- | --- | --- | --- |
+| Offsets and alignment: `Encoding.offsets`, `word_ids`, `sequence_ids`, `char_to_token` | All | Planned | Use `tokenizers` `0.23` when you need to map tokens back to the text. |
+| Truncation with `stride`, and the overflowing tokens it produces | All | Planned | Split long texts into windows before encoding, or use `0.23`. |
+| BPE dropout | All | Not decided | A `tokenizer.json` with a `dropout` above `0` fails to load. Set `dropout` to `null` to encode without it. |
+| Unigram sampling (subword regularization) | All | Not decided | Unigram always returns its best segmentation. |
+
+## Decoding
+
+| Feature | Bindings | Status | What to do in the meantime |
+| --- | --- | --- | --- |
+| `DecodeStream` | JavaScript, WebAssembly | Not decided | Decode the full list of ids again after each new token. Python and Rust have [`DecodeStream`](guides/decoding#stream-decoded-output-decodestream). |
+
+## Building and training
+
+| Feature | Bindings | Status | What to do in the meantime |
+| --- | --- | --- | --- |
+| Training (`tokenizers.trainers`, `Tokenizer.train`) | Python | Planned | Train with `0.23` and load the saved `tokenizer.json` in v1, which upgrades it on load. |
+| Training | JavaScript | Not decided | Train with `0.23` in Python, as above. |
+| Training | Rust | Not decided | Use the [`tk-train`](https://docs.rs/tk-train) crate. Its API is unstable, and the `tokenizers` crate doesn't re-export it. |
+| Loading a model from its own files (`vocab.json` and `merges.txt`, `vocab.txt`) with `from_file` | All | Not decided | Pass the vocabulary and merges to the model's constructor in Python, or convert the files to a `tokenizer.json` with `0.23`. |
+| Editing a tokenizer in code: `Tokenizer::new`, component setters, `add_tokens`, `save` | Rust | Not decided | Rust's `Tokenizer` is read-only once loaded. Edit it in Python and [save it](guides/build), or edit the `tokenizer.json`. `tokenizers::to_json` writes a loaded tokenizer back out. |
+
+## Planned additions
+
+These are new in v1, not features of `0.x`:
+
+- Overriding `role_to_token` from Python.
+- Batch encoding that returns zero-copy views on the encoded ids.
+- C bindings for loading, encoding and decoding.
+
+## Next steps
+
+- Upgrade your code with [Migrating to Tokenizers v1](migration).
+- Edit a tokenizer in Python with [Build and edit a custom tokenizer](guides/build).

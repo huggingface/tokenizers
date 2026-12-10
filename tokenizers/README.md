@@ -82,10 +82,10 @@ tokenizers = { version = "1.0.0-rc.5", default-features = false, features = ["bp
 | `http` | no | Loads `tokenizer.json` directly from the Hugging Face Hub (`from_pretrained`). |
 | `regex` | no | A regex engine (`fancy-regex`) for `Split` and `Replace` regex patterns that the built-in pre-tokenizer does not cover. Without it, those configs fail at load. Plain-string patterns work either way. |
 
-### Features not in v1
+### Roadmap
 
 [`Tokenizer`] is read-only once loaded, and some `0.x` features such as offsets and training
-are missing. See [Features not in v1](https://huggingface.co/docs/tokenizers/not-in-v1) for the full list and what to do instead.
+are missing. See the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for the full list, what is planned, and what to do in the meantime.
 
 ### Tokenization example
 

@@ -22,7 +22,7 @@ Our goal with `tokenizers` is to develop and maintain the industry's standard to
 
 ### Release candidate: v1.0.0.rc.x
 
-As we are switching from 0.23 to v1.0.0, the current library does not ship all features. See [Features not in v1](https://huggingface.co/docs/tokenizers/not-in-v1) for what is missing and what to do instead.
+As we are switching from 0.23 to v1.0.0, the current library does not ship all features. See the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for what is missing, what is planned, and what to do in the meantime.
 We will publish a blog about what breaking changes we introduced. We strived to keep them as small as possible.
 
 
