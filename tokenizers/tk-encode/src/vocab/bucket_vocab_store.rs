@@ -136,7 +136,7 @@ pub(crate) fn key_and_hash(word: &[u8]) -> (u64, u64) {
 /// injective per arm, and the arms' key spaces are disjoint by construction, so comparing keys makes
 /// equal keys mean equal words.
 ///
-/// A slot the build never wrote holds [`VACANT_KEY`], which no word has.
+/// A slot the build never wrote holds [`Entry::default`], whose key no word packs to.
 ///
 /// TODO: let's detail the single load design, the key mask, the INLINE_KEY_BYTES etc
 #[derive(Clone, Copy, Debug)]
@@ -154,12 +154,18 @@ const _: () = assert!(size_of::<Entry>() == 16);
 const _: () = assert!(core::mem::offset_of!(Entry, key) == 0);
 const _: () = assert!(core::mem::offset_of!(Entry, id) == 8);
 
-/// The key of a slot that holds no token. A key carries the word's length in its top byte, so the
-/// empty word is 0 and every other word is at least `1 << 56`: nothing packs to 1.
-///
-/// Not 0, and not `span.len == 0` either: both are true of the empty string, which is a token of
-/// `openai/whisper-*` (id 50256).
+/// The key of an empty slot. A key's top byte holds the word's length, so `""` packs to 0 and
+/// every other word packs to at least `1 << 56`.
 const VACANT_KEY: u64 = 1;
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            key: VACANT_KEY,
+            id: 0,
+        }
+    }
+}
 
 /// The layout `key_and_hash` builds, spelled out for the tests to check against: the low `len` bytes
 /// of the word (`KEY_MASK[len]` of them), with `len` itself in the top byte.
@@ -286,9 +292,7 @@ impl BucketVocabStore {
         let mphf = Mphf::new(&unique_entries.into_keys().collect::<Vec<u64>>(), params);
 
         // FastPtrHash is non-minimal: `index()` may return a slot up to `max_index()` (>= n),
-        // so `entries` must be sized to cover the whole slot range. Slots never written by the
-        // build loop keep `VACANT_KEY` (phantom/padding slots), which no lookup matches and
-        // `occupied` skips.
+        // so `entries` must be sized to cover the whole slot range.
         let n_slots = mphf.max_index();
 
         // 4. Place each token at its MPHF slot; build the slab and the id->slot reverse table.
@@ -299,11 +303,7 @@ impl BucketVocabStore {
             .max()
             .unwrap_or(0);
         let mut bytes = Vec::with_capacity(total);
-        let vacant = Entry {
-            key: VACANT_KEY,
-            id: 0,
-        };
-        let mut entries = vec![vacant; n_slots];
+        let mut entries = vec![Entry::default(); n_slots];
         let mut spans = vec![Span::default(); n_slots];
         let mut id_to_slot = vec![u32::MAX; id_space];
         for (s, id) in &tokens {
@@ -628,8 +628,7 @@ mod tests {
         assert_eq!(bytes, vec![(b"hi".to_vec(), 0), (b"yo".to_vec(), 1)]);
     }
 
-    /// `""` is a token of `openai/whisper-*` (id 50256). It has no bytes and its key is 0, which a
-    /// slot the build never wrote must not look like.
+    /// `openai/whisper-*` has `""` in its vocabulary, at id 50256.
     #[test]
     fn the_empty_token_is_not_a_vacant_slot() {
         let tokens = vec![(b"a".to_vec(), 0), (Vec::new(), 1), (b"b".to_vec(), 2)];
@@ -640,7 +639,7 @@ mod tests {
         assert_eq!(bytes, tokens);
         assert_eq!(with.content().len(), 3);
 
-        // Small stores have vacant slots, and in several of these the empty word lands on one.
+        // Small stores have empty slots, and `""` hashes to one in several of them.
         for n in 1..=64u32 {
             let tokens = (0..n).map(|id| (format!("t{id}").into_bytes(), id));
             let without = BucketVocabStore::build(tokens.collect()).unwrap();

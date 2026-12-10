@@ -373,8 +373,7 @@ fn a_unigram_model_keeps_its_scores_and_unk() {
     assert_eq!(vocab[0][1].to_string(), "0.0");
 }
 
-/// `openai/whisper-*` has `""` in its vocabulary (id 50256). Left out, the file read back with
-/// one entry fewer and `<|endoftext|>` moved.
+/// `openai/whisper-*` has `""` in its vocabulary, at id 50256.
 #[test]
 fn a_bpe_vocab_keeps_its_empty_token() {
     let vocab = r#"{"a": 0, "b": 1, "": 2, "ab": 3}"#;
