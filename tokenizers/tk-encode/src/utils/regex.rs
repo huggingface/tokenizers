@@ -6,6 +6,8 @@
 #[cfg(feature = "fancy-regex")]
 mod fancy_regex;
 #[cfg(feature = "fancy-regex")]
+mod oniguruma_compat;
+#[cfg(feature = "fancy-regex")]
 pub use self::fancy_regex::SysRegex;
 #[cfg(not(feature = "fancy-regex"))]
 mod no_regex;
@@ -39,8 +41,8 @@ impl<S: Into<String>> From<S> for RegexPattern {
 ///
 /// Releases up to 0.23 compiled every regex with Oniguruma. fancy-regex reads a few constructs
 /// differently: `\d{3}+` repeats `\d{3}` in Oniguruma and is possessive in fancy-regex.
-/// [`RegexSyntax::Oniguruma`] compiles the pattern in fancy-regex's Oniguruma mode, which reads
-/// those constructs as Oniguruma does. `^` and `$` match at every line, as in Oniguruma.
+///
+/// [`RegexSyntax::Oniguruma`] compiles the pattern in fancy-regex's Oniguruma mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RegexSyntax {

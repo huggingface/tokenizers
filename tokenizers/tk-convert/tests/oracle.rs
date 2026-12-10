@@ -34,9 +34,9 @@
 //! hyperclovax-seed-text-instruct-0.5b is byte-level BPE with single-character multi-byte vocab
 //! entries (`무`, `초`, `중`) that no merge sequence can reach (`ignore_merges = false`).
 //!
-//! ernie-5.5-flash-base, wemm-embedding-2b, laguna-xs-2 and llm-jp-3-150m ship regexes written
-//! for Oniguruma: a stacked quantifier, `$`, and lookarounds that hit fancy-regex's backtrack
-//! limit on long documents.
+//! ernie-5.5-flash-base, wemm-embedding-2b, tiny-cohere2, laguna-xs-2 and llm-jp-3-150m ship
+//! regexes written for Oniguruma: a stacked quantifier, `$`, `\b`, and lookarounds that hit
+//! fancy-regex's backtrack limit on long documents.
 //!
 //! Decode is fed the release's *own* ids, so it is judged on decode alone even where encode
 //! legitimately diverges.
@@ -137,6 +137,9 @@ const TEXTS: &[&str] = &[
     "Population: 1234567",
     // WeMM replaces a newline at the end of a line.
     "a\n\nb",
+    // Oniguruma's `\w` takes `²` and not the zero-width joiner, which moves Cohere's `\b`.
+    "1234² 5678",
+    "x1234\u{200d}5",
     "的件",
     // hyperclovax-seed-text-instruct-0.5b has unreachable single-character 3-byte Korean vocab entries.
     "△고추 △무 △배추",
@@ -577,6 +580,14 @@ fn wemm_embedding_2b() {
     assert_matches_released(
         "tencent/WeMM-Embedding-2B",
         "fixtures/models/wemm-embedding-2b.json",
+    );
+}
+
+#[test]
+fn tiny_cohere2() {
+    assert_matches_released(
+        "trl-internal-testing/tiny-Cohere2ForCausalLM",
+        "fixtures/models/tiny-cohere2.json",
     );
 }
 

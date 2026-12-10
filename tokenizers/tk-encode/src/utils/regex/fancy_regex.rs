@@ -1,6 +1,8 @@
 use fancy_regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::error::Error;
 
+use super::oniguruma_compat;
 use crate::utils::{RegexPattern, RegexSyntax};
 
 // A search that finds no match counts about two backtracks per byte it scans, and the default
@@ -24,7 +26,13 @@ impl SysRegex {
     }
 
     pub fn new(regex: &RegexPattern) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
-        let mut builder = RegexBuilder::new(&regex.pattern);
+        let pattern = match regex.syntax {
+            RegexSyntax::FancyRegex => Cow::Borrowed(regex.pattern.as_str()),
+            RegexSyntax::Oniguruma => {
+                Cow::Owned(oniguruma_compat::rewrite_word_class(&regex.pattern))
+            }
+        };
+        let mut builder = RegexBuilder::new(&pattern);
         builder.backtrack_limit(BACKTRACK_LIMIT);
         if regex.syntax == RegexSyntax::Oniguruma {
             builder.oniguruma_mode(true).multi_line(true);
