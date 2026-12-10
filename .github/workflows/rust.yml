@@ -19,7 +19,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macOS-latest]
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+          - os: macOS-latest
+          # The release builds i686 Linux wheels, the one target where a `u64` is 4-byte aligned.
+          # The x86_64 runner runs i686 binaries, so the tests run there too.
+          - os: ubuntu-latest
+            target: i686-unknown-linux-gnu
     defaults:
       run:
         working-directory: tokenizers
@@ -30,12 +37,21 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
+
+      # `alloca` and `onig_sys` compile C, which needs the 32-bit libc and gcc's `-m32`.
+      - name: Select the cross target
+        if: matrix.target
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-multilib
+          echo "CARGO_BUILD_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
 
       - name: Cache cargo registry / git / target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           workspaces: tokenizers
           shared-key: rust-build
+          key: ${{ matrix.target }}
           # Skip caching ~/.cargo/bin — earlier runs left a stale
           # rustup-init binary masquerading as `cargo`, breaking the
           # build step on macOS. The cargo toolchain is reinstalled by
@@ -76,7 +92,7 @@ jobs:
       # first; the raw `cargo test` this used to run skipped that and only worked because those
       # fixtures came from a live Hub fetch at the time.
       - name: Run the release-crate oracle
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && !matrix.target
         shell: bash
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -153,27 +169,6 @@ jobs:
 
       - name: Lint with RustFmt
         run: cargo fmt --all -- --check
-
-  # The release builds i686 Linux wheels, the one target where a `u64` is 4-byte aligned.
-  i686:
-    permissions:
-      contents: read
-    name: Check i686 Linux
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tokenizers
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Install Rust Stable
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
-        with:
-          toolchain: stable
-          targets: i686-unknown-linux-gnu
-
-      - name: Check
-        run: cargo check -p tokenizers -p tk-train --target i686-unknown-linux-gnu
 
   readme:
     permissions:
