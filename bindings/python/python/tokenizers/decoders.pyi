@@ -2,10 +2,7 @@
 # Regenerate with `make stubs` in bindings/python.
 
 from collections.abc import Sequence as Sequence2
-from typing import Any, final
-
-from numpy import integer
-from numpy.typing import NDArray
+from typing import final
 
 from . import CompiledTokenizer, Component, Encoding, Regex
 
@@ -64,7 +61,11 @@ class DecodeStream:
     One character can span several tokens, so `step` returns `None` until the character is
     complete.
 
+    Prefer `CompiledTokenizer.decode_stream()` as a shorthand for `DecodeStream(compiled, ...)`.
+
     Args:
+        tokenizer: CompiledTokenizer
+            The tokenizer that decodes the ids.
         ids: list[int] | None
             The prompt ids that come before the stream. `step` decodes them as context, but
             never returns their text.
@@ -74,22 +75,23 @@ class DecodeStream:
     Example::
 
         >>> from tokenizers import Tokenizer
-        >>> from tokenizers.decoders import DecodeStream
-        >>> tokenizer = Tokenizer.from_pretrained("gpt2").compile()
-        >>> stream = DecodeStream()
-        >>> for id in tokenizer.encode("Hello, streaming world!").ids:
-        ...     print(stream.step(tokenizer, id) or "", end="")
+        >>> compiled = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B").compile()
+        >>> stream = compiled.decode_stream()
+        >>> for id in compiled.encode("Hello, streaming world!").ids:
+        ...     print(stream.step(id) or "", end="")
     """
     def __new__(
-        cls, /, ids: Encoding | Sequence2[int] | NDArray[integer[Any]] | None = None, skip_special_tokens: bool = False
+        cls,
+        /,
+        tokenizer: CompiledTokenizer,
+        ids: Encoding | Sequence2[int] | None = None,
+        skip_special_tokens: bool = False,
     ) -> DecodeStream: ...
-    def step(self, /, tokenizer: CompiledTokenizer, id: int | Sequence2[int]) -> str | None:
+    def step(self, /, id: int | Sequence2[int]) -> str | None:
         """
         Adds the next id, or several ids, to the stream and returns the new text.
 
         Args:
-            tokenizer: CompiledTokenizer
-                The tokenizer that decodes the ids.
             id: int | list[int]
                 The next id, or a list of the next ids.
 

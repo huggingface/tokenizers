@@ -1,5 +1,5 @@
-//! The normalizer half of the pipeline: the [`Normalizer`] trait, the
-//! [`PipelineNormalizer`] enum of concrete steps, and the chain that runs them.
+//! The normalizer half of the pipeline: the [`Normalize`] trait, the
+//! [`Normalizer`] enum of concrete steps, and the chain that runs them.
 
 use std::borrow::Cow;
 
@@ -11,22 +11,20 @@ use crate::normalizers::{
     unicode::{NFC, NFD, NFKC, NFKD, Nmt},
 };
 use crate::normalizers::{
-    byte_level::ByteLevel as ByteLevelNormalizer, metaspace::MetaspaceNormalizer, prepend::Prepend,
-    replace::Replace, strip::Strip, utils::Lowercase,
+    byte_level::ByteLevel as ByteLevelNormalizer, prepend::Prepend, replace::Replace, strip::Strip,
+    utils::Lowercase,
 };
 use crate::tokenizer::Result;
 
-pub trait Normalizer {
-    /// `offset` is where `input` starts in its sequence, in bytes. It is 0 when `input` opens the
-    /// sequence, which is what `Metaspace` with `prepend: "first"` acts on.
-    fn normalize<'a>(&self, input: &'a str, offset: usize) -> Result<Cow<'a, str>>;
+/// Rewrites a text before it is split into pre-tokens. Every normalizer implements it.
+pub trait Normalize {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>>;
 }
 
-/// One normalization step of a [`PipelineTokenizer`].
+/// One normalization step of a [`Tokenizer`].
 #[derive(Debug)]
-pub enum PipelineNormalizer {
-    /// This used to be a pretokenizer, it makes more sense as a normalizer.
-    Metaspace(MetaspaceNormalizer),
+#[non_exhaustive]
+pub enum Normalizer {
     Replace(Replace),
     Prepend(Prepend),
     Strip(Strip),
@@ -51,7 +49,7 @@ pub enum PipelineNormalizer {
 }
 
 // This replaces the previous normalizer sequence.
-pub struct NormalizerChain<'a>(pub &'a [PipelineNormalizer]);
+pub struct NormalizerChain<'a>(pub &'a [Normalizer]);
 
 /// Runs `normalizers` in order, each one seeing what the one before it produced.
 ///
@@ -62,18 +60,14 @@ pub struct NormalizerChain<'a>(pub &'a [PipelineNormalizer]);
 /// The next normalizer may hand back a borrow of that locally owned [`String`], and that borrow cannot outlive the `String`.
 ///
 /// Text no normalizer touches is never copied: it stays a borrow of `input` throughout.
-pub fn normalize_all<'a, N: Normalizer>(
-    normalizers: &[N],
-    input: &'a str,
-    offset: usize,
-) -> Result<Cow<'a, str>> {
+pub fn normalize_all<'a, N: Normalize>(normalizers: &[N], input: &'a str) -> Result<Cow<'a, str>> {
     let mut cow: Cow<'a, str> = Cow::Borrowed(input);
     for normalizer in normalizers {
         cow = match cow {
             // Still `input` itself, which outlives us: pass it straight on.
-            Cow::Borrowed(s) => normalizer.normalize(s, offset)?,
+            Cow::Borrowed(s) => normalizer.normalize(s)?,
             Cow::Owned(s) => {
-                let out = match normalizer.normalize(&s, offset)? {
+                let out = match normalizer.normalize(&s)? {
                     // Rewritten again: keep the new `String`, drop ours.
                     Cow::Owned(o) => Some(o),
                     // Handed `s` back untouched: keep the `String` we already own.
@@ -88,37 +82,36 @@ pub fn normalize_all<'a, N: Normalizer>(
     Ok(cow)
 }
 
-impl Normalizer for NormalizerChain<'_> {
-    fn normalize<'a>(&self, input: &'a str, offset: usize) -> Result<Cow<'a, str>> {
-        normalize_all(self.0, input, offset)
+impl Normalize for NormalizerChain<'_> {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
+        normalize_all(self.0, input)
     }
 }
 
-impl Normalizer for PipelineNormalizer {
-    fn normalize<'a>(&self, input: &'a str, offset: usize) -> Result<Cow<'a, str>> {
+impl Normalize for Normalizer {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         match self {
-            Self::Metaspace(normalizer) => normalizer.normalize(input, offset),
-            Self::Replace(normalizer) => normalizer.normalize(input, offset),
-            Self::Prepend(normalizer) => normalizer.normalize(input, offset),
-            Self::Strip(normalizer) => normalizer.normalize(input, offset),
-            Self::Lowercase(normalizer) => normalizer.normalize(input, offset),
-            Self::ByteLevel(normalizer) => normalizer.normalize(input, offset),
+            Self::Replace(normalizer) => normalizer.normalize(input),
+            Self::Prepend(normalizer) => normalizer.normalize(input),
+            Self::Strip(normalizer) => normalizer.normalize(input),
+            Self::Lowercase(normalizer) => normalizer.normalize(input),
+            Self::ByteLevel(normalizer) => normalizer.normalize(input),
             #[cfg(feature = "normalizers")]
-            Self::Bert(normalizer) => normalizer.normalize(input, offset),
+            Self::Bert(normalizer) => normalizer.normalize(input),
             #[cfg(feature = "normalizers")]
-            Self::StripAccents(normalizer) => normalizer.normalize(input, offset),
+            Self::StripAccents(normalizer) => normalizer.normalize(input),
             #[cfg(feature = "normalizers")]
-            Self::NFC(normalizer) => normalizer.normalize(input, offset),
+            Self::NFC(normalizer) => normalizer.normalize(input),
             #[cfg(feature = "normalizers")]
-            Self::NFD(normalizer) => normalizer.normalize(input, offset),
+            Self::NFD(normalizer) => normalizer.normalize(input),
             #[cfg(feature = "normalizers")]
-            Self::NFKC(normalizer) => normalizer.normalize(input, offset),
+            Self::NFKC(normalizer) => normalizer.normalize(input),
             #[cfg(feature = "normalizers")]
-            Self::NFKD(normalizer) => normalizer.normalize(input, offset),
+            Self::NFKD(normalizer) => normalizer.normalize(input),
             #[cfg(feature = "normalizers")]
-            Self::Nmt(normalizer) => normalizer.normalize(input, offset),
+            Self::Nmt(normalizer) => normalizer.normalize(input),
             #[cfg(feature = "normalizers")]
-            Self::Precompiled(normalizer) => normalizer.normalize(input, offset),
+            Self::Precompiled(normalizer) => normalizer.normalize(input),
         }
     }
 }

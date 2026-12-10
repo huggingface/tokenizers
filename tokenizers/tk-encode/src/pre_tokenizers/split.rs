@@ -1,3 +1,4 @@
+use crate::RegexPattern;
 use crate::pipeline;
 use crate::utils::{Grammar, SysRegex, recognize};
 use bitcannon::literal::Literal;
@@ -9,11 +10,12 @@ use crate::tokenizer::{
 
 /// Represents the different patterns that `Split` can use
 ///
-/// Written down externally tagged: `{"String":"..."}` / `{"Regex":"..."}`.
+/// Written down as `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SplitPattern {
     String(String),
-    Regex(String),
+    Regex(RegexPattern),
 }
 
 impl From<String> for SplitPattern {
@@ -30,7 +32,7 @@ impl From<&str> for SplitPattern {
 
 /// How a [`Split`] looks for its pattern.
 #[derive(Debug)]
-pub enum Search {
+pub(crate) enum Search {
     /// A plain string, scanned for directly — no regex engine involved, so this works in every build.
     Literal(Literal),
     /// A real regex, which needs the system backend (the `fancy-regex` feature).
@@ -50,7 +52,7 @@ pub struct Split {
     pub pattern: SplitPattern,
     /// How the pattern is found. A plain string never needs a backend; a regex does, unless it is one
     /// of the GPT patterns the native FSM below covers.
-    pub search: Search,
+    pub(crate) search: Search,
     pub behavior: SplitDelimiterBehavior,
     pub invert: bool,
     /// Native `bitcannon` FSM for a recognized GPT regex (gpt2 / cl100k-Llama-3 / o200k), used on the
@@ -82,7 +84,7 @@ impl Split {
         let pattern: SplitPattern = pattern.into();
         let fsm = match &pattern {
             SplitPattern::String(_) => None,
-            SplitPattern::Regex(r) => recognize(r),
+            SplitPattern::Regex(r) => recognize(&r.pattern),
         };
         let search = match &pattern {
             SplitPattern::String(s) => Search::Literal(Literal::new(s.as_bytes())?),
@@ -112,6 +114,8 @@ impl Split {
     /// and a member of a composition the pipeline runs as a single native pass -- deepseek's three
     /// regexes are individually unrecognised but never individually run, so `Split::new` would
     /// reject them. A literal pattern is searched for directly and never needed an engine either.
+    // Public for tk-serialize's reader.
+    #[doc(hidden)]
     pub fn native(
         pattern: SplitPattern,
         behavior: SplitDelimiterBehavior,
@@ -119,7 +123,7 @@ impl Split {
     ) -> Result<Self> {
         let fsm = match &pattern {
             SplitPattern::String(_) => None,
-            SplitPattern::Regex(r) => recognize(r),
+            SplitPattern::Regex(r) => recognize(&r.pattern),
         };
         let search = match &pattern {
             SplitPattern::String(s) => Search::Literal(Literal::new(s.as_bytes())?),
@@ -134,19 +138,14 @@ impl Split {
         })
     }
 
-    /// The native FSM family this pattern was recognised as, if any.
-    pub fn grammar(&self) -> Option<Grammar> {
-        self.fsm
-    }
-
     /// Pipeline canonicalization. A recognized whole-covering GPT regex shipped
     /// as `(invert=true, behavior=Removed)` — the tiktoken-conversion convention
     /// used by cl100k/o200k — is byte-exactly equivalent to `(invert=false,
     /// Isolated)`, the form the native FSM fast path requires (the inverted match
     /// set is the gaps, and these patterns leave no gaps). Rewrite to it so
     /// cl100k/o200k route to `fsm_cl100k`/`fsm_o200k` instead of the SysRegex fallback.
-    // `pub` because the `PreTokenizerWrapper` -> `PipelinePreTokenizer` lowering, which is the only
-    // caller, lives in `tk-convert`.
+    // Public for tk-serialize's reader.
+    #[doc(hidden)]
     pub fn canonicalized_for_pipeline(self) -> Result<Self> {
         use crate::tokenizer::SplitDelimiterBehavior::{Isolated, Removed};
         if self.fsm.is_some() && self.invert && self.behavior == Removed {
@@ -161,8 +160,9 @@ impl Split {
 // grammar, see "What the spans guarantee" in its docs. The search route forwards the offsets of
 // `Pattern::find_matches` through `pipeline::split_matches`, and every `Pattern` here reports
 // boundaries: a regex matches on a `&str`, and `Literal` holds the bytes of a `&str` pattern, which
-// well-formed UTF-8 can only contain starting and ending on a boundary.
-unsafe impl pipeline::PreTokenizer for Split {
+// well-formed UTF-8 can only contain starting and ending on a boundary. No span is reversed:
+// `SysRegex::find_iter` errors on a match that is reversed or overlaps the previous one.
+unsafe impl pipeline::PreTokenize for Split {
     fn pre_tokenize(
         &self,
         text: &str,
@@ -217,13 +217,13 @@ mod tests {
 
         for pattern in DEEPSEEK_PATTERNS {
             let split = Split::native(
-                SplitPattern::Regex(pattern.to_string()),
+                SplitPattern::Regex(pattern.into()),
                 SplitDelimiterBehavior::Isolated,
                 false,
             )
             .expect("native must not need a regex backend");
             assert!(
-                split.grammar().is_none(),
+                split.fsm.is_none(),
                 "deepseek's patterns are not individually FSM-recognised"
             );
         }
@@ -233,7 +233,7 @@ mod tests {
         for pattern in DEEPSEEK_PATTERNS {
             assert!(
                 Split::new(
-                    SplitPattern::Regex(pattern.to_string()),
+                    SplitPattern::Regex(pattern.into()),
                     SplitDelimiterBehavior::Isolated,
                     false,
                 )
@@ -244,12 +244,12 @@ mod tests {
 
         // A recognised pattern still reports its family, so a caller can route it natively.
         let gpt2 = Split::native(
-            SplitPattern::Regex(bitcannon::regexes::GPT2.to_string()),
+            SplitPattern::Regex(bitcannon::regexes::GPT2.into()),
             SplitDelimiterBehavior::Isolated,
             false,
         )
         .unwrap();
-        assert_eq!(gpt2.grammar(), Some(Grammar::Gpt2));
+        assert_eq!(gpt2.fsm, Some(Grammar::Gpt2));
     }
 
     #[cfg(feature = "fancy-regex")]
@@ -265,7 +265,7 @@ mod tests {
         let pretok = Split::new(pattern, behavior, invert).unwrap();
         let mut scratch = pipeline::PreTokenizerScratch::default();
         let mut splits = Vec::with_capacity(text.len() / 5);
-        crate::pipeline::PreTokenizer::pre_tokenize(&pretok, text, &mut scratch, &mut splits)
+        crate::pipeline::PreTokenize::pre_tokenize(&pretok, text, &mut scratch, &mut splits)
             .unwrap();
         splits
             .iter()

@@ -4,22 +4,23 @@
 use super::needs_feature;
 use super::unsupported;
 use crate::json::Json;
-use tk_encode::pipeline::PipelinePreTokenizer;
-use tk_encode::pre_tokenizers::bert::BertPreTokenizer;
-use tk_encode::pre_tokenizers::delimiter::CharDelimiterSplit;
-use tk_encode::pre_tokenizers::digits::Digits;
-use tk_encode::pre_tokenizers::fixed_length::FixedLength;
-use tk_encode::pre_tokenizers::punctuation::Punctuation;
-use tk_encode::pre_tokenizers::sequence::PipelineSequence;
-use tk_encode::pre_tokenizers::split::{Split as SplitPretok, SplitPattern};
+use tk_encode::pipeline::PreTokenizer;
+use tk_encode::pre_tokenizers::BertPreTokenizer;
+use tk_encode::pre_tokenizers::CharDelimiterSplit;
+use tk_encode::pre_tokenizers::Digits;
+use tk_encode::pre_tokenizers::FixedLength;
+use tk_encode::pre_tokenizers::Punctuation;
+use tk_encode::pre_tokenizers::Sequence;
 #[cfg(feature = "unicode-scripts")]
-use tk_encode::pre_tokenizers::unicode_scripts::UnicodeScripts;
-use tk_encode::pre_tokenizers::whitespace::{Whitespace, WhitespaceSplit};
-use tk_encode::tokenizer::{Result, SplitDelimiterBehavior};
+use tk_encode::pre_tokenizers::UnicodeScripts;
+use tk_encode::pre_tokenizers::{Split as SplitPretok, SplitPattern};
+use tk_encode::pre_tokenizers::{Whitespace, WhitespaceSplit};
+use tk_encode::{RegexPattern, RegexSyntax};
+use tk_encode::{Result, SplitDelimiterBehavior};
 
-pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PipelinePreTokenizer> {
+pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PreTokenizer> {
     let Some(cfg) = cfg else {
-        return Ok(PipelinePreTokenizer::None);
+        return Ok(PreTokenizer::None);
     };
     let kind = cfg
         .type_tag()
@@ -37,13 +38,13 @@ pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PipelinePreTo
         for member in members {
             built.push(read_one_pre_tokenizer(member)?);
         }
-        return Ok(PipelinePreTokenizer::Sequence(PipelineSequence::new(built)));
+        return Ok(PreTokenizer::Sequence(Sequence::new(built)));
     }
 
     read_one_pre_tokenizer(cfg)
 }
 
-fn read_one_pre_tokenizer(cfg: &Json<'_>) -> Result<PipelinePreTokenizer> {
+fn read_one_pre_tokenizer(cfg: &Json<'_>) -> Result<PreTokenizer> {
     let kind = cfg
         .type_tag()
         .ok_or_else(|| unsupported("a pre-tokenizer with no `type`"))?;
@@ -52,12 +53,12 @@ fn read_one_pre_tokenizer(cfg: &Json<'_>) -> Result<PipelinePreTokenizer> {
     Ok(match kind {
         "Metaspace" => return Err(unsupported("a `Metaspace` pre-tokenizer")),
         "ByteLevel" => return Err(unsupported("a `ByteLevel` pre-tokenizer")),
-        "Split" => PipelinePreTokenizer::Split(read_split(cfg)?),
-        "Whitespace" => PipelinePreTokenizer::Whitespace(Whitespace),
-        "WhitespaceSplit" => PipelinePreTokenizer::WhitespaceSplit(WhitespaceSplit),
-        "BertPreTokenizer" => PipelinePreTokenizer::Bert(BertPreTokenizer),
+        "Split" => PreTokenizer::Split(read_split(cfg)?),
+        "Whitespace" => PreTokenizer::Whitespace(Whitespace),
+        "WhitespaceSplit" => PreTokenizer::WhitespaceSplit(WhitespaceSplit),
+        "BertPreTokenizer" => PreTokenizer::Bert(BertPreTokenizer),
         #[cfg(feature = "unicode-scripts")]
-        "UnicodeScripts" => PipelinePreTokenizer::UnicodeScripts(UnicodeScripts::new()),
+        "UnicodeScripts" => PreTokenizer::UnicodeScripts(UnicodeScripts::new()),
         #[cfg(not(feature = "unicode-scripts"))]
         "UnicodeScripts" => {
             return Err(needs_feature(
@@ -65,8 +66,8 @@ fn read_one_pre_tokenizer(cfg: &Json<'_>) -> Result<PipelinePreTokenizer> {
                 "unicode-scripts",
             ));
         }
-        "Digits" => PipelinePreTokenizer::Digits(Digits::new(b("individual_digits", false))),
-        "Punctuation" => PipelinePreTokenizer::Punctuation(Punctuation::new(read_behavior(
+        "Digits" => PreTokenizer::Digits(Digits::new(b("individual_digits", false))),
+        "Punctuation" => PreTokenizer::Punctuation(Punctuation::new(read_behavior(
             cfg,
             SplitDelimiterBehavior::Isolated,
         )?)),
@@ -78,11 +79,11 @@ fn read_one_pre_tokenizer(cfg: &Json<'_>) -> Result<PipelinePreTokenizer> {
                 .ok_or_else(|| -> tk_encode::Error {
                     "CharDelimiterSplit has no `delimiter`".into()
                 })?;
-            PipelinePreTokenizer::Delimiter(CharDelimiterSplit::new(d))
+            PreTokenizer::Delimiter(CharDelimiterSplit::new(d))
         }
         "FixedLength" => {
             let n = cfg.need("FixedLength", "length", Json::as_usize)?;
-            PipelinePreTokenizer::FixedLength(FixedLength::new(n))
+            PreTokenizer::FixedLength(FixedLength::new(n))
         }
 
         other => return Err(unsupported(&format!("the `{other}` pre-tokenizer"))),
@@ -109,8 +110,8 @@ fn read_split(cfg: &Json<'_>) -> Result<SplitPretok> {
     let invert = cfg.field("invert").and_then(Json::as_bool).unwrap_or(false);
     let pattern = if let Some(s) = pattern.field("String").and_then(Json::as_str) {
         SplitPattern::String(s.to_string())
-    } else if let Some(r) = pattern.field("Regex").and_then(Json::as_str) {
-        SplitPattern::Regex(r.to_string())
+    } else if let Some(regex) = pattern.field("Regex") {
+        SplitPattern::Regex(read_regex(regex)?)
     } else {
         return Err("Split `pattern` is neither `String` nor `Regex`".into());
     };
@@ -119,6 +120,24 @@ fn read_split(cfg: &Json<'_>) -> Result<SplitPretok> {
     #[cfg(not(feature = "fancy-regex"))]
     let split = SplitPretok::native(pattern, behavior, invert)?;
     split.canonicalized_for_pipeline()
+}
+
+/// `regex` is the `{"pattern": "...", "syntax": "..."}` of a `{"Regex": ...}` pattern.
+pub(super) fn read_regex(regex: &Json<'_>) -> Result<RegexPattern> {
+    let pattern = regex.field("pattern").and_then(Json::as_str);
+    let syntax = match regex.field("syntax").and_then(Json::as_str) {
+        Some("fancy_regex") => Some(RegexSyntax::FancyRegex),
+        Some("oniguruma") => Some(RegexSyntax::Oniguruma),
+        _ => None,
+    };
+    let (Some(pattern), Some(syntax)) = (pattern, syntax) else {
+        return Err(format!(
+            "a `Regex` pattern must be an object with a `pattern` string and a `syntax` that is \
+             \"oniguruma\" or \"fancy_regex\", got {regex:?}"
+        )
+        .into());
+    };
+    Ok(RegexPattern::new(pattern.to_string(), syntax))
 }
 
 fn read_behavior(

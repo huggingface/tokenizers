@@ -1,0 +1,63 @@
+# Rust features and binary size
+
+Tokenizers is built to scale from multi-core inference servers down to compact edge binaries. This
+guide shows how to shrink a Rust binary with Cargo feature flags, how to drop legacy file support
+from a build, and which SIMD kernels each CPU target uses.
+
+## Rust binary footprint and Cargo features
+
+The core inference engine (`tk-encode`) and canonical JSON reader (`tk-serialize`) have **zero `serde` dependency** and bake Unicode classification tables directly into compact static arrays (`bitcannon`).
+
+By default, the `tokenizers` crate enables every model and inference feature so any `tokenizer.json` works out of the box. For edge, mobile, or WebAssembly builds where binary size matters, turn off default features and enable only what your target model uses:
+
+```toml
+[dependencies]
+# Minimal BPE-only inference build
+tokenizers = { version = "1.0.0-rc.5", default-features = false, features = ["bpe"] }
+```
+
+> [!TIP]
+> If you compile out a model or component (for example, `wordpiece` or `normalizers`), loading a `tokenizer.json` that requires it fails cleanly at load time rather than silently mis-tokenizing.
+
+### Cargo feature flags
+
+| Feature | Default | What it enables |
+| --- | --- | --- |
+| `bpe` | Yes | Byte-Pair Encoding (`BPE`) model. |
+| `unigram` | Yes | SentencePiece `Unigram` model. |
+| `wordpiece` | Yes | BERT `WordPiece` model. |
+| `wordlevel` | Yes | `WordLevel` dictionary model. |
+| `normalizers` | Yes | Table-backed Unicode normalizers (`NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `BertNormalizer`, `Precompiled`, `StripAccents`, ~150 KB of tables). Simpler normalizers (`Lowercase`, `Strip`, `Prepend`, `Replace`, `ByteLevel`) and piece normalizers (`Metaspace`, `PrefixSpace`) are always built. |
+| `unicode-scripts` | Yes | The `UnicodeScripts` pre-tokenizer. |
+| `parallelism` | Yes | Multi-threaded batch encoding with Rayon. |
+| `serialize` | Yes | Writing a tokenizer back out as JSON (`to_json`). Reading canonical JSON is always built. |
+| `convert` | Yes | Loads older `1.0` `tokenizer.json` files by upgrading them in memory (pulls in `tk-convert` and `serde_json`). Turn off for a smaller, serde-free build that only reads `2.0` files. |
+| `http` | No | Loads `tokenizer.json` directly from the Hugging Face Hub (`from_pretrained`). |
+| `regex` | No | Fallback regex engine (`fancy-regex`) for custom regex patterns in `Split` and `Replace` that aren't covered by `bitcannon`'s built-in grammars. Plain literal patterns work without it. |
+
+### Minimal release builds
+
+A minimal BPE-only build compiled with size optimizations (`opt-level = "z"`, LTO, stripped) is roughly **~325 KB gzipped** on stable Rust. Using nightly Rust with `-Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort` drops panic unwinding and backtrace symbols, bringing the gzipped binary down to roughly **~213 KB**. This trades panic messages for immediate aborts, which works well in embedded or edge environments.
+
+### Drop legacy file support
+
+The `convert` feature is what lets a build read legacy `1.0` `tokenizer.json` files. To drop it, convert your `tokenizer.json` to `2.0` ahead of time, then build without `convert` (for example, `default-features = false, features = ["bpe"]`). This removes `tk-convert` and `serde_json` from your binary, and the loader calls stay the same. See [Convert a file ahead of time](tokenizer-json#convert-a-file-ahead-of-time).
+
+## Hardware acceleration (SIMD)
+
+Every hot kernel in Tokenizers ships a **portable scalar fallback** that is always compiled and acts as the byte-exact correctness oracle. Hardware SIMD kernels accelerate throughput automatically without changing a single output token ID:
+
+| Operation | ARM (`aarch64`) | x86 (`x86_64`) | WebAssembly (`wasm32`) | Portable fallback |
+| --- | --- | --- | --- | --- |
+| Unicode atom classification | NEON (compile-time baseline) | AVX-512 VBMI → SSE4.1/SSSE3 (runtime-detected) | SIMD128 | Scalar |
+| Bitstream block building | NEON | SSE / AVX | N/A | Scalar |
+| Literal & added-token scan | NEON | x86_64 SIMD | N/A | Scalar |
+| Vocab bucket nibble match | NEON | N/A | N/A | Scalar |
+
+On `x86_64`, CPU features are detected at runtime (`is_x86_feature_detected!`), so a single compiled binary automatically picks the fastest available instruction set on any x86-64 CPU since 2008.
+
+## Next steps
+
+- Run Tokenizers in the browser in [WebAssembly in the browser](wasm).
+- Read what the `convert` feature does in [The tokenizer.json format](tokenizer-json).
+- Browse the [Rust API overview](../api/rust).

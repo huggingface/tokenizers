@@ -1,0 +1,101 @@
+# Build and edit a custom tokenizer
+
+In Python, you can assemble a tokenizer from individual components, edit an existing one, add
+tokens, and save the result as a `tokenizer.json`. Read
+[Tokenizer and CompiledTokenizer](compiled-tokenizer) first if you haven't used the two-object API
+yet.
+
+## Assemble a tokenizer from components
+
+A `Tokenizer` is an editable specification. You can either load one from a file or the Hub and tweak it, or assemble one from scratch by passing a [`Model`](../api/python/models) and assigning its pipeline components:
+
+```python
+from tokenizers import Tokenizer, decoders, models, normalizers, piece_normalizers, pre_tokenizers
+
+# 1. Start from a model
+bpe = models.BPE(
+    vocab={
+        "[UNK]": 0,
+        "▁": 1,
+        "h": 2,
+        "u": 3,
+        "g": 4,
+        "s": 5,
+        "▁h": 6,
+        "▁hu": 7,
+        "▁hug": 8,
+        "▁hugs": 9,
+    },
+    merges=[("▁", "h"), ("▁h", "u"), ("▁hu", "g"), ("▁hug", "s")],
+    unk_token="[UNK]",
+)
+tokenizer = Tokenizer(bpe)
+
+# 2. Attach pipeline components: lowercase, mark word starts with "▁", split before each "▁"
+tokenizer.normalizer = normalizers.Lowercase()
+tokenizer.piece_normalizer = piece_normalizers.Metaspace()
+tokenizer.pre_tokenizer = pre_tokenizers.Split("▁", behavior="merged_with_next")
+tokenizer.decoder = decoders.Metaspace()
+
+# 3. Compile into a fast, read-only CompiledTokenizer
+compiled = tokenizer.compile()
+encoding = compiled.encode("Hugs hug")
+print(encoding.ids)                   # [9, 8]
+print(compiled.decode(encoding.ids))  # "hugs hug"
+```
+
+## Share or copy components
+
+Components point to a shared specification object. Assigning the same component to two tokenizers links them, so editing one updates both. Use `copy.deepcopy(...)` when you want an independent copy:
+
+```python
+import copy
+
+# Shared: changing a.normalizer also changes b.normalizer
+b.normalizer = a.normalizer
+
+# Independent: editing one leaves the other untouched
+b.normalizer = copy.deepcopy(a.normalizer)
+```
+
+Copying a whole `Tokenizer` with `copy.copy(tokenizer)` or `copy.deepcopy(tokenizer)` always returns an independent copy (and is cheap even with a large vocabulary).
+
+A `CompiledTokenizer` is a snapshot of the settings at the time you called `compile()`. Call `compile()` again after you edit a tokenizer. See [A compiled tokenizer is a snapshot](compiled-tokenizer#a-compiled-tokenizer-is-a-snapshot).
+
+## Add tokens and special tokens
+
+Register new literal tokens (or special control tokens) with [`Tokenizer.add_tokens`](../api/python/tokenizer#tokenizers.Tokenizer.add_tokens) and [`Tokenizer.add_special_tokens`](../api/python/tokenizer#tokenizers.Tokenizer.add_special_tokens):
+
+```python
+from tokenizers import AddedToken, Tokenizer
+
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+
+# Add special tokens (skipped by default in decode())
+tokenizer.add_special_tokens(["<|doc_start|>", "<|doc_end|>"])
+
+# Add a token with custom matching flags
+tokenizer.add_tokens([
+    AddedToken("MyBrandName", single_word=True, normalized=False),
+])
+
+compiled = tokenizer.compile()
+```
+
+New tokens not already in the model vocabulary receive the next free token IDs when `.compile()` runs.
+
+## Save a tokenizer
+
+Persist your modified tokenizer in the canonical `2.0` `tokenizer.json` format with [`Tokenizer.save`](../api/python/tokenizer#tokenizers.Tokenizer.save) or [`Tokenizer.to_str`](../api/python/tokenizer#tokenizers.Tokenizer.to_str):
+
+```python
+tokenizer.save("my-tokenizer.json", pretty=True)
+
+# Or serialize to a JSON string
+json_str = tokenizer.to_str(pretty=False)
+```
+
+## Next steps
+
+- Learn what each component does in [The tokenization pipeline](pipeline).
+- Browse every component in the [Python API reference](../api/python/models).

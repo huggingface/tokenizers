@@ -23,13 +23,21 @@ The implementation is split across crates (each built on internal engines — `t
 - [`tk_encode`] — inference: the model engines and the full pipeline components
   ([`Normalizer`], [`PreTokenizer`], [`Model`], [`PostProcessor`], [`Decoder`]).
 - `tk_serialize` — the reader: `from_json_file` turns a canonical `tokenizer.json` into a
-  [`pipeline::PipelineTokenizer`], with no serde anywhere.
-- [`tk_convert`] — the upgrade pass: [`canonicalize_file`] rewrites a `tokenizer.json` written by
-  an older version into the canonical form that reader accepts.
-- `tk_train` — Types and traits to train tokenizers (gated by the `train` feature).
+  [`Tokenizer`], with no serde anywhere.
+- `tk_convert` — the upgrade pass (behind the default `convert` feature): `canonicalize_file`
+  rewrites a `tokenizer.json` written by an older version into the canonical form that reader
+  accepts.
 
-This `tokenizers` crate is a thin umbrella that re-exports them so existing `tokenizers::…`
-paths keep working.
+[`Normalizer`]: pipeline::Normalizer
+[`PreTokenizer`]: pipeline::PreTokenizer
+[`Model`]: pipeline::Model
+[`PostProcessor`]: pipeline::PostProcessor
+[`Decoder`]: decoders::Decoder
+
+This `tokenizers` crate re-exports them under `tokenizers::…` and adds single-step loaders:
+[`from_file`], [`from_str`], [`from_bytes`], and (with `http`) `from_pretrained`. By default
+they accept both legacy `1.0` and canonical `2.0` files; disable `convert` for a smaller,
+serde-free build that only reads `2.0`.
 
 ### Using the rust crate
 
@@ -40,14 +48,18 @@ Add it to your `Cargo.toml`:
 tokenizers = "1.0.0"
 ```
 
-The default features cover inference: every model, normalizer and pre-tokenizer, batch encoding
-across threads, and writing a tokenizer back out as JSON.
+The default features cover inference: every model, normalizer and pre-tokenizer,
+multi-threaded batch encoding, automatic `1.0 → 2.0` config upgrades, and writing a tokenizer
+back out as JSON.
 
-Training tokenizers and downloading from the Hugging Face Hub are opt-in:
+Downloading from the Hugging Face Hub is opt-in:
 
 ```toml
-tokenizers = { version = "1.0.0", features = ["train", "http"] }
+tokenizers = { version = "1.0.0", features = ["http"] }
 ```
+
+Training is not in this crate yet, because its API will still change. To train a model,
+depend on the `tk-train` crate (versioned 0.x) directly.
 
 For a smaller build, turn the defaults off and keep only what your `tokenizer.json` needs.
 A config that names a component you compiled out fails at load.
@@ -58,30 +70,31 @@ tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
 
 | Feature | Default | What it turns on |
 |---|---|---|
-| `bpe` | yes | The BPE model. With `train`, the BPE trainer too. |
-| `unigram` | yes | The Unigram model. With `train`, the Unigram trainer too. |
-| `wordpiece` | yes | The WordPiece model. With `train`, the WordPiece trainer too. That trainer runs the BPE one, so it also turns on `bpe`. |
-| `wordlevel` | yes | The WordLevel model. With `train`, the WordLevel trainer too. |
+| `bpe` | yes | The BPE model. |
+| `unigram` | yes | The Unigram model. |
+| `wordpiece` | yes | The WordPiece model. |
+| `wordlevel` | yes | The WordLevel model. |
 | `normalizers` | yes | The normalizers that need Unicode tables: `NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `BertNormalizer`, `Precompiled` and `StripAccents`. The others are always built. |
 | `unicode-scripts` | yes | The `UnicodeScripts` pre-tokenizer. |
 | `parallelism` | yes | Batch encoding across threads, with rayon. |
 | `serialize` | yes | Writing a tokenizer back out as `tokenizer.json` (`to_json`). Reading is always built. |
-| `progressbar` | yes | Progress bars during training. Does nothing without `train`. |
-| `train` | no | The trainers: `Trainer`, `TrainerWrapper` and the `trainers` module. |
-| `esaxx_fast` | no | The C++ suffix array for Unigram training, instead of the pure-Rust one. Turns on `train` and `unigram`. |
-| `parity-aware-bpe` | no | `ParityBpeTrainer`, which trains one BPE vocabulary over several corpora, one per language. Turns on `train` and `bpe`. |
-| `http` | no | `utils::from_pretrained`, which downloads a `tokenizer.json` from the Hugging Face Hub. |
+| `convert` | yes | Loads older `1.0` `tokenizer.json` files by upgrading them in memory (pulls in `tk-convert` and `serde_json`). Turn off for a smaller, serde-free build that only reads `2.0` files. |
+| `http` | no | Loads `tokenizer.json` directly from the Hugging Face Hub (`from_pretrained`). |
 | `regex` | no | A regex engine (`fancy-regex`) for `Split` and `Replace` regex patterns that the built-in pre-tokenizer does not cover. Without it, those configs fail at load. Plain-string patterns work either way. |
 
 ### What rc0 does not have
 
-The `Tokenizer` object model — `Tokenizer::new`, the component setters, `add_tokens`,
-`save`, `from_pretrained`, truncation and padding — is **not** in this release.
-[`pipeline::PipelineTokenizer`] is read-only: it encodes and decodes what a `tokenizer.json`
-describes and has no way to be built up or written back out. See
+The mutable authoring surface — `Tokenizer::new`, the component setters, `add_tokens`, and
+`save` — is **not** in this release. [`Tokenizer`] is read-only once loaded: it encodes and
+decodes what a `tokenizer.json` describes (and can be serialized back out with `to_json`). See
 `REQUIRED_FOR_V1.md` at the repository root for the full list and why each one is deferred.
 
 ### Tokenization example
 
-Read a config and encode with it. The example lives in `tk-serialize`, which is the only crate
-that can compile it.
+```rust
+use tokenizers::{DecodeOptions, EncodeOptions};
+
+let tokenizer = tokenizers::from_file("./tokenizer.json")?;
+let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+let text = tokenizer.decode(encodings[0].ids(), &DecodeOptions::default())?;
+```

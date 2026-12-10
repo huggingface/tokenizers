@@ -276,16 +276,14 @@ impl BpeTables {
 
 #[cfg(test)]
 mod test {
-    use ahash::AHashMap;
-
     use crate::models::bpe::{
-        MergeMap,
+        MergeMap, Vocab,
         tables::{BpeTables, SAFE_MASK},
     };
 
     #[test]
-    pub fn test_build() {
-        let vocab = AHashMap::from_iter(vec![
+    fn test_build() {
+        let vocab = Vocab::from_iter(vec![
             ("a".to_string(), 0),
             ("b".to_string(), 1),
             ("ab".to_string(), 2),

@@ -8,27 +8,50 @@ A `1.0` file is a *legacy* file. tk-convert turns one into a `2.0` file; this cr
 
 ```text
 {                                        ← key order is exact, as written
-  "version"        : "2.0"
-  "truncation"     : null                  encode-time settings, never read
-  "padding"        : null
-  "added_tokens"   : [ AddedToken, … ]
-  "normalizer"     : Component | null
-  "pre_tokenizer"  : Component | null
-  "post_processor" : Component | null
-  "decoder"        : Component | null
-  "model"          : Model
+  "version"          : "2.0"
+  "truncation"       : null                  encode-time settings, never read
+  "padding"          : null
+  "added_tokens"     : [ AddedToken, … ]
+  "normalizer"       : Component | null
+  "piece_normalizer" : Component | null
+  "pre_tokenizer"    : Component | null
+  "post_processor"   : Component | null
+  "decoder"          : Component | null
+  "model"            : Model
 }
 ```
 
 ## Pipeline
 
 ```text
-             normalizer      pre_tokenizer        model       post_processor
-  text  ──▶  rewrite text ──▶ cut into words ──▶ words→ids ──▶ add specials  ──▶ ids
+  text
+    │
+    ├─▶ extract added/special tokens on the *raw* string
+    │
+    ├─▶ normalizer          rewrite each leftover segment
+    │
+    ├─▶ extract added/special tokens on the *normalized* segments
+    │     (`normalized: true` added tokens land here)
+    │
+    ├─▶ piece_normalizer    rewrite each piece on its own
+    │
+    ├─▶ pre_tokenizer       cut leftover text into words
+    │
+    ├─▶ model               words → ids
+    │
+    └─▶ post_processor      add template specials  ──▶ ids
 
                                              decoder
   ids   ─────────────────────────────────────────────────────────────────────▶  text
 ```
+
+Added-token extraction before the pre-tokenizer is intentional: an `AddedToken`
+is a literal carve-out, so a `Split` / digit / RTL pre-tokenizer never sees those
+spans. Pieces that must go through the pre-tokenizer belong in the model vocab,
+not in `added_tokens`.
+
+A piece is the text left between two added tokens. `piece_normalizer` rewrites each piece on its
+own, so what it writes at the start of a piece never lands in front of an added token.
 
 ## Component
 
@@ -37,7 +60,7 @@ Every component, at every depth, is an object tagged with `"type"`.
 ```text
 { "type": "Split", … }                    a component
 
-{ "type": "Sequence", "<children>": [ … ] }    nests, one key per family:
+{ "type": "Sequence", "<children>": [ … ] }    nests, one key per family (no piece_normalizer Sequence):
 
      normalizer ─▶ "normalizers"      post_processor ─▶ "processors"
   pre_tokenizer ─▶ "pretokenizers"           decoder ─▶ "decoders"
@@ -45,7 +68,8 @@ Every component, at every depth, is an object tagged with `"type"`.
 
 | slot | `"type"` |
 |---|---|
-| **normalizer** | `Sequence` `BertNormalizer` `ByteLevel` `Lowercase` `MetaspaceNormalizer` `NFC` `NFD` `NFKC` `NFKD` `Nmt` `Precompiled` `Prepend` `Replace` `Strip` `StripAccents` |
+| **normalizer** | `Sequence` `BertNormalizer` `ByteLevel` `Lowercase` `NFC` `NFD` `NFKC` `NFKD` `Nmt` `Precompiled` `Prepend` `Replace` `Strip` `StripAccents` |
+| **piece_normalizer** | `Metaspace` `PrefixSpace` |
 | **pre_tokenizer** | `Sequence` `BertPreTokenizer` `CharDelimiterSplit` `Digits` `FixedLength` `Punctuation` `Split` `UnicodeScripts` `Whitespace` `WhitespaceSplit` |
 | **post_processor** | `TemplateProcessing` |
 | **decoder** | `Sequence` `BPEDecoder` `ByteFallback` `ByteLevel` `CTC` `Fuse` `Metaspace` `Replace` `Strip` `WordPiece` |
@@ -58,21 +82,28 @@ There is no `Metaspace` pre-tokenizer. One is two components — it rewrites tex
 the pipeline keeps apart — so canonically it is spelled as the two it is:
 
 ```text
-  "normalizer":    {"type":"MetaspaceNormalizer", "replacement":"▁",
-                    "prepend":bool, "drop_whitespace":bool}
-  "pre_tokenizer": {"type":"Split", "pattern":{"String":"▁"},
-                    "behavior":"MergedWithNext", "invert":false}
+  "piece_normalizer": {"type":"Metaspace", "replacement":"▁",
+                       "prepend":"always"|"first"|"never",
+                       "whitespace_match":"only_space"|"any_unicode"}
+  "pre_tokenizer":    {"type":"Split", "pattern":{"String":"▁"},
+                       "behavior":"MergedWithNext", "invert":false}
 ```
+
+- `prepend` says which pieces get the delimiter in front. A piece that already starts with
+  whitespace or the delimiter gets none.
+- `whitespace_match` says which characters become the delimiter. `only_space` turns each space into
+  one. `any_unicode` turns each run of Unicode whitespace into one: it is what a 1.0
+  `Sequence[WhitespaceSplit, Metaspace]` (t5, albert) becomes.
 
 There is no `ByteLevel` pre-tokenizer either. Byte-level describes how the vocabulary is encoded,
 so it is `"byte_level"` on the model; the split it used to imply is a plain `Split` on the GPT-2
-regex, or nothing at all where it said `use_regex: false`.
+regex, or nothing at all where it said `use_regex: false`. Its `add_prefix_space: true` is
+`{"type":"PrefixSpace"}` in `piece_normalizer`.
 
 tk-convert rewrites a legacy `Metaspace` into that pair, and a legacy `ByteLevel` into the model
 flag plus that `Split`. Spelling it out beats folding it back: the
-legacy tag could not say `drop_whitespace` without a wrapping `WhitespaceSplit`, could not sit
-beside a byte-level model, and forced the normalizer to be last in the chain so a writer could find
-it.
+legacy tag could not say `any_unicode` without a wrapping `WhitespaceSplit`, and could not
+sit beside a byte-level model.
 
 ## Model
 
@@ -113,7 +144,7 @@ wrapper naming a table entry — is one more thing tk-convert rewrites.
 
 ```text
 { "id":0, "content":"<s>", "single_word":false, "lstrip":false,
-  "rstrip":false, "normalized":false, "special":true }
+  "rstrip":false, "normalized":false, "special":true, "control":false }
 ```
 
 ## Refused
@@ -126,6 +157,7 @@ Each is an error naming what to convert.
   "merges" spelled "a b" not ["a","b"]      ├──▶ tk-convert ──▶ canonical 2.0 ──▶ here
   a Metaspace *pre-tokenizer* (it is two)   │
   a Metaspace with "add_prefix_space"       │
+  an added token with no "control"          │
   a ByteLevel pre-tokenizer                ─┘
 
   a vocabulary named by path ("files")     ─────▶ refused, nothing converts it

@@ -5,17 +5,16 @@ from collections.abc import Sequence
 from os import PathLike
 from typing import Any, Final, Literal, final
 
-from numpy import integer, uint32
-from numpy.typing import NDArray
-
 from . import decoders as decoders
 from . import models as models
 from . import normalizers as normalizers
+from . import piece_normalizers as piece_normalizers
 from . import pre_tokenizers as pre_tokenizers
 from . import processors as processors
-from .decoders import Decoder
+from .decoders import Decoder, DecodeStream
 from .models import Model
 from .normalizers import Normalizer
+from .piece_normalizers import PieceNormalizer
 from .pre_tokenizers import PreTokenizer
 from .processors import PostProcessor
 
@@ -40,6 +39,8 @@ class AddedToken:
             Defaults to `not special`.
         special:
             Skip the token when decoding with `skip_special_tokens`.
+        control:
+            Whether the token is a control token
     """
     def __eq__(self, value: object, /) -> bool: ...
     def __getstate__(self, /) -> dict:
@@ -58,6 +59,7 @@ class AddedToken:
         rstrip: bool = False,
         normalized: bool | None = None,
         special: bool = False,
+        control: bool = False,
     ) -> AddedToken: ...
     def __reduce__(self, /) -> tuple[Any, tuple[dict]]:
         """
@@ -74,6 +76,11 @@ class AddedToken:
     def content(self, /) -> str:
         """
         The text of the token.
+        """
+    @property
+    def control(self, /) -> bool:
+        """
+        Whether the added token is a control token
         """
     @property
     def lstrip(self, /) -> bool:
@@ -108,8 +115,9 @@ class CompiledTokenizer:
     ids back into text.
 
     A compiled tokenizer is immutable and can be shared across threads.
-    Pickling serializes to the JSON config, and unpickling compiles the CompiledTokenizer
-    again from that JSON config.
+
+    Unpickling a CompiledTokenizer runs the compilation logic again.
+    It is recommended to unpickle once per process.
     """
     def __copy__(self, /) -> CompiledTokenizer:
         """
@@ -119,13 +127,7 @@ class CompiledTokenizer:
         """
         Returns `self`: a compiled tokenizer cannot be changed, so a copy would be identical.
         """
-    def __reduce__(self, /) -> tuple[Any, tuple[bytes]]:
-        """
-        Pickle rebuilds a `CompiledTokenizer` by calling `_unpickle` with these arguments.
-
-        The pickle holds the whole `tokenizer.json`, written from the built tokenizer, and unpickling
-        compiles it again.
-        """
+    def __reduce__(self, /) -> tuple[Any, tuple[bytes]]: ...
     def __repr__(self, /) -> str: ...
     @staticmethod
     def _unpickle(json: bytes) -> CompiledTokenizer: ...
@@ -134,9 +136,7 @@ class CompiledTokenizer:
         """
         The added tokens, indexed by their token id, in ascending id order.
         """
-    def decode(
-        self, /, ids: Encoding | Sequence[int] | NDArray[integer[Any]], skip_special_tokens: bool = True
-    ) -> str:
+    def decode(self, /, ids: Encoding | Sequence[int], skip_special_tokens: bool = True) -> str:
         """
         Decodes token ids back into text
 
@@ -149,9 +149,23 @@ class CompiledTokenizer:
         Returns:
             str
         """
-    def decode_tokens(
-        self, /, ids: Encoding | Sequence[int] | NDArray[integer[Any]], skip_special_tokens: bool = False
-    ) -> list[str]:
+    def decode_stream(
+        self, /, ids: Encoding | Sequence[int] | None = None, skip_special_tokens: bool = False
+    ) -> DecodeStream:
+        """
+        Creates a `DecodeStream` bound to this tokenizer.
+
+        Args:
+            ids:
+                The prompt ids that come before the stream. `step` decodes them as context, but
+                never returns their text.
+            skip_special_tokens: bool
+                Whether to leave special tokens out of the text.
+
+        Returns:
+            DecodeStream
+        """
+    def decode_tokens(self, /, ids: Encoding | Sequence[int], skip_special_tokens: bool = False) -> list[str]:
         """
         Converts token ids to their string representation. This does NOT apply the decoder.
 
@@ -342,6 +356,24 @@ class Component:
     def __repr__(self, /) -> str: ...
 
 @final
+class DLPackExporter:
+    """
+    One field of an `Encoding`, for array libraries to read through DLPack.
+
+    `torch.tensor` and `numpy.from_dlpack` each get their own `int64` copy of the field.
+    """
+    def __dlpack__(
+        self,
+        /,
+        *,
+        stream: Any | None = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any: ...
+    def __dlpack_device__(self, /) -> tuple[int, int]: ...
+
+@final
 class Encoding:
     """
     Text encoded to token ids by a tokenizer.
@@ -369,9 +401,9 @@ class Encoding:
         A list of ints.
         """
     @property
-    def attention_mask_array(self, /) -> NDArray[uint32]:
+    def attention_mask_dlpack(self, /) -> DLPackExporter:
         """
-        Returns a copy of the attention mask, as a `uint32` numpy array.
+        The attention mask, for `torch.tensor` and `numpy.from_dlpack` to read as `int64`.
         When the encoding is padded: 1 for token ids, 0 for padding tokens.
         """
     @property
@@ -380,9 +412,9 @@ class Encoding:
         The id of each token, as a list of ints.
         """
     @property
-    def ids_array(self, /) -> NDArray[uint32]:
+    def ids_dlpack(self, /) -> DLPackExporter:
         """
-        Returns a copy of the id of each token, as a `uint32` numpy array.
+        The id of each token, for `torch.tensor` and `numpy.from_dlpack` to read as `int64`.
         """
     @property
     def type_ids(self, /) -> list[int]:
@@ -390,9 +422,9 @@ class Encoding:
         The type id of each token, as a list of ints.
         """
     @property
-    def type_ids_array(self, /) -> NDArray[uint32]:
+    def type_ids_dlpack(self, /) -> DLPackExporter:
         """
-        Returns a copy of the type id of each token, as a `uint32` numpy array.
+        The type id of each token, for `torch.tensor` and `numpy.from_dlpack` to read as `int64`.
         """
 
 @final
@@ -469,9 +501,14 @@ class Padding:
 
 @final
 class Regex:
-    def __new__(cls, /, pattern: str) -> Regex:
+    """
+    `{"pattern": pattern, "syntax": syntax}`, the value of a pattern's `"Regex"` key in
+    `tokenizer.json`.
+    """
+    def __new__(cls, /, pattern: str, *, syntax: str = "fancy_regex") -> Regex:
         """
-        Fails on a pattern the rust regex engine cannot compile.
+        Fails on a pattern the rust regex engine cannot compile. `syntax` is `"fancy_regex"` or
+        `"oniguruma"`, the dialect the pattern is written in.
         """
 
 @final
@@ -668,6 +705,8 @@ class Tokenizer:
         """
         The normalizer, which cleans up the text before it is split, or `None`.
 
+        Added tokens with `normalized=True` are matched on its output.
+
         Returns an editable view of the tokenizer's normalizer.
         """
     @normalizer.setter
@@ -679,6 +718,21 @@ class Tokenizer:
         """
     @padding.setter
     def padding(self, /, padding: Padding | None) -> None: ...
+    @property
+    def piece_normalizer(self, /) -> PieceNormalizer | None:
+        """
+        The piece normalizer, which rewrites the text between added tokens, or `None`.
+
+        It runs on each piece of text between added tokens , after the normalizer.
+
+        For example, with `<s>` as an added token and the `Metaspace` piece-normalizer,
+        `"Hi<s>there"` is transformed to `"▁Hi"`, `<s>`, `"▁there"`
+        The piece normalizer is the part that rewrites `"Hi"` to `"▁Hi"` and `"there"` to  `"▁there"`.
+
+        Returns an editable view of the tokenizer's piece normalizer.
+        """
+    @piece_normalizer.setter
+    def piece_normalizer(self, /, piece_normalizer: PieceNormalizer | None) -> None: ...
     @property
     def post_processor(self, /) -> PostProcessor | None:
         """
@@ -772,3 +826,29 @@ class Truncation:
         """
         Which sequence of a pair is truncated.
         """
+
+def get_max_threads() -> int:
+    """
+    Returns the maximum number of threads a single encode call uses, the calling thread included.
+
+    `1` means serial encoding. Defaults to the number of available CPU cores, or the value set
+    with `set_max_threads`.
+
+    A child process forked after the worker pool has already been created encodes serially
+    regardless of this setting.
+
+    Returns:
+        int
+    """
+
+def set_max_threads(max_threads: int | None) -> None:
+    """
+    Sets the maximum number of threads a single encode call uses, for the whole process.
+
+    The count includes the calling thread, so `1` disables the worker pool and encodes serially.
+    Pass `None` to restore the default (every available CPU core).
+
+    Args:
+        max_threads: int or None
+            Maximum number of threads (`>= 1`), or `None` to restore the default.
+    """

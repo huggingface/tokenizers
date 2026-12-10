@@ -1,0 +1,103 @@
+# Getting started with Tokenizers in Rust
+
+`tokenizers` is written in Rust, so the Rust crate is the reference implementation with full control
+over features, memory, and binary size.
+
+## Installation
+
+Add `tokenizers` to your project. Enable the `http` feature if you want to download `tokenizer.json` files directly from the Hugging Face Hub:
+
+```bash
+cargo add tokenizers@1.0.0-rc.5 --features http
+```
+
+Or in your `Cargo.toml`:
+
+```toml
+[dependencies]
+tokenizers = { version = "1.0.0-rc.5", features = ["http"] }
+```
+
+> [!TIP]
+> By default, `tokenizers` includes every model (`bpe`, `unigram`, `wordpiece`, `wordlevel`), Unicode normalizers, multi-threaded batching (`parallelism`), automatic legacy `1.0 → 2.0` conversion (`convert`), and JSON serialization (`serialize`). If you need a much smaller binary (e.g., BPE-only for edge deployment), see [Rust features and binary size](../guides/rust-binary).
+
+## Load a tokenizer
+
+With the `http` feature enabled, `from_pretrained` downloads, caches, and loads a model's `tokenizer.json` from the Hugging Face Hub:
+
+```rust
+fn main() -> tokenizers::Result<()> {
+    // Download (or reuse cached) tokenizer.json from the Hugging Face Hub
+    let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
+
+    println!("Vocab size: {}", tokenizer.get_vocab_size(true));
+    Ok(())
+}
+```
+
+To load from a local file, string, or bytes, use `from_file`, `from_str`, or `from_bytes`:
+
+```rust
+let tokenizer = tokenizers::from_file("tokenizer.json")?;
+```
+
+Older `1.0` `tokenizer.json` files are upgraded automatically on load. If you disable the `convert` feature for a smaller build, only `2.0` files are accepted.
+
+To load a private or gated repo or pin a revision, see [Load a tokenizer from the Hub](../guides/hub).
+
+## Encode text to tokens
+
+Call `tokenizer.encode(inputs, &EncodeOptions::default()).wait()?` to encode a single string, a pair of strings, or a batch:
+
+```rust
+use tokenizers::EncodeOptions;
+
+fn main() -> tokenizers::Result<()> {
+    let tokenizer = tokenizers::from_pretrained("Qwen/Qwen3-0.6B", None)?;
+
+    // Encode a single text
+    let encodings = tokenizer
+        .encode("Hello, world!", &EncodeOptions::default())
+        .wait()?;
+    let ids = encodings[0].ids();
+    println!("IDs: {ids:?}");
+
+    // Encode a pair of texts
+    let pair = tokenizer
+        .encode(("What is a tokenizer?", "It turns text into numbers."), &EncodeOptions::default())
+        .wait()?;
+    println!("Type IDs: {:?}", pair[0].type_ids());
+
+    // Encode a batch in parallel across CPU cores
+    let batch = tokenizer
+        .encode(vec!["First sentence.", "Second sentence."], &EncodeOptions::default())
+        .wait()?;
+    println!("Encoded {} items", batch.len());
+
+    Ok(())
+}
+```
+
+`encode` returns an `EncodeHandle`. Calling `.wait()?` collects all encodings in input order; you can also iterate over the handle directly to stream completed encodings as worker threads finish them.
+
+## Decode tokens to text
+
+Turn token IDs back into readable text with `decode`, `decode_batch`, or inspect raw vocabulary strings with `decode_tokens`, passing a `DecodeOptions`:
+
+```rust
+use tokenizers::DecodeOptions;
+
+let text = tokenizer.decode(ids, &DecodeOptions::default())?; // skips special tokens
+println!("Decoded: {text}");
+
+let tokens = tokenizer.decode_tokens(ids, &DecodeOptions::keep_specials()); // keeps special tokens
+println!("Tokens: {tokens:?}");
+```
+
+For token-by-token streaming output (for example, printing tokens as an LLM generates them), use `tokenizer.decode_stream(...)` (which returns a `tokenizers::DecodeStream`). See [Decoding and streaming](../guides/decoding).
+
+## Next steps
+
+- Configure padding and truncation in [Encoding, padding, and truncation](../guides/encoding).
+- Shrink your binary with Cargo feature flags in [Rust features and binary size](../guides/rust-binary).
+- Browse the [Rust API Reference](../api/rust) or full rustdoc on [docs.rs/tokenizers](https://docs.rs/tokenizers/latest/tokenizers/).

@@ -1,6 +1,6 @@
 [package]
 name = "tokenizers-wasm"
-version = "1.0.0-dev.2"
+version = "1.0.0-rc.6.dev.0"
 edition = "2024"
 authors = ["Simon Brandeis <simon@huggingface.co>"]
 description = "WebAssembly bindings to the Hugging Face tokenizers library, for fast tokenization in the browser."
@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # ---- Tokenizer core logic ----
 tokenizers = { path = "../../tokenizers", default-features = false, features = [
+	"convert",
 	"normalizers",
 	"bpe",
 	"unigram",
@@ -47,12 +48,7 @@ serde-wasm-bindgen = "0.6"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # getrandom gets pulled in the dependency tree and need the wasm_js feature to work in the browser
-getrandom_03 = { package = "getrandom", version = "0.3", features = [
-	"wasm_js",
-] }
-getrandom_04 = { package = "getrandom", version = "0.4", features = [
-	"wasm_js",
-] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 # Test runner

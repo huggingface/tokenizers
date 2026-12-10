@@ -24,7 +24,7 @@ The various steps of the pipeline are:
 
 This crate is the runtime only: it knows how to *encode*, not what a `tokenizer.json` looks
 like. Reading one is `tk-serialize`'s job — `tk_serialize::from_json_file` returns the
-[`pipeline::PipelineTokenizer`] built here, parsed with `hifijson`, a JSON lexer with no
+[`pipeline::Tokenizer`] built here, parsed with `hifijson`, a JSON lexer with no
 required dependencies, rather than `serde_json`. (The example lives there, because only that
 crate can compile it.)
 
@@ -38,9 +38,9 @@ today — so a parser that converts numbers to floats its own way moves them, an
 accurate is a bug, not a fix. `hifijson` never parses a float at all: its `Num` is the raw
 `&str`, which is what lets `tk-serialize` reassemble the `f64` to match `serde_json` bit for bit.
 
-There is no `Tokenizer` type here to build up and mutate. What you get is a finished
-[`pipeline::PipelineTokenizer`] — from `tk_serialize::from_json_file`, or from
-[`pipeline::PipelineTokenizer::from_parts`] if you assemble the components yourself — and once
+There is no builder here to mutate a tokenizer through. What you get is a finished
+[`pipeline::Tokenizer`] — from `tk_serialize::from_json_file`, or from
+[`pipeline::Tokenizer::from_parts`] if you assemble the components yourself — and once
 built it is read-only: getters, `encode` and `decode`, but no setters, no `save`, and no
 `from_pretrained` constructor. Upgrading a config written by an older version is `tk-convert`'s
 one remaining job (`canonicalize_file`, re-exported by the `tokenizers` umbrella crate). What an
@@ -51,16 +51,11 @@ umbrella crate re-exports behind its `train` feature.
 
 ## Additional information
 
-- tokenizers is designed to leverage CPU parallelism when possible. The level of parallelism is determined
-  by the total number of core/threads your CPU provides but this can be tuned by setting the `RAYON_RS_NUM_THREADS`
-  environment variable. As an example setting `RAYON_RS_NUM_THREADS=4` will allocate a maximum of 4 threads.
-  **_Please note this behavior may evolve in the future_**
+- Large inputs and batches encode on several threads, at most `parallelism::max_threads()`, the
+  calling thread included. It defaults to every available core; change it with
+  `parallelism::set_max_threads`.
 
 ## Features
-
-- **http**: This feature enables downloading the tokenizer via HTTP. It is disabled by default.
-  It compiles `utils::from_pretrained`, the download half; the `from_pretrained` *constructor*
-  that used to sit on top of it went with the config layer (`REQUIRED_FOR_V1.md` §5).
 
 - **bpe** / **unigram** / **wordpiece** / **wordlevel**: one per model. Only `bpe` is on by
   default, because none of the current SOTA models use anything else. A `tokenizer.json` naming
