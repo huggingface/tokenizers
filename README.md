@@ -36,7 +36,7 @@ For Rust, add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tokenizers = "1.0.0-rc.5"
+tokenizers = "1.0.0-rc.6"
 ```
 
 Downloading from the Hub (`http`) is an opt-in feature. Training is not in this crate yet: use
