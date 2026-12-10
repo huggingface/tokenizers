@@ -9,17 +9,16 @@ use bitcannon::literal::Literal;
 
 use crate::tokenizer::Result;
 use crate::tokenizer::pattern::Pattern;
-use crate::utils::SysRegex;
+use crate::utils::{RegexPattern, SysRegex};
 
 /// Represents the different patterns that a `Replace` can use.
 ///
-/// Externally tagged on disk — `{"String":"…"}` / `{"Regex":"…"}` — which is what the bare derive
-/// gives and what is in every `tokenizer.json` that has one.
+/// Written down as `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReplacePattern {
     String(String),
-    Regex(String),
+    Regex(RegexPattern),
 }
 
 impl From<String> for ReplacePattern {

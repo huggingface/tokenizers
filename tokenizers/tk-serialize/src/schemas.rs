@@ -68,7 +68,8 @@
 //! - `Char`: a string of one character.
 //! - `Choice(choices)`: the `json` of one of `choices`, a list of [`Choice`].
 //!   The default is a `name`.
-//! - `Pattern`: `{"String": "..."}` or `{"Regex": "..."}`.
+//! - `Pattern`: `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}`.
+//!   `syntax` is one of [`REGEX_SYNTAXES`].
 //! - `Base64Bytes`: bytes, written as a base64 string.
 //!
 //! A field with no default is a required argument.
@@ -120,6 +121,12 @@ pub const SPLIT_BEHAVIORS: &[Choice] = &[
     choice("merged_with_previous", "MergedWithPrevious"),
     choice("merged_with_next", "MergedWithNext"),
     choice("contiguous", "Contiguous"),
+];
+
+/// The dialect of a `{"Regex": ...}` pattern.
+pub const REGEX_SYNTAXES: &[Choice] = &[
+    choice("oniguruma", "oniguruma"),
+    choice("fancy_regex", "fancy_regex"),
 ];
 
 /// When a Metaspace puts its replacement character in front of the text.

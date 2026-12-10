@@ -533,12 +533,8 @@ mod tests {
             SplitPretok::new(SplitPattern::String(pattern.to_owned()), behavior, false).unwrap()
         };
         // The gpt2 regex is recognized, so this routes to `fsm_byte_level` with no regex backend.
-        let gpt2_split = SplitPretok::new(
-            SplitPattern::Regex(GPT2_REGEX_STR.to_owned()),
-            Isolated,
-            false,
-        )
-        .unwrap();
+        let gpt2_split =
+            SplitPretok::new(SplitPattern::Regex(GPT2_REGEX_STR.into()), Isolated, false).unwrap();
 
         // `mut` + a cfg'd push rather than a `#[cfg]` on a `vec!` element: attributes on
         // expression position are not stable.

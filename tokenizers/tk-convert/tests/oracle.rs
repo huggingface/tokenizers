@@ -34,6 +34,9 @@
 //! hyperclovax-seed-text-instruct-0.5b is byte-level BPE with single-character multi-byte vocab
 //! entries (`무`, `초`, `중`) that no merge sequence can reach (`ignore_merges = false`).
 //!
+//! ernie-5.5-flash-base and wemm-embedding-2b ship regexes written for Oniguruma: a stacked
+//! quantifier and `$`.
+//!
 //! Decode is fed the release's *own* ids, so it is judged on decode alone even where encode
 //! legitimately diverges.
 //!
@@ -129,6 +132,10 @@ const TEXTS: &[&str] = &[
     "\u{2f57}",
     // glm-5.2 merges a character here with a neighbour before its own bytes are merged.
     "小组件",
+    // Regexes that 0.23 read in Oniguruma's dialect. ERNIE groups digits from the right.
+    "Population: 1234567",
+    // WeMM replaces a newline at the end of a line.
+    "a\n\nb",
     "的件",
     // hyperclovax-seed-text-instruct-0.5b has unreachable single-character 3-byte Korean vocab entries.
     "△고추 △무 △배추",
@@ -518,5 +525,21 @@ fn bamibert() {
     assert_matches_released(
         "Qualcomm-AI-Research/BamiBERT",
         "fixtures/models/bamibert.json",
+    );
+}
+
+#[test]
+fn ernie_5_5_flash_base() {
+    assert_matches_released(
+        "baidu/ERNIE-5.5-Flash-Base",
+        "fixtures/models/ernie-5.5-flash-base.json",
+    );
+}
+
+#[test]
+fn wemm_embedding_2b() {
+    assert_matches_released(
+        "tencent/WeMM-Embedding-2B",
+        "fixtures/models/wemm-embedding-2b.json",
     );
 }

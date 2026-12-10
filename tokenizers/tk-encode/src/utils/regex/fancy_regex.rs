@@ -1,5 +1,7 @@
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexBuilder};
 use std::error::Error;
+
+use crate::utils::{RegexPattern, RegexSyntax};
 
 #[derive(Debug)]
 pub struct SysRegex {
@@ -17,10 +19,17 @@ impl SysRegex {
         }
     }
 
-    pub fn new(regex_str: &str) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
-        Ok(Self {
-            regex: Regex::new(regex_str)?,
-        })
+    pub fn new(regex: &RegexPattern) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
+        let builder = match regex.syntax {
+            RegexSyntax::FancyRegex => RegexBuilder::new(&regex.pattern),
+            RegexSyntax::Oniguruma => {
+                let mut builder = RegexBuilder::new(&regex.pattern);
+                builder.oniguruma_mode(true).multi_line(true);
+                builder
+            }
+        };
+        let regex = builder.build()?;
+        Ok(Self { regex })
     }
 }
 

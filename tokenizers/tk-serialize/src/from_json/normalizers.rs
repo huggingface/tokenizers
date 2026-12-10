@@ -3,6 +3,7 @@
 
 #[cfg(not(feature = "normalizers"))]
 use super::needs_feature;
+use super::pre_tokenizers::read_regex;
 use super::unsupported;
 use crate::json::Json;
 #[cfg(feature = "normalizers")]
@@ -169,8 +170,8 @@ pub(super) fn read_replace_fields<'a>(cfg: &'a Json<'a>) -> Result<(ReplacePatte
         .ok_or_else(|| -> tk_encode::Error { "Replace has no `content`".into() })?;
     let pattern = if let Some(s) = pattern.field("String").and_then(Json::as_str) {
         ReplacePattern::String(s.to_string())
-    } else if let Some(r) = pattern.field("Regex").and_then(Json::as_str) {
-        ReplacePattern::Regex(r.to_string())
+    } else if let Some(regex) = pattern.field("Regex") {
+        ReplacePattern::Regex(read_regex(regex)?)
     } else {
         return Err("Replace `pattern` is neither `String` nor `Regex`".into());
     };
