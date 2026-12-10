@@ -72,7 +72,7 @@ The most common cases are:
 | Error message | Cause |
 | --- | --- |
 | tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `Split` after a `ByteLevel` | A `Sequence` pre-tokenizer has another pre-tokenizer after `ByteLevel`, and the message names it. v1 applies the byte-level mapping after every pre-tokenizer. It can move a `Split` on `[0-9]` and most `Digits` in front of the mapping, but no other pre-tokenizer. |
-| tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `ByteLevel` with `add_prefix_space: true` combined with other pre-tokenizers | A `Sequence` pre-tokenizer has a `ByteLevel` that adds a prefix space, and other pre-tokenizers before or after it. |
+| tokenizers v1 cannot load this tokenizer: its `ByteLevel` pre-tokenizer uses `add_prefix_space: true` alongside another pre-tokenizer or a piece normalizer | v1 applies the prefix space before splitting. A legacy `ByteLevel` could add it to each pre-tokenized span, and a converted `Metaspace` already uses the piece normalizer slot. |
 | a `ByteLevel` pre-tokenizer needs a BPE model | A `ByteLevel` pre-tokenizer is used with a `WordPiece`, `Unigram`, or `WordLevel` model. |
 | a `Sequence` post-processor with more than one member that adds tokens is not supported | Two post-processors in a `Sequence` both insert special tokens, so there's no single template. |
 | unknown keys in the tokenizer.json | The file has a top-level key that its version doesn't define. |
