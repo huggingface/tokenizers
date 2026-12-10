@@ -154,6 +154,27 @@ jobs:
       - name: Lint with RustFmt
         run: cargo fmt --all -- --check
 
+  # The release builds i686 Linux wheels, the one target where a `u64` is 4-byte aligned.
+  i686:
+    permissions:
+      contents: read
+    name: Check i686 Linux
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tokenizers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
+        with:
+          toolchain: stable
+          targets: i686-unknown-linux-gnu
+
+      - name: Check
+        run: cargo check -p tokenizers -p tk-train --target i686-unknown-linux-gnu
+
   readme:
     permissions:
       contents: read

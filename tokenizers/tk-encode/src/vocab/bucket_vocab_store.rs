@@ -140,7 +140,8 @@ pub(crate) fn key_and_hash(word: &[u8]) -> (u64, u64) {
 ///
 /// TODO: let's detail the single load design, the key mask, the INLINE_KEY_BYTES etc
 #[derive(Clone, Copy, Debug)]
-#[repr(C)]
+// 32-bit x86 Linux aligns a `u64` to 4 bytes, which would make the entry 12 bytes long.
+#[repr(C, align(8))]
 struct Entry {
     key: u64,
     /// The token id in the low 31 bits, [`FOLD_BIT`] in the top.
