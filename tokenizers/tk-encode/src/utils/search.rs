@@ -7,9 +7,10 @@
 
 use bitcannon::literal::Literal;
 
+use crate::RegexPattern;
 use crate::tokenizer::Result;
 use crate::tokenizer::pattern::Pattern;
-use crate::utils::{RegexPattern, SysRegex};
+use crate::utils::SysRegex;
 
 /// Represents the different patterns that a `Replace` can use.
 ///

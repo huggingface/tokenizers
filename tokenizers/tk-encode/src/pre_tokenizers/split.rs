@@ -1,5 +1,6 @@
+use crate::RegexPattern;
 use crate::pipeline;
-use crate::utils::{Grammar, RegexPattern, SysRegex, recognize};
+use crate::utils::{Grammar, SysRegex, recognize};
 use bitcannon::literal::Literal;
 
 use crate::tokenizer::{

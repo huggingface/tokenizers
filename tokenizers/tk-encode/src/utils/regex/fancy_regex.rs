@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::error::Error;
 
 use super::oniguruma_compat;
-use crate::utils::{RegexPattern, RegexSyntax};
+use crate::{RegexPattern, RegexSyntax};
 
 // A search that finds no match counts about two backtracks per byte it scans, and the default
 // limit of 1M stops it at ~500 KB. 100M should let a 1M-token document through with some extra room.
