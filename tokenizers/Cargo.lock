@@ -196,7 +196,7 @@ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitcannon"
-version = "0.1.0-rc.6.dev.0"
+version = "0.1.0-rc.7.dev.0"
 dependencies = [
  "onig",
 ]
@@ -3236,7 +3236,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tk-convert"
-version = "0.1.0-rc.6.dev.0"
+version = "0.1.0-rc.7.dev.0"
 dependencies = [
  "bitcannon",
  "serde_json",
@@ -3248,7 +3248,7 @@ dependencies = [
 
 [[package]]
 name = "tk-encode"
-version = "0.1.0-rc.6.dev.0"
+version = "0.1.0-rc.7.dev.0"
 dependencies = [
  "ahash",
  "assert_approx_eq",
@@ -3274,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "tk-serialize"
-version = "0.1.0-rc.6.dev.0"
+version = "0.1.0-rc.7.dev.0"
 dependencies = [
  "base64 0.22.1",
  "bitcannon",
@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "tk-train"
-version = "0.1.0-rc.6.dev.0"
+version = "0.1.0-rc.7.dev.0"
 dependencies = [
  "ahash",
  "assert_approx_eq",
@@ -3338,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "tokenizers"
-version = "1.0.0-rc.6.dev.0"
+version = "1.0.0-rc.7.dev.0"
 dependencies = [
  "hf-hub",
  "tk-convert",

@@ -1,6 +1,6 @@
 [package]
 name = "tk-train"
-version = "0.1.0-rc.6.dev.0"
+version = "0.1.0-rc.7.dev.0"
 edition = "2024"
 authors = [
   "Arthur Zucker <arthur@huggingface.co>",
@@ -21,7 +21,7 @@ name = "tk_train"
 path = "src/lib.rs"
 
 [dependencies]
-tk-encode = { path = "../tk-encode", version = "0.1.0-rc.6.dev.0", default-features = false }
+tk-encode = { path = "../tk-encode", version = "0.1.0-rc.7.dev.0", default-features = false }
 # The parallel word counts and merges of every trainer, each feature-gated.
 rayon = { version = "1.12", optional = true }
 serde = { version = "1.0", features = ["derive"] }
