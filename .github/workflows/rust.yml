@@ -23,8 +23,6 @@ jobs:
           - os: ubuntu-latest
           - os: windows-latest
           - os: macOS-latest
-          # The release builds i686 Linux wheels, the one target where a `u64` is 4-byte aligned.
-          # The x86_64 runner runs i686 binaries, so the tests run there too.
           - os: ubuntu-latest
             target: i686-unknown-linux-gnu
     defaults:
