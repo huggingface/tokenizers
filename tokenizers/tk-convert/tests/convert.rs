@@ -76,7 +76,7 @@ fn assert_no_legacy_residue(v: &Value, what: &str) {
             let bare = o.get("Regex").is_some_and(Value::is_string);
             assert!(
                 !bare,
-                "{what}: a regex in the {key} does not state its syntax"
+                "{what}: a regex in the {key} does not state its syntax. This is required in v1 "
             );
         });
     }
