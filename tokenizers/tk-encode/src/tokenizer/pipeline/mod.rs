@@ -1894,6 +1894,7 @@ mod tests {
 
     #[test]
     fn decode_tokens_skips_special_tokens_on_request() {
+        use crate::decoders::bpe::BPEDecoder;
         use crate::vocab::bucket_added_vocabulary::AddedToken;
 
         let mut added = BucketAddedVocabulary::new();
@@ -1912,7 +1913,7 @@ mod tests {
             PreTokenizer::None,
             Model::BPE(hello_bpe()),
             PostProcessor::default(),
-            None,
+            Some(Decoder::BPE(BPEDecoder::default())),
             Default::default(),
             None,
             None,
@@ -1925,6 +1926,15 @@ mod tests {
         assert_eq!(
             pipeline.decode_tokens(&[8, 7], &DecodeOptions::default()),
             ["hello"]
+        );
+        assert_eq!(
+            pipeline.decode(&[8], &DecodeOptions::keep_specials()).unwrap(),
+            "<s>"
+        );
+        assert_eq!(pipeline.decode(&[8], &DecodeOptions::default()).unwrap(), "");
+        assert_eq!(
+            pipeline.decode(&[], &DecodeOptions::keep_specials()).unwrap(),
+            ""
         );
     }
 
