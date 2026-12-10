@@ -36,11 +36,11 @@ For Rust, add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tokenizers = "1.0.0"
+tokenizers = "1.0.0-rc.5"
 ```
 
 Training (`train`) and downloading from the Hub (`http`) are opt-in features. The crate's
-[Using the crate](tokenizers/README.md#using-the-crate) section lists every feature and how to
+[Using the crate](tokenizers/README.md#using-the-rust-crate) section lists every feature and how to
 build a smaller binary.
 
 # Usage
