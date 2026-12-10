@@ -1,8 +1,9 @@
 pub(crate) mod cache;
 pub(crate) mod word_cache;
 
-mod regex;
-pub use regex::{RegexPattern, RegexSyntax, SysRegex};
+pub(crate) mod regex;
+pub use regex::SysRegex;
+pub(crate) use regex::{RegexPattern, RegexSyntax};
 
 // Recognize known GPT pre-tokenization regexes and route them to bitcannon's native (unrolled) FSM.
 mod unrolled_regex;

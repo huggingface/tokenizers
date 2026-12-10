@@ -15,7 +15,7 @@ use tk_encode::pre_tokenizers::Sequence;
 use tk_encode::pre_tokenizers::UnicodeScripts;
 use tk_encode::pre_tokenizers::{Split as SplitPretok, SplitPattern};
 use tk_encode::pre_tokenizers::{Whitespace, WhitespaceSplit};
-use tk_encode::utils::{RegexPattern, RegexSyntax};
+use tk_encode::{RegexPattern, RegexSyntax};
 use tk_encode::{Result, SplitDelimiterBehavior};
 
 pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PreTokenizer> {

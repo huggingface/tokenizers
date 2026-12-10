@@ -122,6 +122,7 @@ mod test_utils;
 
 // Re-export from tokenizer
 pub use tokenizer::*;
+pub use utils::regex::{RegexPattern, RegexSyntax};
 
 #[cfg(feature = "parallelism")]
 pub mod parallelism;

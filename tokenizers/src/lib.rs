@@ -109,8 +109,8 @@ pub use tk_encode::pipeline::{
     DecodeOptions, DecodeStream, EncodeOptions, Encoding, Input, Inputs, Override, Token, Tokenizer,
 };
 pub use tk_encode::{
-    Error, PaddingDirection, PaddingParams, PaddingStrategy, Result, SplitDelimiterBehavior,
-    TruncationDirection, TruncationParams, TruncationStrategy,
+    Error, PaddingDirection, PaddingParams, PaddingStrategy, RegexPattern, RegexSyntax, Result,
+    SplitDelimiterBehavior, TruncationDirection, TruncationParams, TruncationStrategy,
 };
 
 // ---------------------------------------------------------------------------

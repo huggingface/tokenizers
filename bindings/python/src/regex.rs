@@ -6,7 +6,8 @@
 use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
 use tk::schemas::REGEX_SYNTAXES;
-use tk::utils::{RegexPattern, RegexSyntax, SysRegex};
+use tk::utils::SysRegex;
+use tk::{RegexPattern, RegexSyntax};
 
 use crate::components::macros::field_types::choice_json;
 use crate::error::err;
