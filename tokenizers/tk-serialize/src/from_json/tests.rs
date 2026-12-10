@@ -391,6 +391,40 @@ fn a_unigram_score_is_serdes_f64_one_ulp_off_the_correctly_rounded_one() {
 }
 
 #[test]
+fn byte_fallback_decode_stream_preserves_valid_prefix() {
+    let json = config(&[
+        (
+            "model",
+            r#"{"type": "BPE", "byte_level": false, "vocab": {
+                "a": 0, "<0xF0>": 1, "<0xA0>": 2, "<0x80>": 3,
+                "<0xE4>": 4, "ok": 5
+            }, "merges": []}"#,
+        ),
+        ("decoder", r#"{"type": "ByteFallback"}"#),
+    ]);
+    let tokenizer = from_json(&json).unwrap();
+    let ids = [0, 1, 2, 3, 3, 4, 5];
+    let mut stream = tokenizer.decode_stream(Vec::new(), DecodeOptions::keep_specials());
+    let chunks: Vec<_> = ids
+        .iter()
+        .filter_map(|&id| stream.step(&[id]).unwrap())
+        .collect();
+    assert_eq!(chunks, ["a", "𠀀", "�ok"]);
+    assert_eq!(
+        tokenizer
+            .decode(&ids, &DecodeOptions::keep_specials())
+            .unwrap(),
+        chunks.concat()
+    );
+    assert_eq!(
+        tokenizer
+            .decode_batch(&[&ids], &DecodeOptions::keep_specials())
+            .unwrap(),
+        [chunks.concat()]
+    );
+}
+
+#[test]
 fn invalid_json_error_downcasts_to_json_error() {
     let Err(err) = from_json("{not valid json") else {
         panic!("expected invalid JSON to fail");
