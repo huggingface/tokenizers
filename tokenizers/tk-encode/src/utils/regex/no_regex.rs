@@ -16,7 +16,7 @@ pub struct SysRegex {
 
 impl SysRegex {
     pub fn new(
-        _regex: &crate::utils::RegexPattern,
+        _regex: &crate::RegexPattern,
     ) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
         Err(
             "no system-regex backend compiled: enable the `fancy-regex` feature to use a regex \

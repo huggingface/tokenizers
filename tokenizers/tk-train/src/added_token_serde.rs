@@ -8,7 +8,7 @@
 //! Use it on a field: `#[serde(with = "crate::added_token_serde")]`.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 /// The serialized form of an [`AddedToken`].
 ///

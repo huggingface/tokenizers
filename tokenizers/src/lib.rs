@@ -15,6 +15,12 @@
 //!   rewrites a `tokenizer.json` written by an older version into the canonical form that reader
 //!   accepts.
 //!
+//! [`Normalizer`]: pipeline::Normalizer
+//! [`PreTokenizer`]: pipeline::PreTokenizer
+//! [`Model`]: pipeline::Model
+//! [`PostProcessor`]: pipeline::PostProcessor
+//! [`Decoder`]: decoders::Decoder
+//!
 //! This `tokenizers` crate re-exports them under `tokenizers::…` and adds single-step loaders:
 //! [`from_file`], [`from_str`], [`from_bytes`], and (with `http`) `from_pretrained`. By default
 //! they accept both legacy `1.0` and canonical `2.0` files; disable `convert` for a smaller,
@@ -89,46 +95,57 @@ mod from_pretrained;
 // ---------------------------------------------------------------------------
 // Inference — re-exported from `tk-encode`.
 // ---------------------------------------------------------------------------
+// Public for the Python bindings, which validate `Regex` patterns with `SysRegex`.
+#[doc(hidden)]
+pub use tk_encode::utils;
 pub use tk_encode::{
-    decoders, models, normalizers, piece_normalizers, pipeline, pre_tokenizers, tokenizer, utils,
-    vocab,
+    decoders, models, normalizers, piece_normalizers, pipeline, pre_tokenizers, vocab,
 };
 
-// Mirror the v1 top-level re-exports (`pub use tokenizer::*;` etc.).
+// Mirror the tk-encode top-level re-exports.
+#[cfg(feature = "parallelism")]
+pub use tk_encode::parallelism;
 pub use tk_encode::pipeline::{
     DecodeOptions, DecodeStream, EncodeOptions, Encoding, Input, Inputs, Override, Token, Tokenizer,
 };
-pub use tk_encode::tokenizer::*;
-#[cfg(feature = "parallelism")]
-pub use tk_encode::utils::parallelism;
+pub use tk_encode::{
+    Error, PaddingDirection, PaddingParams, PaddingStrategy, RegexPattern, RegexSyntax, Result,
+    SplitDelimiterBehavior, TruncationDirection, TruncationParams, TruncationStrategy,
+};
 
 // ---------------------------------------------------------------------------
 // The reader and the writer — re-exported from `tk-serialize`.
 // ---------------------------------------------------------------------------
+// Public for the Python bindings, which encode `precompiled_charsmap` with it.
 #[cfg(feature = "normalizers")]
+#[doc(hidden)]
 pub use tk_serialize::BASE64;
+#[cfg(feature = "serialize")]
+pub use tk_serialize::to_json;
+// Public for the Python bindings, which generate their component classes from these.
+#[doc(hidden)]
 pub use tk_serialize::{
     decoder_schemas, normalizer_schemas, piece_normalizer_schemas, pre_tokenizer_schemas, schemas,
 };
-pub use tk_serialize::{
-    from_json, from_json_file, json, padding_from_json, post_processor_from_json,
-    truncation_from_json,
-};
+pub use tk_serialize::{from_json, from_json_file};
+// Public for the Python bindings, which keep padding and truncation as JSON in their spec.
+#[doc(hidden)]
+pub use tk_serialize::{padding_from_json, truncation_from_json};
+// Public for the Python bindings: their spec and their reprs.
 #[cfg(feature = "serialize")]
-pub use tk_serialize::{
-    padding_to_json, piece_normalizer_to_json, post_processor_to_json, str_to_json, to_json,
-    truncation_to_json,
-};
+#[doc(hidden)]
+pub use tk_serialize::{padding_to_json, str_to_json, truncation_to_json};
 
 // ---------------------------------------------------------------------------
 // The legacy-config upgrade pass — all that is left of the config layer.
 // ---------------------------------------------------------------------------
+// Public for the Python bindings, which upgrade a `tokenizer.json` before building their spec.
+#[cfg(feature = "convert")]
+#[doc(hidden)]
+pub use tk_convert::canonicalize_value;
 #[cfg(feature = "convert")]
 #[cfg_attr(docsrs, doc(cfg(feature = "convert")))]
-pub use tk_convert::{
-    ConvertError, canonicalize_file, canonicalize_post_processor, canonicalize_str,
-    canonicalize_value, convert,
-};
+pub use tk_convert::{ConvertError, canonicalize_file, canonicalize_str};
 
 // ---------------------------------------------------------------------------
 // Single-step loaders (auto-canonicalizing legacy 1.0 -> 2.0 when `convert` is on).

@@ -2,13 +2,13 @@
 //! them, paired with [`crate::ModelWrapper`] on the model side.
 
 #[cfg(feature = "bpe")]
-pub mod bpe;
+pub(crate) mod bpe;
 #[cfg(feature = "unigram")]
-pub mod unigram;
+pub(crate) mod unigram;
 #[cfg(feature = "wordlevel")]
-pub mod wordlevel;
+pub(crate) mod wordlevel;
 #[cfg(feature = "wordpiece")]
-pub mod wordpiece;
+pub(crate) mod wordpiece;
 
 #[cfg(feature = "bpe")]
 pub use bpe::*;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ModelWrapper;
 use tk_encode::Result;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 use crate::Trainer;
 

@@ -3,7 +3,7 @@
 //! lists, so a key or a default can drift between them.
 
 use serde_json::{Value, json};
-use tk_encode::tokenizer::Result;
+use tk_encode::Result;
 
 use super::Choice;
 use crate::from_json;

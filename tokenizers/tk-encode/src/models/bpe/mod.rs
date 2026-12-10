@@ -14,6 +14,8 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
+// Public for tk-train's BPE trainers.
+#[doc(hidden)]
 pub type Pair = (u32, u32);
 /// Token string -> external id, as the model file declares it.
 pub type Vocab = HashMap<String, u32>;

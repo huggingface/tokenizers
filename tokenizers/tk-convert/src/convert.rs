@@ -133,10 +133,6 @@ pub fn canonicalize_file(path: impl AsRef<Path>) -> Result<String, ConvertError>
     canonicalize_str(&text)
 }
 
-pub fn canonicalize_post_processor(node: &mut Value) -> Result<(), ConvertError> {
-    lower_template_node(node)
-}
-
 /// Idempotent: every step recognises the canonical shape and returns, or rewrites the legacy one
 /// into it. Safe to run unconditionally in front of a reader.
 pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {

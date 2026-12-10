@@ -1,5 +1,6 @@
+use crate::RegexPattern;
 use crate::pipeline;
-use crate::utils::{Grammar, RegexPattern, SysRegex, recognize};
+use crate::utils::{Grammar, SysRegex, recognize};
 use bitcannon::literal::Literal;
 
 use crate::tokenizer::{
@@ -113,6 +114,8 @@ impl Split {
     /// and a member of a composition the pipeline runs as a single native pass -- deepseek's three
     /// regexes are individually unrecognised but never individually run, so `Split::new` would
     /// reject them. A literal pattern is searched for directly and never needed an engine either.
+    // Public for tk-serialize's reader.
+    #[doc(hidden)]
     pub fn native(
         pattern: SplitPattern,
         behavior: SplitDelimiterBehavior,
@@ -141,6 +144,8 @@ impl Split {
     /// Isolated)`, the form the native FSM fast path requires (the inverted match
     /// set is the gaps, and these patterns leave no gaps). Rewrite to it so
     /// cl100k/o200k route to `fsm_cl100k`/`fsm_o200k` instead of the SysRegex fallback.
+    // Public for tk-serialize's reader.
+    #[doc(hidden)]
     pub fn canonicalized_for_pipeline(self) -> Result<Self> {
         use crate::tokenizer::SplitDelimiterBehavior::{Isolated, Removed};
         if self.fsm.is_some() && self.invert && self.behavior == Removed {

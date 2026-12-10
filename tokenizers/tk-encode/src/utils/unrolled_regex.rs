@@ -99,7 +99,8 @@ const DS_BIG: &str = concat!(
 /// `bitcannon::regexes` escape CR/LF instead of embedding it, so the two are **not**
 /// interchangeable and [`is_deepseek`] rejects the escaped form -- anything rebuilding these
 /// patterns must use this constant or it silently falls off the native FSM onto the regex fallback.
-pub const DEEPSEEK_PATTERNS: [&str; 3] = [DS_NUM, DS_CJK, DS_BIG];
+#[cfg(test)]
+pub(crate) const DEEPSEEK_PATTERNS: [&str; 3] = [DS_NUM, DS_CJK, DS_BIG];
 
 /// True iff three `Split` patterns are exactly deepseek's `[\p{N}{1,3}, CJK-range, big-regex]` prefix →
 /// `bitcannon::bitcannon_deepseek` reproduces the whole composed Isolated split in one pass.

@@ -105,6 +105,8 @@
 #[macro_use]
 extern crate log;
 
+// Public for the Python bindings, which validate `Regex` patterns with `SysRegex`.
+#[doc(hidden)]
 #[macro_use]
 pub mod utils;
 pub mod decoders;
@@ -112,7 +114,7 @@ pub mod models;
 pub mod normalizers;
 pub mod piece_normalizers;
 pub mod pre_tokenizers;
-pub mod tokenizer;
+mod tokenizer;
 pub mod vocab;
 
 #[cfg(all(test, unix))]
@@ -120,7 +122,7 @@ mod test_utils;
 
 // Re-export from tokenizer
 pub use tokenizer::*;
+pub use utils::regex::{RegexPattern, RegexSyntax};
 
-// Re-export also parallelism utils
 #[cfg(feature = "parallelism")]
-pub use utils::parallelism;
+pub mod parallelism;

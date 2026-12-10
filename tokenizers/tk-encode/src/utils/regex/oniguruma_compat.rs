@@ -64,7 +64,8 @@ pub(super) fn rewrite_word_class(pattern: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::{RegexPattern, RegexSyntax, SysRegex};
+    use crate::utils::SysRegex;
+    use crate::{RegexPattern, RegexSyntax};
 
     fn spans(pattern: &str, syntax: RegexSyntax, text: &str) -> Vec<(usize, usize)> {
         let regex = SysRegex::new(&RegexPattern::new(pattern.to_string(), syntax)).unwrap();

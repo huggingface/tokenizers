@@ -287,11 +287,7 @@ fn long_contexts() -> [String; 3] {
         }
         base64.push('\n');
     }
-    [
-        "word ".repeat(1_000_000),
-        "\n".repeat(1_050_000),
-        base64,
-    ]
+    ["word ".repeat(1_000_000), "\n".repeat(1_050_000), base64]
 }
 
 fn assert_matches_released(repo: &str, file: &str) {

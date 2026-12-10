@@ -66,7 +66,7 @@ use pyo3::types::{PyBytes, PyDict};
 use serde_json::Value;
 
 use tk::pipeline;
-use tk::vocab::bucket_added_vocabulary::AddedToken;
+use tk::vocab::AddedToken;
 use tk::{
     PaddingParams, Result, TruncationParams, canonicalize_value, from_json, padding_from_json,
     padding_to_json, truncation_from_json, truncation_to_json,
