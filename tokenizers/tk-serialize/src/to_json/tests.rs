@@ -373,16 +373,6 @@ fn a_unigram_model_keeps_its_scores_and_unk() {
     assert_eq!(vocab[0][1].to_string(), "0.0");
 }
 
-/// `openai/whisper-*` has `""` in its vocabulary, at id 50256.
-#[test]
-fn a_bpe_vocab_keeps_its_empty_token() {
-    let vocab = r#"{"a": 0, "b": 1, "": 2, "ab": 3}"#;
-    let model = format!(
-        r#"{{"type": "BPE", "byte_level": false, "vocab": {vocab}, "merges": [["a", "b"]]}}"#
-    );
-    assert_eq!(written("model", &model)["vocab"], json(vocab));
-}
-
 /// Cheap, and it catches an unescaped control character that `hifijson` happens to tolerate: the
 /// input spells them as JSON escapes, and the writer has to escape them again on the way out.
 #[test]

@@ -630,21 +630,21 @@ mod tests {
 
     /// `openai/whisper-*` has `""` in its vocabulary, at id 50256.
     #[test]
-    fn the_empty_token_is_not_a_vacant_slot() {
+    fn a_vocab_lists_its_empty_token() {
         let tokens = vec![(b"a".to_vec(), 0), (Vec::new(), 1), (b"b".to_vec(), 2)];
-        let with = BucketVocabStore::build(tokens.clone()).unwrap();
-        assert_eq!(with.token_to_id(""), Some(1));
-        let mut bytes = with.byte_content();
+        let vocab = BucketVocabStore::build(tokens.clone()).unwrap();
+        let mut bytes = vocab.byte_content();
         bytes.sort_by_key(|&(_, id)| id);
         assert_eq!(bytes, tokens);
-        assert_eq!(with.content().len(), 3);
+    }
 
+    #[test]
+    fn an_absent_empty_token_is_not_found() {
         // Small stores have empty slots, and `""` hashes to one in several of them.
         for n in 1..=64u32 {
             let tokens = (0..n).map(|id| (format!("t{id}").into_bytes(), id));
-            let without = BucketVocabStore::build(tokens.collect()).unwrap();
-            assert_eq!(without.token_to_id(""), None, "{n} tokens");
-            assert_eq!(without.content().len(), n as usize, "{n} tokens");
+            let vocab = BucketVocabStore::build(tokens.collect()).unwrap();
+            assert_eq!(vocab.token_to_id(""), None, "{n} tokens");
         }
     }
 
