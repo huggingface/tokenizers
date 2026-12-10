@@ -7,6 +7,8 @@ use std::slice;
 
 use serde_json::{Map, Value};
 
+use crate::regex;
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConvertError {
@@ -236,12 +238,14 @@ fn check_top_level(root: &Map<String, Value>) -> Result<&'static str, ConvertErr
 }
 
 /// Rewrites every `{"Regex": "..."}` under `node` as
-/// `{"Regex": {"pattern": "...", "syntax": "oniguruma"}}`.
+/// `{"Regex": {"pattern": "...", "syntax": "oniguruma"}}`, with the pattern replaced when it has
+/// a [`rewrite_regex_pattern`] equivalent.
 /// Releases up to 0.23 compiled the regexes of a `"1.0"` file with Oniguruma.
 fn convert_regex(node: &mut Value) {
     match node {
         Value::Object(obj) => {
             if let Some(Value::String(pattern)) = obj.get("Regex") {
+                let pattern = regex::rewrite_regex_pattern(pattern).unwrap_or(pattern);
                 let nested = serde_json::json!({"pattern": pattern, "syntax": "oniguruma"});
                 obj.insert("Regex".to_string(), nested);
             }

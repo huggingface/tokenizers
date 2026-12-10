@@ -3,6 +3,10 @@ use std::error::Error;
 
 use crate::utils::{RegexPattern, RegexSyntax};
 
+// A search that finds no match counts about two backtracks per byte it scans, and the default
+// limit of 1M stops it at ~500 KB. 100M should let a 1M-token document through with some extra room.
+const BACKTRACK_LIMIT: usize = 100_000_000;
+
 #[derive(Debug)]
 pub struct SysRegex {
     regex: Regex,
@@ -20,14 +24,11 @@ impl SysRegex {
     }
 
     pub fn new(regex: &RegexPattern) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
-        let builder = match regex.syntax {
-            RegexSyntax::FancyRegex => RegexBuilder::new(&regex.pattern),
-            RegexSyntax::Oniguruma => {
-                let mut builder = RegexBuilder::new(&regex.pattern);
-                builder.oniguruma_mode(true).multi_line(true);
-                builder
-            }
-        };
+        let mut builder = RegexBuilder::new(&regex.pattern);
+        builder.backtrack_limit(BACKTRACK_LIMIT);
+        if regex.syntax == RegexSyntax::Oniguruma {
+            builder.oniguruma_mode(true).multi_line(true);
+        }
         let regex = builder.build()?;
         Ok(Self { regex })
     }

@@ -17,6 +17,7 @@
 //! naming what a human has to decide, rather than guessed at.
 //!
 pub mod convert;
+mod regex;
 
 pub use convert::{
     ConvertError, canonicalize_file, canonicalize_post_processor, canonicalize_str,
