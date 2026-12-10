@@ -37,11 +37,11 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      # `alloca` and `onig_sys` compile C, which needs the 32-bit libc and gcc's `-m32`.
+      # `alloca`, `onig_sys` (C) and `esaxx-rs` (C++) need the 32-bit libc and libstdc++ headers.
       - name: Select the cross target
         if: matrix.target
         run: |
-          sudo apt-get update && sudo apt-get install -y gcc-multilib
+          sudo apt-get update && sudo apt-get install -y g++-multilib
           echo "CARGO_BUILD_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
 
       - name: Cache cargo registry / git / target
