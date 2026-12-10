@@ -85,7 +85,7 @@ pub enum ConvertError {
     MetaspaceDropWhitespaceScheme { scheme: String },
 
     #[error(
-        "tokenizers v1 cannot load this tokenizer: its pre-tokenizer sequence has a `ByteLevel` with `add_prefix_space: true` combined with other pre-tokenizers"
+        "tokenizers v1 cannot load this tokenizer: its `ByteLevel` pre-tokenizer uses `add_prefix_space: true` alongside another pre-tokenizer or a piece normalizer"
     )]
     ByteLevelAddPrefixSpace,
 
@@ -142,6 +142,9 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
         .ok_or(ConvertError::NotAnObject { found })?;
 
     if check_top_level(root)? == "1.0" {
+        if let Some(pre_tokenizer) = root.get_mut("pre_tokenizer") {
+            flatten_pre_tokenizer_sequence(pre_tokenizer);
+        }
         for key in COMPONENT_KEYS {
             if let Some(node) = root.get_mut(key) {
                 convert_regex(node);
@@ -434,6 +437,41 @@ fn canonicalize_added_tokens(node: &mut Value) -> Result<(), ConvertError> {
     Ok(())
 }
 
+/// Legacy Rust tokenizers could save nested sequences. Flatten them in the order they run
+/// before lowering any ByteLevel and Metaspace members.
+fn flatten_pre_tokenizer_sequence(pre_tokenizer: &mut Value) {
+    fn members(node: &mut Value) -> Option<&mut Vec<Value>> {
+        if component_type(node) != Some("Sequence") {
+            return None;
+        }
+        node.get_mut("pretokenizers").and_then(Value::as_array_mut)
+    }
+
+    fn append(mut node: Value, flat: &mut Vec<Value>) {
+        if let Some(children) = members(&mut node) {
+            for child in children.drain(..) {
+                append(child, flat);
+            }
+        } else {
+            flat.push(node);
+        }
+    }
+
+    let Some(children) = members(pre_tokenizer) else {
+        return;
+    };
+    if children
+        .iter()
+        .any(|node| component_type(node) == Some("Sequence"))
+    {
+        let mut flat = Vec::with_capacity(children.len());
+        for child in children.drain(..) {
+            append(child, &mut flat);
+        }
+        *children = flat;
+    }
+}
+
 fn component_type(component: &Value) -> Option<&str> {
     component.get("type").and_then(Value::as_str)
 }
@@ -601,8 +639,12 @@ fn lower_byte_level_pre_tokenizer(root: &mut Map<String, Value>) -> Result<(), C
     let byte_level = &members[at];
     let prefix_space = adds_prefix_space(byte_level);
     // `PrefixSpace` adds one space to the whole input, whereas `ByteLevel` added one to every
-    // chunk already split by other pre-tokenizers. If `ByteLevel` isn't alone, those diverge.
-    if prefix_space && members.len() > 1 {
+    // chunk already split by other pre-tokenizers. Metaspace may already have moved to
+    // `piece_normalizer`, where installing `PrefixSpace` would replace it.
+    let has_piece_normalizer = root
+        .get("piece_normalizer")
+        .is_some_and(|value| !value.is_null());
+    if prefix_space && (members.len() > 1 || has_piece_normalizer) {
         return Err(ConvertError::ByteLevelAddPrefixSpace);
     }
     let mut rewritten: Vec<Value> = members[..at].to_vec();
