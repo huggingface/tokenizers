@@ -56,6 +56,10 @@ pub struct BPE {
     pub(super) unk: Option<Unk>,
     pub(super) tables: BpeTables,
     pub(super) affixes: Option<Affixes>,
+    /// What a pretoken gets before the fold probe: the `end_of_word_suffix`, since a whole word
+    /// encodes as `word + suffix`. `None` without a suffix, and under `ignore_merges`, which
+    /// looks the bare word up, as tokenizers 0.x does.
+    pub(super) fold_suffix: Option<Box<[u8]>>,
     pub(super) vocab: BucketVocabStore,
     pub(super) byte_to_gate: [u16; 256],
     /// Slots for the per-scratch word cache, from the config. `None` disables it.
@@ -139,11 +143,9 @@ impl BPE {
         let mut proven = vec![false; len];
         let mut symbols = Vec::with_capacity(64);
         let mut scratch = QueueScratch::default();
-        let suffix = self
-            .affixes
-            .as_ref()
-            .map(|a| a.suffix.as_ref())
-            .filter(|s| !s.is_empty());
+        // Must be the suffix the encode path probes with, or a proof would vouch for a key
+        // that is never looked up.
+        let suffix = self.fold_suffix.as_deref();
         let byte_level = self.is_byte_level();
         for id in 0..len as u32 {
             let Some(bytes) = self.vocab.id_to_token_bytes(id) else {
@@ -253,11 +255,9 @@ impl pipeline::Tokenize for BPE {
 
         let bytes = sequence.as_bytes();
         let (key, hash) = key_and_hash(bytes);
-        let (fold_key, fold_hash) = match &self.affixes {
-            Some(affixes) if !affixes.suffix.is_empty() => {
-                key_and_hash_with_suffix(bytes, &affixes.suffix)
-            }
-            _ => (key, hash),
+        let (fold_key, fold_hash) = match self.fold_suffix.as_deref() {
+            Some(sfx) => key_and_hash_with_suffix(bytes, sfx),
+            None => (key, hash),
         };
 
         let BpeScratch {
@@ -338,11 +338,7 @@ impl pipeline::Tokenize for BPE {
         // `as_mut()` re-read its discriminant from memory; holding `Option<&mut WordCache>` in a
         // local keeps that test in a register.
         let mut cache_slot = word_cache.as_mut();
-        let suffix = self
-            .affixes
-            .as_ref()
-            .map(|a| a.suffix.as_ref())
-            .filter(|s| !s.is_empty());
+        let suffix = self.fold_suffix.as_deref();
 
         for (span, sequence) in pre_tokens.iter() {
             if sequence.is_empty() {

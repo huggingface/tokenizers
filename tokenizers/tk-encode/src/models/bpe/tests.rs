@@ -722,18 +722,61 @@ fn fold_with_prefix_and_suffix() {
 
 #[test]
 fn fold_with_suffix_and_ignore_merges() {
-    // Even without merge rules, `ignore_merges: true` should fold suffixed entries
-    // directly while still not folding bare entries lacking the suffix.
-    let model = BPE::from_config(BpeConfig {
-        vocab: v(&[("c", 0), ("a", 1), ("t</w>", 2), ("cat</w>", 3), ("cat", 4)]),
-        merges: vec![],
-        end_of_word_suffix: Some("</w>".into()),
-        ignore_merges: true,
-        ..Default::default()
-    })
-    .unwrap();
+    // `ignore_merges` looks the bare pretoken up, as tokenizers 0.x does, so "cat" is 4 and
+    // not "cat</w>" (3). A word with no bare entry falls through to the merges, which do add
+    // the suffix.
+    let build = |vocab: &[(&str, u32)]| {
+        BPE::from_config(BpeConfig {
+            vocab: v(vocab),
+            merges: m(&[("c", "a"), ("ca", "t</w>")]),
+            end_of_word_suffix: Some("</w>".into()),
+            ignore_merges: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let base = [
+        ("c", 0),
+        ("a", 1),
+        ("t</w>", 2),
+        ("cat</w>", 3),
+        ("ca", 5),
+        ("a</w>", 6),
+    ];
 
+    let mut with_bare = base.to_vec();
+    with_bare.push(("cat", 4));
+    let model = build(&with_bare);
+    assert_eq!(pipeline_ids(&model, "cat"), vec![4]);
+    assert_eq!(pipeline_ids(&model, "a"), vec![1]);
+
+    let model = build(&base);
     assert_eq!(pipeline_ids(&model, "cat"), vec![3]);
+}
+
+#[test]
+fn suffix_fold_is_off_under_ignore_merges() {
+    // The suffix fold only probes `word + suffix` for proven entries; under `ignore_merges`
+    // every entry is foldable, so the probe has to stay on the bare word.
+    let config = |ignore_merges| BpeConfig {
+        vocab: v(&[("h", 0), ("i</w>", 1), ("hi</w>", 2)]),
+        merges: m(&[("h", "i</w>")]),
+        end_of_word_suffix: Some("</w>".into()),
+        ignore_merges,
+        ..Default::default()
+    };
+    assert!(
+        BPE::from_config(config(false))
+            .unwrap()
+            .fold_suffix
+            .is_some()
+    );
+    assert!(
+        BPE::from_config(config(true))
+            .unwrap()
+            .fold_suffix
+            .is_none()
+    );
 }
 
 #[test]

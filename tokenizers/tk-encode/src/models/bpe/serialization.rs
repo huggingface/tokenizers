@@ -323,11 +323,18 @@ impl BPE {
             suffix: convert_byte_level(&suffix),
             to_internal: external_to_internal.into_boxed_slice(),
         });
+        // `ignore_merges` looks the bare pretoken up, as tokenizers 0.x does; only a proven fold
+        // probes `word + suffix`. See `BPE::fold_suffix`.
+        let fold_suffix = affixes
+            .as_ref()
+            .filter(|a| !ignore_merges && !a.suffix.is_empty())
+            .map(|a| a.suffix.clone());
         let mut built = Self {
             unk,
             atoms,
             tables,
             affixes,
+            fold_suffix,
             cache_capacity,
             vocab,
             byte_to_gate: build_byte_to_gate(),
