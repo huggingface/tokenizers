@@ -29,7 +29,7 @@ use crate::type_hints::TokenIds;
 ///
 /// Unpickling a CompiledTokenizer runs the compilation logic again.
 /// It is recommended to unpickle once per process.
-#[pyclass(frozen, dict, module = "tokenizers")]
+#[pyclass(frozen, dict, weakref, module = "tokenizers")]
 pub struct CompiledTokenizer {
     pipeline: Tokenizer,
     /// The config `pipeline` was compiled from. Used for pickling.
