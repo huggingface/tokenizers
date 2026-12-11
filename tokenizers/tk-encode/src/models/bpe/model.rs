@@ -53,6 +53,7 @@ const _: () = assert!(align_of::<Token>() == align_of::<u32>());
 
 pub struct BPE {
     pub(super) atoms: Atoms,
+    pub(super) unk: Option<Unk>,
     pub(super) tables: BpeTables,
     pub(super) affixes: Option<Affixes>,
     pub(super) vocab: BucketVocabStore,
@@ -68,14 +69,20 @@ pub(super) enum Atoms {
     Bytes,
     Chars {
         byte_fallback: Option<[u32; 256]>,
-        unk_token: Option<u32>,
-        fuse_unk: bool,
     },
+}
+
+/// The symbol an atom without a token becomes.
+#[derive(Clone, Copy)]
+pub(super) struct Unk {
+    pub(super) symbol: u32,
+    /// Consecutive atoms without a token become a single `unk`.
+    pub(super) fuse: bool,
 }
 
 impl BPE {
     /// True when this model was built with `byte_level`, which means
-    /// [`byte_level::transform_vocab`] already turned every vocabulary entry into its
+    /// `byte_level::transform_vocab` already turned every vocabulary entry into its
     /// **decoded raw bytes** at load time. Decoding is then a concatenation, and running a
     /// `ByteLevel` decoder over these entries would decode a second time.
     pub fn is_byte_level(&self) -> bool {
@@ -254,6 +261,8 @@ impl BPE {
 
 /// Per-thread scratch for BPE. Every buffer here is cleared, never reallocated, so tokenizing a
 /// sequence does not allocate.
+// The `Tokenize::Scratch` of `BPE`, public with `Tokenize`.
+#[doc(hidden)]
 pub struct BpeScratch {
     /// Symbols of the word being merged.
     pub(crate) symbols: Vec<u32>,

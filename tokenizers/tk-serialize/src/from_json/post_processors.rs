@@ -2,8 +2,8 @@
 
 use super::unsupported;
 use crate::json::Json;
+use tk_encode::Result;
 use tk_encode::pipeline::{ByteLevelFrame, ByteLevelTrim, PostProcessor, Template, Token};
-use tk_encode::tokenizer::Result;
 
 pub(super) fn read_post_processor(cfg: Option<&Json<'_>>) -> Result<PostProcessor> {
     let Some(cfg) = cfg else {

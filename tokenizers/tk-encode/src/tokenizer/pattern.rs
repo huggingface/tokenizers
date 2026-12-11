@@ -122,7 +122,7 @@ mod tests {
     #[test]
     #[cfg(feature = "fancy-regex")] // needs a system-regex backend
     fn sys_regex() {
-        let is_whitespace = SysRegex::new(r"\s+").unwrap();
+        let is_whitespace = SysRegex::new(&r"\s+".into()).unwrap();
         do_test!("a   b", &is_whitespace => vec![((0, 1), false), ((1, 4), true), ((4, 5), false)]);
         do_test!("   a   b   ", &is_whitespace =>
             vec![((0, 3), true), ((3, 4), false), ((4, 7), true), ((7, 8), false), ((8, 11), true)]
@@ -138,7 +138,7 @@ mod tests {
     #[cfg(feature = "fancy-regex")] // needs a system-regex backend
     fn refuses_a_match_overlapping_the_previous_one() {
         // `\K` inside a look-behind moves a match start back into the previous match.
-        let regex = SysRegex::new(r"(?<=\K.).|.").unwrap();
+        let regex = SysRegex::new(&r"(?<=\K.).|.".into()).unwrap();
         do_test!("Hello", &regex => @ERROR);
     }
 }

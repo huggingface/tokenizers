@@ -4,7 +4,7 @@
 #[cfg(any(feature = "unigram", test))]
 use crate::vendored::f64_from_literal;
 #[cfg(any(feature = "unigram", test))]
-use tk_encode::tokenizer::Result;
+use tk_encode::Result;
 
 pub(super) struct Out {
     buf: String,

@@ -1,9 +1,10 @@
 //! The `pre_tokenizer` object, reassembled from the shapes the reader lowered it into.
 
+use super::normalizers::write_regex;
 use super::writer::Out;
+use tk_encode::Result;
 use tk_encode::pipeline::PreTokenizer;
-use tk_encode::pre_tokenizers::split::SplitPattern;
-use tk_encode::tokenizer::Result;
+use tk_encode::pre_tokenizers::SplitPattern;
 
 /// The `pre_tokenizer` value.
 pub(super) fn write_pre_tokenizer(out: &mut Out, pretok: &PreTokenizer) -> Result<()> {
@@ -38,7 +39,7 @@ fn write_one(out: &mut Out, pretok: &PreTokenizer, byte_level_digits: bool) -> R
             out.obj_open();
             match &split.pattern {
                 SplitPattern::String(s) => out.field_str("String", s),
-                SplitPattern::Regex(r) => out.field_str("Regex", r),
+                SplitPattern::Regex(regex) => write_regex(out, regex)?,
                 other => {
                     return Err(format!("to_json cannot write the Split pattern {other:?}").into());
                 }

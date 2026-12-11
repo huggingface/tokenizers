@@ -1,7 +1,7 @@
 //! The `model` object, with an explicit `"type"` on every one of them.
 use super::writer::Out;
+use tk_encode::Result;
 use tk_encode::pipeline::Model;
-use tk_encode::tokenizer::Result;
 
 pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
     match model {

@@ -47,8 +47,8 @@
 //! [`pipeline::Tokenizer::from_parts`] if you assemble the components yourself — and once
 //! built it is read-only: getters, `encode` and `decode`, but no setters, no `save`, and no
 //! `from_pretrained` constructor. Upgrading a config written by an older version is `tk-convert`'s
-//! one remaining job (`canonicalize_file`, re-exported by the `tokenizers` umbrella crate). What an
-//! authoring surface would have to add back is `REQUIRED_FOR_V1.md` at the repository root.
+//! one remaining job (`canonicalize_file`, re-exported by the `tokenizers` umbrella crate). See
+//! the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for what is missing.
 //!
 //! Training is not part of this crate either: it lives in `tk-train`, which the `tokenizers`
 //! umbrella crate re-exports behind its `train` feature.
@@ -105,6 +105,8 @@
 #[macro_use]
 extern crate log;
 
+// Public for the Python bindings, which validate `Regex` patterns with `SysRegex`.
+#[doc(hidden)]
 #[macro_use]
 pub mod utils;
 pub mod decoders;
@@ -112,7 +114,7 @@ pub mod models;
 pub mod normalizers;
 pub mod piece_normalizers;
 pub mod pre_tokenizers;
-pub mod tokenizer;
+mod tokenizer;
 pub mod vocab;
 
 #[cfg(all(test, unix))]
@@ -120,7 +122,7 @@ mod test_utils;
 
 // Re-export from tokenizer
 pub use tokenizer::*;
+pub use utils::regex::{RegexPattern, RegexSyntax};
 
-// Re-export also parallelism utils
 #[cfg(feature = "parallelism")]
-pub use utils::parallelism;
+pub mod parallelism;

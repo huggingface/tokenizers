@@ -45,9 +45,9 @@ export declare class Tokenizer {
    */
   encodeBatch(inputs: Array<string | [string, string]>, options?: EncodeOptions | undefined | null): Array<Encoding>
   /**
-   * Drops the two remaining per-call costs of [`Self::encode`]: the JS string -> UTF-8 copy
-   * (as fast as the tokenizer itself, so it halves throughput) and the fresh `ArrayBuffer`
-   * (388 ns of a 789 ns call). Returns how many ids were written.
+   * Encodes UTF-8 bytes into `out` and returns how many ids it wrote.
+   * Unlike `encode`, it skips the string to UTF-8 copy and allocates no new array.
+   * Throws if `out` is too short to hold the ids.
    */
   encodeBytesInto(text: Uint8Array, out: Uint32Array, options?: EncodeOptions | undefined | null): number
   /**

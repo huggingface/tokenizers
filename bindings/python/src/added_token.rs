@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde::Serialize;
 use serde_json::Value;
-use tk::vocab::bucket_added_vocabulary::AddedToken as CoreAddedToken;
+use tk::vocab::AddedToken as CoreAddedToken;
 
 use crate::repr;
 

@@ -21,7 +21,7 @@ pub trait Normalize {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>>;
 }
 
-/// One normalization step of a [`Tokenizer`].
+/// One normalization step of a [`Tokenizer`](super::Tokenizer).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Normalizer {

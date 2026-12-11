@@ -23,10 +23,8 @@ type Vocab = HashMap<String, u32>;
 
 /// The fields of a [`WordPiece`] model in `tokenizer.json`. [`WordPiece::from_config`] builds the
 /// model from them.
-// There is no way to load a vocabulary from its own files in rc0, in any spelling: `read_file` /
-// `read_bytes` / `from_file` for a `vocab.txt`, `from_bytes` for a serialized model (which needs
-// serde), and `from_bpe` all lived in the config layer, which is deleted. A `tokenizer.json`
-// read by `tk-serialize` is the only route to a model now. See `REQUIRED_FOR_V1.md` §4.
+// There is no loader for a bare `vocab.txt`: a `tokenizer.json` read by `tk-serialize` is the
+// only route to a model.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WordPieceConfig {
@@ -62,6 +60,8 @@ impl Default for WordPieceConfig {
     }
 }
 
+// The `Tokenize::Scratch` of `WordPiece`, public with `Tokenize`.
+#[doc(hidden)]
 pub struct WordPieceScratch {
     candidate: Vec<u8>,
     /// Outlives the encode call that fills it, or it would never see a word twice.

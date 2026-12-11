@@ -44,7 +44,7 @@ impl Sequence {
                     byte_level_digit_mode(child).ok_or("byte_level_digits must refer to non-inverted [0-9] splits with Isolated or Contiguous behavior")?;
                 } else if !matches!(child, PreTokenizer::None)
                     && !matches!(child, PreTokenizer::Split(split)
-                        if matches!(&split.pattern, SplitPattern::Regex(pattern) if is_ascii_digit_pattern(pattern)))
+                        if matches!(&split.pattern, SplitPattern::Regex(pattern) if is_ascii_digit_pattern(&pattern.pattern)))
                 {
                     return Err(
                         "byte_level_digits must be followed only by ASCII digit splits".into(),
@@ -134,7 +134,7 @@ impl Sequence {
         let regex = |i: usize| match children.get(i) {
             Some(PreTokenizer::Split(s)) if s.behavior == Isolated && !s.invert => {
                 match &s.pattern {
-                    SplitPattern::Regex(r) => Some(r.as_str()),
+                    SplitPattern::Regex(r) => Some(r.pattern.as_str()),
                     SplitPattern::String(_) => None,
                 }
             }
@@ -150,7 +150,7 @@ impl Sequence {
 fn byte_level_digit_mode(child: &PreTokenizer) -> Option<bool> {
     if let PreTokenizer::Split(split) = child
         && !split.invert
-        && matches!(&split.pattern, SplitPattern::Regex(pattern) if pattern == ASCII_DIGIT)
+        && matches!(&split.pattern, SplitPattern::Regex(pattern) if pattern.pattern == ASCII_DIGIT)
     {
         match split.behavior {
             SplitDelimiterBehavior::Contiguous => return Some(false),

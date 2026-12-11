@@ -34,6 +34,10 @@
 //! hyperclovax-seed-text-instruct-0.5b is byte-level BPE with single-character multi-byte vocab
 //! entries (`무`, `초`, `중`) that no merge sequence can reach (`ignore_merges = false`).
 //!
+//! ernie-5.5-flash-base, wemm-embedding-2b, tiny-cohere2, laguna-xs-2 and llm-jp-3-150m ship
+//! regexes written for Oniguruma: a stacked quantifier, `$`, `\b`, and lookarounds that hit
+//! fancy-regex's backtrack limit on long documents.
+//!
 //! Decode is fed the release's *own* ids, so it is judged on decode alone even where encode
 //! legitimately diverges.
 //!
@@ -129,6 +133,13 @@ const TEXTS: &[&str] = &[
     "\u{2f57}",
     // glm-5.2 merges a character here with a neighbour before its own bytes are merged.
     "小组件",
+    // Regexes that 0.23 read in Oniguruma's dialect. ERNIE groups digits from the right.
+    "Population: 1234567",
+    // WeMM replaces a newline at the end of a line.
+    "a\n\nb",
+    // Oniguruma's `\w` takes `²` and not the zero-width joiner, which moves Cohere's `\b`.
+    "1234² 5678",
+    "x1234\u{200d}5",
     "的件",
     // hyperclovax-seed-text-instruct-0.5b has unreachable single-character 3-byte Korean vocab entries.
     "△고추 △무 △배추",
@@ -262,6 +273,23 @@ fn released_truncation(params: &TruncationParams) -> release::TruncationParams {
     }
 }
 
+/// Long documents that each stress a regex in a different way.
+fn long_contexts() -> [String; 3] {
+    const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut base64 = String::new();
+    for _ in 0..40_000 {
+        for _ in 0..76 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            base64.push(BASE64[(state >> 58) as usize] as char);
+        }
+        base64.push('\n');
+    }
+    ["word ".repeat(1_000_000), "\n".repeat(1_050_000), base64]
+}
+
 fn assert_matches_released(repo: &str, file: &str) -> (Tokenizer, Released) {
     let path = format!("{DATA}/{file}");
     let canonical = match tk_convert::canonicalize_file(&path) {
@@ -322,6 +350,19 @@ fn assert_matches_released(repo: &str, file: &str) -> (Tokenizer, Released) {
         "{repo} diverges from the released crate:\n{}",
         diverged.join("\n")
     );
+
+    for text in long_contexts() {
+        let encodings = pipeline
+            .encode(text.as_str(), &EncodeOptions::no_specials())
+            .wait()
+            .unwrap_or_else(|e| panic!("{repo}: encode failed on {} chars: {e}", text.len()));
+        pipeline
+            .decode(
+                encodings[0].ids(),
+                &DecodeOptions::default().with_skip_special_tokens(false),
+            )
+            .unwrap_or_else(|e| panic!("{repo}: decode failed on {} chars: {e}", text.len()));
+    }
     (pipeline, base)
 }
 
@@ -557,4 +598,46 @@ fn falcon3_1b_base() {
         "tiiuae/Falcon3-1B-Base",
         "fixtures/models/falcon3-1b-base.json",
     );
+}
+
+#[test]
+fn bamibert() {
+    assert_matches_released(
+        "Qualcomm-AI-Research/BamiBERT",
+        "fixtures/models/bamibert.json",
+    );
+}
+
+#[test]
+fn ernie_5_5_flash_base() {
+    assert_matches_released(
+        "baidu/ERNIE-5.5-Flash-Base",
+        "fixtures/models/ernie-5.5-flash-base.json",
+    );
+}
+
+#[test]
+fn wemm_embedding_2b() {
+    assert_matches_released(
+        "tencent/WeMM-Embedding-2B",
+        "fixtures/models/wemm-embedding-2b.json",
+    );
+}
+
+#[test]
+fn tiny_cohere2() {
+    assert_matches_released(
+        "trl-internal-testing/tiny-Cohere2ForCausalLM",
+        "fixtures/models/tiny-cohere2.json",
+    );
+}
+
+#[test]
+fn laguna_xs_2() {
+    assert_matches_released("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
+}
+
+#[test]
+fn llm_jp_3_150m() {
+    assert_matches_released("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
 }

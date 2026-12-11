@@ -1,7 +1,7 @@
 //! The `padding` object, written back from the `PaddingParams` the tokenizer pads with.
 
 use super::writer::Out;
-use tk_encode::tokenizer::{PaddingDirection, PaddingParams, PaddingStrategy, Result};
+use tk_encode::{PaddingDirection, PaddingParams, PaddingStrategy, Result};
 
 pub(super) fn write_padding(out: &mut Out, padding: Option<&PaddingParams>) -> Result<()> {
     // A missing `padding` reads back as `None`, so absent is exact.

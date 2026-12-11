@@ -68,7 +68,8 @@
 //! - `Char`: a string of one character.
 //! - `Choice(choices)`: the `json` of one of `choices`, a list of [`Choice`].
 //!   The default is a `name`.
-//! - `Pattern`: `{"String": "..."}` or `{"Regex": "..."}`.
+//! - `Pattern`: `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}`.
+//!   `syntax` is one of [`REGEX_SYNTAXES`].
 //! - `Base64Bytes`: bytes, written as a base64 string.
 //!
 //! A field with no default is a required argument.
@@ -122,6 +123,12 @@ pub const SPLIT_BEHAVIORS: &[Choice] = &[
     choice("contiguous", "Contiguous"),
 ];
 
+/// The dialect of a `{"Regex": ...}` pattern.
+pub const REGEX_SYNTAXES: &[Choice] = &[
+    choice("oniguruma", "oniguruma"),
+    choice("fancy_regex", "fancy_regex"),
+];
+
 /// When a Metaspace puts its replacement character in front of the text.
 pub const PREPEND_SCHEMES: &[Choice] = &[
     choice("always", "always"),
@@ -151,6 +158,8 @@ pub const WHITESPACE_MATCHES: &[Choice] = &[
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! normalizer_schemas {
     ($callback:ident! { $($args:tt)* }) => {
@@ -210,6 +219,8 @@ macro_rules! normalizer_schemas {
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! piece_normalizer_schemas {
     ($callback:ident! { $($args:tt)* }) => {
@@ -248,6 +259,8 @@ macro_rules! piece_normalizer_schemas {
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! pre_tokenizer_schemas {
     ($callback:ident! { $($args:tt)* }) => {
@@ -301,6 +314,8 @@ macro_rules! pre_tokenizer_schemas {
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! decoder_schemas {
     ($callback:ident! { $($args:tt)* }) => {

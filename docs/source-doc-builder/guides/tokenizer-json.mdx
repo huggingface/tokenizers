@@ -28,6 +28,16 @@ The upgrade is a JSON-to-JSON rewrite. It produces the same tokenizer in the `2.
 | A `BertProcessing` or `RobertaProcessing` post-processor | A `TemplateProcessing` post-processor |
 | A `ByteLevel` post-processor | Removed |
 | A `Sequence` post-processor | The one member that adds tokens, or the first member if none do |
+| A `{"Regex": "..."}` pattern in a `Split` or `Replace` | `{"Regex": {"pattern": "...", "syntax": "oniguruma"}}` |
+| `(?<!\n)^` regex pattern | `\A` regex pattern: same behavior without look-arounds |
+| `(?:\r?\n)+(?!\r?\n)` regex pattern | `(?:\r?\n)+` regex pattern: same behavior without look-arounds |
+
+`0.x` releases compiled every regex with Oniguruma.
+v1 compiles them with fancy-regex, which reads a few constructs differently: `\d{3}+` repeats `\d{3}` in Oniguruma and is possessive in fancy-regex.
+A pattern such as `{"Regex": {"pattern": "\\d{3}+", "syntax": "oniguruma"}}` is compiled in fancy-regex's Oniguruma mode,
+which reads those constructs as Oniguruma does, with `^` and `$` matching at every line.
+`\w`, `\W`, `\b` and `\B` use Oniguruma's set of word characters, which takes `½` and leaves out the zero-width joiner.
+A `"2.0"` file always states the syntax: `oniguruma` or `fancy_regex`.
 
 [Migrating to v1](../migration#removed-and-replaced-components) explains why each component changed, and [The tokenization pipeline](pipeline#piece-normalization) explains what a piece normalizer does.
 

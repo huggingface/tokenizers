@@ -7,7 +7,7 @@ pub struct PrefixSpace;
 
 impl PrefixSpace {
     /// Appends `piece` to `out`, with a space in front unless `piece` is empty or starts with one.
-    pub fn normalize_into(&self, piece: &str, out: &mut String) {
+    pub(crate) fn normalize_into(&self, piece: &str, out: &mut String) {
         self.rewrite(piece, |range, prefix| match prefix {
             Some(prefix) => out.push(prefix),
             None => out.push_str(&piece[range]),

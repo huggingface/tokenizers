@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::pipeline::Token;
 use crate::tokenizer::Result;
 use std::cmp;
@@ -98,7 +99,8 @@ impl std::convert::AsRef<str> for TruncationStrategy {
     }
 }
 
-pub fn truncate_pair(
+#[cfg(test)]
+fn truncate_pair(
     s1: Vec<Token>,
     maybe_s2: Option<Vec<Token>>,
     truncation: Option<&TruncationParams>,

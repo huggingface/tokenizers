@@ -543,9 +543,14 @@ class Padding:
 
 @final
 class Regex:
-    def __new__(cls, /, pattern: str) -> Regex:
+    """
+    `{"pattern": pattern, "syntax": syntax}`, the value of a pattern's `"Regex"` key in
+    `tokenizer.json`.
+    """
+    def __new__(cls, /, pattern: str, *, syntax: str = "fancy_regex") -> Regex:
         """
-        Fails on a pattern the rust regex engine cannot compile.
+        Fails on a pattern the rust regex engine cannot compile. `syntax` is `"fancy_regex"` or
+        `"oniguruma"`, the dialect the pattern is written in.
         """
 
 @final

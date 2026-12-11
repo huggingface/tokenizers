@@ -7,6 +7,8 @@ use std::slice;
 
 use serde_json::{Map, Value};
 
+use crate::regex;
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConvertError {
@@ -131,10 +133,6 @@ pub fn canonicalize_file(path: impl AsRef<Path>) -> Result<String, ConvertError>
     canonicalize_str(&text)
 }
 
-pub fn canonicalize_post_processor(node: &mut Value) -> Result<(), ConvertError> {
-    lower_template_node(node)
-}
-
 /// Idempotent: every step recognises the canonical shape and returns, or rewrites the legacy one
 /// into it. Safe to run unconditionally in front of a reader.
 pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
@@ -143,7 +141,13 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
         .as_object_mut()
         .ok_or(ConvertError::NotAnObject { found })?;
 
-    check_top_level(root)?;
+    if check_top_level(root)? == "1.0" {
+        for key in COMPONENT_KEYS {
+            if let Some(node) = root.get_mut(key) {
+                convert_regex(node);
+            }
+        }
+    }
     root.insert("version".to_string(), Value::String(VERSION.to_string()));
 
     {
@@ -181,8 +185,6 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
 /// The canonical format this pass emits.
 const VERSION: &str = "2.0";
 
-const KNOWN_VERSIONS: [&str; 2] = ["1.0", VERSION];
-
 const COMPONENT_KEYS: [&str; 4] = ["normalizer", "pre_tokenizer", "post_processor", "decoder"];
 
 /// The top-level keys besides [`COMPONENT_KEYS`].
@@ -192,12 +194,13 @@ const OTHER_TOP_LEVEL_KEYS: [&str; 5] =
 /// The top-level keys only a `"2.0"` file has. This pass writes them and never reads them.
 const KEYS_ADDED_IN_2_0: [&str; 2] = ["role_to_token", "piece_normalizer"];
 
-/// Refuses an unknown `version`, an unknown key, and a component that is neither an object nor
-/// null. A file without `"version"` is a `"1.0"` one.
-fn check_top_level(root: &Map<String, Value>) -> Result<(), ConvertError> {
+/// The file's version. Refuses an unknown `version`, an unknown key, and a component that is
+/// neither an object nor null. A file without `"version"` is a `"1.0"` one.
+fn check_top_level(root: &Map<String, Value>) -> Result<&'static str, ConvertError> {
     let version = match root.get("version") {
         None => "1.0",
-        Some(Value::String(v)) if KNOWN_VERSIONS.contains(&v.as_str()) => v.as_str(),
+        Some(Value::String(v)) if v == "1.0" => "1.0",
+        Some(Value::String(v)) if v == VERSION => VERSION,
         Some(v) => {
             return Err(ConvertError::UnknownVersion {
                 version: v.to_string(),
@@ -227,7 +230,32 @@ fn check_top_level(root: &Map<String, Value>) -> Result<(), ConvertError> {
             }
         }
     }
-    Ok(())
+    Ok(version)
+}
+
+/// Rewrites every `{"Regex": "..."}` under `node` as
+/// `{"Regex": {"pattern": "...", "syntax": "oniguruma"}}`, with the pattern replaced when it has
+/// a [`rewrite_regex_pattern`] equivalent.
+/// Releases up to 0.23 compiled the regexes of a `"1.0"` file with Oniguruma.
+fn convert_regex(node: &mut Value) {
+    match node {
+        Value::Object(obj) => {
+            if let Some(Value::String(pattern)) = obj.get("Regex") {
+                let pattern = regex::rewrite_regex_pattern(pattern).unwrap_or(pattern);
+                let nested = serde_json::json!({"pattern": pattern, "syntax": "oniguruma"});
+                obj.insert("Regex".to_string(), nested);
+            }
+            for value in obj.values_mut() {
+                convert_regex(value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                convert_regex(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `{"type": tag, ...fields}`.
@@ -620,7 +648,9 @@ fn regex_split_of(byte_level: &Value) -> Option<Value> {
             "Split",
             &[(
                 "pattern",
-                serde_json::json!({ "Regex": bitcannon::regexes::GPT2 }),
+                serde_json::json!({
+                    "Regex": {"pattern": bitcannon::regexes::GPT2, "syntax": "fancy_regex"}
+                }),
             )],
         )),
         false => None,
@@ -652,7 +682,15 @@ fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
             Some(tagged(
                 "Split",
                 &[
-                    ("pattern", serde_json::json!({ "Regex": bitcannon::regexes::ASCII_DIGIT })),
+                    (
+                        "pattern",
+                        serde_json::json!({
+                            "Regex": {
+                                "pattern": bitcannon::regexes::ASCII_DIGIT,
+                                "syntax": "fancy_regex"
+                            }
+                        }),
+                    ),
                     ("behavior", Value::String(behavior.to_string())),
                     ("byte_level_digits", Value::Bool(true)),
                 ],
@@ -667,7 +705,7 @@ fn raw_text_cut(member: &Value, model: &Value) -> Option<Value> {
 fn is_ascii_digit_pattern(member: &Value) -> bool {
     member
         .get("pattern")
-        .and_then(|p| p.get("Regex"))
+        .and_then(|p| p.get("Regex")?.get("pattern"))
         .and_then(Value::as_str)
         .is_some_and(bitcannon::regexes::is_ascii_digit_pattern)
 }
@@ -971,7 +1009,9 @@ fn lower_bert_like(pp: &Map<String, Value>, kind: &str) -> Result<Value, Convert
     out.insert("single".to_string(), Value::Array(single));
     out.insert("pair".to_string(), Value::Array(pair));
     let mut out = Value::Object(out);
-    if kind == "RobertaProcessing" && let Some(pass) = legacy_trim_pass(pp) {
+    if kind == "RobertaProcessing"
+        && let Some(pass) = legacy_trim_pass(pp)
+    {
         set_byte_level_trim(&mut out, vec![pass]);
     }
     Ok(out)

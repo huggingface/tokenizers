@@ -778,3 +778,44 @@ fn byte_level_does_not_fold_unreachable_single_multibyte_char() {
     assert_eq!(pipeline_ids(&ignore, "초"), vec![312]);
     assert_eq!(pipeline_ids(&ignore, "고"), vec![321]);
 }
+
+#[test]
+fn byte_level_rejects_unk_token_missing_from_vocab() {
+    let err = BPE::from_config(BpeConfig {
+        vocab: v(&[("a", 0)]),
+        byte_level: true,
+        unk_token: Some("<unk>".into()),
+        ..Default::default()
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::UnkTokenOutOfVocabulary(name)) if name == "<unk>"
+    ));
+}
+
+#[test]
+fn byte_level_ignores_out_of_vocab_unk_when_all_bytes_exist() {
+    let vocab: Vocab = (0..=255u8)
+        .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
+        .collect();
+    let model = BPE::from_config(BpeConfig {
+        vocab,
+        byte_level: true,
+        unk_token: Some("<unk>".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        pipeline_ids(&model, "héllo"),
+        vec![
+            u32::from(b'h'),
+            0xC3,
+            0xA9,
+            u32::from(b'l'),
+            u32::from(b'l'),
+            u32::from(b'o'),
+        ]
+    );
+}

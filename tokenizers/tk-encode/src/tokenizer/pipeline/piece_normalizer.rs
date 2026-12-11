@@ -22,7 +22,7 @@ pub enum PieceNormalizer {
 impl PieceNormalizer {
     /// Appends the rewritten `piece` to `out`. `opens_sequence` says whether `piece` starts its
     /// sequence. `scratch` and `words` are working buffers, whatever they hold is overwritten.
-    pub fn normalize_into(
+    pub(crate) fn normalize_into(
         &self,
         piece: &str,
         opens_sequence: bool,

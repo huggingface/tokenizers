@@ -10,6 +10,8 @@
     title: JavaScript quickstart
   - local: migration
     title: Migrating to Tokenizers v1
+  - local: roadmap
+    title: Roadmap
 
 - title: Use a tokenizer
   sections:
