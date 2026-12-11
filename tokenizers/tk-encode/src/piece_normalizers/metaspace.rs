@@ -11,6 +11,7 @@
 //! [`Split`]: crate::pre_tokenizers::split::Split
 
 use std::iter;
+use std::ops::Range;
 
 use bitcannon::classes::class_runs_into;
 use bitcannon::classify::mask;
@@ -98,6 +99,27 @@ impl Metaspace {
         words: &mut Vec<Span>,
         out: &mut String,
     ) {
+        self.rewrite(
+            piece,
+            opens_sequence,
+            scratch,
+            words,
+            |range, delimiter| match delimiter {
+                Some(delimiter) => out.push(delimiter),
+                None => out.push_str(&piece[range]),
+            },
+        );
+    }
+
+    /// Visit copied byte ranges and delimiters, anchored to the start of their range.
+    pub(crate) fn rewrite(
+        &self,
+        piece: &str,
+        opens_sequence: bool,
+        scratch: &mut PreTokenizerScratch,
+        words: &mut Vec<Span>,
+        mut emit: impl FnMut(Range<usize>, Option<char>),
+    ) {
         let add_prefix = match self.prepend {
             PrependScheme::Always => true,
             PrependScheme::First => opens_sequence,
@@ -107,13 +129,13 @@ impl Metaspace {
             WhitespaceMatch::OnlySpace => {
                 let prefixed = piece.starts_with([' ', self.delimiter]);
                 if add_prefix && !piece.is_empty() && !prefixed {
-                    out.push(self.delimiter);
+                    emit(0..0, Some(self.delimiter));
                 }
                 for (index, part) in split_at_spaces(piece).enumerate() {
                     if index > 0 {
-                        out.push(self.delimiter);
+                        emit(part.start - 1..part.start, Some(self.delimiter));
                     }
-                    out.push_str(part);
+                    emit(part, None);
                 }
             }
             WhitespaceMatch::AnyUnicode => {
@@ -127,25 +149,25 @@ impl Metaspace {
                     words,
                 );
                 for (index, word) in words.iter().enumerate() {
-                    let word = &piece[word.range()];
+                    let word = word.range();
                     let should_prefix = index > 0 || add_prefix;
-                    if should_prefix && !word.starts_with(self.delimiter) {
-                        out.push(self.delimiter);
+                    if should_prefix && !piece[word.clone()].starts_with(self.delimiter) {
+                        emit(word.start..word.start, Some(self.delimiter));
                     }
-                    out.push_str(word);
+                    emit(word, None);
                 }
             }
         }
     }
 }
 
-/// The parts of `piece` between its spaces, as `piece.split(' ')` gives them.
+/// The byte ranges of parts between spaces, as `piece.split(' ')` gives them.
 // std's `split` finds the spaces without SIMD, which is slower on text with few of them.
-fn split_at_spaces(piece: &str) -> impl Iterator<Item = &str> {
+fn split_at_spaces(piece: &str) -> impl Iterator<Item = Range<usize>> {
     let ends = memchr::memchr_iter(b' ', piece.as_bytes()).chain(iter::once(piece.len()));
     let mut start = 0;
     ends.map(move |end| {
-        let part = &piece[start..end];
+        let part = start..end;
         start = end + 1;
         part
     })

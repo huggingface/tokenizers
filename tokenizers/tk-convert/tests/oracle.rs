@@ -46,7 +46,7 @@
 #![cfg(feature = "bench-baseline")]
 
 use tk_convert::ConvertError;
-use tk_encode::pipeline::{DecodeOptions, EncodeOptions, Override};
+use tk_encode::pipeline::{DecodeOptions, EncodeOptions, Override, Tokenizer};
 use tk_encode::{
     PaddingDirection, PaddingParams, PaddingStrategy, TruncationDirection, TruncationParams,
     TruncationStrategy,
@@ -290,7 +290,7 @@ fn long_contexts() -> [String; 3] {
     ["word ".repeat(1_000_000), "\n".repeat(1_050_000), base64]
 }
 
-fn assert_matches_released(repo: &str, file: &str) {
+fn assert_matches_released(repo: &str, file: &str) -> (Tokenizer, Released) {
     let path = format!("{DATA}/{file}");
     let canonical = match tk_convert::canonicalize_file(&path) {
         Ok(c) => c,
@@ -363,16 +363,59 @@ fn assert_matches_released(repo: &str, file: &str) {
             )
             .unwrap_or_else(|e| panic!("{repo}: decode failed on {} chars: {e}", text.len()));
     }
+    (pipeline, base)
+}
+
+fn assert_alignment_matches_released(current: &Tokenizer, legacy: &Released, input: &str) {
+    for add_special_tokens in [false, true] {
+        let expected = legacy.encode(input, add_special_tokens).unwrap();
+        let mut options = if add_special_tokens {
+            EncodeOptions::default()
+        } else {
+            EncodeOptions::no_specials()
+        };
+        options.return_offsets = true;
+        let encoded = current.encode(input, &options).wait().unwrap();
+        assert_eq!(encoded[0].ids(), expected.get_ids());
+        assert_eq!(encoded[0].offsets(), Some(expected.get_offsets()));
+        assert_eq!(encoded[0].word_ids(), Some(expected.get_word_ids()));
+    }
 }
 
 #[test]
 fn gpt2() {
-    assert_matches_released("gpt2", "gpt2.json");
+    let (current, legacy) = assert_matches_released("gpt2", "gpt2.json");
+    // Each byte-level token for the arrow must map to the whole UTF-8 character.
+    assert_alignment_matches_released(&current, &legacy, "i⭢j");
+
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{DATA}/gpt2.json")).unwrap())
+            .unwrap();
+    let trim = |add_prefix_space| {
+        serde_json::json!({
+            "type": "ByteLevel", "trim_offsets": true, "add_prefix_space": add_prefix_space,
+            "use_regex": true
+        })
+    };
+    let roberta = serde_json::json!({"type": "Sequence", "processors": [
+        {"type": "RobertaProcessing", "cls": ["<|endoftext|>", 50256],
+         "sep": ["<|endoftext|>", 50256], "trim_offsets": true, "add_prefix_space": false}
+    ]});
+    for processors in [[trim(false), trim(false)], [roberta, trim(true)]] {
+        config["post_processor"] =
+            serde_json::json!({"type": "Sequence", "processors": processors});
+        let json = config.to_string();
+        let legacy = Released::from_bytes(json.as_bytes()).unwrap();
+        let current =
+            tk_serialize::from_json(&tk_convert::canonicalize_str(&json).unwrap()).unwrap();
+        assert_alignment_matches_released(&current, &legacy, " hello");
+    }
 }
 
 #[test]
 fn bert_base_uncased() {
-    assert_matches_released("bert-base-uncased", "bert-base-uncased.json");
+    let (current, legacy) = assert_matches_released("bert-base-uncased", "bert-base-uncased.json");
+    assert_alignment_matches_released(&current, &legacy, "Café tokenizers");
 }
 
 #[test]
@@ -382,7 +425,10 @@ fn t5_base() {
 
 #[test]
 fn albert_base_v1() {
-    assert_matches_released("albert-base-v1", "albert-base-v1-tokenizer.json");
+    let (current, legacy) =
+        assert_matches_released("albert-base-v1", "albert-base-v1-tokenizer.json");
+    // NFKD expands the ligature into two letters with the same source character.
+    assert_alignment_matches_released(&current, &legacy, "ﬁ");
 }
 
 #[test]

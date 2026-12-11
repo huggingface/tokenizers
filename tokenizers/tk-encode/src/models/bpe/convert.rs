@@ -43,14 +43,14 @@ const UTF8_LEN: [u8; 256] = {
 };
 
 /// Collects the converted symbols of a sequence into whatever the engine that merges it needs.
-/// The implementing type picks which: [`MultipassSink`] or [`QueueSink`]. The mode is a type
-/// rather than a runtime flag so the conversion loops are compiled once per engine, without a
-/// per-symbol test.
+/// Each engine gets its own conversion loop, so it needs no per-symbol runtime mode check.
 trait SinkMode {
     /// Records the looked-up value of the pair the last two symbols form.
     fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32);
     /// Records the symbol itself.
-    fn push_symbol(&mut self, symbol: u32);
+    fn push_symbol(&mut self, symbol: u32, range: (usize, usize));
+    /// A fused unknown covers this atom as well as the atom that first emitted it.
+    fn extend_previous(&mut self, _end: usize) {}
 }
 
 /// The flat symbol array plus the lowest-ranked adjacent pair, which is the first merge multipass
@@ -65,20 +65,22 @@ impl SinkMode for MultipassSink<'_> {
     fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
         self.lowest_merge = self.lowest_merge.min(merge);
     }
+
     #[inline(always)]
-    fn push_symbol(&mut self, symbol: u32) {
+    fn push_symbol(&mut self, symbol: u32, _range: (usize, usize)) {
         self.symbols.push(symbol);
     }
 }
 
 /// The pair entries and cold queue keys, built as the symbols are produced, so the hot/cold queue
 /// needs no intermediate array to read back.
-struct QueueSink<'a> {
+struct QueueSink<'a, const OFFSETS: bool> {
     entries: &'a mut Vec<Entry>,
     queue: &'a mut MergeQueue,
+    offsets: &'a mut Vec<(usize, usize)>,
 }
 
-impl SinkMode for QueueSink<'_> {
+impl<const OFFSETS: bool> SinkMode for QueueSink<'_, OFFSETS> {
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32) {
         let index = self.entries.len() as u32;
@@ -95,7 +97,17 @@ impl SinkMode for QueueSink<'_> {
         }
     }
     #[inline(always)]
-    fn push_symbol(&mut self, _symbol: u32) {}
+    fn push_symbol(&mut self, _symbol: u32, range: (usize, usize)) {
+        if OFFSETS {
+            self.offsets.push(range);
+        }
+    }
+    #[inline(always)]
+    fn extend_previous(&mut self, end: usize) {
+        if OFFSETS {
+            self.offsets.last_mut().unwrap().1 = end;
+        }
+    }
 }
 
 /// Feeds each converted symbol to the [`SinkMode`], with its pair looked up exactly once: both
@@ -105,7 +117,7 @@ struct SymbolSink<M> {
     mode: M,
     previous_symbol: u32,
     unk: Option<Unk>,
-    /// True when the last symbol came from [`SymbolSink::push_unk`], so [`Unk::fuse`] can merge
+    /// True when the last symbol came from [`SymbolSink::push_unknown`], so [`Unk::fuse`] can merge
     /// the next one into it.
     previous_is_unk: bool,
 }
@@ -115,12 +127,14 @@ impl<M: SinkMode> SymbolSink<M> {
     /// Depending on the model's config, this can push the symbol for the `unk` token,
     /// or do nothing.
     /// It maintains necessary state to fuse contiguous unk token spans.
-    fn push_unknown(&mut self, tables: &BpeTables) {
+    fn push_unknown(&mut self, tables: &BpeTables, range: (usize, usize)) {
         let Some(unk) = self.unk else {
             return;
         };
-        if !(unk.fuse && self.previous_is_unk) {
-            self.push_symbol(tables, unk.symbol);
+        if unk.fuse && self.previous_is_unk {
+            self.mode.extend_previous(range.1);
+        } else {
+            self.push_symbol(tables, unk.symbol, range);
         }
         self.previous_is_unk = true;
     }
@@ -128,24 +142,31 @@ impl<M: SinkMode> SymbolSink<M> {
     /// Push a symbol in the sink.
     // inlining here is very important!!!
     #[inline(always)]
-    fn push_symbol(&mut self, tables: &BpeTables, symbol: u32) {
+    fn push_symbol(&mut self, tables: &BpeTables, symbol: u32, range: (usize, usize)) {
         if self.previous_symbol != NO_SYMBOL {
             let merge = tables.get_value(&self.previous_symbol, &symbol);
             self.mode.record_pair(merge, self.previous_symbol, symbol);
         }
         self.previous_symbol = symbol;
         self.previous_is_unk = false;
-        self.mode.push_symbol(symbol);
+        self.mode.push_symbol(symbol, range);
     }
 
     /// Maps each byte of `bytes` to a symbol via `bytes_symbol`, and pushes the result.
     /// Defers to [`push_symbol`] or [`push_unknown`].
     #[inline(always)]
-    fn push_byte_symbols(&mut self, tables: &BpeTables, byte_symbols: &[u32; 256], bytes: &[u8]) {
-        for &byte in bytes {
+    fn push_byte_symbols(
+        &mut self,
+        tables: &BpeTables,
+        byte_symbols: &[u32; 256],
+        bytes: &[u8],
+        source_range: impl Fn(usize) -> (usize, usize),
+    ) {
+        for (offset, &byte) in bytes.iter().enumerate() {
+            let range = source_range(offset);
             match byte_symbols.at(byte as usize) {
-                NO_SYMBOL => self.push_unknown(tables),
-                symbol => self.push_symbol(tables, symbol),
+                NO_SYMBOL => self.push_unknown(tables, range),
+                symbol => self.push_symbol(tables, symbol, range),
             }
         }
     }
@@ -165,7 +186,7 @@ impl BPE {
     /// `u64::MAX` when no pair merges.
     pub(super) fn convert_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) -> u64 {
         symbols.clear();
-        // a word never has more symbols than bytes, so one reserve covers every push
+        // Reserve the usual case. Byte fallback can also emit affix bytes.
         symbols.reserve(sequence.len());
         let mut sink = self.make_sink(MultipassSink {
             symbols,
@@ -185,13 +206,39 @@ impl BPE {
         symbols: &mut Vec<u32>,
         scratch: &mut QueueScratch,
     ) {
+        self.convert_queue_impl::<false>(sequence, symbols, scratch, &mut Vec::new());
+    }
+
+    /// Also records the source range of each atom, in the order used to build the queue.
+    pub(super) fn convert_queue_with_offsets(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        scratch: &mut QueueScratch,
+        offsets: &mut Vec<(usize, usize)>,
+    ) {
+        offsets.reserve(sequence.len());
+        self.convert_queue_impl::<true>(sequence, symbols, scratch, offsets);
+    }
+
+    fn convert_queue_impl<const OFFSETS: bool>(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        scratch: &mut QueueScratch,
+        offsets: &mut Vec<(usize, usize)>,
+    ) {
         let QueueScratch { entries, queue } = scratch;
         symbols.clear();
         entries.clear();
-        // a word never has more symbols than bytes, so one reserve covers every push
+        // Reserve the usual case. Byte fallback can also emit affix bytes.
         entries.reserve(sequence.len());
         queue.clear(sequence.len());
-        let mut sink = self.make_sink(QueueSink { entries, queue });
+        let mut sink = self.make_sink(QueueSink::<OFFSETS> {
+            entries,
+            queue,
+            offsets,
+        });
         self.convert(sequence, &mut sink);
         let last = sink.previous_symbol;
         match entries.last_mut() {
@@ -232,8 +279,8 @@ fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut Symbo
                 break;
             }
             match tables.fold.get_ascii(ascii) {
-                NO_SYMBOL => sink.push_unknown(tables),
-                symbol => sink.push_symbol(tables, symbol),
+                NO_SYMBOL => sink.push_unknown(tables, (pos, pos + 1)),
+                symbol => sink.push_symbol(tables, symbol, (pos, pos + 1)),
             }
             pos += 1;
         }
@@ -244,9 +291,14 @@ fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut Symbo
         let char_len = UTF8_LEN[lead as usize] as usize;
         let folded = tables.fold.get_bytes(bytes, pos, lead, char_len);
         if folded != NO_SYMBOL {
-            sink.push_symbol(tables, folded);
+            sink.push_symbol(tables, folded, (pos, pos + char_len));
         } else {
-            sink.push_byte_symbols(tables, &tables.byte_internal, &bytes[pos..pos + char_len]);
+            sink.push_byte_symbols(
+                tables,
+                &tables.byte_internal,
+                &bytes[pos..pos + char_len],
+                |offset| (pos + offset, pos + offset + 1),
+            );
         }
         pos += char_len;
     }
@@ -262,17 +314,20 @@ fn convert_chars<M: SinkMode>(
 ) {
     let sequence_bytes = sequence.as_bytes();
     for (start, character) in sequence.char_indices() {
+        let end = start + character.len_utf8();
         let symbol = tables.fold.get_char(character);
         if symbol != NO_SYMBOL {
-            sink.push_symbol(tables, symbol);
+            sink.push_symbol(tables, symbol, (start, end));
             continue;
         }
         match byte_fallback {
             Some(fallback) => {
-                let atom = &sequence_bytes[start..start + character.len_utf8()];
-                sink.push_byte_symbols(tables, fallback, atom);
+                let atom = &sequence_bytes[start..end];
+                sink.push_byte_symbols(tables, fallback, atom, |offset| {
+                    (start + offset, start + offset + 1)
+                });
             }
-            None => sink.push_unknown(tables),
+            None => sink.push_unknown(tables, (start, end)),
         }
     }
 }
@@ -298,7 +353,8 @@ fn convert_affixed<M: SinkMode>(
             Atoms::Bytes => 1,
             Atoms::Chars { .. } => UTF8_LEN[sequence_bytes[pos] as usize] as usize,
         };
-        let atom = &sequence_bytes[pos..pos + atom_len];
+        let start = pos;
+        let atom = &sequence_bytes[start..start + atom_len];
         let mut len = 0;
         if pos > 0 {
             // Inside the sequence: insert the continuing subword prefix
@@ -322,17 +378,17 @@ fn convert_affixed<M: SinkMode>(
             .and_then(|external| affixes.to_internal.get(external as usize).copied())
             .filter(|&symbol| symbol != NO_SYMBOL);
         if let Some(symbol) = symbol {
-            sink.push_symbol(tables, symbol);
+            sink.push_symbol(tables, symbol, (start, pos));
         } else {
             match atoms {
                 Atoms::Chars {
                     byte_fallback: Some(fallback),
                 } => {
-                    // Byte fallback pushes the bytes of the _decorated_ atom
-                    // Mimics the 0.23 behavior
-                    sink.push_byte_symbols(tables, fallback, decorated_atom)
+                    // Affix bytes are synthetic. Attribute the decorated atom's fallback
+                    // tokens to the source of the atom, just as for a vocabulary match.
+                    sink.push_byte_symbols(tables, fallback, decorated_atom, |_| (start, pos))
                 }
-                _ => sink.push_unknown(tables),
+                _ => sink.push_unknown(tables, (start, pos)),
             }
         }
     }

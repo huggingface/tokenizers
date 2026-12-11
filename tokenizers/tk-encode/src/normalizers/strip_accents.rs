@@ -24,7 +24,7 @@ impl StripAccents {
         }
     }
 
-    fn is_combining_mark(&self, c: char) -> bool {
+    pub(crate) fn is_combining_mark(&self, c: char) -> bool {
         if is_combining_mark(c) {
             // Keep backwards compatibility with Unicode 9:
             // Don't strip combining marks that were not combining in

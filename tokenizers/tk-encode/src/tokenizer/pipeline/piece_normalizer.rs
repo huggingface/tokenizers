@@ -6,6 +6,8 @@
 //!
 //! [`Tokenizer::encode`]: super::Tokenizer::encode
 
+use std::ops::Range;
+
 use crate::piece_normalizers::{Metaspace, PrefixSpace};
 use crate::pipeline::{PreTokenizerScratch, Span};
 
@@ -33,6 +35,23 @@ impl PieceNormalizer {
                 metaspace.normalize_into(piece, opens_sequence, scratch, words, out)
             }
             Self::PrefixSpace(prefix_space) => prefix_space.normalize_into(piece, out),
+        }
+    }
+
+    /// Visit copied ranges and emitted characters, with each character anchored at its range start.
+    pub(super) fn rewrite(
+        &self,
+        piece: &str,
+        opens_sequence: bool,
+        scratch: &mut PreTokenizerScratch,
+        words: &mut Vec<Span>,
+        emit: impl FnMut(Range<usize>, Option<char>),
+    ) {
+        match self {
+            Self::Metaspace(metaspace) => {
+                metaspace.rewrite(piece, opens_sequence, scratch, words, emit)
+            }
+            Self::PrefixSpace(prefix_space) => prefix_space.rewrite(piece, emit),
         }
     }
 }

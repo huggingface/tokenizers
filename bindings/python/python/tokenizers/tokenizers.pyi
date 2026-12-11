@@ -185,6 +185,7 @@ class CompiledTokenizer:
         *,
         add_special_tokens: bool = True,
         encode_special_tokens: bool = False,
+        return_offsets: bool = False,
         padding: Padding | None = ...,
         truncation: Truncation | None = ...,
     ) -> Encoding:
@@ -207,6 +208,9 @@ class CompiledTokenizer:
                 Truncation options. Pass `None` to disable truncation.
                 When omitted, uses the truncation the tokenizer had when compiled.
 
+            return_offsets: bool
+                Include original character offsets and word IDs.
+
         Returns:
             Encoding
         """
@@ -217,6 +221,7 @@ class CompiledTokenizer:
         *,
         add_special_tokens: bool = True,
         encode_special_tokens: bool = False,
+        return_offsets: bool = False,
         padding: Padding | None = ...,
         truncation: Truncation | None = ...,
     ) -> list[Encoding]:
@@ -239,6 +244,9 @@ class CompiledTokenizer:
             truncation: `Truncation` or `None`
                 Truncation options. Pass `None` to disable truncation.
                 When omitted, uses the truncation the tokenizer had when compiled.
+
+            return_offsets: bool
+                Include original character offsets and word IDs in each encoding.
 
         Returns:
             List[Encoding]
@@ -384,13 +392,25 @@ class Encoding:
         The number of tokens in the encoding
         """
     def __ne__(self, value: object, /) -> bool: ...
-    def __reduce__(self, /) -> tuple[Any, tuple[list[int], list[int], list[int]]]:
+    def __reduce__(
+        self, /
+    ) -> tuple[
+        Any,
+        tuple[
+            list[int], list[int], list[int], tuple[list[tuple[int, int]], list[int | None], list[int | None]] | None
+        ],
+    ]:
         """
         Pickle rebuilds an `Encoding` by calling `_unpickle` with these arguments.
         """
     def __repr__(self, /) -> str: ...
     @staticmethod
-    def _unpickle(ids: Sequence[int], type_ids: Sequence[int], attention_mask: Sequence[int]) -> Encoding:
+    def _unpickle(
+        ids: Sequence[int],
+        type_ids: Sequence[int],
+        attention_mask: Sequence[int],
+        alignment: tuple[Sequence[tuple[int, int]], Sequence[int | None], Sequence[int | None]] | None = None,
+    ) -> Encoding:
         """
         Unpickles an `Encoding`
         """
@@ -406,6 +426,10 @@ class Encoding:
         The attention mask, for `torch.tensor` and `numpy.from_dlpack` to read as `int64`.
         When the encoding is padded: 1 for token ids, 0 for padding tokens.
         """
+    def char_to_token(self, /, char_pos: int, sequence_index: int = 0) -> int | None:
+        """
+        Find the first token covering a character position within an input sequence.
+        """
     @property
     def ids(self, /) -> list[int]:
         """
@@ -417,6 +441,15 @@ class Encoding:
         The id of each token, for `torch.tensor` and `numpy.from_dlpack` to read as `int64`.
         """
     @property
+    def offsets(self, /) -> list[tuple[int, int]] | None:
+        """
+        Half-open character ranges in the original input, if requested.
+        """
+    def token_to_chars(self, /, token_index: int) -> tuple[int, int] | None:
+        """
+        Return the original character range for a token.
+        """
+    @property
     def type_ids(self, /) -> list[int]:
         """
         The type id of each token, as a list of ints.
@@ -425,6 +458,15 @@ class Encoding:
     def type_ids_dlpack(self, /) -> DLPackExporter:
         """
         The type id of each token, for `torch.tensor` and `numpy.from_dlpack` to read as `int64`.
+        """
+    @property
+    def word_ids(self, /) -> list[int | None] | None:
+        """
+        The originating word index within each input sequence, if requested.
+        """
+    def word_to_tokens(self, /, word_index: int, sequence_index: int = 0) -> tuple[int, int] | None:
+        """
+        Return the half-open token range for a word in one input sequence.
         """
 
 @final

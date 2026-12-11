@@ -222,6 +222,10 @@ const IDEMPOTENT: &[(&str, &str)] = &[
     ("decoder",        r#"{"type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": true}"#),
     ("decoder",        r#"{"type": "Sequence", "decoders": [{"type": "Fuse"}, {"type": "ByteFallback"}]}"#),
     ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}]}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"seq": "A"}], "pair": [{"seq": "A"}, {"seq": "B", "type_id": 1}], "trim_offsets": "all"}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"ids": [0]}, {"seq": "A"}, {"seq": "B"}], "trim_offsets": "preserve_prefix"}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"ids": [0]}, {"seq": "A"}, {"ids": [0]}, {"seq": "B"}], "byte_level_trim": [false, "after_roberta"]}"#),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"ids": [0]}, {"seq": "A"}], "pair": [{"ids": [0]}, {"seq": "A"}, {"seq": "B"}], "byte_level_retag": "after_bert"}"#),
 ];
 
 /// `(slot, in, out)`: what the pipeline folded or dropped. An empty `Sequence` disappears, a nested
@@ -276,6 +280,21 @@ fn components_round_trip_to_their_canonical_spelling() {
     for (slot, input, expected) in REWRITTEN {
         assert_eq!(written(slot, input), json(expected), "{slot}: {input}");
     }
+}
+
+#[test]
+fn byte_level_digits_round_trip() {
+    let pre_tokenizer = r#"{"type": "Sequence", "pretokenizers": [
+        {"type": "Split", "pattern": {"Regex": {"pattern": "[0-9]", "syntax": "fancy_regex"}},
+         "behavior": "Contiguous", "invert": false, "byte_level_digits": true},
+        {"type": "Split", "pattern": {"Regex": {"pattern": "[0-9][0-9]", "syntax": "fancy_regex"}},
+         "behavior": "Isolated", "invert": false},
+        {"type": "Split", "pattern": {"Regex": {"pattern": "[0-9]", "syntax": "fancy_regex"}},
+         "behavior": "Isolated", "invert": false, "byte_level_digits": true}]}"#;
+    let model = r#"{"type": "BPE", "byte_level": true, "vocab": {"1": 0}, "merges": []}"#;
+    let config = config(&[("pre_tokenizer", pre_tokenizer), ("model", model)]);
+    let written = rewrite(&config);
+    assert_eq!(field_of(&written, "pre_tokenizer"), json(pre_tokenizer));
 }
 
 /// Padding is state the tokenizer carries rather than a component, so no other test here would

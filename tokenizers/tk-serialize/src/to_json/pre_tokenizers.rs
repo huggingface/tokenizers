@@ -14,11 +14,11 @@ pub(super) fn write_pre_tokenizer(out: &mut Out, pretok: &PreTokenizer) -> Resul
             out.null();
             Ok(())
         }
-        other => write_one(out, other),
+        other => write_one(out, other, false),
     }
 }
 
-fn write_one(out: &mut Out, pretok: &PreTokenizer) -> Result<()> {
+fn write_one(out: &mut Out, pretok: &PreTokenizer, byte_level_digits: bool) -> Result<()> {
     /// A field-less pre-tokenizer.
     fn bare(out: &mut Out, tag: &str) {
         out.obj_open();
@@ -49,6 +49,9 @@ fn write_one(out: &mut Out, pretok: &PreTokenizer) -> Result<()> {
             // pins it against the serialized spelling.
             out.field_str("behavior", &split.behavior.to_string());
             out.field_bool("invert", split.invert);
+            if byte_level_digits {
+                out.field_bool("byte_level_digits", true);
+            }
             out.obj_close();
         }
         PreTokenizer::Whitespace(_) => bare(out, "Whitespace"),
@@ -85,8 +88,9 @@ fn write_one(out: &mut Out, pretok: &PreTokenizer) -> Result<()> {
             out.type_tag("Sequence");
             out.key("pretokenizers");
             out.arr_open();
-            for member in sequence.pre_tokenizers() {
-                write_one(out, member)?;
+            for (index, member) in sequence.pre_tokenizers().iter().enumerate() {
+                let byte_level_digits = sequence.byte_level_digits().binary_search(&index).is_ok();
+                write_one(out, member, byte_level_digits)?;
             }
             out.arr_close();
             out.obj_close();

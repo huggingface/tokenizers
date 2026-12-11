@@ -5,6 +5,14 @@
 //! never drift apart. `bitcannon` never *runs* these at runtime — it works off the tag stream; the
 //! consts only document (and gate the tests of) the contract the FSMs implement.
 
+/// One ASCII digit, as used when lowering legacy `ByteLevel` sequences.
+pub const ASCII_DIGIT: &str = "[0-9]";
+
+/// Matches one or more consecutive ASCII digit classes, e.g. `[0-9][0-9]`.
+pub fn is_ascii_digit_pattern(pattern: &str) -> bool {
+    !pattern.is_empty() && pattern.replace(ASCII_DIGIT, "").is_empty()
+}
+
 /// GPT-2 / ByteLevel. Reproduced by [`crate::fsm::fsm_byte_level`].
 pub const GPT2: &str =
     r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";

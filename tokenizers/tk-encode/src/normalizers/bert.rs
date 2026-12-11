@@ -113,7 +113,32 @@ impl BertNormalizer {
         }
     }
 
-    fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
+    pub(crate) fn strips_accents(&self) -> bool {
+        self.strip_accents.unwrap_or(self.lowercase)
+    }
+
+    pub(crate) fn clean<T: Copy>(
+        &self,
+        input: impl Iterator<Item = (char, T)>,
+    ) -> impl Iterator<Item = (char, T)> {
+        input
+            .filter(move |&(c, _)| !(self.clean_text && clean_text_removes(c)))
+            .flat_map(move |(c, source)| {
+                let c = if self.clean_text {
+                    clean_text_map(c)
+                } else {
+                    c
+                };
+                if self.handle_chinese_chars && is_chinese_char(c) {
+                    [Some((' ', source)), Some((c, source)), Some((' ', source))]
+                } else {
+                    [Some((c, source)), None, None]
+                }
+            })
+            .flatten()
+    }
+
+    pub(crate) fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
         if strip_accents && !matches!(is_nfd_quick(input.chars()), IsNormalized::Yes) {
             return false;
         }
@@ -129,28 +154,13 @@ impl BertNormalizer {
 
 impl pipeline::Normalize for BertNormalizer {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
+        let strip_accents = self.strips_accents();
 
         if self.is_noop(input, strip_accents) {
             return Ok(input.into());
         }
 
-        let cleaned = input
-            .chars()
-            .filter(|&c| !(self.clean_text && clean_text_removes(c)))
-            .flat_map(|c| {
-                let c = if self.clean_text {
-                    clean_text_map(c)
-                } else {
-                    c
-                };
-                if self.handle_chinese_chars && is_chinese_char(c) {
-                    [Some(' '), Some(c), Some(' ')]
-                } else {
-                    [Some(c), None, None]
-                }
-            })
-            .flatten();
+        let cleaned = self.clean(input.chars().map(|c| (c, ()))).map(|(c, ())| c);
 
         // `.nfd()` changes the iterator's type, so the stage toggles can't be
         // plain `if`s mid-chain: each config combination gets its own

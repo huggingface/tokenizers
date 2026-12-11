@@ -117,6 +117,12 @@ fn from_json_value(doc: &Json<'_>) -> Result<Tokenizer> {
     if model_cfg.get("files").is_some() {
         return Err(unsupported("a model whose vocab is a file path (`files`)"));
     }
+    if let PreTokenizer::Sequence(sequence) = &pre_tokenizer
+        && !sequence.byte_level_digits().is_empty()
+        && !(kind == "BPE" && model_cfg.field("byte_level").and_then(Json::as_bool) == Some(true))
+    {
+        return Err("pre_tokenizer.byte_level_digits requires a byte-level BPE model".into());
+    }
 
     match kind {
         "BPE" => {

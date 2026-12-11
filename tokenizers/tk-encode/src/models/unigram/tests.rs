@@ -247,6 +247,13 @@ fn byte_fallback_ids_survive_the_cache() {
 
     assert_eq!(ids, [1, 2]);
     assert_eq!(pipeline_ids(&model, "é", &mut scratch), ids);
+
+    let (mut output, mut offsets) = (Vec::new(), Vec::new());
+    model
+        .tokenize_with_offsets("é", &mut scratch, &mut output, &mut offsets)
+        .unwrap();
+    assert_eq!(crate::pipeline::Token::cast_slice(&output), ids);
+    assert_eq!(offsets, [(0, 2), (0, 2)]);
 }
 
 #[test]

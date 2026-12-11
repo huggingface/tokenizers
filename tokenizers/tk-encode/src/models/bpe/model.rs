@@ -4,7 +4,9 @@
 //! `merge_multipass` and `merge_hot_cold_queue`.
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
-use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
+use crate::models::bpe::merge_hot_cold_queue::{
+    QueueScratch, merge_with_queue, merge_with_queue_boundaries,
+};
 use crate::models::bpe::merge_multipass::merge_multipass;
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
@@ -92,6 +94,48 @@ impl BPE {
     /// valid UTF-8 on its own -- only the concatenation of a whole id sequence usually is.
     pub(crate) fn id_to_token_bytes(&self, id: u32) -> Option<&[u8]> {
         self.vocab.id_to_token_bytes(id)
+    }
+
+    /// Encode one pretoken and keep the original byte positions of its atoms.
+    pub(crate) fn tokenize_with_offsets(
+        &self,
+        sequence: &str,
+        scratch: &mut BpeScratch,
+        output: &mut Vec<Token>,
+        offsets: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        if sequence.is_empty() {
+            return Ok(());
+        }
+        let (key, hash) = key_and_hash(sequence.as_bytes());
+        if let Some(id) = self.fold_id_keyed(key, hash) {
+            output.push(Token::from(id));
+            offsets.push((0, sequence.len()));
+            return Ok(());
+        }
+
+        // Cached IDs do not retain which source bytes each symbol consumed.
+        let symbols = &mut scratch.symbols;
+        let first = offsets.len();
+        self.convert_queue_with_offsets(sequence, symbols, &mut scratch.queue, offsets);
+
+        // Compact this pretoken's atom spans in place. Each surviving boundary
+        // ends one token and the next atom starts the following token.
+        let ranges = &mut offsets[first..];
+        let (mut atom, mut token) = (0, 0);
+        merge_with_queue_boundaries(&self.tables, symbols, &mut scratch.queue, |boundary| {
+            ranges[token] = (ranges[atom].0, ranges[boundary].1);
+            atom = boundary + 1;
+            token += 1;
+        });
+        if let Some(&(_, end)) = ranges.last() {
+            ranges[token] = (ranges[atom].0, end);
+            token += 1;
+        }
+        debug_assert_eq!(symbols.len(), token);
+        offsets.truncate(first + token);
+        self.push_tokens(symbols, output);
+        Ok(())
     }
 
     /// The string representation of a token, with printable markers of unprintable bytes
@@ -203,6 +247,16 @@ impl BPE {
             merge_multipass(&self.tables, symbols, first_merge);
         }
     }
+
+    /// The merge engines produce internal symbols; map them back to vocabulary IDs.
+    #[inline(always)]
+    fn push_tokens(&self, symbols: &[u32], output: &mut Vec<Token>) {
+        output.extend(
+            symbols
+                .iter()
+                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+        );
+    }
 }
 
 /// Per-thread scratch for BPE. Every buffer here is cleared, never reallocated, so tokenizing a
@@ -262,12 +316,7 @@ impl pipeline::Tokenize for BPE {
 
         let start = output.len();
         self.merge_word(sequence, symbols, queue);
-        // the merge engines work in internal ids; `unmap` takes them back to the vocab's own ids
-        output.extend(
-            symbols
-                .iter()
-                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-        );
+        self.push_tokens(symbols, output);
         if let Some(cache) = word_cache.as_mut()
             && let Some(at) = insert_at
         {
@@ -376,12 +425,7 @@ impl pipeline::Tokenize for BPE {
             unsafe { output.set_len(cursor) };
             let start = output.len();
             self.merge_word(sequence, symbols, queue);
-            // the merge engines work in internal ids; `unmap` takes them back to the vocab's own ids
-            output.extend(
-                symbols
-                    .iter()
-                    .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-            );
+            self.push_tokens(symbols, output);
 
             // We know the merge, we can cache it now
             if let Some(cache) = cache_slot.as_deref_mut()

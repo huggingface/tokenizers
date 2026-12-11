@@ -378,6 +378,55 @@ impl Unigram {
     pub(crate) fn id_to_token(&self, id: u32) -> Option<String> {
         self.vocab.get(id as usize).map(|item| item.0.clone())
     }
+
+    fn tokenize_pieces(
+        &self,
+        sequence: &str,
+        mut emit: impl FnMut(u32, (usize, usize)),
+    ) -> Result<()> {
+        let mut start = 0;
+        for piece in self.encode(sequence)? {
+            let end = start + piece.len();
+            let range = (start, end);
+            start = end;
+            if let Some(id) = self.token_to_ids.token_to_id(&piece) {
+                emit(id, range);
+                continue;
+            }
+            if self.byte_fallback {
+                let byte_token_ids: Option<Vec<_>> = piece
+                    .bytes()
+                    .map(|byte| self.token_to_ids.token_to_id(&format!("<0x{byte:02X}>")))
+                    .collect();
+                if let Some(token_ids) = byte_token_ids {
+                    // Every fallback byte inherits the whole Unigram piece's range.
+                    for id in token_ids {
+                        emit(id, range);
+                    }
+                    continue;
+                }
+            }
+            emit(self.unk_id.ok_or(UnigramError::MissingUnkId)?, range);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tokenize_with_offsets(
+        &self,
+        sequence: &str,
+        _scratch: &mut UnigramScratch,
+        output: &mut Vec<Token>,
+        offsets: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        if sequence.is_empty() {
+            return Ok(());
+        }
+        // The cache stores IDs only. Reuse the actual pieces, including fused unknowns.
+        self.tokenize_pieces(sequence, |id, range| {
+            output.push(Token::from(id));
+            offsets.push(range);
+        })
+    }
 }
 
 // The `Tokenize::Scratch` of `Unigram`, public with `Tokenize`.
@@ -419,29 +468,7 @@ impl pipeline::Tokenize for Unigram {
         }
 
         let start = output.len();
-        for string in self.encode(sequence)? {
-            match self.token_to_ids.token_to_id(&string) {
-                Some(id) => {
-                    output.push(Token::from(id));
-                }
-                None => {
-                    if self.byte_fallback {
-                        let byte_token_ids: Option<Vec<_>> = string
-                            .bytes()
-                            .map(|byte| {
-                                let byte_string = format!("<0x{byte:02X}>");
-                                self.token_to_ids.token_to_id(&byte_string)
-                            })
-                            .collect();
-                        if let Some(token_ids) = byte_token_ids {
-                            output.extend(token_ids.iter().copied().map(Token::from));
-                            continue;
-                        }
-                    }
-                    output.push(Token::from(self.unk_id.ok_or(UnigramError::MissingUnkId)?));
-                }
-            };
-        }
+        self.tokenize_pieces(sequence, |id, _| output.push(Token::from(id)))?;
 
         // Sampling skipped the lookup, so `placement` is `None` and this stores
         // nothing, which is what `samples` says has to happen.
