@@ -1,6 +1,7 @@
 import copy
 import json
 import pickle
+import weakref
 
 import pytest
 
@@ -25,6 +26,11 @@ def test_frozen(gpt2_spec):
 def test_copy(gpt2):
     assert copy.copy(gpt2) is gpt2
     assert copy.deepcopy(gpt2) is gpt2
+
+
+# Apache Beam's `shared.Shared` holds the tokenizer it shares by weak reference (#1958).
+def test_weakref(gpt2):
+    assert weakref.ref(gpt2)() is gpt2
 
 
 def test_pickle(gpt2_spec):
