@@ -726,3 +726,52 @@ fn refuses_added_tokens_that_are_not_an_array_of_objects() {
         ConvertError::AddedTokenNotObject { .. }
     ));
 }
+
+/// The legacy CamemBERT layout: `<unk>` at the unk id 3 and again at 4, the special added token.
+const CAMEMBERT_UNIGRAM: &str = r#"{"type": "Unigram", "unk_id": 3, "vocab": [
+    ["<s>NOTUSED", 0.0], ["<pad>", 0.0], ["</s>NOTUSED", 0.0], ["<unk>", 0.0],
+    ["<unk>", -100.0], ["<s>", 0.0], ["a", -1.0]]}"#;
+
+const CAMEMBERT_ADDED: &str = r#", "added_tokens": [
+    {"id": 1, "content": "<pad>", "special": true},
+    {"id": 4, "content": "<unk>", "special": true},
+    {"id": 5, "content": "<s>", "special": true}]"#;
+
+#[test]
+fn a_unigram_unk_listed_twice_moves_the_special_token_to_the_unk_id() {
+    let v = done(CAMEMBERT_UNIGRAM, CAMEMBERT_ADDED);
+    assert_eq!(v["model"]["vocab"][3][0], "<unk>");
+    assert_eq!(v["model"]["vocab"][4][0], "<unk>NOTUSED");
+    assert_eq!(v["model"]["vocab"][4][1], -100.0);
+    assert_eq!(v["model"]["unk_id"], 3);
+    let ids: Vec<(&str, u64)> = v["added_tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["content"].as_str().unwrap(), t["id"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(ids, [("<pad>", 1), ("<unk>", 3), ("<s>", 5)]);
+
+    let mut again = v.clone();
+    canonicalize_value(&mut again).unwrap();
+    assert_eq!(again, v);
+}
+
+#[test]
+fn a_unigram_unk_listed_once_is_left_alone() {
+    // The layout the transformers converter writes today.
+    let model = CAMEMBERT_UNIGRAM.replace(r#"["<unk>", -100.0]"#, r#"["<unk>NOTUSED", -100.0]"#);
+    let added = CAMEMBERT_ADDED.replace(r#""id": 4"#, r#""id": 3"#);
+    let v = done(&model, &added);
+    assert_eq!(v["model"]["vocab"][4][0], "<unk>NOTUSED");
+    assert_eq!(v["added_tokens"][1]["id"], 3);
+
+    // An unk token that is not special is not touched.
+    let not_special = CAMEMBERT_ADDED.replace(
+        r#""id": 4, "content": "<unk>", "special": true"#,
+        r#""id": 4, "content": "<unk>", "special": false"#,
+    );
+    let v = done(CAMEMBERT_UNIGRAM, &not_special);
+    assert_eq!(v["model"]["vocab"][4][0], "<unk>");
+    assert_eq!(v["added_tokens"][1]["id"], 4);
+}

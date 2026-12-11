@@ -175,6 +175,8 @@ pub fn canonicalize_value(value: &mut Value) -> Result<(), ConvertError> {
         canonicalize_added_tokens(added_tokens)?;
     }
 
+    dedupe_unigram_unk(root);
+
     Ok(())
 }
 
@@ -404,6 +406,45 @@ fn canonicalize_added_tokens(node: &mut Value) -> Result<(), ConvertError> {
         token.entry("control").or_insert(Value::Bool(false));
     }
     Ok(())
+}
+
+/// CamemBERT files converted before huggingface/transformers#10120 list the unk token twice in
+/// the Unigram vocab: at `unk_id` (3), where unknown text encodes, and at the id of the special
+/// added token (4). Unknown text then encodes to an id that is not special, and
+/// `skip_special_tokens` keeps it. Rename the second entry `<unk>NOTUSED` and move the added token
+/// to `unk_id`, as the transformers converter has written it since. `None` when the file does not
+/// have that shape.
+fn dedupe_unigram_unk(root: &mut Map<String, Value>) -> Option<()> {
+    let model = root.get("model")?;
+    if component_type(model) != Some("Unigram") {
+        return None;
+    }
+    let unk_id = usize::try_from(model.get("unk_id")?.as_u64()?).ok()?;
+    let vocab = model.get("vocab")?.as_array()?;
+    let piece = |id: usize| vocab.get(id)?.get(0)?.as_str();
+    let unk = piece(unk_id)?;
+    let (position, added_id) = root
+        .get("added_tokens")?
+        .as_array()?
+        .iter()
+        .enumerate()
+        .find_map(|(position, token)| {
+            let special = token.get("special")?.as_bool()?;
+            if !special || token.get("content")?.as_str()? != unk {
+                return None;
+            }
+            Some((position, usize::try_from(token.get("id")?.as_u64()?).ok()?))
+        })?;
+    let renamed = format!("{unk}NOTUSED");
+    if added_id == unk_id
+        || piece(added_id)? != unk
+        || (0..vocab.len()).any(|id| piece(id) == Some(renamed.as_str()))
+    {
+        return None;
+    }
+    root.get_mut("model")?["vocab"][added_id][0] = Value::String(renamed);
+    root.get_mut("added_tokens")?[position]["id"] = Value::from(unk_id);
+    Some(())
 }
 
 fn component_type(component: &Value) -> Option<&str> {
