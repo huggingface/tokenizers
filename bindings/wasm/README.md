@@ -32,7 +32,7 @@ In older browsers, importing the package throws a `WebAssembly.CompileError`.
 ## Installation
 
 ```bash
-npm install tokenizers-wasm@latest
+npm install tokenizers-wasm@next
 ```
 
 ## Usage

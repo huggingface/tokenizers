@@ -11,7 +11,7 @@ pub use crate::utils::search::ReplacePattern;
 /// This normalizer will take a `pattern` (for now only a String)
 /// and replace every occurrence with `content`.
 ///
-/// The on-disk shape is in [`super::serialization`]: `search` is derived from `pattern` by a
+/// The on-disk shape is in `super::serialization`: `search` is derived from `pattern` by a
 /// constructor that can fail, so a config can only ever be turned into a `Replace` through
 /// `Replace::new`, never field by field.
 #[derive(Debug)]
@@ -80,7 +80,7 @@ fn replace_matches<'a>(
 }
 
 impl pipeline::Normalize for Replace {
-    fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         match &self.search {
             Search::Literal(literal) => {
                 let width = literal.pattern().len();
@@ -107,7 +107,7 @@ mod tests {
     fn assert_pipeline(n: &Replace, cases: &[(&str, &str)]) {
         for &(input, expected) in cases {
             assert_eq!(
-                &*pipeline::Normalize::normalize(n, input, 0).unwrap(),
+                &*pipeline::Normalize::normalize(n, input).unwrap(),
                 expected,
                 "input={input:?}"
             );

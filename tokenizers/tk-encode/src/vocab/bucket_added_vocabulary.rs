@@ -240,12 +240,10 @@ impl InternalIds {
 impl fmt::Debug for AddedVocabulary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // TODO: make it clean.
+        let added: BTreeMap<u32, AddedToken> = self.get_added_tokens_decoder().collect();
         f.debug_struct("AddedVocabulary")
             // .field("buckets", &self.vocab)
-            .field(
-                "reconstructed_added_vocab",
-                &self.get_added_tokens_decoder(),
-            )
+            .field("reconstructed_added_vocab", &added)
             .finish()
     }
 }
@@ -300,33 +298,40 @@ impl AddedVocabulary {
         self.vocab.is_empty() && self.normalized_vocab.is_empty()
     }
 
-    /// Get the additional vocabulary: each token by the content it was declared with.
-    pub(crate) fn get_vocab(&self) -> AHashMap<String, u32> {
+    /// Iterate over the additional vocabulary: each token by the content it was declared with.
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
         self.tokens()
             .map(|(token, internal_id)| (token, self.ids.vocab_id(internal_id)))
-            .collect::<AHashMap<String, u32>>()
     }
 
-    /// Get the additional vocabulary with the AddedTokens
-    /// TODO: this will be slow because we rebuild the added tokens
-    pub fn get_added_tokens_decoder(&self) -> AHashMap<u32, AddedToken> {
-        self.tokens()
-            .map(|(token, internal_id)| {
-                let m = &self.token_metadata[internal_id as usize];
-                (
-                    self.ids.vocab_id(internal_id),
-                    AddedToken {
-                        content: token,
-                        single_word: m.single_word,
-                        lstrip: m.lstrip,
-                        rstrip: m.rstrip,
-                        normalized: m.normalized,
-                        special: m.special,
-                        control: m.control,
-                    },
-                )
-            })
-            .collect::<AHashMap<u32, AddedToken>>()
+    /// Whether `token` is the declared content of any added token (matching the keys yielded by
+    /// [`Self::vocab_iter`]).
+    pub(crate) fn contains_declared_token(&self, token: &str) -> bool {
+        self.vocab.token_to_internal_id(token).is_some()
+            || self.declared_contents.token_to_id(token).is_some()
+            || self
+                .normalized_vocab
+                .token_to_internal_id(token)
+                .is_some_and(|id| self.declared_contents.id_to_token(id).is_none())
+    }
+
+    /// Iterate over `(id, AddedToken)` entries in the additional vocabulary.
+    pub fn get_added_tokens_decoder(&self) -> impl Iterator<Item = (u32, AddedToken)> + '_ {
+        self.tokens().map(|(token, internal_id)| {
+            let m = &self.token_metadata[internal_id as usize];
+            (
+                self.ids.vocab_id(internal_id),
+                AddedToken {
+                    content: token,
+                    single_word: m.single_word,
+                    lstrip: m.lstrip,
+                    rstrip: m.rstrip,
+                    normalized: m.normalized,
+                    special: m.special,
+                    control: m.control,
+                },
+            )
+        })
     }
 
     /// Get the id matching one of our token if it exists
@@ -404,7 +409,7 @@ impl AddedVocabulary {
             let norm_form: String = match normalizer {
                 // An added token is matched anywhere in the text, so its form is normalized as if
                 // it never opened the sequence.
-                Some(n) => n.normalize(&token.content, 1)?.into_owned(),
+                Some(n) => n.normalize(&token.content)?.into_owned(),
                 None => token.content.clone(),
             };
             let form = if flags.normalized {
@@ -462,6 +467,9 @@ impl AddedVocabulary {
             token_metadata.push(entry.flags);
         }
         let vocab = Buckets::from_tokens(raw_tokens)?;
+        // `BucketVocabStore::build` keeps the last occurrence on duplicate byte strings; reverse
+        // `norm_tokens` so the lower vocab id wins when two added tokens share a normalized form.
+        norm_tokens.reverse();
         let normalized_vocab = Buckets::from_tokens(norm_tokens)?;
         self.ids = InternalIds::new(vocab_ids.into());
         self.token_metadata = token_metadata.into();
@@ -699,7 +707,8 @@ mod tests {
         );
         assert_eq!(vocab.len(), 3);
 
-        assert_eq!(vocab.get_added_tokens_decoder()[&0], added_token);
+        let decoder: AHashMap<u32, AddedToken> = vocab.get_added_tokens_decoder().collect();
+        assert_eq!(decoder[&0], added_token);
     }
 
     #[test]
@@ -754,8 +763,9 @@ mod tests {
         assert_eq!(vocab.len(), 3); // New token was added
         let test_id = vocab.token_to_id("test").unwrap();
         assert!(vocab.id_to_token_bytes(test_id).unwrap().1.special);
+        let decoder: AHashMap<u32, AddedToken> = vocab.get_added_tokens_decoder().collect();
         assert_eq!(
-            *vocab.get_added_tokens_decoder(),
+            decoder,
             vec![
                 (0u32, AddedToken::from("test", true)),
                 (2, AddedToken::from("added_token_1", true)),
@@ -763,7 +773,6 @@ mod tests {
             ]
             .into_iter()
             .collect::<AHashMap<u32, AddedToken>>()
-            .into()
         );
 
         vocab
@@ -778,7 +787,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(vocab.len(), 5); // New token was added
-        assert_eq!(vocab.get_vocab()["another_two"], 4); // New token was added, but the index is not the length of the vocab
+        let vocab_map: AHashMap<String, u32> = vocab.vocab_iter().collect();
+        assert_eq!(vocab_map["another_two"], 4); // New token was added, but the index is not the length of the vocab
 
         // Let's add an already added token again, but change normalized
         assert_eq!(
@@ -793,7 +803,8 @@ mod tests {
             1
         );
         assert_eq!(vocab.len(), 5); // Token was already there
-        assert_eq!(vocab.get_vocab()["another_two"], 4); // Token idx not changed
+        let vocab_map: AHashMap<String, u32> = vocab.vocab_iter().collect();
+        assert_eq!(vocab_map["another_two"], 4); // Token idx not changed
 
         // Just checking that we can set the content of the string in rust
         let mut token: AddedToken = AddedToken::from("Hey", false);
@@ -825,10 +836,11 @@ mod tests {
         };
         assert_eq!(add(&mut vocab), 2);
 
-        let decoder = vocab.get_added_tokens_decoder();
+        let decoder: AHashMap<u32, AddedToken> = vocab.get_added_tokens_decoder().collect();
         assert_eq!(decoder[&0], tokens[0]);
         assert_eq!(decoder[&1], tokens[1]);
-        assert_eq!(vocab.get_vocab()["Hello"], 0);
+        let vocab_map: AHashMap<String, u32> = vocab.vocab_iter().collect();
+        assert_eq!(vocab_map["Hello"], 0);
 
         // Decoding writes the normalized form, for the decoder to undo the normalization.
         assert_eq!(vocab.id_to_token_bytes(0).unwrap().0, b"hello");
@@ -836,7 +848,8 @@ mod tests {
 
         // Adding the same tokens again changes nothing, and the contents are still there.
         assert_eq!(add(&mut vocab), 0);
-        assert_eq!(vocab.get_added_tokens_decoder()[&0], tokens[0]);
+        let decoder: AHashMap<u32, AddedToken> = vocab.get_added_tokens_decoder().collect();
+        assert_eq!(decoder[&0], tokens[0]);
     }
 
     #[test]
@@ -1045,5 +1058,29 @@ mod tests {
             segments(&vocab, "a mask", true, false),
             vec![(Some("a ".to_string()), None), (None, Some(0))]
         );
+    }
+
+    #[test]
+    fn normalized_collision_prefers_lower_vocab_id() {
+        let model = ModelMock::new(&[("mask", 0), ("MASK", 1)]);
+        let mut vocab = AddedVocabulary::new();
+        vocab
+            .add_tokens(
+                [
+                    AddedToken::from("mask", false),
+                    AddedToken::from("MASK", false),
+                ],
+                model.get_vocab_size(),
+                |t| model.token_to_id(t),
+                Some(&Lowercase),
+            )
+            .unwrap();
+
+        assert_eq!(
+            vocab.extract_next("a mask", 0, true, false),
+            Some(((2, 6), 0))
+        );
+        assert_eq!(vocab.id_to_token_bytes(0).unwrap().0, b"mask");
+        assert_eq!(vocab.id_to_token_bytes(1).unwrap().0, b"mask");
     }
 }

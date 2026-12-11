@@ -199,7 +199,7 @@ pub(crate) fn blocks<C, S, B, R>(
 pub mod classes;
 pub mod classify;
 pub mod literal;
-pub mod models;
+mod models;
 pub mod regexes;
 mod simd;
 

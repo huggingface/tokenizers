@@ -5,17 +5,18 @@ use super::needs_feature;
 use super::unsupported;
 use crate::json::Json;
 use tk_encode::pipeline::PreTokenizer;
-use tk_encode::pre_tokenizers::bert::BertPreTokenizer;
-use tk_encode::pre_tokenizers::delimiter::CharDelimiterSplit;
-use tk_encode::pre_tokenizers::digits::Digits;
-use tk_encode::pre_tokenizers::fixed_length::FixedLength;
-use tk_encode::pre_tokenizers::punctuation::Punctuation;
-use tk_encode::pre_tokenizers::sequence::Sequence;
-use tk_encode::pre_tokenizers::split::{Split as SplitPretok, SplitPattern};
+use tk_encode::pre_tokenizers::BertPreTokenizer;
+use tk_encode::pre_tokenizers::CharDelimiterSplit;
+use tk_encode::pre_tokenizers::Digits;
+use tk_encode::pre_tokenizers::FixedLength;
+use tk_encode::pre_tokenizers::Punctuation;
+use tk_encode::pre_tokenizers::Sequence;
 #[cfg(feature = "unicode-scripts")]
-use tk_encode::pre_tokenizers::unicode_scripts::UnicodeScripts;
-use tk_encode::pre_tokenizers::whitespace::{Whitespace, WhitespaceSplit};
-use tk_encode::tokenizer::{Result, SplitDelimiterBehavior};
+use tk_encode::pre_tokenizers::UnicodeScripts;
+use tk_encode::pre_tokenizers::{Split as SplitPretok, SplitPattern};
+use tk_encode::pre_tokenizers::{Whitespace, WhitespaceSplit};
+use tk_encode::{RegexPattern, RegexSyntax};
+use tk_encode::{Result, SplitDelimiterBehavior};
 
 pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PreTokenizer> {
     let Some(cfg) = cfg else {
@@ -109,8 +110,8 @@ fn read_split(cfg: &Json<'_>) -> Result<SplitPretok> {
     let invert = cfg.field("invert").and_then(Json::as_bool).unwrap_or(false);
     let pattern = if let Some(s) = pattern.field("String").and_then(Json::as_str) {
         SplitPattern::String(s.to_string())
-    } else if let Some(r) = pattern.field("Regex").and_then(Json::as_str) {
-        SplitPattern::Regex(r.to_string())
+    } else if let Some(regex) = pattern.field("Regex") {
+        SplitPattern::Regex(read_regex(regex)?)
     } else {
         return Err("Split `pattern` is neither `String` nor `Regex`".into());
     };
@@ -119,6 +120,24 @@ fn read_split(cfg: &Json<'_>) -> Result<SplitPretok> {
     #[cfg(not(feature = "fancy-regex"))]
     let split = SplitPretok::native(pattern, behavior, invert)?;
     split.canonicalized_for_pipeline()
+}
+
+/// `regex` is the `{"pattern": "...", "syntax": "..."}` of a `{"Regex": ...}` pattern.
+pub(super) fn read_regex(regex: &Json<'_>) -> Result<RegexPattern> {
+    let pattern = regex.field("pattern").and_then(Json::as_str);
+    let syntax = match regex.field("syntax").and_then(Json::as_str) {
+        Some("fancy_regex") => Some(RegexSyntax::FancyRegex),
+        Some("oniguruma") => Some(RegexSyntax::Oniguruma),
+        _ => None,
+    };
+    let (Some(pattern), Some(syntax)) = (pattern, syntax) else {
+        return Err(format!(
+            "a `Regex` pattern must be an object with a `pattern` string and a `syntax` that is \
+             \"oniguruma\" or \"fancy_regex\", got {regex:?}"
+        )
+        .into());
+    };
+    Ok(RegexPattern::new(pattern.to_string(), syntax))
 }
 
 fn read_behavior(

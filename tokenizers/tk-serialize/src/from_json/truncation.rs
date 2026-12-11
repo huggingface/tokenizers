@@ -1,7 +1,7 @@
 //! The `truncation` object, read into the `TruncationParams` the tokenizer cuts with.
 
 use crate::json::Json;
-use tk_encode::tokenizer::{Result, TruncationDirection, TruncationParams, TruncationStrategy};
+use tk_encode::{Result, TruncationDirection, TruncationParams, TruncationStrategy};
 
 /// `{"direction": "Right", "max_length": 128, "strategy": "LongestFirst", "stride": 0}`, which
 /// every `encode` then applies. Absent or `null` means the config declares no truncation.

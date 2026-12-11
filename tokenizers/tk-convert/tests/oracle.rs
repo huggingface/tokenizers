@@ -18,6 +18,10 @@
 //! `WhitespaceSplit`, and the two shapes convert differently. mistral-7b-v0.1 sets
 //! `prepend_scheme: first` with `split: false`.
 //!
+//! inclusively-reformulation-it5 follows its `Metaspace` with `Digits` and `Punctuation`.
+//! falcon-h1-0.5b-base puts a `Split` on `[0-9]` after its `ByteLevel`, falcon-7b and
+//! falcon3-1b-base a `Digits`.
+//!
 //! smollm2-135m and bloomz-560m are byte-level BPE with no token for some bytes that valid UTF-8
 //! can contain.
 //!
@@ -27,6 +31,13 @@
 //! glm-5.2 has merges that take a whole multi-byte character as an operand at a lower rank than
 //! the merges that assemble the character from its bytes.
 //!
+//! hyperclovax-seed-text-instruct-0.5b is byte-level BPE with single-character multi-byte vocab
+//! entries (`무`, `초`, `중`) that no merge sequence can reach (`ignore_merges = false`).
+//!
+//! ernie-5.5-flash-base, wemm-embedding-2b, tiny-cohere2, laguna-xs-2 and llm-jp-3-150m ship
+//! regexes written for Oniguruma: a stacked quantifier, `$`, `\b`, and lookarounds that hit
+//! fancy-regex's backtrack limit on long documents.
+//!
 //! Decode is fed the release's *own* ids, so it is judged on decode alone even where encode
 //! legitimately diverges.
 //!
@@ -35,7 +46,7 @@
 #![cfg(feature = "bench-baseline")]
 
 use tk_convert::ConvertError;
-use tk_encode::pipeline::{EncodeOptions, Override};
+use tk_encode::pipeline::{DecodeOptions, EncodeOptions, Override};
 use tk_encode::{
     PaddingDirection, PaddingParams, PaddingStrategy, TruncationDirection, TruncationParams,
     TruncationStrategy,
@@ -93,6 +104,13 @@ const TEXTS: &[&str] = &[
     "a </s>b",
     "<unk>x",
     "</s> ▁mixed </s>",
+    "a</s>'s b", // GPT-2's regex cuts a contraction differently after a space
+    // Added tokens that bge-reranker-base, robertuito and maira-2 match after normalization.
+    "a <mask>b",
+    "<mask> a",
+    "@usuariohola",
+    "hola@usuariohola",
+    "<obj>a",
     // Codepoints that normalization moves.
     "café",
     "cafe\u{301}",
@@ -104,6 +122,10 @@ const TEXTS: &[&str] = &[
     "a\u{4}b\u{b}c",
     "\u{4}\u{b}",
     "a\u{40000}b",
+    // Numeric characters outside ASCII. `Digits` cuts them, `[0-9]` does not.
+    "x² ½ ١٢٣ 4,5",
+    // The last byte of `β`, `в` and `²` is one that `Digits` matches after the byte map.
+    "β12345 в1 1²3 αβγ",
     // A digit and a symbol new in Unicode 17.
     " \u{11DE0}",
     " \u{1FAEA}",
@@ -111,7 +133,18 @@ const TEXTS: &[&str] = &[
     "\u{2f57}",
     // glm-5.2 merges a character here with a neighbour before its own bytes are merged.
     "小组件",
+    // Regexes that 0.23 read in Oniguruma's dialect. ERNIE groups digits from the right.
+    "Population: 1234567",
+    // WeMM replaces a newline at the end of a line.
+    "a\n\nb",
+    // Oniguruma's `\w` takes `²` and not the zero-width joiner, which moves Cohere's `\b`.
+    "1234² 5678",
+    "x1234\u{200d}5",
     "的件",
+    // hyperclovax-seed-text-instruct-0.5b has unreachable single-character 3-byte Korean vocab entries.
+    "△고추 △무 △배추",
+    "초",
+    "중",
 ];
 
 /// [`TEXTS`] plus inputs long enough for the parallel encoder and the hot/cold queue to take over.
@@ -218,7 +251,7 @@ fn released_padding(params: &PaddingParams) -> release::PaddingParams {
         },
         pad_to_multiple_of: params.pad_to_multiple_of,
         pad_id: params.pad_id,
-        pad_type_id: params.pad_type_id,
+        pad_type_id: u32::from(params.pad_type_id),
         pad_token: params.pad_token.clone(),
     }
 }
@@ -238,6 +271,23 @@ fn released_truncation(params: &TruncationParams) -> release::TruncationParams {
         },
         stride: params.stride,
     }
+}
+
+/// Long documents that each stress a regex in a different way.
+fn long_contexts() -> [String; 3] {
+    const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut base64 = String::new();
+    for _ in 0..40_000 {
+        for _ in 0..76 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            base64.push(BASE64[(state >> 58) as usize] as char);
+        }
+        base64.push('\n');
+    }
+    ["word ".repeat(1_000_000), "\n".repeat(1_050_000), base64]
 }
 
 fn assert_matches_released(repo: &str, file: &str) {
@@ -267,7 +317,7 @@ fn assert_matches_released(repo: &str, file: &str) {
             let ids = want.get_ids().to_vec();
             let encodings = pipeline.encode(text, &options).wait().unwrap();
             let encoding = &encodings[0];
-            let got: Vec<u32> = encoding.ids().iter().map(|t| t.id()).collect();
+            let got = encoding.ids();
             if ids != got {
                 diverged.push(format!("encode {cell:?} {text:?}"));
                 continue; // decoding ids we already disagree about says nothing
@@ -288,7 +338,8 @@ fn assert_matches_released(repo: &str, file: &str) {
             }
             for skip in [false, true] {
                 let decoded = released.decode(&ids, skip).unwrap();
-                if pipeline.decode(&ids, skip).unwrap_or_default() != decoded {
+                let decode_options = DecodeOptions::default().with_skip_special_tokens(skip);
+                if pipeline.decode(&ids, &decode_options).unwrap_or_default() != decoded {
                     diverged.push(format!("decode {cell:?} skip={skip} {text:?}"));
                 }
             }
@@ -299,6 +350,19 @@ fn assert_matches_released(repo: &str, file: &str) {
         "{repo} diverges from the released crate:\n{}",
         diverged.join("\n")
     );
+
+    for text in long_contexts() {
+        let encodings = pipeline
+            .encode(text.as_str(), &EncodeOptions::no_specials())
+            .wait()
+            .unwrap_or_else(|e| panic!("{repo}: encode failed on {} chars: {e}", text.len()));
+        pipeline
+            .decode(
+                encodings[0].ids(),
+                &DecodeOptions::default().with_skip_special_tokens(false),
+            )
+            .unwrap_or_else(|e| panic!("{repo}: decode failed on {} chars: {e}", text.len()));
+    }
 }
 
 #[test]
@@ -414,4 +478,120 @@ fn pplx_embed_v1_0_6b() {
 #[test]
 fn glm_5_2() {
     assert_matches_released("zai-org/GLM-5.2", "glm-5.2.json");
+}
+
+#[test]
+fn indonesian_roberta_base_posp_tagger() {
+    assert_matches_released(
+        "w11wo/indonesian-roberta-base-posp-tagger",
+        "fixtures/models/indonesian-roberta-base-posp-tagger.json",
+    );
+}
+
+#[test]
+fn bge_reranker_base() {
+    assert_matches_released(
+        "BAAI/bge-reranker-base",
+        "fixtures/models/bge-reranker-base.json",
+    );
+}
+
+#[test]
+fn blenderbot_400m_distill() {
+    assert_matches_released(
+        "facebook/blenderbot-400M-distill",
+        "fixtures/models/blenderbot-400m-distill.json",
+    );
+}
+
+#[test]
+fn robertuito_sentiment_analysis() {
+    assert_matches_released(
+        "pysentimiento/robertuito-sentiment-analysis",
+        "fixtures/models/robertuito-sentiment-analysis.json",
+    );
+}
+
+#[test]
+fn maira_2() {
+    assert_matches_released("microsoft/maira-2", "fixtures/models/maira-2.json");
+}
+
+#[test]
+fn hyperclovax_seed_text_instruct_0_5b() {
+    assert_matches_released(
+        "naver-hyperclovax/HyperCLOVAX-SEED-Text-Instruct-0.5B",
+        "fixtures/models/hyperclovax-seed-text-instruct-0.5b.json",
+    );
+}
+
+#[test]
+fn inclusively_reformulation_it5() {
+    assert_matches_released(
+        "E-MIMIC/inclusively-reformulation-it5",
+        "fixtures/models/inclusively-reformulation-it5.json",
+    );
+}
+
+#[test]
+fn falcon_h1_0_5b_base() {
+    assert_matches_released(
+        "tiiuae/Falcon-H1-0.5B-Base",
+        "fixtures/models/falcon-h1-0.5b-base.json",
+    );
+}
+
+#[test]
+fn falcon_7b() {
+    assert_matches_released("tiiuae/falcon-7b", "fixtures/models/falcon-7b.json");
+}
+
+#[test]
+fn falcon3_1b_base() {
+    assert_matches_released(
+        "tiiuae/Falcon3-1B-Base",
+        "fixtures/models/falcon3-1b-base.json",
+    );
+}
+
+#[test]
+fn bamibert() {
+    assert_matches_released(
+        "Qualcomm-AI-Research/BamiBERT",
+        "fixtures/models/bamibert.json",
+    );
+}
+
+#[test]
+fn ernie_5_5_flash_base() {
+    assert_matches_released(
+        "baidu/ERNIE-5.5-Flash-Base",
+        "fixtures/models/ernie-5.5-flash-base.json",
+    );
+}
+
+#[test]
+fn wemm_embedding_2b() {
+    assert_matches_released(
+        "tencent/WeMM-Embedding-2B",
+        "fixtures/models/wemm-embedding-2b.json",
+    );
+}
+
+#[test]
+fn tiny_cohere2() {
+    assert_matches_released(
+        "trl-internal-testing/tiny-Cohere2ForCausalLM",
+        "fixtures/models/tiny-cohere2.json",
+    );
+}
+
+#[test]
+fn laguna_xs_2() {
+    assert_matches_released("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
+}
+
+#[test]
+fn llm_jp_3_150m() {
+    assert_matches_released("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
 }

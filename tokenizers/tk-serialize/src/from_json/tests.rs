@@ -3,8 +3,8 @@
 
 use super::decoders::read_one_decoder;
 use super::*;
-use tk_encode::pipeline::EncodeOptions;
-use tk_encode::tokenizer::{PaddingDirection, PaddingStrategy};
+use tk_encode::pipeline::{DecodeOptions, EncodeOptions};
+use tk_encode::{PaddingDirection, PaddingStrategy};
 
 /// A minimal BPE that needs no data files: two merges over a four-token vocab.
 const TINY_BPE: &str = r#"{"type": "BPE", "byte_level": false, "vocab": {"a": 0, "b": 1, "ab": 2, "abab": 3},
@@ -20,10 +20,11 @@ fn config<'a>(overrides: &'a [(&'a str, &'a str)]) -> String {
             .map_or(default, |(_, json)| *json)
     };
     format!(
-        r#"{{"version": "2.0", "added_tokens": {}, "normalizer": {}, "pre_tokenizer": {},
+        r#"{{"version": "2.0", "added_tokens": {}, "normalizer": {}, "piece_normalizer": {}, "pre_tokenizer": {},
             "post_processor": {}, "decoder": {}, "model": {}, "padding": {}}}"#,
         field("added_tokens", "[]"),
         field("normalizer", "null"),
+        field("piece_normalizer", "null"),
         field("pre_tokenizer", "null"),
         field("post_processor", "null"),
         field("decoder", "null"),
@@ -49,7 +50,7 @@ fn ids(text: &str, input: &str) -> Vec<u32> {
         .unwrap()
         .iter()
         .flat_map(|e| e.ids())
-        .map(|t| t.id())
+        .copied()
         .collect()
 }
 
@@ -58,7 +59,7 @@ fn ids(text: &str, input: &str) -> Vec<u32> {
 fn kimi_han_categories_preserve_encoded_ids() {
     let pre = serde_json::json!({
         "type": "Split",
-        "pattern": {"Regex": bitcannon::regexes::KIMI_K2},
+        "pattern": {"Regex": {"pattern": bitcannon::regexes::KIMI_K2, "syntax": "fancy_regex"}},
         "behavior": "Isolated",
         "invert": false
     })
@@ -96,10 +97,24 @@ fn generic_regex_split_encodes_from_json() {
         ),
         (
             "pre_tokenizer",
-            r#"{"type": "Split", "pattern": {"Regex": " +"}, "behavior": "Removed", "invert": false}"#,
+            r#"{"type": "Split", "pattern": {"Regex": {"pattern": " +", "syntax": "fancy_regex"}}, "behavior": "Removed", "invert": false}"#,
         ),
     ]);
     assert_eq!(ids(&json, "a    b"), [0, 1]);
+}
+
+/// The reader does not guess a syntax. A `"1.0"` file gets one from tk-convert.
+#[test]
+fn refuses_a_regex_that_does_not_state_its_syntax() {
+    for pattern in [
+        r#"{"Regex": " +"}"#,
+        r#"{"Regex": {"pattern": " +"}}"#,
+        r#"{"Regex": {"pattern": " +", "syntax": "Oniguruma"}}"#,
+    ] {
+        let split = format!(r#"{{"type": "Split", "pattern": {pattern}, "behavior": "Removed"}}"#);
+        let error = read_err(&config(&[("pre_tokenizer", &split)]));
+        assert!(error.contains("syntax"), "{pattern}: {error}");
+    }
 }
 
 /// `(slot, json, text, ids)`: what a component does to an encode, which is the only thing a caller
@@ -165,8 +180,8 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "merges": ["a b"]}"#, "[left, right] pair"),
     ("normalizer", r#"{"type": "Strip", "strip_left": true}"#, "strip_right"),
     ("normalizer", r#"{"type": "Invented"}"#, "`Invented` normalizer"),
-    ("normalizer", r#"{"type": "MetaspaceNormalizer", "replacement": "▁", "prepend": "sometimes",
-        "drop_whitespace": false}"#, "unknown metaspace prepend \"sometimes\""),
+    ("piece_normalizer", r#"{"type": "Metaspace", "replacement": "▁", "prepend": "sometimes"}"#,
+        "unknown metaspace prepend \"sometimes\""),
     ("pre_tokenizer", r#"{"type": "ByteLevel", "use_regex": true}"#, "`ByteLevel` pre-tokenizer"),
     ("pre_tokenizer", r#"{"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"}"#,
         "`Metaspace` pre-tokenizer"),
@@ -342,7 +357,11 @@ fn a_decoder_reads_back_what_the_slim_path_wired_up() {
     )]);
     let tok = from_json(&json).expect("the config reads");
     // `abab` is id 3; without a decoder the ids would join with a space instead.
-    assert_eq!(tok.decode(&[3, 0], false).unwrap(), "ababa");
+    assert_eq!(
+        tok.decode(&[3, 0], &DecodeOptions::keep_specials())
+            .unwrap(),
+        "ababa"
+    );
 }
 
 /// A Unigram score is read as `serde_json`'s `f64`, not the correctly-rounded one: `t5-base` spells
@@ -361,7 +380,7 @@ fn a_unigram_score_is_serdes_f64_one_ulp_off_the_correctly_rounded_one() {
     )]);
     let doc = Json::parse(&json).unwrap();
     let unigram = read_unigram(doc.field("model").unwrap()).unwrap();
-    let (_, score) = unigram.iter().nth(1).expect("the second entry is `▁`");
+    let (_, score) = &unigram.vocab()[1];
     assert_eq!(score.to_bits(), 0xc000_192d_0000_0001, "serde's f64");
     let correctly_rounded = f64::from(*score as f32);
     assert_eq!(
@@ -369,4 +388,22 @@ fn a_unigram_score_is_serdes_f64_one_ulp_off_the_correctly_rounded_one() {
         1,
         "the score must sit exactly one ULP from the f32 the file encodes"
     );
+}
+
+#[test]
+fn invalid_json_error_downcasts_to_json_error() {
+    let Err(err) = from_json("{not valid json") else {
+        panic!("expected invalid JSON to fail");
+    };
+    assert!(
+        err.is::<crate::json::Error>(),
+        "expected crate::json::Error, got: {err}"
+    );
+}
+
+#[test]
+fn padding_rejects_pad_type_id_above_u8_max() {
+    let json = r#"{"strategy": "BatchLongest", "direction": "Right",
+        "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 256, "pad_token": "[PAD]"}"#;
+    assert!(padding_from_json(json).is_err());
 }

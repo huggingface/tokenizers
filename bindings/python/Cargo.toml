@@ -1,6 +1,6 @@
 [package]
 name = "tokenizers-python"
-version = "1.0.0-rc.6.dev.0"
+version = "1.0.0-rc.7.dev.0"
 edition = "2024"
 publish = false
 authors = [
@@ -27,6 +27,7 @@ serde_json = "1.0"
 tk = { package = "tokenizers", path = "../../tokenizers", default-features = false, features = [
   # `to_json`, for `__repr__` and pickling.
   "serialize",
+  "convert",
   "parallelism",
   "normalizers",
   "bpe",

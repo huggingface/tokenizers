@@ -1,9 +1,9 @@
 use super::unsupported;
 use crate::json::Json;
+use tk_encode::Result;
 use tk_encode::models::bpe::{BpeConfig, Merges, Vocab};
 #[cfg(feature = "wordpiece")]
 use tk_encode::models::wordpiece::WordPieceConfig;
-use tk_encode::tokenizer::Result;
 
 pub(super) fn read_bpe(cfg: &Json<'_>) -> Result<(Vocab, Merges, BpeConfig)> {
     // Stated on the model, not inferred from a `ByteLevel` pre-tokenizer: it describes how the
@@ -124,7 +124,7 @@ pub(super) fn read_unigram(cfg: &Json<'_>) -> Result<tk_encode::models::unigram:
     }
     // `field`, so an explicit `"unk_id": null` reads as "no unk", which is what it means.
     let unk_id = match cfg.field("unk_id") {
-        Some(v) => Some(v.as_usize().ok_or_else(|| -> tk_encode::Error {
+        Some(v) => Some(v.as_u32().ok_or_else(|| -> tk_encode::Error {
             "Unigram `unk_id` is not a usable index".into()
         })?),
         None => None,

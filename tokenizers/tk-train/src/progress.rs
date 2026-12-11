@@ -14,10 +14,13 @@ pub enum ProgressFormat {
     Silent,
 }
 
-#[cfg(feature = "progressbar")]
-pub use indicatif::{ProgressBar, ProgressStyle};
+#[cfg(all(feature = "progressbar", any(feature = "bpe", feature = "unigram")))]
+pub(crate) use indicatif::{ProgressBar, ProgressStyle};
 
-#[cfg(not(feature = "progressbar"))]
+#[cfg(all(
+    not(feature = "progressbar"),
+    any(feature = "bpe", feature = "unigram")
+))]
 mod progressbar {
     use std::borrow::Cow;
     pub struct ProgressBar;
@@ -44,5 +47,8 @@ mod progressbar {
         }
     }
 }
-#[cfg(not(feature = "progressbar"))]
-pub use progressbar::{ProgressBar, ProgressStyle};
+#[cfg(all(
+    not(feature = "progressbar"),
+    any(feature = "bpe", feature = "unigram")
+))]
+pub(crate) use progressbar::{ProgressBar, ProgressStyle};

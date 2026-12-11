@@ -19,12 +19,15 @@ export declare class Encoding {
 
 /** A tokenizer. Encodes text into token ids, and decodes token ids back into text. */
 export declare class Tokenizer {
-  /**
-   * Read a `tokenizer.json`. The file is put through the legacy "1.0" -> canonical "2.0"
-   * upgrade first, so the tokenizers already on disk keep loading; `tk_serialize` itself only
-   * reads the canonical form.
-   */
+  /** Read a `tokenizer.json` (upgrading legacy "1.0" configs to canonical "2.0" automatically). */
   static fromFile(path: string): Tokenizer
+  /**
+   * Loads a tokenizer from the contents of a `tokenizer.json` (upgrading legacy "1.0" configs to
+   * canonical "2.0" automatically).
+   */
+  static fromJson(json: string): Tokenizer
+  /** Downloads `tokenizer.json` from a repo on the Hugging Face Hub and loads it. */
+  static fromPretrained(identifier: string, options?: PretrainedOptions | undefined | null): Promise<Tokenizer>
   /**
    * Encodes the given text, or pair of texts, to token ids. The post-processor joins a pair,
    * for example as `[CLS] A [SEP] B [SEP]`.
@@ -42,9 +45,9 @@ export declare class Tokenizer {
    */
   encodeBatch(inputs: Array<string | [string, string]>, options?: EncodeOptions | undefined | null): Array<Encoding>
   /**
-   * Drops the two remaining per-call costs of [`Self::encode`]: the JS string -> UTF-8 copy
-   * (as fast as the tokenizer itself, so it halves throughput) and the fresh `ArrayBuffer`
-   * (388 ns of a 789 ns call). Returns how many ids were written.
+   * Encodes UTF-8 bytes into `out` and returns how many ids it wrote.
+   * Unlike `encode`, it skips the string to UTF-8 copy and allocates no new array.
+   * Throws if `out` is too short to hold the ids.
    */
   encodeBytesInto(text: Uint8Array, out: Uint32Array, options?: EncodeOptions | undefined | null): number
   /**
@@ -88,6 +91,17 @@ export interface EncodeOptions {
 }
 
 /**
+ * Returns the maximum number of threads a single encode call uses, the calling thread included.
+ *
+ * `1` means serial encoding. Defaults to the number of available CPU cores, or the value set
+ * with `setMaxThreads`.
+ *
+ * A child process forked after the worker pool has already been created encodes serially
+ * regardless of this setting.
+ */
+export declare function getMaxThreads(): number
+
+/**
  * Padding for one call. It replaces the tokenizer's configured padding as a whole, so a field
  * left out takes the value noted on the field, not the configured one.
  */
@@ -111,6 +125,46 @@ export interface Padding {
   /** Rounds the padded length up to a multiple of this. */
   padToMultipleOf?: number
 }
+
+/** Options for `Tokenizer.fromPretrained`. */
+export interface PretrainedOptions {
+  /**
+   * The git revision to download the file from: commit ID, branch name or tag name.
+   * Defaults to `"main"` when omitted.
+   */
+  revision?: string
+  /**
+   * An optional HF access token (looks like `hf_xxxx`) to authenticate the download call.
+   * Required to download files from private or gated repositories.
+   * Defaults to `process.env.HF_TOKEN` when omitted and `hubUrl` is not overridden.
+   */
+  token?: string
+  /**
+   * The folder of the repo that holds `tokenizer.json`.
+   * Defaults to the repo root when omitted.
+   */
+  subfolder?: string
+  /**
+   * The URL to download from.
+   * Defaults to `process.env.HF_ENDPOINT` or `"https://huggingface.co"` when omitted.
+   */
+  hubUrl?: string
+  /**
+   * An optional override of the `fetch` function.
+   * Defaults to the global `fetch` when omitted.
+   */
+  fetch?: typeof globalThis.fetch
+}
+
+/**
+ * Sets the maximum number of threads a single encode call uses, for the whole process.
+ *
+ * The count includes the calling thread, so `1` disables the worker pool and encodes serially.
+ * Pass `null` or `undefined` (or omit the argument) to restore the default (every available CPU
+ * core). Setting the value already in effect keeps the existing worker pool without restarting
+ * its threads.
+ */
+export declare function setMaxThreads(maxThreads?: number | undefined | null): void
 
 /**
  * Truncation for one call. It replaces the tokenizer's configured truncation as a whole, so a

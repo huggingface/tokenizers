@@ -10,7 +10,7 @@ use ahash::AHashMap;
 use byte_level::{ByteLevelFold, Fold};
 
 use crate::models::bpe::tables::NO_SYMBOL;
-use crate::models::bpe::{At, MergeMap};
+use crate::models::bpe::{At, MergeMap, Vocab};
 
 /// A bitmap of which codepoints fold, plus the symbols they fold to.
 ///
@@ -162,7 +162,7 @@ impl SparseFold {
 
 /// Builds the fold table, plus the `byte -> internal id` table the byte-level fallback path uses.
 pub(super) fn build(
-    vocab: &AHashMap<String, u32>,
+    vocab: &Vocab,
     merges: &MergeMap,
     internal_id_map: &[u32],
     unmap: &[u32],

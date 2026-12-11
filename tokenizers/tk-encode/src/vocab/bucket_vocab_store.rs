@@ -172,11 +172,12 @@ pub(crate) fn key_and_hash_with_suffix(word: &[u8], suffix: &[u8]) -> (u64, u64)
 /// injective per arm, and the arms' key spaces are disjoint by construction, so comparing keys makes
 /// equal keys mean equal words.
 ///
-/// A slot the build never wrote stays [`Default`], and occupancy is read off the parallel `spans`.
+/// A slot the build never wrote holds [`Entry::default`], whose key no word packs to.
 ///
 /// TODO: let's detail the single load design, the key mask, the INLINE_KEY_BYTES etc
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+// 32-bit x86 Linux aligns a `u64` to 4 bytes, which would make the entry 12 bytes long.
+#[repr(C, align(8))]
 struct Entry {
     key: u64,
     /// The token id in the low 31 bits, [`FOLD_BIT`] in the top.
@@ -189,6 +190,19 @@ struct Entry {
 const _: () = assert!(size_of::<Entry>() == 16);
 const _: () = assert!(core::mem::offset_of!(Entry, key) == 0);
 const _: () = assert!(core::mem::offset_of!(Entry, id) == 8);
+
+/// The key of an empty slot. A key's top byte holds the word's length, so `""` packs to 0 and
+/// every other word packs to at least `1 << 56`.
+const VACANT_KEY: u64 = 1;
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            key: VACANT_KEY,
+            id: 0,
+        }
+    }
+}
 
 /// The layout `key_and_hash` builds, spelled out for the tests to check against: the low `len` bytes
 /// of the word (`KEY_MASK[len]` of them), with `len` itself in the top byte.
@@ -315,9 +329,7 @@ impl BucketVocabStore {
         let mphf = Mphf::new(&unique_entries.into_keys().collect::<Vec<u64>>(), params);
 
         // FastPtrHash is non-minimal: `index()` may return a slot up to `max_index()` (>= n),
-        // so `entries` must be sized to cover the whole slot range. Slots never written by the
-        // build loop stay as the default `Entry { len: 0, .. }` (phantom/padding slots), which
-        // enumeration/count paths filter out via `len > 0`.
+        // so `entries` must be sized to cover the whole slot range.
         let n_slots = mphf.max_index();
 
         // 4. Place each token at its MPHF slot; build the slab and the id->slot reverse table.
@@ -461,32 +473,27 @@ impl BucketVocabStore {
     /// the question a writer asks to decide whether to spell the flag: if every entry folds, either
     /// answer rebuilds the same table, and if any does not, the flag was off.
     pub(crate) fn all_foldable(&self) -> bool {
-        self.entries
-            .iter()
-            .zip(self.spans.iter())
-            .filter(|(_, sp)| sp.len > 0)
-            .all(|(e, _)| e.id & FOLD_BIT != 0)
+        self.occupied().all(|e| e.id & FOLD_BIT != 0)
+    }
+
+    /// The slots that hold a token, in slot order.
+    fn occupied(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| e.key != VACANT_KEY)
     }
 
     pub fn content(&self) -> Vec<(String, u32)> {
-        self.entries
-            .iter()
-            .zip(self.spans.iter())
-            .filter(|(_, sp)| sp.len > 0)
+        self.occupied()
             // Mask: the stored id carries FOLD_BIT, which must never escape this type.
-            .map(|(e, _)| e.id & VOCAB_ID_MASK)
+            .map(|e| e.id & VOCAB_ID_MASK)
             .filter_map(|id| self.id_to_token(id).map(|token| (token, id)))
             .collect()
     }
 
     /// convenient when we want to re-build a vocab
     pub(crate) fn byte_content(&self) -> Vec<(Vec<u8>, u32)> {
-        self.entries
-            .iter()
-            .zip(self.spans.iter())
-            .filter(|(_, sp)| sp.len > 0)
+        self.occupied()
             // Mask: the stored id carries FOLD_BIT, which must never escape this type.
-            .map(|(e, _)| e.id & VOCAB_ID_MASK)
+            .map(|e| e.id & VOCAB_ID_MASK)
             .filter_map(|id| self.id_to_token_bytes(id).map(|token| (token.to_vec(), id)))
             .collect()
     }
@@ -656,6 +663,26 @@ mod tests {
         let mut bytes = vocab.byte_content();
         bytes.sort();
         assert_eq!(bytes, vec![(b"hi".to_vec(), 0), (b"yo".to_vec(), 1)]);
+    }
+
+    /// `openai/whisper-*` has `""` in its vocabulary, at id 50256.
+    #[test]
+    fn a_vocab_lists_its_empty_token() {
+        let tokens = vec![(b"a".to_vec(), 0), (Vec::new(), 1), (b"b".to_vec(), 2)];
+        let vocab = BucketVocabStore::build(tokens.clone()).unwrap();
+        let mut bytes = vocab.byte_content();
+        bytes.sort_by_key(|&(_, id)| id);
+        assert_eq!(bytes, tokens);
+    }
+
+    #[test]
+    fn an_absent_empty_token_is_not_found() {
+        // Small stores have empty slots, and `""` hashes to one in several of them.
+        for n in 1..=64u32 {
+            let tokens = (0..n).map(|id| (format!("t{id}").into_bytes(), id));
+            let vocab = BucketVocabStore::build(tokens.collect()).unwrap();
+            assert_eq!(vocab.token_to_id(""), None, "{n} tokens");
+        }
     }
 
     #[test]

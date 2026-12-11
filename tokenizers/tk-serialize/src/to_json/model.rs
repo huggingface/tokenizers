@@ -1,7 +1,7 @@
 //! The `model` object, with an explicit `"type"` on every one of them.
 use super::writer::Out;
+use tk_encode::Result;
 use tk_encode::pipeline::Model;
-use tk_encode::tokenizer::Result;
 
 pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
     match model {
@@ -40,7 +40,7 @@ pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
             out.obj_open();
             out.type_tag("Unigram");
             match unigram.unk_id() {
-                Some(id) => out.field_usize("unk_id", id),
+                Some(id) => out.field_u32("unk_id", id),
                 None => out.field_null("unk_id"),
             }
             out.key("vocab");
@@ -78,7 +78,13 @@ pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
                 "max_input_chars_per_word",
                 wordpiece.max_input_chars_per_word(),
             );
-            write_vocab_object(out, wordpiece.vocab());
+            write_vocab_object(
+                out,
+                wordpiece
+                    .vocab()
+                    .map(|(token, id)| (token.to_owned(), id))
+                    .collect(),
+            );
             out.obj_close();
         }
         #[cfg(feature = "wordlevel")]
@@ -90,8 +96,7 @@ pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
                 out,
                 wordlevel
                     .vocab()
-                    .iter()
-                    .map(|(token, &id)| (token.clone(), id))
+                    .map(|(token, id)| (token.to_owned(), id))
                     .collect(),
             );
             out.obj_close();

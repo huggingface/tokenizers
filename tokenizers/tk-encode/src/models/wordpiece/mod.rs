@@ -5,7 +5,6 @@ use crate::pipeline::{self, Token};
 use crate::tokenizer::Result;
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::word_cache::{Lookup, WordCache};
-use ahash::AHashMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use yada::DoubleArray;
@@ -20,14 +19,12 @@ pub enum Error {
     EmptyVocab,
 }
 
-type Vocab = AHashMap<String, u32>;
+type Vocab = HashMap<String, u32>;
 
 /// The fields of a [`WordPiece`] model in `tokenizer.json`. [`WordPiece::from_config`] builds the
 /// model from them.
-// There is no way to load a vocabulary from its own files in rc0, in any spelling: `read_file` /
-// `read_bytes` / `from_file` for a `vocab.txt`, `from_bytes` for a serialized model (which needs
-// serde), and `from_bpe` all lived in the config layer, which is deleted. A `tokenizer.json`
-// read by `tk-serialize` is the only route to a model now. See `REQUIRED_FOR_V1.md` §4.
+// There is no loader for a bare `vocab.txt`: a `tokenizer.json` read by `tk-serialize` is the
+// only route to a model.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WordPieceConfig {
@@ -55,7 +52,7 @@ impl std::fmt::Debug for WordPieceConfig {
 impl Default for WordPieceConfig {
     fn default() -> Self {
         Self {
-            vocab: AHashMap::new(),
+            vocab: HashMap::new(),
             unk_token: String::from("[UNK]"),
             continuing_subword_prefix: String::from("##"),
             max_input_chars_per_word: 100,
@@ -63,6 +60,8 @@ impl Default for WordPieceConfig {
     }
 }
 
+// The `Tokenize::Scratch` of `WordPiece`, public with `Tokenize`.
+#[doc(hidden)]
 pub struct WordPieceScratch {
     candidate: Vec<u8>,
     /// Outlives the encode call that fills it, or it would never see a word twice.
@@ -205,22 +204,21 @@ impl WordPiece {
             .exact_match_search(trie_key(token.as_bytes()))
     }
 
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
-        self.vocab().into_iter().collect()
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        self.vocab().map(|(token, id)| (token.to_owned(), id))
     }
 
     pub(crate) fn get_vocab_size(&self) -> usize {
         self.vocab_size
     }
 
-    /// `{"token": id}`, in id order. For a writer; the reverse table is dense over the ids, so the
-    /// holes a config left are the `None`s that get skipped.
-    pub fn vocab(&self) -> Vec<(String, u32)> {
+    /// Iterate over `(token, id)` entries, in id order. The reverse table is dense over the ids,
+    /// so any holes a config left are skipped.
+    pub fn vocab(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
         self.vocab_r
             .iter()
             .enumerate()
-            .filter_map(|(id, token)| Some((token.as_deref()?.to_string(), id as u32)))
-            .collect()
+            .filter_map(|(id, token)| Some((token.as_deref()?, id as u32)))
     }
 
     /// The unknown token, or `None` when the config named one that is not in the vocabulary -- the

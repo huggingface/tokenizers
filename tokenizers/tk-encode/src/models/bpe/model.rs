@@ -2,8 +2,6 @@
 //! Building it from a vocabulary and a merge list, and recovering the config back out of it, live
 //! in `serialization`. Conversion to symbols lives in `convert`; the merge engines are
 //! `merge_multipass` and `merge_hot_cold_queue`.
-use std::collections::HashMap;
-
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
@@ -55,6 +53,7 @@ const _: () = assert!(align_of::<Token>() == align_of::<u32>());
 
 pub struct BPE {
     pub(super) atoms: Atoms,
+    pub(super) unk: Option<Unk>,
     pub(super) tables: BpeTables,
     pub(super) affixes: Option<Affixes>,
     pub(super) vocab: BucketVocabStore,
@@ -70,14 +69,20 @@ pub(super) enum Atoms {
     Bytes,
     Chars {
         byte_fallback: Option<[u32; 256]>,
-        unk_token: Option<u32>,
-        fuse_unk: bool,
     },
+}
+
+/// The symbol an atom without a token becomes.
+#[derive(Clone, Copy)]
+pub(super) struct Unk {
+    pub(super) symbol: u32,
+    /// Consecutive atoms without a token become a single `unk`.
+    pub(super) fuse: bool,
 }
 
 impl BPE {
     /// True when this model was built with `byte_level`, which means
-    /// [`byte_level::transform_vocab`] already turned every vocabulary entry into its
+    /// `byte_level::transform_vocab` already turned every vocabulary entry into its
     /// **decoded raw bytes** at load time. Decoding is then a concatenation, and running a
     /// `ByteLevel` decoder over these entries would decode a second time.
     pub fn is_byte_level(&self) -> bool {
@@ -114,11 +119,9 @@ impl BPE {
         self.vocab.get_bytes(&bytes)
     }
 
-    /// `{token: id}`, with each token as [`Self::id_to_token`] spells it.
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
-        let ids = 0..self.vocab.id_space() as u32;
-        ids.filter_map(|id| Some((self.id_to_token(id)?, id)))
-            .collect()
+    /// Iterate over `(token, id)` entries, with each token as [`Self::id_to_token`] spells it.
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        (0..self.vocab.id_space() as u32).filter_map(|id| Some((self.id_to_token(id)?, id)))
     }
 
     pub(crate) fn get_vocab_size(&self) -> usize {
@@ -141,6 +144,7 @@ impl BPE {
             .as_ref()
             .map(|a| a.suffix.as_ref())
             .filter(|s| !s.is_empty());
+        let byte_level = self.is_byte_level();
         for id in 0..len as u32 {
             let Some(bytes) = self.vocab.id_to_token_bytes(id) else {
                 continue;
@@ -165,9 +169,13 @@ impl BPE {
                 }
                 None => text,
             };
-            let is_single_atom = match self.atoms {
-                Atoms::Bytes => stem.len() <= 1,
-                Atoms::Chars { .. } => stem.chars().nth(1).is_none(),
+            // In a byte-level model the atoms are individual bytes, not Unicode characters: a
+            // multi-byte single character (e.g. a 3-byte Hangul syllable) still has to assemble
+            // through the merge rules and may be unreachable.
+            let is_single_atom = if byte_level {
+                stem.len() <= 1
+            } else {
+                stem.chars().nth(1).is_none()
             };
             let foldable = if is_single_atom {
                 // A single atom has no pair to merge and is trivially its own encoding.
@@ -218,6 +226,8 @@ impl BPE {
 
 /// Per-thread scratch for BPE. Every buffer here is cleared, never reallocated, so tokenizing a
 /// sequence does not allocate.
+// The `Tokenize::Scratch` of `BPE`, public with `Tokenize`.
+#[doc(hidden)]
 pub struct BpeScratch {
     /// Symbols of the word being merged.
     pub(crate) symbols: Vec<u32>,

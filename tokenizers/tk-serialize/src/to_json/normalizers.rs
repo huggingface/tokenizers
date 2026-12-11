@@ -1,11 +1,13 @@
-//! The `normalizer` object, rebuilt from the pipeline's flattened `Vec<Normalizer>`.
+//! The `normalizer` object, rebuilt from the pipeline's flattened `Vec<Normalizer>`, and the
+//! `piece_normalizer` object.
 use super::writer::Out;
 #[cfg(feature = "normalizers")]
 use base64::Engine as _;
-use tk_encode::normalizers::metaspace::PrependScheme;
-use tk_encode::normalizers::replace::{Replace, ReplacePattern};
-use tk_encode::pipeline::Normalizer;
-use tk_encode::tokenizer::Result;
+use tk_encode::Result;
+use tk_encode::normalizers::{Replace, ReplacePattern};
+use tk_encode::piece_normalizers::{PrependScheme, WhitespaceMatch};
+use tk_encode::pipeline::{Normalizer, PieceNormalizer};
+use tk_encode::{RegexPattern, RegexSyntax};
 
 pub(super) fn prepend_scheme_name(scheme: PrependScheme) -> Result<&'static str> {
     match scheme {
@@ -13,6 +15,14 @@ pub(super) fn prepend_scheme_name(scheme: PrependScheme) -> Result<&'static str>
         PrependScheme::First => Ok("first"),
         PrependScheme::Never => Ok("never"),
         other => Err(format!("to_json cannot write the prepend_scheme {other:?}").into()),
+    }
+}
+
+fn whitespace_match_name(whitespace_match: WhitespaceMatch) -> Result<&'static str> {
+    match whitespace_match {
+        WhitespaceMatch::OnlySpace => Ok("only_space"),
+        WhitespaceMatch::AnyUnicode => Ok("any_unicode"),
+        other => Err(format!("to_json cannot write the whitespace_match {other:?}").into()),
     }
 }
 
@@ -38,6 +48,35 @@ pub(super) fn write_normalizer(out: &mut Out, chain: &[Normalizer]) -> Result<()
     Ok(())
 }
 
+pub(super) fn write_piece_normalizer(
+    out: &mut Out,
+    piece_normalizer: Option<&PieceNormalizer>,
+) -> Result<()> {
+    let Some(piece_normalizer) = piece_normalizer else {
+        out.null();
+        return Ok(());
+    };
+    out.obj_open();
+    match piece_normalizer {
+        PieceNormalizer::Metaspace(metaspace) => {
+            out.type_tag("Metaspace");
+            out.field_str(
+                "replacement",
+                metaspace.delimiter().encode_utf8(&mut [0; 4]),
+            );
+            out.field_str("prepend", prepend_scheme_name(metaspace.prepend())?);
+            out.field_str(
+                "whitespace_match",
+                whitespace_match_name(metaspace.whitespace_match())?,
+            );
+        }
+        PieceNormalizer::PrefixSpace(_) => out.type_tag("PrefixSpace"),
+        other => return Err(format!("to_json cannot write the piece normalizer {other:?}").into()),
+    }
+    out.obj_close();
+    Ok(())
+}
+
 fn write_one(out: &mut Out, normalizer: &Normalizer) -> Result<()> {
     /// A field-less normalizer: the tag is the whole of it.
     fn bare(out: &mut Out, tag: &str) {
@@ -47,17 +86,6 @@ fn write_one(out: &mut Out, normalizer: &Normalizer) -> Result<()> {
     }
 
     match normalizer {
-        Normalizer::Metaspace(metaspace) => {
-            out.obj_open();
-            out.type_tag("MetaspaceNormalizer");
-            out.field_str(
-                "replacement",
-                metaspace.delimiter().encode_utf8(&mut [0; 4]),
-            );
-            out.field_str("prepend", prepend_scheme_name(metaspace.prepend())?);
-            out.field_bool("drop_whitespace", metaspace.drop_whitespace());
-            out.obj_close();
-        }
         Normalizer::Replace(replace) => write_replace(out, replace)?,
         Normalizer::Prepend(prepend) => {
             out.obj_open();
@@ -132,13 +160,28 @@ pub(super) fn write_replace(out: &mut Out, replace: &Replace) -> Result<()> {
     Ok(())
 }
 
-/// `{"String": "..."}` or `{"Regex": "..."}`: externally tagged, as the reader expects.
+/// `"Regex": {"pattern": "...", "syntax": "..."}`, inside a pattern.
+pub(super) fn write_regex(out: &mut Out, regex: &RegexPattern) -> Result<()> {
+    let syntax = match regex.syntax {
+        RegexSyntax::Oniguruma => "oniguruma",
+        RegexSyntax::FancyRegex => "fancy_regex",
+        other => return Err(format!("to_json cannot write the regex syntax {other:?}").into()),
+    };
+    out.key("Regex");
+    out.obj_open();
+    out.field_str("pattern", &regex.pattern);
+    out.field_str("syntax", syntax);
+    out.obj_close();
+    Ok(())
+}
+
+/// `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}`, as the reader expects.
 pub(super) fn write_replace_pattern(out: &mut Out, pattern: &ReplacePattern) -> Result<()> {
     out.key("pattern");
     out.obj_open();
     match pattern {
         ReplacePattern::String(s) => out.field_str("String", s),
-        ReplacePattern::Regex(r) => out.field_str("Regex", r),
+        ReplacePattern::Regex(regex) => write_regex(out, regex)?,
         other => return Err(format!("to_json cannot write the Replace pattern {other:?}").into()),
     }
     out.obj_close();

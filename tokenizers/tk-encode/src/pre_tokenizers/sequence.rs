@@ -26,7 +26,7 @@ impl Sequence {
         let regex = |i: usize| match self.pre_tokenizers.get(i) {
             Some(PreTokenizer::Split(s)) if s.behavior == Isolated && !s.invert => {
                 match &s.pattern {
-                    SplitPattern::Regex(r) => Some(r.as_str()),
+                    SplitPattern::Regex(r) => Some(r.pattern.as_str()),
                     SplitPattern::String(_) => None,
                 }
             }
