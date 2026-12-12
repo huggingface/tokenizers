@@ -9,8 +9,8 @@
 //! their grammars genuinely diverge.
 pub mod cl100k;
 pub mod deepseek;
-mod family_gpt;
-mod family_o200k;
+pub(crate) mod family_gpt;
+pub(crate) mod family_o200k;
 pub mod gpt2;
 pub mod kimi;
 pub mod o200k;

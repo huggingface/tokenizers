@@ -4,7 +4,7 @@
 //! only one that keys on a literal char rather than an atom class.
 
 use crate::classify::{CONT, in_mask};
-use crate::{AUX_NONE, Blk, CODE_CONT, Out, Span, blocks, build_block, emit};
+use crate::{AUX_NONE, Blk, CODE_CONT, Lut, Out, Span, blocks, build_block, emit};
 
 /// Atom tag -> dense 2-bit code, the whole grammar: `3` DROP, `2` ISOLATE, `1` KEEP_A, `0` other.
 /// The if-chain order is the precedence when the masks overlap.
@@ -41,7 +41,7 @@ streams!(
 );
 
 /// Decode the two planes; returns the fill seed for the block after.
-fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, lut: &[u8; 64], code: u8) -> (Cls, u8) {
+fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, lut: &Lut, code: u8) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (Blk { p0, p1, cont, .. }, last) =
         build_block::<{ AUX_NONE }, false>(text, tags, base, len, lut, code, false);
@@ -78,7 +78,7 @@ pub fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
     assert!(
         tags.len() >= ntext && starts.len() >= nblk && fake.len() >= nblk && out.len() >= ntext
     );
-    let l = lut::<DROP, ISOLATE, KEEP_A>();
+    let l = const { Lut::new(lut::<DROP, ISOLATE, KEEP_A>()) };
     blocks(
         ntext,
         &mut *starts,

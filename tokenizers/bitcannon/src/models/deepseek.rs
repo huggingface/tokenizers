@@ -80,7 +80,7 @@ fn cls(
 ) -> (Cls, u8, bool) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (b, last_code) =
-        build_block::<{ AUX_CJK }, false>(text, tags, base, len, &LUT, code, cjk_in);
+        build_block::<{ AUX_CJK }, false>(text, tags, base, len, &const { crate::Lut::new(LUT) }, code, cjk_in);
     // planes → classes: 3 extractions instead of 7 one-hot masks (see `LUT`). Only `lm`
     // needs the `valid` mask — past the block end every plane reads 0, i.e. code 0.
     let (pa, pc, pd) = (!b.p2 & !b.p1, !b.p2 & b.p1, b.p2 & !b.p1);

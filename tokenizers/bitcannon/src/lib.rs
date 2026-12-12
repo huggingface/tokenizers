@@ -241,56 +241,6 @@ impl PartialEq<(u32, u32)> for Span {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn has_ssse3() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHED: AtomicU8 = AtomicU8::new(0);
-    match CACHED.load(Ordering::Relaxed) {
-        0 => {
-            let yes = std::arch::is_x86_feature_detected!("ssse3");
-            CACHED.store(1 + u8::from(yes), Ordering::Relaxed);
-            yes
-        }
-        n => n == 2,
-    }
-}
-
-#[cfg(all(target_arch = "riscv64", target_os = "linux"))]
-pub(crate) fn has_rvv() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    unsafe extern "C" {
-        fn getauxval(kind: usize) -> usize;
-        fn prctl(option: i32, ...) -> i32;
-    }
-    const AT_HWCAP: usize = 16;
-    const PR_RISCV_V_GET_CONTROL: i32 = 70;
-    const PR_RISCV_V_VSTATE_CTRL_ON: i32 = 2;
-    const PR_RISCV_V_VSTATE_CTRL_CUR_MASK: i32 = 3;
-    static CACHED: AtomicU8 = AtomicU8::new(0);
-    let supported = match CACHED.load(Ordering::Relaxed) {
-        0 => {
-            // Linux HWCAP exposes the standard V extension as bit ('V' - 'A').
-            let yes = unsafe { getauxval(AT_HWCAP) & (1 << (b'V' - b'A')) != 0 };
-            CACHED.store(1 + u8::from(yes), Ordering::Relaxed);
-            yes
-        }
-        n => n == 2,
-    };
-    if !supported {
-        return false;
-    }
-    // V control is per-thread, so each thread asks the kernel once. A thread that enables V
-    // later stays on the scalar path, which is slower but correct.
-    thread_local! {
-        static ENABLED: bool = {
-            let status = unsafe { prctl(PR_RISCV_V_GET_CONTROL, 0usize, 0usize, 0usize, 0usize) };
-            // Fall back to HWCAP on kernels or emulators without this interface.
-            status < 0 || status & PR_RISCV_V_VSTATE_CTRL_CUR_MASK == PR_RISCV_V_VSTATE_CTRL_ON
-        };
-    }
-    ENABLED.with(|enabled| *enabled)
-}
-
 pub(crate) const CONT: u8 = 15; // Atom::Cont
 pub(crate) const CODE_CONT: u8 = 7; // every grammar's dense code for a continuation byte
 
@@ -342,8 +292,33 @@ pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
     }
 }
 
-/// Build one block. Full blocks go through the NEON kernel; the ragged tail (and every other
-/// target) uses the portable byte-at-a-time reference. Both produce the identical `Blk`.
+/// A grammar's tag → dense-code table, in the two layouts the block builders read: `code` for the
+/// byte-at-a-time reference, and `wide`, the same code with bit `k` moved to bit `8 * k`. OR-ing
+/// `wide[tag] << lane` over the eight lanes of a word leaves plane `k`'s eight bits in byte `k`, so
+/// the vector builder gets every plane out of one table load per byte (see [`simd::build64`]).
+/// Built at compile time by [`Lut::new`].
+pub(crate) struct Lut {
+    pub(crate) code: [u8; 64],
+    /// 256 entries, not 64, so a raw tag byte indexes it with no mask and no bounds check. Tags
+    /// stop at 0x3F; the rest mirror `code[tag & 63]`, like the scalar path would see.
+    pub(crate) wide: [u32; 256],
+}
+
+impl Lut {
+    pub(crate) const fn new(code: [u8; 64]) -> Self {
+        let mut wide = [0u32; 256];
+        let mut t = 0;
+        while t < 256 {
+            let c = code[t & 63] as u32;
+            wide[t] = (c & 1) | (c & 2) << 7 | (c & 4) << 14 | (c & 8) << 21;
+            t += 1;
+        }
+        Self { code, wide }
+    }
+}
+
+/// Build one block. Full blocks go through the portable vectorized kernel in [`simd`]; the ragged
+/// tail uses the byte-at-a-time reference. Both produce the identical `Blk`.
 /// `lut` is the grammar's tag → dense code table.
 #[inline]
 pub(crate) fn build_block<const AUX: u8, const P3: bool>(
@@ -351,23 +326,12 @@ pub(crate) fn build_block<const AUX: u8, const P3: bool>(
     tags: &[u8],
     base: usize,
     len: usize,
-    lut: &[u8; 64],
+    lut: &Lut,
     cur_code: u8,
     cur_aux: bool,
 ) -> (Blk, u8) {
-    #[cfg(target_arch = "aarch64")]
     if len == 64 {
-        // SAFETY: `len == 64` means `base + 64 <= text.len() == tags.len()`.
-        return unsafe {
-            crate::simd::neon::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
-        };
-    }
-    #[cfg(target_arch = "x86_64")]
-    if len == 64 && has_ssse3() {
-        // SAFETY: `len == 64` bounds both reads, and SSSE3 is checked above.
-        return unsafe {
-            crate::simd::x86::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
-        };
+        return simd::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux);
     }
     build_block_scalar::<AUX, P3>(text, tags, base, len, lut, cur_code, cur_aux)
 }
@@ -378,7 +342,7 @@ pub(crate) fn build_block_scalar<const AUX: u8, const P3: bool>(
     tags: &[u8],
     base: usize,
     len: usize,
-    lut: &[u8; 64],
+    lut: &Lut,
     mut cur_code: u8,
     mut cur_aux: bool,
 ) -> (Blk, u8) {
@@ -389,7 +353,7 @@ pub(crate) fn build_block_scalar<const AUX: u8, const P3: bool>(
         if tags[p] == CONT {
             b.cont |= bit;
         } else {
-            cur_code = lut[tags[p] as usize];
+            cur_code = lut.code[tags[p] as usize];
             cur_aux = AUX != AUX_NONE && aux_at::<AUX>(text, p);
         }
         b.p0 |= bit * u64::from(cur_code & 1 != 0);

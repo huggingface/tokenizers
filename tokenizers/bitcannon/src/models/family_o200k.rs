@@ -38,7 +38,7 @@ use crate::{
 /// — Han wins at a token START, but a punct run or digit group already open keeps eating them
 /// (`!⺀`, ` ⺀`, `1〇`) — so both decode as their class with a `dual` flag on top (`p3 & p2`).
 /// Without `HAN`, each refined tag keeps its ordinary category for o200k and tekken.
-const fn lut<const HAN: bool>() -> [u8; 64] {
+pub(crate) const fn lut<const HAN: bool>() -> [u8; 64] {
     let mut t = [8u8; 64]; // other = [^\s\p{L}\p{N}] (incl. Connector/Punct/Sym/Control/ASM/ZWJ)
     t[0x10] = 0; // \p{Lu} ∪ \p{Lt}
     t[0x20] = 1; // \p{Ll}
@@ -114,7 +114,7 @@ fn cls<const AUX: u8, const HAN: bool>(
 ) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (b, last_code) =
-        build_block::<AUX, true>(text, tags, base, len, &lut::<HAN>(), code, false);
+        build_block::<AUX, true>(text, tags, base, len, &const { crate::Lut::new(lut::<HAN>()) }, code, false);
     let (p0, p1, p2, p3) = (b.p0, b.p1, b.p2, b.p3);
     let low = !p3;
     let a = low & !p2;
