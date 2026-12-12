@@ -48,6 +48,7 @@ streams!(
 );
 
 /// Build one block's streams; returns the fill seed for the block after.
+#[inline(always)]
 pub(crate) fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, code: u8) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (b, last_code) = build_block::<{ AUX_NONE }, false>(

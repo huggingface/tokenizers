@@ -154,6 +154,15 @@ const fn ascii_atom(b: u8) -> u8 {
 /// Chinese than the per-char reads it saves.)
 #[inline]
 pub fn classify(text: &[u8], tags: &mut [u8]) {
+    crate::isa::widest(
+        #[inline(always)]
+        || classify_portable(text, tags),
+    );
+}
+
+/// The body of [`classify`], instantiated once per ISA level by [`crate::isa::widest`].
+#[inline(always)]
+fn classify_portable(text: &[u8], tags: &mut [u8]) {
     assert!(
         tags.len() >= text.len(),
         "bitcannon::classify: `tags` shorter than `text`"

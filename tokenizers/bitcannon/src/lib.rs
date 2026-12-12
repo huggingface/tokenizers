@@ -23,7 +23,7 @@
 //!
 //! Grammars: [`bitcannon_deepseek`], [`bitcannon_byte_level`] (GPT-2), [`bitcannon_cl100k`]. All three
 //! byte-exact with the oniguruma oracle over a block-phase sweep — see `tests/parity.rs`.
-#![forbid(unsafe_code)] // portable kernels only: see `simd` and `classify`
+#![deny(unsafe_code)] // portable kernels; the one `unsafe` is the ISA dispatch in `isa`
 
 /// Declares a grammar's block-local class streams, and with them the two carried shifts every
 /// rule needs: `back` — what held one position earlier, carrying in the previous block's last
@@ -128,7 +128,7 @@ pub(crate) fn will(v: u64) -> bool {
 /// and the starts assembly, plus the fill seed. A grammar supplies its atom table, its plane decode
 /// and its rules; nothing else. `rule` also gets `starts` because one rule (deepseek's `anl`) retracts a
 /// start it committed in an earlier block.
-#[inline]
+#[inline(always)]
 pub(crate) fn blocks<C, S, B, R>(
     ntext: usize,
     starts: &mut [u64],
@@ -199,6 +199,7 @@ pub(crate) fn blocks<C, S, B, R>(
 
 pub mod classes;
 pub mod classify;
+mod isa;
 pub mod literal;
 mod models;
 pub mod regexes;
@@ -321,7 +322,7 @@ impl Lut {
 /// Build one block. Full blocks go through the portable vectorized kernel in [`simd`]; the ragged
 /// tail uses the byte-at-a-time reference. Both produce the identical `Blk`.
 /// `lut` is the grammar's tag → dense code table.
-#[inline]
+#[inline(always)]
 pub(crate) fn build_block<const AUX: u8, const P3: bool>(
     text: &[u8],
     tags: &[u8],

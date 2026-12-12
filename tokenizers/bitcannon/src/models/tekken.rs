@@ -15,5 +15,12 @@ pub fn bitcannon_tekken(
     later: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    super::family_o200k::run::<{ AUX_SLASH }, false, 1, false>(text, tags, starts, flag, later, out)
+    crate::isa::widest(
+        #[inline(always)]
+        || {
+            super::family_o200k::run::<{ AUX_SLASH }, false, 1, false>(
+                text, tags, starts, flag, later, out,
+            )
+        },
+    )
 }

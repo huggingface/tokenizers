@@ -70,6 +70,7 @@ struct Carry {
 
 /// Build one block's streams. `code`/`cjk_in` describe the byte just before it, so a block opening
 /// mid-char keeps inheriting its lead's class; returns the same pair for the block after.
+#[inline(always)]
 fn cls(
     text: &[u8],
     tags: &[u8],
@@ -123,112 +124,122 @@ fn cls(
 /// is scratch for the token-start bitmap (len ≥ `text.len().div_ceil(64)`).
 #[must_use]
 pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    let ntext = text.len();
-    if ntext == 0 {
-        return 0;
-    }
-    assert!(tags.len() >= ntext && starts.len() >= ntext.div_ceil(64) && out.len() >= ntext);
-    let nblk = ntext.div_ceil(64);
-    let mut cy = Carry::default();
+    crate::isa::widest(
+        #[inline(always)]
+        || {
+            let ntext = text.len();
+            if ntext == 0 {
+                return 0;
+            }
+            assert!(
+                tags.len() >= ntext && starts.len() >= ntext.div_ceil(64) && out.len() >= ntext
+            );
+            let nblk = ntext.div_ceil(64);
+            let mut cy = Carry::default();
 
-    blocks(
-        ntext,
-        &mut *starts,
-        None,
-        (CODE_CONT, false),
-        |base, len, (code, cjk_in)| {
-            let (c, last, last_cjk) = cls(text, tags, base, len, code, cjk_in);
-            (c, (last, last_cjk))
-        },
-        |x, starts| {
-            let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
-            let (valid, len) = (x.valid, x.len);
-            // a char that is both its own first and last byte is single-byte, i.e. ASCII; an ASCII
-            // char in `\p{L}∪\p{M}` is exactly `[A-Za-z]` (ASCII has no marks).
-            let ascii = cur.lead & x.lb;
-            let aa = cur.lm_raw & ascii;
+            blocks(
+                ntext,
+                &mut *starts,
+                None,
+                (CODE_CONT, false),
+                #[inline(always)]
+                |base, len, (code, cjk_in)| {
+                    let (c, last, last_cjk) = cls(text, tags, base, len, code, cjk_in);
+                    (c, (last, last_cjk))
+                },
+                #[inline(always)]
+                |x, starts| {
+                    let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
+                    let (valid, len) = (x.valid, x.len);
+                    // a char that is both its own first and last byte is single-byte, i.e. ASCII; an ASCII
+                    // char in `\p{L}∪\p{M}` is exactly `[A-Za-z]` (ASCII has no marks).
+                    let ascii = cur.lead & x.lb;
+                    let aa = cur.lm_raw & ascii;
 
-            // ── run starts. All purely backward-looking, so the carry alone makes them exact. ──
-            let lm_start = cur.lm & cur.lead & !bk.lm & !bk.prefix;
-            let ws_start = cur.ws & cur.lead & !bk.ws;
-            let gap_start = cur.gap & cur.lead & !bk.gap;
-            let ps_start = cur.ps & cur.lead & !bk.ps & !bk.sp;
-            let cjk_start = (cur.cjk_l & cur.lead & !bk.cjk_l) | (cur.cjk_p & cur.lead & !bk.cjk_p);
+                    // ── run starts. All purely backward-looking, so the carry alone makes them exact. ──
+                    let lm_start = cur.lm & cur.lead & !bk.lm & !bk.prefix;
+                    let ws_start = cur.ws & cur.lead & !bk.ws;
+                    let gap_start = cur.gap & cur.lead & !bk.gap;
+                    let ps_start = cur.ps & cur.lead & !bk.ps & !bk.sp;
+                    let cjk_start =
+                        (cur.cjk_l & cur.lead & !bk.cjk_l) | (cur.cjk_p & cur.lead & !bk.cjk_p);
 
-            // ── Split-1 `\p{N}{1,3}` — a group boundary every 3 chars from the run start. This
-            // was `digit_groups` written out by hand, fast path included; it is the shared one now.
-            let groups = cy.dig.starts(3, cur.num, cur.lead, cur.cont, was(pv.num));
+                    // ── Split-1 `\p{N}{1,3}` — a group boundary every 3 chars from the run start. This
+                    // was `digit_groups` written out by hand, fast path included; it is the shared one now.
+                    let groups = cy.dig.starts(3, cur.num, cur.lead, cur.cont, was(pv.num));
 
-            // ── whitespace: `\s*[\r\n]+ | \s+(?!\S) | \s+`.
-            // (a) the run's first token runs through its LAST newline → a start right after it,
-            //     unless a further newline still follows inside the run (a backward scan, hence
-            //     the reversal).
-            let anl = bk.nl & cur.ws & cur.lead;
-            let later_nl = later_in_run(cur.nl, cur.ws);
-            let after_nl = anl & !later_nl;
-            // (b) the run's last char is handed to whatever follows, as its `[^…]?` / ` ?` prefix
-            //     — unless the run ends the input or the next piece is Split-1/2-isolated (`(?!\S)`).
-            let steal_lb = cur.ws & !cur.nl & x.lb & !x.eof & !fw.ws & !(fw.n_raw | fw.cjk);
-            let (steal, steal_patch) = to_lead(steal_lb, cur.cont, pv.cont);
-            // (c) the same one-char give-back out of a gap run (Control / NumericOther / ZWJ match
-            // no alternative, so the run is one piece minus the char a following letter run claims).
-            let (gap_steal, gap_patch) = to_lead(cur.gap & x.lb & fw.lm, cur.cont, pv.cont);
+                    // ── whitespace: `\s*[\r\n]+ | \s+(?!\S) | \s+`.
+                    // (a) the run's first token runs through its LAST newline → a start right after it,
+                    //     unless a further newline still follows inside the run (a backward scan, hence
+                    //     the reversal).
+                    let anl = bk.nl & cur.ws & cur.lead;
+                    let later_nl = later_in_run(cur.nl, cur.ws);
+                    let after_nl = anl & !later_nl;
+                    // (b) the run's last char is handed to whatever follows, as its `[^…]?` / ` ?` prefix
+                    //     — unless the run ends the input or the next piece is Split-1/2-isolated (`(?!\S)`).
+                    let steal_lb = cur.ws & !cur.nl & x.lb & !x.eof & !fw.ws & !(fw.n_raw | fw.cjk);
+                    let (steal, steal_patch) = to_lead(steal_lb, cur.cont, pv.cont);
+                    // (c) the same one-char give-back out of a gap run (Control / NumericOther / ZWJ match
+                    // no alternative, so the run is one piece minus the char a following letter run claims).
+                    let (gap_steal, gap_patch) = to_lead(cur.gap & x.lb & fw.lm, cur.cont, pv.cont);
 
-            // ── alt-1 `[ascii_punct][A-Za-z]+`: fires only where the scan is actually positioned,
-            // i.e. at a punct-run start no space swallowed. Its `[A-Za-z]+` run then has no
-            // interior starts and forces one at its end — which the letter rule alone would
-            // suppress (`!c` reads `!ab`, `c` after it is a fresh token even though its
-            // predecessor is a letter).
-            //
-            // The one raw-byte peek left: `aa` needs `lb`, which needs the block *after* next, so
-            // asking "is the next char an ASCII letter?" stays a byte test rather than a third
-            // carry level.
-            let nb_aa = !x.last_blk && text[x.base + len].is_ascii_alphabetic();
-            let alt1 = ps_start & ascii & ((aa >> 1) | (u64::from(nb_aa) << 63));
-            let aa_m = ((alt1 as u128) << 1) | u128::from(cy.aa_run);
-            let aa_e = scanthru(aa_m, aa as u128);
-            let aa_span = aa_e.wrapping_sub(aa_m);
-            // ── a punct run's `[\r\n]*` tail swallows the newlines directly behind it.
-            let nl_m = ((bk.ps & cur.nl & cur.lead) as u128) | u128::from(cy.nl_run);
-            let nl_e = scanthru(nl_m, cur.nl as u128);
-            let nl_span = nl_e.wrapping_sub(nl_m);
+                    // ── alt-1 `[ascii_punct][A-Za-z]+`: fires only where the scan is actually positioned,
+                    // i.e. at a punct-run start no space swallowed. Its `[A-Za-z]+` run then has no
+                    // interior starts and forces one at its end — which the letter rule alone would
+                    // suppress (`!c` reads `!ab`, `c` after it is a fresh token even though its
+                    // predecessor is a letter).
+                    //
+                    // The one raw-byte peek left: `aa` needs `lb`, which needs the block *after* next, so
+                    // asking "is the next char an ASCII letter?" stays a byte test rather than a third
+                    // carry level.
+                    let nb_aa = !x.last_blk && text[x.base + len].is_ascii_alphabetic();
+                    let alt1 = ps_start & ascii & ((aa >> 1) | (u64::from(nb_aa) << 63));
+                    let aa_m = ((alt1 as u128) << 1) | u128::from(cy.aa_run);
+                    let aa_e = scanthru(aa_m, aa as u128);
+                    let aa_span = aa_e.wrapping_sub(aa_m);
+                    // ── a punct run's `[\r\n]*` tail swallows the newlines directly behind it.
+                    let nl_m = ((bk.ps & cur.nl & cur.lead) as u128) | u128::from(cy.nl_run);
+                    let nl_e = scanthru(nl_m, cur.nl as u128);
+                    let nl_span = nl_e.wrapping_sub(nl_m);
 
-            cy.anl.retract(starts, was(pv.ws), cur.ws, cur.nl, valid);
+                    cy.anl.retract(starts, was(pv.ws), cur.ws, cur.nl, valid);
 
-            let mut st = groups
-                | lm_start
-                | ws_start
-                | gap_start
-                | ps_start
-                | cjk_start
-                | after_nl
-                | steal
-                | gap_steal;
-            st &= !(aa_span as u64) & !(nl_span as u64);
-            st |= aa_e as u64 | nl_e as u64;
+                    let mut st = groups
+                        | lm_start
+                        | ws_start
+                        | gap_start
+                        | ps_start
+                        | cjk_start
+                        | after_nl
+                        | steal
+                        | gap_steal;
+                    st &= !(aa_span as u64) & !(nl_span as u64);
+                    st |= aa_e as u64 | nl_e as u64;
 
-            // ── carries ───────────────────────────────────────────────────────────────────────
-            cy.aa_run = aa_e >> 64 != 0;
-            cy.nl_run = nl_e >> 64 != 0;
-            cy.dig
-                .commit(3, groups, cur.num, cur.lead, valid, len, will(x.nx.num));
-            let tws = trail_run(cur.ws, valid, len);
-            cy.anl.commit(
-                x.base,
-                after_nl,
-                tws,
-                nl_e as u64,
-                will(x.nx.ws),
-                was(pv.ws),
+                    // ── carries ───────────────────────────────────────────────────────────────────────
+                    cy.aa_run = aa_e >> 64 != 0;
+                    cy.nl_run = nl_e >> 64 != 0;
+                    cy.dig
+                        .commit(3, groups, cur.num, cur.lead, valid, len, will(x.nx.num));
+                    let tws = trail_run(cur.ws, valid, len);
+                    cy.anl.commit(
+                        x.base,
+                        after_nl,
+                        tws,
+                        nl_e as u64,
+                        will(x.nx.ws),
+                        was(pv.ws),
+                    );
+
+                    Out {
+                        st,
+                        patch: steal_patch | gap_patch,
+                        flag: 0,
+                    }
+                },
             );
 
-            Out {
-                st,
-                patch: steal_patch | gap_patch,
-                flag: 0,
-            }
+            emit(starts, &[], nblk, ntext, out)
         },
-    );
-
-    emit(starts, &[], nblk, ntext, out)
+    )
 }

@@ -105,6 +105,7 @@ struct Carry {
 }
 
 /// Build one block's streams; returns the fill seed and the Han carry for the block after.
+#[inline(always)]
 fn cls<const AUX: u8, const HAN: bool>(
     text: &[u8],
     tags: &[u8],
@@ -174,6 +175,7 @@ fn seed_at<const HAN: bool>(tags: &[u8], base: usize) -> u8 {
 /// span any number of blocks, so the answer cannot be produced by the forward pass's one-block
 /// lookahead. Resolved here once, right to left, as their own streams -- a self-contained kernel
 /// with no scalar walk in it, which is what lets the grammar stay pure bit algebra.
+#[inline(always)]
 pub(crate) fn later_streams<const AUX: u8, const HAN: bool>(
     text: &[u8],
     tags: &[u8],
@@ -210,6 +212,7 @@ pub(crate) fn later_streams<const AUX: u8, const HAN: bool>(
 /// that; `_flag` is unused here — the scalar escape it fed is gone — and kept only so the family
 /// keeps one shape with its siblings.
 #[must_use]
+#[inline(always)]
 pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
     text: &[u8],
     tags: &[u8],
@@ -237,7 +240,9 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         &mut *starts,
         None,
         CODE_CONT,
+        #[inline(always)]
         |base, len, seed| cls::<AUX, HAN>(text, tags, base, len, seed),
+        #[inline(always)]
         |x, starts| {
             let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
             let (valid, len, lead) = (x.valid, x.len, x.cur.lead);

@@ -124,7 +124,7 @@ fn cjk_leads(text: &[u8], base: usize) -> u64 {
 /// Build one **full** 64-byte block. `cur_code`/`cur_aux` describe the char open before it, so a
 /// block opening mid-char keeps inheriting its lead's class. Returns the block's last filled code.
 /// Byte-exact with [`crate::build_block_scalar`].
-#[inline]
+#[inline(always)]
 pub(crate) fn build64<const AUX: u8, const P3: bool>(
     text: &[u8],
     tags: &[u8],

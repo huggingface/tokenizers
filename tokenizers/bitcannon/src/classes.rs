@@ -41,6 +41,7 @@ streams!(
 );
 
 /// Decode the two planes; returns the fill seed for the block after.
+#[inline(always)]
 fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, lut: &Lut, code: u8) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (Blk { p0, p1, cont, .. }, last) =
@@ -70,37 +71,47 @@ pub fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
     fake: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    let ntext = text.len();
-    if ntext == 0 {
-        return 0;
-    }
-    let nblk = ntext.div_ceil(64);
-    assert!(
-        tags.len() >= ntext && starts.len() >= nblk && fake.len() >= nblk && out.len() >= ntext
-    );
-    let l = const { Lut::new(lut::<DROP, ISOLATE, KEEP_A>()) };
-    blocks(
-        ntext,
-        &mut *starts,
-        Some(fake),
-        CODE_CONT,
-        |base, len, seed| cls(text, tags, base, len, &l, seed),
-        |x, _| {
-            let (cur, bk) = (&x.cur, &x.bk);
-            Out {
-                // a token opens at each run start — and at every ISOLATE char, since there one char
-                // is one token. A dropped run opens one too, so that whatever preceded it closes
-                // there; `flag` marks it as not a token of its own.
-                st: (cur.keep_a & !bk.keep_a)
-                    | (cur.other & !bk.other)
-                    | (cur.dropped & !bk.dropped)
-                    | cur.isolate,
-                patch: 0,
-                flag: cur.dropped,
+    crate::isa::widest(
+        #[inline(always)]
+        || {
+            let ntext = text.len();
+            if ntext == 0 {
+                return 0;
             }
+            let nblk = ntext.div_ceil(64);
+            assert!(
+                tags.len() >= ntext
+                    && starts.len() >= nblk
+                    && fake.len() >= nblk
+                    && out.len() >= ntext
+            );
+            let l = const { Lut::new(lut::<DROP, ISOLATE, KEEP_A>()) };
+            blocks(
+                ntext,
+                &mut *starts,
+                Some(fake),
+                CODE_CONT,
+                #[inline(always)]
+                |base, len, seed| cls(text, tags, base, len, &l, seed),
+                #[inline(always)]
+                |x, _| {
+                    let (cur, bk) = (&x.cur, &x.bk);
+                    Out {
+                        // a token opens at each run start — and at every ISOLATE char, since there one char
+                        // is one token. A dropped run opens one too, so that whatever preceded it closes
+                        // there; `flag` marks it as not a token of its own.
+                        st: (cur.keep_a & !bk.keep_a)
+                            | (cur.other & !bk.other)
+                            | (cur.dropped & !bk.dropped)
+                            | cur.isolate,
+                        patch: 0,
+                        flag: cur.dropped,
+                    }
+                },
+            );
+            emit(starts, fake, nblk, ntext, out)
         },
-    );
-    emit(starts, fake, nblk, ntext, out)
+    )
 }
 
 /// `Split(char, Removed)` — the only pre-tokenizer that keys on a *literal char* rather than an atom

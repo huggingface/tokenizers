@@ -21,7 +21,10 @@ pub fn bitcannon_cl100k(
     flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    cl100k(text, tags, starts, flag, out, 3)
+    crate::isa::widest(
+        #[inline(always)]
+        || cl100k(text, tags, starts, flag, out, 3),
+    )
 }
 
 /// Qwen2 / Qwen3 — cl100k character-for-character except rule 3 is a bare `\p{N}`.
@@ -33,9 +36,13 @@ pub fn bitcannon_qwen(
     flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    cl100k(text, tags, starts, flag, out, 1)
+    crate::isa::widest(
+        #[inline(always)]
+        || cl100k(text, tags, starts, flag, out, 1),
+    )
 }
 
+#[inline(always)]
 fn cl100k(
     text: &[u8],
     tags: &[u8],
@@ -61,7 +68,9 @@ fn cl100k(
         &mut *starts,
         None,
         CODE_CONT,
+        #[inline(always)]
         |base, len, seed| cls(text, tags, base, len, seed),
+        #[inline(always)]
         |x, starts| {
             let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
             let (valid, len, lead) = (x.valid, x.len, x.cur.lead);

@@ -18,5 +18,12 @@ pub fn bitcannon_kimi(
     later: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    super::family_o200k::run::<{ AUX_NONE }, true, 3, true>(text, tags, starts, flag, later, out)
+    crate::isa::widest(
+        #[inline(always)]
+        || {
+            super::family_o200k::run::<{ AUX_NONE }, true, 3, true>(
+                text, tags, starts, flag, later, out,
+            )
+        },
+    )
 }
