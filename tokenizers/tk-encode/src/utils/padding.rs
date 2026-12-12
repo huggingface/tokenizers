@@ -1,5 +1,5 @@
 use crate::tokenizer::Result;
-use crate::tokenizer::pipeline::{Encoding, PipelineToken};
+use crate::tokenizer::pipeline::{Encoding, Token};
 
 /// The various possible padding directions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,12 +18,13 @@ impl std::convert::AsRef<str> for PaddingDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct PaddingParams {
     pub strategy: PaddingStrategy,
     pub direction: PaddingDirection,
     pub pad_to_multiple_of: Option<usize>,
     pub pad_id: u32,
-    pub pad_type_id: u32,
+    pub pad_type_id: u8,
     pub pad_token: String,
 }
 
@@ -40,13 +41,59 @@ impl Default for PaddingParams {
     }
 }
 
+impl PaddingParams {
+    /// Pad every encoding to `length` tokens (`PaddingStrategy::Fixed(length)`).
+    pub fn fixed(length: usize) -> Self {
+        Self {
+            strategy: PaddingStrategy::Fixed(length),
+            ..Self::default()
+        }
+    }
+
+    /// Pad every encoding in a batch to the length of the longest one (`PaddingStrategy::BatchLongest`).
+    pub fn batch_longest() -> Self {
+        Self::default()
+    }
+
+    pub fn with_strategy(mut self, strategy: PaddingStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    pub fn with_direction(mut self, direction: PaddingDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    pub fn with_pad_to_multiple_of(mut self, multiple: impl Into<Option<usize>>) -> Self {
+        self.pad_to_multiple_of = multiple.into();
+        self
+    }
+
+    pub fn with_pad_id(mut self, pad_id: u32) -> Self {
+        self.pad_id = pad_id;
+        self
+    }
+
+    pub fn with_pad_type_id(mut self, pad_type_id: u8) -> Self {
+        self.pad_type_id = pad_type_id;
+        self
+    }
+
+    pub fn with_pad_token(mut self, pad_token: impl Into<String>) -> Self {
+        self.pad_token = pad_token.into();
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PaddingStrategy {
     BatchLongest,
     Fixed(usize),
 }
 
-pub fn pad_encodings(encodings: &mut [Encoding], params: &PaddingParams) -> Result<()> {
+pub(crate) fn pad_encodings(encodings: &mut [Encoding], params: &PaddingParams) -> Result<()> {
     if encodings.is_empty() {
         return Ok(());
     }
@@ -76,8 +123,8 @@ fn pad_one(encoding: &mut Encoding, target_length: usize, params: &PaddingParams
         return;
     }
     let pad_length = target_length - original_len;
-    let pad_id = PipelineToken::from(params.pad_id);
-    let pad_type_id = params.pad_type_id as u8;
+    let pad_id = Token::from(params.pad_id);
+    let pad_type_id = params.pad_type_id;
 
     let mut ids = std::mem::take(&mut encoding.ids);
     let mut type_ids =
@@ -112,8 +159,8 @@ fn pad_one(encoding: &mut Encoding, target_length: usize, params: &PaddingParams
 mod tests {
     use super::*;
 
-    fn make_tokens(ids: impl IntoIterator<Item = u32>) -> Vec<PipelineToken> {
-        ids.into_iter().map(PipelineToken::from).collect()
+    fn make_tokens(ids: impl IntoIterator<Item = u32>) -> Vec<Token> {
+        ids.into_iter().map(Token::from).collect()
     }
 
     fn make_encoding(ids: impl IntoIterator<Item = u32>) -> Encoding {
@@ -165,7 +212,7 @@ mod tests {
 
         pad_encodings(&mut encodings, &params).unwrap();
 
-        assert_eq!(encodings[0].ids(), make_tokens(0..5));
+        assert_eq!(encodings[0].ids(), [0, 1, 2, 3, 4]);
         assert!(encodings[0].attention_mask().is_none());
     }
 
@@ -181,7 +228,7 @@ mod tests {
 
         pad_encodings(&mut encodings, &params).unwrap();
 
-        assert_eq!(encodings[0].ids(), make_tokens([0, 1, 2, 99, 99]));
+        assert_eq!(encodings[0].ids(), [0, 1, 2, 99, 99]);
         assert_eq!(encodings[0].attention_mask().unwrap(), [1, 1, 1, 0, 0]);
     }
 
@@ -197,7 +244,7 @@ mod tests {
 
         pad_encodings(&mut encodings, &params).unwrap();
 
-        assert_eq!(encodings[0].ids(), make_tokens([99, 99, 0, 1, 2]));
+        assert_eq!(encodings[0].ids(), [99, 99, 0, 1, 2]);
         assert_eq!(encodings[0].attention_mask().unwrap(), [0, 0, 1, 1, 1]);
     }
 
@@ -252,5 +299,29 @@ mod tests {
         pad_encodings(&mut encodings, &params).unwrap();
 
         assert_eq!(encodings[0].type_ids().unwrap(), [0, 0, 0, 7, 7]);
+    }
+
+    #[test]
+    fn fluent_builders_set_all_fields() {
+        let params = PaddingParams::fixed(4)
+            .with_direction(PaddingDirection::Left)
+            .with_pad_to_multiple_of(8)
+            .with_pad_id(42)
+            .with_pad_type_id(3)
+            .with_pad_token("<pad>");
+
+        assert_eq!(params.strategy, PaddingStrategy::Fixed(4));
+        assert_eq!(params.direction, PaddingDirection::Left);
+        assert_eq!(params.pad_to_multiple_of, Some(8));
+        assert_eq!(params.pad_id, 42);
+        assert_eq!(params.pad_type_id, 3);
+        assert_eq!(params.pad_token, "<pad>");
+
+        let batch = PaddingParams::batch_longest()
+            .with_pad_to_multiple_of(Some(16))
+            .with_pad_to_multiple_of(None)
+            .with_strategy(PaddingStrategy::Fixed(10));
+        assert_eq!(batch.strategy, PaddingStrategy::Fixed(10));
+        assert_eq!(batch.pad_to_multiple_of, None);
     }
 }

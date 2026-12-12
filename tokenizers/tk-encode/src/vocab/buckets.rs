@@ -3,8 +3,9 @@ use crate::Result;
 use super::bucket_vocab_store::BucketVocabStore;
 
 #[derive(Clone, PartialEq, Debug, Default)]
-pub struct AddedTokenFlags {
+pub(crate) struct AddedTokenFlags {
     pub special: bool,
+    pub control: bool,
     pub normalized: bool,
     pub single_word: bool,
     pub lstrip: bool,
@@ -21,24 +22,24 @@ pub struct AddedTokenFlags {
 /// 3. We check the prefix interpreted as a u64 (so we take the first 8 bytes). This is a fast &
 /// 4. We iterate over the length list, hash the bytes cropped to the length -> longest first match.
 #[derive(Clone, Debug)]
-pub struct Bucket {
+pub(crate) struct Bucket {
     // longest common prefix of the bucket
     pub prefix: Box<[u8]>,
     // prefix[0..min(len,8)] packed native-endian + a per-byte masking on invalid bytes, so the hot-path reject is a
     // single `(chunk ^ prefix_word) & prefix_mask` instead of walking the boxed prefix slice.
-    pub prefix_word: u64,
-    pub prefix_mask: u64,
+    pub(crate) prefix_word: u64,
+    pub(crate) prefix_mask: u64,
     // post-prefix byte -> sub-list index; 0xFFFF = none. We use u16 because proba of having > 65K
     // different lists is close to 0. We could use u4 safely AFAIK :).
-    pub next_byte_to_length_id: [u16; 256],
+    pub(crate) next_byte_to_length_id: [u16; 256],
     // per-post-prefix byte indexed by next_byte_to_length_id. We build this once so Box (per byte)
     // Box (an array of length) and IDK any token are gonna > u16::MAX.
-    pub length_list: Box<[Box<[u16]>]>,
+    pub(crate) length_list: Box<[Box<[u16]>]>,
 }
 
 impl Bucket {
     /// Pack the prefix into `prefix_word`/`prefix_mask` for the fast rejection.
-    pub fn new(
+    pub(crate) fn new(
         prefix: Box<[u8]>,
         next_byte_to_length_id: [u16; 256],
         length_list: Box<[Box<[u16]>]>,
@@ -71,14 +72,14 @@ impl Bucket {
 /// fraction of the memory cost for the same performance in worst cases (dense inputs) and much
 /// faster when there are no candidates.
 #[derive(Clone)]
-pub struct Buckets {
+pub(crate) struct Buckets {
     // is there a bucket for that byte. This is used to build the nibble matcher and extract
     // on match the bucket corresponding to the byte that was scanned.
     first_byte_to_bucket_id: [u8; 256],
     // we use optimized SIMD instructions (main one being `pshufb`) to scan potential special tokens when there are multiple unique starting bytes, noting that we have one bucket per starting byte.
     // The algo is taken from http://0x80.pl/notesen/2018-10-18-simd-byte-lookup.html, specifically the "Special case 1 - small sets"
-    lo16: [u8; 16],
-    hi16: [u8; 16],
+    // `None` when the NibbleTable can' be built, see `build_nibble_table`
+    nibble_table: Option<NibbleTable>,
     buckets: Box<[Bucket]>,
     // efficient AHashMap equivalent build on the premise that we know in advance all the keys: we
     // are in a close addressing problem.
@@ -86,35 +87,31 @@ pub struct Buckets {
 }
 
 impl Buckets {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             first_byte_to_bucket_id: [0xFF; 256], // 0xFF = no bucket for this first byte
-            lo16: [0; 16],
-            hi16: [0; 16],
+            nibble_table: None,
             buckets: Box::default(),
             vocab: BucketVocabStore::new(),
         }
     }
     /// Build the matcher from `tokens`, the first-byte->bucket table, and the buckets.
-    pub fn build(
+    pub(crate) fn build(
         tokens: Vec<(Vec<u8>, u32)>,
         first_byte_to_bucket_id: [u8; 256],
         buckets: Box<[Bucket]>,
     ) -> Result<Self> {
         let vocab = BucketVocabStore::build(tokens)?;
-        let mut new = Self {
+        Ok(Self {
+            nibble_table: Self::build_nibble_table(&first_byte_to_bucket_id),
             first_byte_to_bucket_id,
-            lo16: [0; 16],
-            hi16: [0; 16],
             buckets,
             vocab,
-        };
-        new.build_nibble_table();
-        Ok(new)
+        })
     }
 
     /// Used by the AddedVocabulary when a new token is added, we recreate the entire structure.
-    pub fn from_tokens(tokens: Vec<(Vec<u8>, u32)>) -> Result<Self> {
+    pub(crate) fn from_tokens(tokens: Vec<(Vec<u8>, u32)>) -> Result<Self> {
         if tokens.is_empty() {
             return Ok(Self::new());
         }
@@ -192,9 +189,12 @@ impl Buckets {
     // So the lo[0xc] = 0b00010000 ->
     //                  ...x....
     // stores half the row in the u8 format. (0-255)
-    fn build_nibble_table(&mut self) {
+    //
+    // `None` when the first bytes span more than 8 high nibbles, since a row bit is one of the
+    // 8 bits of a table entry. The scan then falls back to `scalar_match`.
+    fn build_nibble_table(first_byte_to_bucket_id: &[u8; 256]) -> Option<NibbleTable> {
         // we build the nibble table from the candidate first_byte_to_bucket_id
-        let candidates: [bool; 256] = self.first_byte_to_bucket_id.map(|v| v != 0xFF);
+        let candidates: [bool; 256] = first_byte_to_bucket_id.map(|v| v != 0xFF);
         let (mut lo, mut hi) = ([0u8; 16], [0u8; 16]);
         let (mut next, mut bit, mut has) = (0u32, [0u8; 16], [false; 16]);
         for h in 0..16 {
@@ -203,8 +203,12 @@ impl Buckets {
             // unique id associated with that match.
             if (0..16).any(|l| candidates[(h << 4) | l]) {
                 if next >= 8 {
-                    return;
-                } // >8 high nibbles -> fallback to the general implementation TODO:
+                    log::warn!(
+                        "Added tokens first bytes have more than 8 distinct high nibbles! \
+                         Cannot build the NibbleTable for fast SIMD scan, falling back to the slow scalar search."
+                    );
+                    return None;
+                }
                 let counter = 1u8 << next;
                 next += 1;
                 hi[h] = counter;
@@ -223,10 +227,11 @@ impl Buckets {
                 }
             }
         }
-        (self.lo16, self.hi16) = (lo, hi);
+        Some(NibbleTable { lo16: lo, hi16: hi })
     }
-    #[cfg(all(test, target_arch = "aarch64"))] // test-only helper for the NEON nibble matcher
-    fn nibble_match_bytes(&self, bytes: &[u8]) -> Option<usize> {
+
+    #[cfg(all(test, target_arch = "aarch64", target_endian = "little"))] // test-only helper for the NEON nibble matcher
+    fn nibble_match_bytes(&self, table: &NibbleTable, bytes: &[u8]) -> Option<usize> {
         // lane index   0     1     2     3     4    ...  (16 lanes, one register)
         // input byte  'a'   'b'   '<'   'd'   'e'   ...
         // hex         61    62    3C    64    65    ...
@@ -251,8 +256,8 @@ impl Buckets {
         // SAFETY: NEON is baseline on aarch64; the only memory op is the 16-byte load below,
         // kept in bounds by the `i + 16 <= n` guard.
         unsafe {
-            let lov = vld1q_u8(self.lo16.as_ptr()); // load a 16bytes array in registers
-            let hiv = vld1q_u8(self.hi16.as_ptr());
+            let lov = vld1q_u8(table.lo16.as_ptr()); // load a 16bytes array in registers
+            let hiv = vld1q_u8(table.hi16.as_ptr());
             let m0f = vdupq_n_u8(0x0f); // prepare 0 mask used to get low nibbles
             while i + 16 <= n {
                 let v = vld1q_u8(bytes.as_ptr().add(i)); // in bounds: i + 16 <= n
@@ -324,32 +329,25 @@ impl Buckets {
         None
     }
 
-    /// Find the leftmost added-token match in `bytes`. Returns (token_id, match_position, match_len).
-    /// Dispatch: 1 bucket -> memchr on the shared first byte; >=2 -> NEON nibble, mask-iterated.
-    pub fn match_bytes(&self, bytes: &[u8]) -> Option<(u32, u32, u32)> {
+    /// Find the leftmost added-token match in `bytes`. Returns (internal_id, match_position, match_len).
+    /// Dispatch: 1 bucket -> memmem on the shared prefix; >=2 -> NEON nibble, mask-iterated.
+    pub(crate) fn match_bytes(&self, bytes: &[u8]) -> Option<(u32, u32, u32)> {
         match self.buckets.len() {
             0 => None,
             1 => {
-                // needle = the bucket's shared first byte. Assumes a non-empty prefix
-                // (false only if a lone 1-byte token is the sole holder of its first byte); store
-                // the first byte explicitly if that case ever appears.
-                // Search for the bucket's whole shared prefix, not just its first byte.
-                //
-                // One byte of a long needle is a poor filter on text that is dense in that byte and
-                // holds no match: `<|endoftext|>` over a corpus full of `<|xs0|>` stops at every `<`
-                // and dies at the third byte. Restarting `memchr` on `&bytes[pos + 1..]` per
-                // candidate then pays its prologue again each time. Measured over the same
-                // one-bucket vocabulary in one process, that cost 0.58 ns/B on a 9.8%-`<` corpus
-                // that matches nothing, against 0.12 for `memmem`, which picks a *rare* byte of the
-                // needle instead. Where candidates are already sparse it costs at most 0.015 ns/B.
-                //
-                // `nibble_mask_match` already avoids this for two or more buckets and calls it the
-                // restart penalty. Same positions in the same order, so the leftmost match is
-                // unchanged and `match_fast` still confirms the length sub-list.
-                for pos in memchr::memmem::find_iter(bytes, &self.buckets[0].prefix) {
+                // memmem looks for the whole prefix, so text full of `<` that never reaches
+                // `<|endoftext|>` costs no restart per `<`, as a first-byte memchr would.
+                let finder = memchr::memmem::Finder::new(&self.buckets[0].prefix);
+                let mut start = 0;
+                while let Some(rest) = bytes.get(start..)
+                    && let Some(offset) = finder.find(rest)
+                {
+                    let pos = start + offset;
                     if let Some((id, len)) = self.match_fast(bytes, pos, 0) {
                         return Some((id, pos as u32, len));
                     }
+                    // The token can start inside this false start: `OAOO` in `OAOAOO`.
+                    start = pos + 1;
                 }
                 None
             }
@@ -360,14 +358,15 @@ impl Buckets {
     /// >=2 buckets: classify each 16-byte window ONCE, then pop EVERY candidate lane and `match_fast`
     /// > it in place — so a false candidate never triggers a NEON reload or window re-align (the
     /// > restart penalty). lo/hi/m0f are loaded once for the whole scan.
-    #[cfg(target_arch = "aarch64")]
-    fn nibble_mask_match(&self, bytes: &[u8]) -> Option<(u32, u32, u32)> {
+    // The `shrn` movemask assumes little-endian lane order; big-endian fallbacks `scalar_match`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    fn neon_mask_match(&self, bytes: &[u8], table: &NibbleTable) -> Option<(u32, u32, u32)> {
         use core::arch::aarch64::*;
         let n = bytes.len();
         // SAFETY: NEON is baseline on aarch64; the only memory op is the guarded 16-byte load.
         unsafe {
-            let lov = vld1q_u8(self.lo16.as_ptr());
-            let hiv = vld1q_u8(self.hi16.as_ptr());
+            let lov = vld1q_u8(table.lo16.as_ptr());
+            let hiv = vld1q_u8(table.hi16.as_ptr());
             let m0f = vdupq_n_u8(0x0f);
             let mut base = 0usize;
             while base + 16 <= n {
@@ -392,62 +391,114 @@ impl Buckets {
                 }
                 base += 16;
             }
-            // scalar tail (< 16 bytes left)
-            let mut i = base;
-            while i < n {
-                let bucket = self.first_byte_to_bucket_id[bytes[i] as usize];
-                if bucket != 0xFF
-                    && let Some((id, len)) = self.match_fast(bytes, i, bucket as u32)
-                {
-                    return Some((id, i as u32, len));
-                }
-                i += 1;
-            }
-            None
+            self.scalar_match(bytes, base)
         }
     }
 
-    /// Portable scalar fallback until the SSE2/AVX2 nibble path lands.
-    #[cfg(not(target_arch = "aarch64"))]
-    fn nibble_mask_match(&self, bytes: &[u8]) -> Option<(u32, u32, u32)> {
+    /// The x86_64 twin of [`Self::neon_mask_match`], on `pshufb`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    fn ssse3_mask_match(&self, bytes: &[u8], table: &NibbleTable) -> Option<(u32, u32, u32)> {
+        use core::arch::x86_64::*;
         let n = bytes.len();
-        let mut i = 0usize;
-        while i < n {
-            let bucket = self.first_byte_to_bucket_id[bytes[i] as usize];
-            if bucket != 0xFF
-                && let Some((id, len)) = self.match_fast(bytes, i, bucket as u32)
-            {
-                return Some((id, i as u32, len));
+        // SAFETY: both tables are 16 bytes, and `loadu` takes any alignment.
+        let (lov, hiv) = unsafe {
+            (
+                _mm_loadu_si128(table.lo16.as_ptr().cast()),
+                _mm_loadu_si128(table.hi16.as_ptr().cast()),
+            )
+        };
+        let low_nibble_mask = _mm_set1_epi8(0x0f);
+        let mut base = 0usize;
+        while base + 16 <= n {
+            // SAFETY: in bounds, `base + 16 <= n`.
+            let input_bits = unsafe { _mm_loadu_si128(bytes.as_ptr().add(base).cast()) };
+            let input_low_nibbles = _mm_and_si128(input_bits, low_nibble_mask);
+            let low_match = _mm_shuffle_epi8(lov, input_low_nibbles);
+            // x86 has no 8-bit shift. Shift the u16 lanes, then drop the bits from the next byte.
+            let input_high_nibbles = _mm_and_si128(_mm_srli_epi16(input_bits, 4), low_nibble_mask);
+            let high_match = _mm_shuffle_epi8(hiv, input_high_nibbles);
+
+            let misses = _mm_cmpeq_epi8(_mm_and_si128(low_match, high_match), _mm_setzero_si128());
+            let mut mask = !_mm_movemask_epi8(misses) as u32 & 0xffff;
+            while mask != 0 {
+                let pos = base + mask.trailing_zeros() as usize;
+                let bucket = self.first_byte_to_bucket_id[bytes[pos] as usize] as u32;
+                if let Some((id, len)) = self.match_fast(bytes, pos, bucket) {
+                    return Some((id, pos as u32, len));
+                }
+                mask &= mask - 1; // drop this lane, try the next in the window
             }
-            i += 1;
+            base += 16;
+        }
+        self.scalar_match(bytes, base)
+    }
+
+    /// Two or more buckets: [`Self::neon_mask_match`] or [`Self::ssse3_mask_match`] where the
+    /// target has one and the [`NibbleTable`] exists, else [`Self::scalar_match`].
+    fn nibble_mask_match(&self, bytes: &[u8]) -> Option<(u32, u32, u32)> {
+        match &self.nibble_table {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            Some(table) => self.neon_mask_match(bytes, table),
+            // `pshufb` is SSSE3, which the default x86_64 targets don't enable.
+            #[cfg(target_arch = "x86_64")]
+            Some(table) if std::arch::is_x86_feature_detected!("ssse3") => {
+                // SAFETY: SSSE3 was detected on the line above.
+                unsafe { self.ssse3_mask_match(bytes, table) }
+            }
+            _ => self.scalar_match(bytes, 0),
+        }
+    }
+
+    /// Looks up every byte of `bytes[start..]` in `first_byte_to_bucket_id`.
+    fn scalar_match(&self, bytes: &[u8], start: usize) -> Option<(u32, u32, u32)> {
+        for (i, &byte) in bytes[start..].iter().enumerate() {
+            let pos = start + i;
+            let bucket = self.first_byte_to_bucket_id[byte as usize];
+            if bucket != 0xFF
+                && let Some((id, len)) = self.match_fast(bytes, pos, bucket as u32)
+            {
+                return Some((id, pos as u32, len));
+            }
         }
         None
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.vocab.len()
     }
     pub fn is_empty(&self) -> bool {
         self.vocab.is_empty()
     }
-    /// first byte -> bucket index (0xFF = none). The builder reads this to extend buckets.
-    pub fn first_byte_to_bucket_id(&self) -> &[u8; 256] {
-        &self.first_byte_to_bucket_id
-    }
-    /// All added-token byte strings + ids (e.g. to rebuild the vocab when adding tokens).
-    pub fn get_vocab_bytes(&self) -> Vec<(Vec<u8>, u32)> {
+    /// Every token's bytes with its internal id.
+    pub(crate) fn token_bytes(&self) -> Vec<(Vec<u8>, u32)> {
         self.vocab.byte_content()
     }
-    /// All added-token strings + ids.
-    pub fn get_vocab(&self) -> Vec<(String, u32)> {
+    /// Every token with its internal id.
+    pub(crate) fn tokens(&self) -> Vec<(String, u32)> {
         self.vocab.content()
     }
-    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+    pub(crate) fn token_to_internal_id(&self, token: &str) -> Option<u32> {
         self.vocab.token_to_id(token)
     }
-    pub fn id_to_token(&self, id: u32) -> Option<String> {
-        self.vocab.id_to_token(id)
+    pub(crate) fn internal_id_to_token_bytes(&self, internal_id: u32) -> Option<&[u8]> {
+        self.vocab.id_to_token_bytes(internal_id)
     }
+}
+
+/// The two lookup tables of the nibble scan.
+#[derive(Clone)]
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_endian = "little"),
+        target_arch = "x86_64"
+    )),
+    allow(dead_code)
+)]
+struct NibbleTable {
+    lo16: [u8; 16],
+    hi16: [u8; 16],
 }
 
 impl Default for Buckets {
@@ -545,7 +596,7 @@ mod bench {
     }
 
     fn run(name: &str, b: &Buckets, pma: &DoubleArrayAhoCorasick<usize>, bytes: &[u8]) {
-        let m = NaiveMatcher::new(&b.get_vocab_bytes()); // built once, outside the timed loop
+        let m = NaiveMatcher::new(&b.token_bytes()); // built once, outside the timed loop
         let (o, n) = (scan_opt(b, bytes), scan_naive(&m, bytes));
         let cand = bytes
             .iter()
@@ -632,7 +683,7 @@ mod bench {
 mod tests {
     use super::*;
 
-    #[cfg(target_arch = "aarch64")] // calls the NEON-only nibble_match_bytes
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))] // calls the NEON-only nibble_match_bytes
     #[test]
     fn test_build_nibble_table() {
         let mut first_byte_to_bucket = [0xFFu8; 256];
@@ -656,20 +707,34 @@ mod tests {
         expected_lo16[(b'a' & 0x0f) as usize] |= 0b01; // a -> lo16[1]
         expected_lo16[(b'd' & 0x0f) as usize] |= 0b01; // d -> lo16[4]
         expected_lo16[(b't' & 0x0f) as usize] |= 0b10; // t -> lo16[4]  => lo16[4] = 0b11  (bottom collision!)
-        let mut fake_bucket = Buckets::build(
+        let fake_bucket = Buckets::build(
             vec![("ha".as_bytes().to_vec(), 0)],
             first_byte_to_bucket,
             Box::new([]),
         )
         .unwrap();
-        fake_bucket.build_nibble_table();
-        assert_eq!(fake_bucket.lo16, expected_lo16);
-        assert_eq!(fake_bucket.hi16, expected_hi16);
-        assert!(fake_bucket.nibble_match_bytes("pardis".as_bytes()) == Some(1));
+        let table = fake_bucket.nibble_table.as_ref().unwrap();
+        assert_eq!(table.lo16, expected_lo16);
+        assert_eq!(table.hi16, expected_hi16);
+        assert!(fake_bucket.nibble_match_bytes(table, "pardis".as_bytes()) == Some(1));
         assert_eq!(
-            fake_bucket.nibble_match_bytes("where is toad".as_bytes()),
+            fake_bucket.nibble_match_bytes(table, "where is toad".as_bytes()),
             Some(9)
         );
+    }
+
+    #[test]
+    fn finds_a_lone_one_byte_token() {
+        let buckets = Buckets::from_tokens(vec![(b"x".to_vec(), 0)]).unwrap();
+        assert_eq!(buckets.match_bytes(b"abx"), Some((0, 2, 1)));
+        assert_eq!(buckets.match_bytes(b"ab"), None);
+    }
+
+    #[test]
+    fn finds_a_token_that_overlaps_a_false_start_of_its_prefix() {
+        // The prefix `OAO` is at 0 and again at 2. Only the second one starts the token.
+        let buckets = Buckets::from_tokens(vec![(b"OAOO".to_vec(), 0)]).unwrap();
+        assert_eq!(buckets.match_bytes(b"OAOAOO"), Some((0, 2, 4)));
     }
 
     #[test]
@@ -743,5 +808,44 @@ mod tests {
         // if ]] then it will exit early to ask to move the pointer?
         assert_eq!(fake_vocab.match_bytes(b"]FLS]>"), Some((3, 0, 5)));
         assert_eq!(fake_vocab.match_bytes(b"]]FLS]>"), Some((3, 1, 5)));
+    }
+
+    #[test]
+    fn match_is_found_at_every_offset_behind_false_candidates() {
+        let tokens = vec![(b"<|eos|>".to_vec(), 0), (b"[CLS]".to_vec(), 1)];
+        let buckets = Buckets::from_tokens(tokens).unwrap();
+        // 70 bytes are four 16-byte windows and a 6-byte scalar tail. Every `<` and `[` in them
+        // is a candidate that matches nothing.
+        let haystack: Vec<u8> = b"a<b[c".iter().cycle().take(70).copied().collect();
+        assert_eq!(buckets.match_bytes(&haystack), None);
+        for pos in 0..=65 {
+            let mut text = haystack.clone();
+            text[pos..pos + 5].copy_from_slice(b"[CLS]");
+            assert_eq!(buckets.match_bytes(&text), Some((1, pos as u32, 5)));
+        }
+    }
+
+    #[test]
+    fn first_byte_is_found_before_a_byte_with_a_low_nibble_above_7() {
+        let tokens = vec![(b"<|eos|>".to_vec(), 0), (b"[CLS]".to_vec(), 1)];
+        let buckets = Buckets::from_tokens(tokens).unwrap();
+        // x86 has no 8-bit shift, so the 16-bit one moves the low nibble of `|` (0x7C) into the
+        // lane of `<`. Left unmasked, its top bit makes `pshufb` zero that lane.
+        assert_eq!(buckets.match_bytes(b"<|eos|>zzzzzzzzz"), Some((0, 0, 7)));
+    }
+
+    #[test]
+    fn added_tokens_whose_first_bytes_span_more_than_8_high_nibbles_are_found() {
+        // First bytes in 9 of the 16 high-nibble rows, one more than the nibble table holds.
+        let tokens: Vec<(Vec<u8>, u32)> =
+            ["\n\n", " x", "<s>", "[CLS]", "ab", "|x", "é", "中", "😀"]
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.as_bytes().to_vec(), i as u32))
+                .collect();
+        let buckets = Buckets::from_tokens(tokens).unwrap();
+        let mut text = b"<s>".to_vec();
+        text.extend_from_slice(&[b'z'; 40]);
+        assert_eq!(buckets.match_bytes(&text), Some((2, 0, 3)));
     }
 }

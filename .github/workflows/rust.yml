@@ -19,7 +19,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macOS-latest]
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+          - os: macOS-latest
+          - os: ubuntu-latest
+            target: i686-unknown-linux-gnu
     defaults:
       run:
         working-directory: tokenizers
@@ -30,12 +35,21 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
+
+      # `alloca`, `onig_sys` (C) and `esaxx-rs` (C++) need the 32-bit libc and libstdc++ headers.
+      - name: Select the cross target
+        if: matrix.target
+        run: |
+          sudo apt-get update && sudo apt-get install -y g++-multilib
+          echo "CARGO_BUILD_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
 
       - name: Cache cargo registry / git / target
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           workspaces: tokenizers
           shared-key: rust-build
+          key: ${{ matrix.target }}
           # Skip caching ~/.cargo/bin — earlier runs left a stale
           # rustup-init binary masquerading as `cargo`, breaking the
           # build step on macOS. The cargo toolchain is reinstalled by
@@ -59,7 +73,7 @@ jobs:
       # Provides `uvx`, used to run the huggingface_hub CLI that downloads
       # test fixtures (see the Makefile) without a separate install step.
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Run tests
         if: matrix.os != 'windows-latest'
@@ -76,7 +90,7 @@ jobs:
       # first; the raw `cargo test` this used to run skipped that and only worked because those
       # fixtures came from a live Hub fetch at the time.
       - name: Run the release-crate oracle
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && !matrix.target
         shell: bash
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -126,7 +140,7 @@ jobs:
           components: clippy
 
       - name: Cache cargo registry / git / target
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           workspaces: tokenizers
           shared-key: rust-build
@@ -171,7 +185,7 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo registry / git / target
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           workspaces: tokenizers
           shared-key: cargo-readme
@@ -206,7 +220,7 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo registry / git / target
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           workspaces: tokenizers
           shared-key: cargo-audit
@@ -235,7 +249,7 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo registry / git / target
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           workspaces: tokenizers
           shared-key: cargo-semver-checks
@@ -275,7 +289,7 @@ jobs:
       # Its own shared-key: this job's target dir churns through many feature
       # sets and would otherwise keep evicting the plain build's cache.
       - name: Cache cargo registry / git / target
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           workspaces: tokenizers
           shared-key: feature-matrix
@@ -292,7 +306,7 @@ jobs:
       # Provides `uvx`, used to run the huggingface_hub CLI that downloads
       # test fixtures (see the Makefile) without a separate install step.
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       # The same two fixtures the Windows leg fetches, and for the same reason:
       # tk-encode's lib tests unwrap these outright. Every other fixture is

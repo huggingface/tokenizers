@@ -3,9 +3,6 @@ use std::borrow::Cow;
 use crate::pipeline;
 use crate::tokenizer::Result;
 
-// The `Sequence` normalizer is a `Vec<NormalizerWrapper>`, so it lives in `tk-convert` with
-// the wrapper it is parameterised by.
-
 /// Lowercases the input
 #[derive(Copy, Clone, Debug)]
 pub struct Lowercase;
@@ -16,8 +13,8 @@ pub(crate) fn lowercases_to_self(c: char) -> bool {
     matches!((it.next(), it.next()), (Some(first), None) if first == c)
 }
 
-impl pipeline::Normalizer for Lowercase {
-    fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
+impl pipeline::Normalize for Lowercase {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         if input.chars().all(lowercases_to_self) {
             Ok(input.into())
         } else {
@@ -47,7 +44,7 @@ mod tests {
             ("ΟΔΟΣ", "οδοσ"),
         ] {
             assert_eq!(
-                &*pipeline::Normalizer::normalize(&n, input, 0).unwrap(),
+                &*pipeline::Normalize::normalize(&n, input).unwrap(),
                 expected,
                 "input={input:?}"
             );

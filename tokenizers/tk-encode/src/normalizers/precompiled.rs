@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::pipeline;
 use crate::tokenizer::Result;
-pub use spm_precompiled::Precompiled;
+use spm_precompiled::Precompiled;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A [`Precompiled`] together with the `precompiled_charsmap` bytes it was parsed from.
@@ -41,21 +41,16 @@ impl PrecompiledNormalizer {
     pub fn charsmap(&self) -> Option<&[u8]> {
         self.charsmap.as_deref()
     }
+}
 
-    /// The parsed value, for anything that wants to normalize with it directly.
-    pub fn parsed(&self) -> &Precompiled {
-        &self.parsed
+impl pipeline::Normalize for PrecompiledNormalizer {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
+        pipeline::Normalize::normalize(&self.parsed, input)
     }
 }
 
-impl pipeline::Normalizer for PrecompiledNormalizer {
-    fn normalize<'a>(&self, input: &'a str, offset: usize) -> Result<Cow<'a, str>> {
-        pipeline::Normalizer::normalize(&self.parsed, input, offset)
-    }
-}
-
-impl pipeline::Normalizer for Precompiled {
-    fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
+impl pipeline::Normalize for Precompiled {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         let mut transformed: Option<String> = None;
         for (g_idx, grapheme) in input.grapheme_indices(true) {
             if grapheme.len() < 6

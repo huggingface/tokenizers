@@ -22,7 +22,7 @@ Our goal with `tokenizers` is to develop and maintain the industry's standard to
 
 ### Release candidate: v1.0.0.rc.x
 
-As we are switching from 0.23 to v1.0.0, the current library does not ship all features. If you are worried, check the [v1 features](#v1-features) section for more details of what we are bringing back.
+As we are switching from 0.23 to v1.0.0, the current library does not ship all features. See the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for what is missing, what is planned, and what to do in the meantime.
 We will publish a blog about what breaking changes we introduced. We strived to keep them as small as possible.
 
 
@@ -36,11 +36,12 @@ For Rust, add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tokenizers = "1.0.0"
+tokenizers = "1.0.0-rc.5"
 ```
 
-Training (`train`) and downloading from the Hub (`http`) are opt-in features. The crate's
-[Using the crate](tokenizers/README.md#using-the-crate) section lists every feature and how to
+Downloading from the Hub (`http`) is an opt-in feature. Training is not in this crate yet: use
+the `tk-train` crate directly. The crate's
+[Using the rust crate](tokenizers/README.md#using-the-rust-crate) section lists every feature and how to
 build a smaller binary.
 
 # Usage
@@ -81,53 +82,6 @@ For more details, checkout https://huggingface-tokenizers-v1.static.hf.space/ind
 | C / C++ / Java / Go/ etc | 🚧 planned |
 | [Ruby](https://github.com/ankane/tokenizers-ruby) | community, external repo |
 
-
-<a name="v1-features"></a>
-
-# v1.0.0 roadmap:
-
-As we work toward v1, we are gonna bring back the entire python API that allows `transformers`' style of interacting with a tokenizer object:
-
-## TODOS:
-
-### Python Bindings
-
-- Bring training back: this should be easy, but we want the perfs gains to come as well.
-- Batch encoding API with zero-copy views on encoded ids
-- dlpack API for torch / JAX / numpy interop.
-- Composition: edit components of the pipeline (`tokenizer.normalizer = [...]`). The editable
-  `Tokenizer` spec and `compile()` have landed; per-component handles are next.
-- `tokenizer.save` to persist a modified or trained tokenizer on disk.
-- `role_to_token` override.
-- Bring back offset output: this should be useful for people training.
-- Windowing / stride in encode.
-- `decode_stream`.
-
-### Rust core
-
-- `bitnorm`: more performance from optimized normalization, as this will bring breaking changes we want to make sure it gets to v1.
-- Windowing (truncation with stride).
-- Improve training performance
-- Improve decode performance
-- Offset tracking
-- Padding: 2D flat buffer
-- Wordcache: `shrn` vs emulated movemask
-- Fix ModernBERT / OLMo load failure ("64-bit hash collision").
-- Unroll more regex: we need to cover the most used ones, we might have missed one or two.
-
-### Other
-
-- C & C++ bindings for loading, encode and decode APIs
-
-
-## After 1.0.0
-
-- Improve / rewrite the `bitcannon` crate
-- Java, Go, Swift... bindings, supported by the C bindings
-- `tk-devices` — exploratory GPU encoding and batch decoding that keeps text and ids on the
-  device: upload the vocabulary once, compute output positions in parallel, gather the bytes on the
-  GPU. An optional component aimed at large batches, subject to prototyping and measurement.
-
 <a name="footprint"></a>
 
 # Crate details
@@ -164,7 +118,7 @@ The classes or tags each have a high and low nibble (encoded on a u8), and carry
 <details>
 <summary><b><code>tk-serialize</code></b> — the reader</summary>
 
-`from_json_file` turns a canonical `tokenizer.json` into a `PipelineTokenizer`.
+`from_json_file` turns a canonical `tokenizer.json` into a `Tokenizer`.
 
 **Why separate:** this just makes it optional for some usecases!
 </details>
@@ -185,9 +139,9 @@ of compatibility branches. But, the legacy code amounted to quite a lot of the f
 
 The `Trainer` trait, every concrete `*Trainer`, `TrainerWrapper` and the `Trainable` extension.
 
-The `tokenizers` crate re-exports it behind the `train` feature, which is off by default. It
-trains only the models whose feature is on (`bpe`, `unigram`, `wordpiece`, `wordlevel`). Add
-`esaxx_fast` for the C++ suffix array behind Unigram training.
+The `tokenizers` crate does not re-export it. Its API will still change, so the crate stays 0.x
+until it settles. It trains only the models whose feature is on (`bpe`, `unigram`, `wordpiece`,
+`wordlevel`). Add `esaxx_fast` for the C++ suffix array behind Unigram training.
 
 **Why separate:** training is a batch job on a workstation; inference is a hot loop in a server.
 They have opposite constraints, so they get opposite dependency budgets.

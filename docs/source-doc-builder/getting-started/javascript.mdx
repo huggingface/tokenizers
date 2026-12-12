@@ -1,0 +1,114 @@
+# Getting started with Tokenizers in JavaScript
+
+🤗 Tokenizers ships two JavaScript/TypeScript packages backed by the same Rust engine:
+
+| Package | Runtime | How it runs |
+| --- | --- | --- |
+| **`tokenizers`** | Node.js, Bun, Deno | Native compiled Rust addon (NAPI-RS) with multi-threading and zero-copy typed arrays |
+| **`tokenizers-wasm`** | Browser (and WebAssembly runtimes) | WebAssembly with SIMD128 acceleration |
+
+`tokenizers-wasm` needs a browser with WebAssembly SIMD support. See [WebAssembly in the browser](../guides/wasm) for the minimum browser versions.
+
+## Installation
+
+<hfoptions id="js-runtime">
+<hfoption id="JavaScript (Node.js / Bun / Deno)">
+
+```bash
+npm install tokenizers@next
+```
+
+</hfoption>
+<hfoption id="WebAssembly (Browser)">
+
+```bash
+npm install tokenizers-wasm@next
+```
+
+</hfoption>
+</hfoptions>
+
+## Load a tokenizer
+
+Both packages load a `tokenizer.json` directly from the Hugging Face Hub with `Tokenizer.fromPretrained` or from an in-memory JSON string with `Tokenizer.fromJson`, automatically upgrading legacy `1.0` files on load:
+
+<hfoptions id="js-runtime">
+<hfoption id="JavaScript (Node.js / Bun / Deno)">
+
+```ts
+import { Tokenizer } from "tokenizers";
+
+// Download from the Hugging Face Hub (uses HF_TOKEN if set)
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+
+// Or load from disk or a JSON string already in memory
+// const tokenizer = Tokenizer.fromFile("tokenizer.json");
+// const tokenizer = Tokenizer.fromJson(jsonString);
+```
+
+</hfoption>
+<hfoption id="WebAssembly (Browser)">
+
+```ts
+import { Tokenizer } from "tokenizers-wasm";
+
+// Download from the Hugging Face Hub (frees WASM memory at end of scope)
+using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+
+// Or load from a JSON string you already fetched
+// using tokenizer = Tokenizer.fromJson(jsonString);
+```
+
+The WebAssembly module initializes automatically on import. Garbage collection frees unreachable objects eventually, or you can release WebAssembly memory immediately with `using` or `tokenizer.free()`.
+
+</hfoption>
+</hfoptions>
+
+To load a private or gated repo, pin a revision, or pass a custom `fetch`, see [Load a tokenizer from the Hugging Face Hub](../guides/hub).
+
+## Encode text to tokens
+
+Both packages expose the same core encoding API. `encode` accepts a single string or a pair `[first, second]` and returns an `Encoding` whose fields (`ids`, `typeIds`, `attentionMask`) are `Uint32Array`s:
+
+```ts
+const encoding = tokenizer.encode("Hello, world!");
+console.log(encoding.ids);           // Uint32Array [9707, 11, 1879, 0]
+console.log(encoding.typeIds);       // 0 for first text, 1 for second in a pair
+console.log(encoding.attentionMask); // 1 for real tokens, 0 for padding
+
+// Encode a pair of texts
+const pair = tokenizer.encode(["What is a tokenizer?", "It turns text into numbers."]);
+
+// Encode a batch (can mix single texts and pairs) with padding enabled
+const batch = tokenizer.encodeBatch(
+  ["Hello, world!", ["First sentence.", "Second sentence."]],
+  { padding: {} },
+);
+
+// Get the token strings directly
+const tokens = tokenizer.tokenize("Hello, world!");
+```
+
+In `tokenizers-wasm`, you can also bind `using encoding = tokenizer.encode(...)` or call `encoding.free()` to release linear WebAssembly memory right away.
+
+## Decode tokens to text
+
+Use `decode` to turn token IDs back into readable text (skipping special tokens by default), or `decodeTokens` to inspect the raw vocabulary string for each ID (keeping special tokens by default):
+
+```ts
+const text = tokenizer.decode(encoding.ids);
+console.log(text); // "Hello, world!"
+
+// Keep special tokens in the output
+const withSpecials = tokenizer.decode(encoding.ids, false);
+
+// Raw vocabulary tokens without running the decoder
+const rawTokens = tokenizer.decodeTokens(encoding.ids);
+console.log(rawTokens); // ["Hello", ",", "Ġworld", "!"]
+```
+
+## Next steps
+
+- Explore padding, truncation, and token counting in [Encoding, padding, and truncation](../guides/encoding).
+- Manage WebAssembly memory and caching in [Tokenizers in the browser with WASM](../guides/wasm).
+- Read the full [JavaScript API Reference](../api/node) or [WebAssembly API Reference](../api/wasm).

@@ -1,0 +1,123 @@
+# Getting started with Tokenizers in Python
+
+This guide walks you through installing `tokenizers`, loading a tokenizer from the Hugging Face Hub,
+turning text into token IDs, and turning token IDs back into text.
+
+## Installation
+
+`tokenizers` supports **Python 3.11+**. Install the v1 release candidate with `pip` or `uv`:
+
+```bash
+pip install --pre tokenizers
+```
+
+```bash
+uv add --prerelease=allow tokenizers
+```
+
+<details>
+<summary>Building from source</summary>
+
+To build from source, you need the [Rust toolchain](https://www.rust-lang.org/learn/get-started) and `maturin`:
+
+```bash
+git clone https://github.com/huggingface/tokenizers
+cd tokenizers/bindings/python
+pip install maturin
+maturin develop --release
+```
+
+</details>
+
+## Load a tokenizer
+
+Working with a tokenizer has two steps. A `Tokenizer` holds the editable configuration from `tokenizer.json`, and `Tokenizer.compile()` builds a read-only `CompiledTokenizer` that encodes and decodes. [Tokenizer and CompiledTokenizer](../guides/compiled-tokenizer) explains why.
+
+Load any tokenizer that has a `tokenizer.json` on the Hugging Face Hub with [`Tokenizer.from_pretrained`](../api/python/tokenizer#tokenizers.Tokenizer.from_pretrained):
+
+```python
+from tokenizers import Tokenizer
+
+# Download and cache tokenizer.json from the Hugging Face Hub
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+
+# Compile the configuration into a fast, read-only tokenizer
+compiled = tokenizer.compile()
+```
+
+You can also load a `tokenizer.json` from a local file or a JSON string:
+
+```python
+tokenizer = Tokenizer.from_file("tokenizer.json")
+compiled = tokenizer.compile()
+```
+
+To load a private or gated repo, pin a revision, or work offline, see [Load a tokenizer from the Hub](../guides/hub).
+
+## Encode text to tokens
+
+Call [`CompiledTokenizer.encode`](../api/python/tokenizer#tokenizers.CompiledTokenizer.encode) to turn a string into an [`Encoding`](../api/python/tokenizer#tokenizers.Encoding):
+
+```python
+encoding = compiled.encode("Hello, world!")
+
+print(encoding.ids)             # [9707, 11, 1879, 0]
+print(encoding.type_ids)        # [0, 0, 0, 0]
+print(encoding.attention_mask)  # [1, 1, 1, 1]
+```
+
+Here is what each field means:
+
+- **`ids`**: The token ID numbers your AI model takes as input.
+- **`type_ids`**: Identifies which sentence each token belongs to when encoding a pair of texts (`0` for the first text, `1` for the second).
+- **`attention_mask`**: `1` for real tokens and `0` for padding tokens added to equalize sequence lengths in a batch.
+
+### Pairs, batches, and token strings
+
+Pass a tuple `(first, second)` to encode a pair of texts, or pass a list to [`CompiledTokenizer.encode_batch`](../api/python/tokenizer#tokenizers.CompiledTokenizer.encode_batch) to encode many texts in parallel across CPU cores:
+
+```python
+# Encode a pair of texts
+pair = compiled.encode(("What is a tokenizer?", "It turns text into numbers."))
+
+# Encode a batch in parallel
+batch = compiled.encode_batch([
+    "First sentence.",
+    "Second sentence, slightly longer.",
+])
+
+# If you only want the human-readable token strings
+tokens = compiled.tokenize("Hello, world!")
+print(tokens)  # ['Hello', ',', 'Ġworld', '!']
+```
+
+See [Encoding, padding, and truncation](../guides/encoding) for padding, truncation, and passing token IDs to PyTorch, NumPy, or JAX without a Python list.
+
+## Decode tokens to text
+
+Call [`CompiledTokenizer.decode`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode) to turn token IDs back into readable text:
+
+```python
+text = compiled.decode(encoding.ids)
+print(text)  # "Hello, world!"
+```
+
+By default, `decode` skips special tokens (such as `[CLS]`, `[SEP]`, or `<|endoftext|>`). Pass `skip_special_tokens=False` to keep them in the output:
+
+```python
+text_with_specials = compiled.decode(encoding.ids, skip_special_tokens=False)
+```
+
+If you want the raw vocabulary string for each token ID without running the decoder, use [`CompiledTokenizer.decode_tokens`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode_tokens):
+
+```python
+print(compiled.decode_tokens(encoding.ids))  # ['Hello', ',', 'Ġworld', '!']
+```
+
+See [Decoding and streaming](../guides/decoding) for token-by-token streaming output with [`CompiledTokenizer.decode_stream`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode_stream).
+
+## Next steps
+
+- Learn how text flows through a tokenizer in [The tokenization pipeline](../guides/pipeline).
+- Edit components, add tokens, and save in [Build and edit a custom tokenizer](../guides/build).
+- Browse the full [Python API Reference](../api/python/tokenizer).

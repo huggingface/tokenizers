@@ -1,12 +1,12 @@
 use crate::Trainer;
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::convert::Infallible;
 use tk_encode::Result;
 use tk_encode::models::wordlevel::WordLevel;
-use tk_encode::utils::parallelism::*;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,7 +96,10 @@ impl WordLevelTrainer {
 
         ordered_counts.sort_by(cmp);
 
-        let word_level = WordLevel::builder()
+        // A word that is also a special token must keep the special token's id instead of
+        // taking a second one, otherwise the vocab ends up with unused ids.
+        let mut seen = AHashSet::new();
+        *model = WordLevel::builder()
             .vocab(
                 self.special_tokens
                     .iter()
@@ -107,16 +110,13 @@ impl WordLevelTrainer {
                             .filter(|(_, n)| **n >= self.min_frequency)
                             .map(|(w, _)| w.to_owned()),
                     )
+                    .filter(|w| seen.insert(w.clone()))
                     .take(self.vocab_size)
                     .enumerate()
-                    .map(|(i, w)| (w, i as u32))
-                    .collect(),
+                    .map(|(i, w)| (w, i as u32)),
             )
+            .unk_token(model.unk_token().to_owned())
             .build()?;
-
-        // Transfer the vocab
-        model.vocab = word_level.vocab;
-        model.vocab_r = word_level.vocab_r;
 
         Ok(self.special_tokens.clone())
     }
@@ -142,7 +142,7 @@ impl Trainer for WordLevelTrainer {
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
         let words: Result<AHashMap<String, u64>> = iterator
-            .maybe_par_bridge()
+            .par_bridge()
             .map(|sequence| {
                 let words = process(sequence.as_ref())?;
                 let mut map = AHashMap::new();
@@ -203,7 +203,9 @@ mod tests {
         .iter()
         .cloned()
         .collect();
-        assert_eq!(model.vocab, expected_vocab);
+        let actual_vocab: AHashMap<String, u32> =
+            model.vocab().map(|(k, v)| (k.to_owned(), v)).collect();
+        assert_eq!(actual_vocab, expected_vocab);
 
         // If we specify a min_frequency
         trainer.min_frequency = 15;
@@ -219,6 +221,57 @@ mod tests {
         .cloned()
         .collect();
 
-        assert_eq!(model.vocab, expected_vocab);
+        let actual_vocab: AHashMap<String, u32> =
+            model.vocab().map(|(k, v)| (k.to_owned(), v)).collect();
+        assert_eq!(actual_vocab, expected_vocab);
+    }
+
+    #[test]
+    fn training_keeps_the_models_unk_token() {
+        let word_counts: AHashMap<String, u64> = [("roses".into(), 1)].into_iter().collect();
+        let mut model = WordLevel::builder()
+            .unk_token("[UNK]".to_string())
+            .build()
+            .unwrap();
+        WordLevelTrainer::default()
+            .do_train(&word_counts, &mut model)
+            .unwrap();
+        assert_eq!(model.unk_token(), "[UNK]");
+    }
+
+    #[test]
+    fn test_train_special_tokens_in_corpus() {
+        let word_counts: AHashMap<String, u64> = [
+            ("the".into(), 25),
+            ("[UNK]".into(), 3),
+            ("roses".into(), 22),
+        ]
+        .iter()
+        .cloned()
+        .collect();
+
+        let trainer = WordLevelTrainer {
+            special_tokens: vec![
+                AddedToken::from("[UNK]", true),
+                AddedToken::from("[PAD]", true),
+                AddedToken::from("[UNK]", true),
+            ],
+            ..Default::default()
+        };
+
+        let mut model = WordLevel::default();
+        trainer.do_train(&word_counts, &mut model).unwrap();
+        let expected_vocab: AHashMap<String, u32> = [
+            ("[UNK]".into(), 0),
+            ("[PAD]".into(), 1),
+            ("the".into(), 2),
+            ("roses".into(), 3),
+        ]
+        .iter()
+        .cloned()
+        .collect();
+        let actual_vocab: AHashMap<String, u32> =
+            model.vocab().map(|(k, v)| (k.to_owned(), v)).collect();
+        assert_eq!(actual_vocab, expected_vocab);
     }
 }

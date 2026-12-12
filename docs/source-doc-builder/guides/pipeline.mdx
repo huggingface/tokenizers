@@ -1,0 +1,143 @@
+# The tokenization pipeline
+
+Every Hugging Face tokenizer turns raw text into token IDs through a fixed sequence of modular
+stages: added-token extraction, normalization, piece normalization, pre-tokenization, the core model
+(**BPE**, **WordPiece**, **Unigram**, or **WordLevel**), post-processing, and decoding. This page
+explains what each stage does so you can inspect unexpected tokens, debug a `tokenizer.json`, or
+assemble a custom pipeline.
+
+## What is a tokenizer?
+
+AI language models can't read raw text directly. They only work with numbers.
+
+A **tokenizer** translates between human text and model numbers:
+
+1. **Encoding** splits a sentence into small pieces called **tokens** (words, parts of words, punctuation, or characters) and maps each piece to a number called a **token ID**.
+2. **Decoding** takes a list of token IDs produced by a model and turns them back into readable text.
+
+For example, given `"Hello, world!"`, the Qwen3 tokenizer maps each piece to its token ID and back:
+
+<div class="overview-card-wrapper white p-4 my-5 not-prose space-y-3">
+  <div class="text-xs font-medium text-gray-500 dark:text-gray-400">Input text</div>
+  <div class="font-mono text-sm text-gray-900 dark:text-gray-100 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-lg px-3 py-2">Hello, world!</div>
+  <div class="text-xs font-medium text-gray-500 dark:text-gray-400">Encoded tokens &amp; IDs (Qwen3)</div>
+  <div class="flex flex-wrap gap-2 font-mono text-xs">
+    <div class="inline-flex flex-col items-center rounded-lg border bg-gray-50 border-gray-200 dark:bg-gray-900 dark:border-gray-700 px-2.5 py-1.5">
+      <span class="font-semibold text-gray-900 dark:text-gray-100">Hello</span>
+      <span class="text-gray-500 dark:text-gray-400 text-[11px]">9707</span>
+    </div>
+    <div class="inline-flex flex-col items-center rounded-lg border bg-gray-50 border-gray-200 dark:bg-gray-900 dark:border-gray-700 px-2.5 py-1.5">
+      <span class="font-semibold text-gray-900 dark:text-gray-100">,</span>
+      <span class="text-gray-500 dark:text-gray-400 text-[11px]">11</span>
+    </div>
+    <div class="inline-flex flex-col items-center rounded-lg border bg-gray-50 border-gray-200 dark:bg-gray-900 dark:border-gray-700 px-2.5 py-1.5">
+      <span class="font-semibold text-gray-900 dark:text-gray-100">Ġworld</span>
+      <span class="text-gray-500 dark:text-gray-400 text-[11px]">1879</span>
+    </div>
+    <div class="inline-flex flex-col items-center rounded-lg border bg-gray-50 border-gray-200 dark:bg-gray-900 dark:border-gray-700 px-2.5 py-1.5">
+      <span class="font-semibold text-gray-900 dark:text-gray-100">!</span>
+      <span class="text-gray-500 dark:text-gray-400 text-[11px]">0</span>
+    </div>
+  </div>
+</div>
+
+The exact rules for splitting text and assigning IDs depend on the model. Every model on the [Hugging Face Hub](https://huggingface.co/models) ships its rules in a single `tokenizer.json` file.
+
+## How the pipeline works
+
+Turning text into token IDs happens in a fixed sequence of small, focused steps called the **tokenization pipeline**. Understanding these steps makes it much easier to debug unexpected tokens, configure an existing tokenizer, or assemble a custom one.
+
+During **encoding**, text moves through seven steps to produce token IDs, and **decoding** reverses the process back into readable text:
+
+<div class="my-6 not-prose">
+  <img class="w-full h-auto rounded-xl border border-gray-200 dark:border-gray-800 shadow-sm" style="max-width: 100% !important; width: 100%;" width="2000" height="1194" loading="lazy" src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/tokenizers/tokenization-pipeline.webp" alt="Diagram of the 8-step tokenization pipeline: raw added-token extraction, normalization, normalized added-token extraction, piece normalization, pre-tokenization, model, post-processing, and decoding" />
+</div>
+
+Every step except the **Model** is optional. Each step has one clear job so components stay simple and predictable.
+
+## Added-token extraction
+
+Alongside regular words learned from text, AI models rely on **special control tokens** that mark structure rather than ordinary language. For example, chat models use tags like `<|im_start|>` and `<|im_end|>` to separate user and assistant turns, `<|endoftext|>` to signal the end of a document, and `[MASK]` (as in the diagram above) to mark a missing word to predict. You can also register your own custom tags after a tokenizer has been trained. Together, these are called **added tokens**.
+
+**Why extract them as-is first?** If a control token went through the rest of the pipeline like normal text, normalization could change its casing (turning `[MASK]` into `[mask]`) and pre-tokenization would chop its punctuation apart (`<`, `|`, `im`, `_`, `end`, `|`, `>`). The model would receive several unrelated token IDs instead of the single control signal it expects. Extracting added tokens up front locks each one to its exact token ID, leaving only the ordinary text around it to go through the remaining steps.
+
+Tokenizers runs this extraction in two passes:
+
+1. **Step 1, Raw pass (before normalization)**: Matches added tokens with `normalized=False` directly against the original input string. This is the default for special and control tokens (`[MASK]`, `<|im_end|>`, `<|endoftext|>`), so case or punctuation rules never touch them.
+2. **Step 3, Normalized pass (after normalization)**: Matches added tokens with `normalized=True` against the normalized text. This is useful for non-special custom terms you want matched after cleanup (for example, matching regardless of uppercase or accents).
+
+> [!TIP]
+> Because added tokens are matched literally before piece normalization and pre-tokenization, regex splitters, digit splitters, and prefix-space rules never see them. If you want a word to go through the pre-tokenizer and be split normally, add it to the **model vocabulary** instead of registering it as an `AddedToken`.
+
+## Normalization
+
+Normalization cleans up raw text before splitting it. Common examples include:
+
+- Lowercasing (`"Hello"` to `"hello"`)
+- Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`) so visually identical characters use the same bytes
+- Stripping accents (`"café"` to `"cafe"`)
+- Removing control characters or extra whitespace
+
+You can chain multiple normalizers in order using a `Sequence`. See the [Normalizers API Reference](../api/python/normalizers) for every built-in normalizer.
+
+## Piece normalization
+
+After added tokens are cut out, what remains is a sequence of ordinary text **pieces** sitting between those added tokens. **Piece normalization** rewrites each piece on its own before pre-tokenization.
+
+Why keep this separate from whole-text normalization? Some tokenizers prepend a marker at the start of text or replace spaces with a special symbol:
+
+- **`Metaspace`** (used by SentencePiece models such as T5, ALBERT, XLM-R, and Mistral): replaces spaces (or runs of Unicode whitespace when `whitespace_match="any_unicode"`) with `▁` (`U+2581`) and optionally prepends `▁` to each piece (`"always"`, `"first"`, or `"never"`).
+- **`PrefixSpace`** (used by RoBERTa and other `add_prefix_space=True` byte-level tokenizers): adds a leading space to each piece that doesn't already start with one.
+
+Running these rules per piece guarantees the prefix always lands at the start of a text piece and never in front of an added token. Legacy `1.0` `tokenizer.json` files using `Metaspace` or `ByteLevel(add_prefix_space=True)` pre-tokenizers are converted to the corresponding piece normalizer automatically on load.
+
+See the [Piece normalizers API Reference](../api/python/piece-normalizers) for all available piece normalizers.
+
+## Pre-tokenization
+
+Pre-tokenization splits each text piece into initial word-like chunks. The **model** only builds tokens *inside* these chunks and never across chunk boundaries. For example, splitting on whitespace stops the model from creating a single token that glues two unrelated words together.
+
+Pre-tokenizers range from simple rules (splitting on whitespace, punctuation, or digits) to regular-expression splitters (`Split`).
+
+For the most common LLM pre-tokenization regexes (**GPT-2**, **cl100k** / GPT-4, **o200k** / GPT-4o, **Tekken** / Mistral, **DeepSeek**, and **Kimi-K2**), Tokenizers automatically runs a SIMD-accelerated bitstream engine (`bitcannon`) instead of a general-purpose regex engine. It produces byte-exact results at much higher throughput.
+
+See the [Pre-tokenizers API Reference](../api/python/pre-tokenizers) for all available pre-tokenizers.
+
+## Model
+
+The **Model** is the core tokenization algorithm. It takes each pre-tokenized chunk, splits it into subword tokens from its vocabulary, and looks up each token's integer ID.
+
+Tokenizers supports four algorithms:
+
+| Algorithm | How it works | Typical models |
+| --- | --- | --- |
+| **BPE** (Byte-Pair Encoding) | Starts from characters or UTF-8 bytes and repeatedly merges the highest-priority learned pairs until no more merges apply. With `byte_level=True` (or `byte_fallback=True`), any UTF-8 text can be encoded with zero unknown tokens. | GPT-2, Llama 3, Qwen, DeepSeek, Mistral, RoBERTa |
+| **WordPiece** | Greedily matches the longest prefix in the vocabulary, then continues matching the remainder using a continuation prefix (usually `##`, e.g., `["tok", "##eni", "##zer"]`). | BERT, DistilBERT, Electra |
+| **Unigram** | Assigns a log-probability score to every token in its vocabulary and uses the Viterbi algorithm to pick the segmentation with the highest total score. | T5, ALBERT, XLM-R, XLNet |
+| **WordLevel** | Direct dictionary lookup from each pre-token to an ID, with no subword splitting. Simple and fast, but unknown words become the `unk_token`. | Classic word-based models, custom taggers |
+
+See the [Models API Reference](../api/python/models) for model parameters and options.
+
+## Post-processing
+
+Post-processing finishes the [`Encoding`](../api/python/tokenizer#tokenizers.Encoding) right before it is returned. Its main jobs are:
+
+- Inserting model-specific framing tokens (for example, `[CLS] ... [SEP]` for BERT or `<|begin_of_text|> ...` for Llama 3).
+- Joining pairs of inputs and assigning `type_ids` (`0` for the first sequence, `1` for the second).
+
+`TemplateProcessing` is the single canonical post-processor. It expresses single-sequence and pair templates directly with token IDs. See the [Post-processors API Reference](../api/python/post-processors).
+
+## Decoding
+
+Decoding runs in reverse. It maps token IDs back to vocabulary strings, optionally drops special tokens, and passes the strings through a **Decoder** to undo model-specific formatting, such as:
+
+- Turning `##` subwords back into whole words (`WordPiece`)
+- Turning `▁` back into spaces (`Metaspace`)
+- Reassembling UTF-8 bytes from byte-level characters (`ByteLevel`) or `<0xNN>` fallback tokens (`ByteFallback`)
+
+See [Decoding and streaming](decoding) and the [Decoders API Reference](../api/python/decoders) for details.
+
+## Next steps
+
+- Learn how editing works in [Tokenizer and CompiledTokenizer](compiled-tokenizer).
+- Assemble or edit a tokenizer in [Build and edit a tokenizer](build).
