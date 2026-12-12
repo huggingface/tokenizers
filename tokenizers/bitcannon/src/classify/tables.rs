@@ -42,13 +42,9 @@ pub struct Tables {
 
     // ── Cold fallback (astral 4-byte, CJK-letter holes): run-length-encoded BMP tag table,
     //    (run_start_cp, tag), binary-searched. ~1-3 KB vs a dense 64 KB LUT.
-    #[cfg_attr(
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "x86_64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        )),
-        expect(dead_code, reason = "only the SIMD kernels take the cold BMP path")
+    #[expect(
+        dead_code,
+        reason = "read only by the removed SIMD MB fixup; still emitted by bitmap_gen, drop both together"
     )]
     pub bmp_rle: &'static [(u16, u8)],
 
@@ -102,19 +98,5 @@ impl Tables {
             | ((text[i + 2] as u32 & 0x3F) << 6)
             | (text[i + 3] as u32 & 0x3F);
         self.astral[self.astral.partition_point(|&(s, _)| s <= cp) - 1].1
-    }
-
-    /// Cold-path BMP fallback: last run whose start ≤ cp (`bmp_rle[0].0 == 0`, so the index ≥ 1).
-    #[cfg_attr(
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "x86_64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        )),
-        expect(dead_code, reason = "only the SIMD kernels take the cold BMP path")
-    )]
-    #[inline]
-    pub fn bmp_tag(&self, cp: u16) -> u8 {
-        self.bmp_rle[self.bmp_rle.partition_point(|&(s, _)| s <= cp) - 1].1
     }
 }

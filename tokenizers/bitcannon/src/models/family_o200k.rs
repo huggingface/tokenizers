@@ -113,8 +113,15 @@ fn cls<const AUX: u8, const HAN: bool>(
     code: u8,
 ) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_code) =
-        build_block::<AUX, true>(text, tags, base, len, &const { crate::Lut::new(lut::<HAN>()) }, code, false);
+    let (b, last_code) = build_block::<AUX, true>(
+        text,
+        tags,
+        base,
+        len,
+        &const { crate::Lut::new(lut::<HAN>()) },
+        code,
+        false,
+    );
     let (p0, p1, p2, p3) = (b.p0, b.p1, b.p2, b.p3);
     let low = !p3;
     let a = low & !p2;

@@ -2,13 +2,7 @@
 //! is what every grammar in `models/` consumes. The per-arch kernels are siblings; `atom_tables.rs`
 //! is generated (`cargo run -p bitmap_gen`) and `tables.rs` is the layout it bakes into.
 mod atom_tables;
-#[cfg(target_arch = "x86_64")]
-mod avx;
-#[cfg(target_arch = "aarch64")]
-mod neon;
 mod tables;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-mod wasm;
 
 use atom_tables::ATOM_TABLES;
 
@@ -111,45 +105,84 @@ pub mod mask {
 }
 
 pub const CONT: u8 = Atom::Cont as u8;
-// Only the SIMD kernels read it.
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-pub(crate) const MB: u8 = Atom::MultiByte as u8;
 
-/// Classify `text` under scheme `S` into `tags` (`tags.len() == text.len()`) — the single arch
-/// dispatcher. aarch64: NEON at compile time (baseline). x86_64: AVX-512 VBMI → SSE4.1 → scalar,
-/// runtime-detected. wasm32 with `simd128`: SIMD128. Everything else: the portable scalar walk. All
-/// paths produce the identical stream.
+/// The atom of an ASCII byte (`b < 0x80`), as compares and selects instead of a table load, so a
+/// 64-lane loop of it vectorizes on every target (the table needs a byte shuffle, which portable
+/// IR cannot express). Pinned against `ATOM_TABLES` for all 128 bytes by
+/// `tests::ascii_atom_matches_table`: regenerating the tables with a different ASCII scheme fails
+/// that test instead of silently diverging.
+///
+/// Shaped for the vectorizer: every condition is a 1–3 op lane compare, and each one *refines*
+/// the class the previous ones gave (whitespace ⊂ control, newline ⊂ whitespace, the rest ⊂
+/// punctuation), so the class is an XOR of masked constants rather than a chain of selects.
+#[inline(always)]
+const fn ascii_atom(b: u8) -> u8 {
+    use Atom::*;
+    const fn on(c: bool, delta: u8) -> u8 {
+        if c { delta } else { 0 }
+    }
+    let punct = Punct as u8;
+    let control = Control as u8;
+    let ws = WsOther as u8;
+    let mut t = punct;
+    t ^= on(b < 0x20 || b == 0x7F, punct ^ control);
+    t ^= on(b.wrapping_sub(0x09) < 5, control ^ ws); // \t \n \v \f \r
+    t ^= on(b == b'\n' || b == b'\r', ws ^ Newline as u8);
+    t ^= on(b == b' ', punct ^ Space as u8);
+    t ^= on(b == b'\'', punct ^ Apostrophe as u8);
+    t ^= on(b == b'_', punct ^ Connector as u8);
+    t ^= on(b.wrapping_sub(b'0') < 10, punct ^ NumWord as u8);
+    // A-Z / a-z by case-folding; bit 5 (set for lowercase) picks 0x20 over 0x10.
+    let letter = (b | 0x20).wrapping_sub(b'a') < 26;
+    t ^= on(letter, punct ^ (UpperLetter as u8 + ((b & 0x20) >> 1)));
+    t
+}
+
+/// Classify `text` into `tags` (`tags.len() >= text.len()`). One portable path for every target,
+/// with no `unsafe` and no intrinsics, byte-exact with [`classify_scalar`] on valid UTF-8:
+///
+/// - per 64-byte chunk, one vectorized pass writes every lane's tag as if it were ASCII, with
+///   continuation bytes (`10xxxxxx`) set to [`CONT`];
+/// - an OR-reduction over the chunk tells whether any byte is non-ASCII. Only then are the lead
+///   bytes found (a vectorized compare + bit-gather) and each one classified by the scalar
+///   table reader, [`Tables::classify_char`](tables::Tables::classify_char), the same reader the
+///   reference walk uses — so there is no second copy of the multi-byte logic to keep in sync.
+///
+/// The cost moves with the text: pure ASCII never leaves the vector pass, and a chunk of any other
+/// script pays one table read per *character*, not per byte. (A second vectorized pass tagging
+/// the uniform CJK ranges by byte-range compares, as the old kernels did, measured slower on
+/// Chinese than the per-char reads it saves.)
 #[inline]
 pub fn classify(text: &[u8], tags: &mut [u8]) {
-    // Hard assert (not debug): the SIMD kernels do raw 16-byte stores into `tags` for full chunks, so a
-    // short `tags` is out-of-bounds UB in release — reject it here. This is the sole entry point, so the
-    // check guards every arch path below.
     assert!(
         tags.len() >= text.len(),
         "bitcannon::classify: `tags` shorter than `text`"
     );
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `tags.len() >= text.len()` (asserted above); NEON vld1q/vst1q are alignment-free.
-    unsafe {
-        neon::classify_neon(text, tags)
+    let n = text.len();
+    let mut i = 0;
+    while i + 64 <= n {
+        let c: &[u8; 64] = text[i..i + 64].try_into().unwrap();
+        let out: &mut [u8; 64] = (&mut tags[i..i + 64]).try_into().unwrap();
+        for (o, &b) in out.iter_mut().zip(c) {
+            *o = if b & 0xC0 == 0x80 {
+                CONT
+            } else {
+                ascii_atom(b)
+            };
+        }
+        if c.iter().fold(0u8, |a, &b| a | b) >= 0x80 {
+            let mut leads = crate::simd::bits(|j| c[j] >= 0xC0);
+            while leads != 0 {
+                let j = leads.trailing_zeros() as usize;
+                out[j] = ATOM_TABLES.classify_char(text, i + j);
+                leads &= leads - 1;
+            }
+        }
+        i += 64;
     }
-    #[cfg(target_arch = "x86_64")]
-    avx::dispatch(text, tags);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `tags.len() >= text.len()` (asserted above); wasm v128 load/store are alignment-free.
-    unsafe {
-        wasm::classify_wasm(text, tags)
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "x86_64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    classify_scalar(text, tags);
+    // The ragged tail: the reference walk. `i` may sit inside a char the last chunk opened; the
+    // walk tags those continuation bytes `CONT`, exactly as the chunk loop would have.
+    classify_scalar(&text[i..], &mut tags[i..n]);
 }
 
 /// The shared scalar walk loop. One forward pass; per char-start calls `ATOM_TABLES.classify_char`,
@@ -175,5 +208,21 @@ pub fn classify_scalar(text: &[u8], tags: &mut [u8]) {
             j += 1;
         }
         i += w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_atom_matches_table() {
+        for b in 0u8..0x80 {
+            assert_eq!(
+                ascii_atom(b),
+                ATOM_TABLES.classify_char(&[b], 0),
+                "byte {b:#04x}"
+            );
+        }
     }
 }

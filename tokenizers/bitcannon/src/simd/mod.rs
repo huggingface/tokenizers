@@ -89,7 +89,10 @@ pub(crate) fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
 /// [`eq64`], cheaper than the full pack.
 #[inline]
 pub(crate) fn any64(text: &[u8], base: usize, b: u8) -> bool {
-    block(text, base).iter().fold(0u8, |a, &x| a | u8::from(x == b)) != 0
+    block(text, base)
+        .iter()
+        .fold(0u8, |a, &x| a | u8::from(x == b))
+        != 0
 }
 
 /// deepseek Split-2's CJK range on the raw bytes, at every lead of the block: Hiragana/Katakana
@@ -111,7 +114,11 @@ fn cjk_leads(text: &[u8], base: usize) -> u64 {
     });
     // `is_cjk_at` needs all three bytes in the input; refuse a truncated tail.
     let lim = text.len().saturating_sub(base + 2);
-    if lim < 64 { leads & ((1u64 << lim) - 1) } else { leads }
+    if lim < 64 {
+        leads & ((1u64 << lim) - 1)
+    } else {
+        leads
+    }
 }
 
 /// Build one **full** 64-byte block. `cur_code`/`cur_aux` describe the char open before it, so a
@@ -154,7 +161,8 @@ pub(crate) fn build64<const AUX: u8, const P3: bool>(
         p3: if P3 { plane(r3, 3) } else { 0 },
         aux: 0,
     };
-    let last_code = ((b.p0 >> 63) | (b.p1 >> 63) << 1 | (b.p2 >> 63) << 2 | (b.p3 >> 63) << 3) as u8;
+    let last_code =
+        ((b.p0 >> 63) | (b.p1 >> 63) << 1 | (b.p2 >> 63) << 2 | (b.p3 >> 63) << 3) as u8;
 
     match AUX {
         AUX_NONE => {}
@@ -163,7 +171,10 @@ pub(crate) fn build64<const AUX: u8, const P3: bool>(
         AUX_CJK => {
             // Every CJK char in the range has a lead in E3..E9: gate the whole test on that.
             let c = block(text, base);
-            if c.iter().fold(0u8, |a, &x| a | u8::from(x.wrapping_sub(0xE3) <= 6)) != 0 {
+            if c.iter()
+                .fold(0u8, |a, &x| a | u8::from(x.wrapping_sub(0xE3) <= 6))
+                != 0
+            {
                 let leads = cjk_leads(text, base);
                 // every char in the range is 3 bytes; one cut by the block edge is picked up on
                 // the other side by `cur_aux`.
@@ -194,7 +205,9 @@ mod tests {
     /// Text over a byte alphabet weighted towards the CJK leads and continuation bytes, with tags
     /// from the real classifier, so runs of continuation bytes and edge-straddling chars are common.
     fn sample(seed: &mut u64, n: usize) -> (Vec<u8>, Vec<u8>) {
-        const PIECES: &[&str] = &["a", "/", " ", "\n", "1", "'", "é", "中", "国", "ぁ", "鿿", "龥", "𝔘", "–", "_"];
+        const PIECES: &[&str] = &[
+            "a", "/", " ", "\n", "1", "'", "é", "中", "国", "ぁ", "鿿", "龥", "𝔘", "–", "_",
+        ];
         let mut s = String::new();
         while s.len() < n {
             s.push_str(PIECES[(rng(seed) % PIECES.len() as u64) as usize]);
@@ -253,7 +266,9 @@ mod tests {
     #[test]
     fn match_bitmaps_match_scalar() {
         let mut seed = 7;
-        let text: Vec<u8> = (0..4096).map(|_| (rng(&mut seed) % 6) as u8 + b'a').collect();
+        let text: Vec<u8> = (0..4096)
+            .map(|_| (rng(&mut seed) % 6) as u8 + b'a')
+            .collect();
         for base in 0..text.len() - 64 {
             for b in b'a'..=b'g' {
                 let r = (0..64).fold(0u64, |m, i| m | u64::from(text[base + i] == b) << i);
@@ -290,7 +305,11 @@ mod tests {
         for (name, t, p3) in tables {
             for (tag, &c) in t.iter().enumerate() {
                 let is7 = if p3 { c == 7 } else { c & 7 == 7 };
-                assert_eq!(is7, tag == usize::from(crate::CONT), "{name}: tag {tag:#04x} -> code {c}");
+                assert_eq!(
+                    is7,
+                    tag == usize::from(crate::CONT),
+                    "{name}: tag {tag:#04x} -> code {c}"
+                );
             }
         }
     }

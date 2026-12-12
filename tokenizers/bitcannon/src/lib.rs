@@ -23,6 +23,7 @@
 //!
 //! Grammars: [`bitcannon_deepseek`], [`bitcannon_byte_level`] (GPT-2), [`bitcannon_cl100k`]. All three
 //! byte-exact with the oniguruma oracle over a block-phase sweep — see `tests/parity.rs`.
+#![forbid(unsafe_code)] // portable kernels only: see `simd` and `classify`
 
 /// Declares a grammar's block-local class streams, and with them the two carried shifts every
 /// rule needs: `back` — what held one position earlier, carrying in the previous block's last
