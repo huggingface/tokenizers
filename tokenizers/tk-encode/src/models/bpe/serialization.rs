@@ -335,10 +335,6 @@ impl BPE {
                 .ok()
                 .map(|v| v.parse().unwrap())
                 .unwrap_or(0),
-            prefetch_distance: std::env::var("TK_PF")
-                .ok()
-                .map(|v| v.parse::<usize>().unwrap().min(super::model::PREFETCH_RING))
-                .unwrap_or(8),
             multipass_cached: std::env::var("TK_MPC").map_or(true, |v| v != "0"),
         };
         // Every entry carries a foldable bit, so the encode path is one probe and one bit test

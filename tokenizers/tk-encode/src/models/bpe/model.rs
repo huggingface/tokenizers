@@ -62,15 +62,9 @@ pub struct BPE {
     /// Words longer than their gate but at most this many bytes merge with `merge_refresh`;
     /// longer ones with the hot/cold queue.
     pub(super) refresh_max_bytes: usize,
-    /// How many pre-tokens ahead `tokenize_spans` hashes and prefetches the vocab slot of; 0 off.
-    /// A power of two at most `PREFETCH_RING`.
-    pub(super) prefetch_distance: usize,
     /// Multipass keeps pair values in an array instead of looking them up every pass (TK_MPC).
     pub(super) multipass_cached: bool,
 }
-
-/// Ring of precomputed `(key, hash)` pairs in `tokenize_spans`.
-pub(super) const PREFETCH_RING: usize = 16;
 
 // A `BPE` holds exactly one `Atoms`, so `Chars`' 1 KB byte-fallback table costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -333,36 +327,7 @@ impl pipeline::Tokenize for BPE {
         // local keeps that test in a register.
         let mut cache_slot = word_cache.as_mut();
 
-        // Software pipeline over the vocab probe: word `i + distance` is hashed, and its slot
-        // prefetched, while word `i` is probed. Most words of running text are one probe and one
-        // write, so without this each pays the full latency of a random load into a table of a few
-        // MiB. `ring` keeps the hashes so no word is hashed twice.
-        let distance = self.prefetch_distance;
-        let mut ring = [(0u64, 0u64, 0usize); PREFETCH_RING];
-        let hash_at = |i: usize| {
-            let span = spans[i];
-            // SAFETY: `PreTokens` guarantees spans are char-boundary ranges of `chunk`.
-            let sequence = unsafe { chunk.get_unchecked(span.range()) };
-            let (key, hash) =
-                key_and_hash_readable(sequence.as_bytes(), chunk.len() - span.start as usize);
-            (key, hash, self.vocab.prefetch_slot(hash))
-        };
-        for (i, entry) in ring.iter_mut().enumerate().take(distance.min(spans.len())) {
-            *entry = hash_at(i);
-        }
-
-        for (index, (span, sequence)) in pre_tokens.iter().enumerate() {
-            let precomputed = if distance != 0 {
-                // Read before the write below: at `distance == PREFETCH_RING` they share a slot.
-                let current = ring[index % PREFETCH_RING];
-                let ahead = index + distance;
-                if ahead < spans.len() {
-                    ring[ahead % PREFETCH_RING] = hash_at(ahead);
-                }
-                Some(current)
-            } else {
-                None
-            };
+        for (span, sequence) in pre_tokens.iter() {
             if sequence.is_empty() {
                 continue;
             }
@@ -379,20 +344,12 @@ impl pipeline::Tokenize for BPE {
 
             // 1. We compute the key and hash of the word through the BucketVocabStore
             // That key indexes both the cache and the model's vocabulary!
-            let (key, hash, folded) = match precomputed {
-                Some((key, hash, slot)) => (key, hash, self.vocab.get_slot_foldable(key, slot)),
-                None => {
-                    let (key, hash) = key_and_hash_readable(
-                        sequence.as_bytes(),
-                        chunk.len() - span.start as usize,
-                    );
-                    (key, hash, self.vocab.get_keyed_foldable(key, hash))
-                }
-            };
+            let (key, hash) =
+                key_and_hash_readable(sequence.as_bytes(), chunk.len() - span.start as usize);
 
             // Fold before cache. Most words of running text are vocabulary entries, so the cache
             // keeps its slots for the words that need a merge.
-            if let Some((id, true)) = folded {
+            if let Some(id) = self.fold_id_keyed(key, hash) {
                 // SAFETY: the check above leaves at least `MAX_INLINE_IDS >= 1` slots past `cursor`.
                 unsafe { destination.write(Token::from(id)) };
                 cursor += 1;
