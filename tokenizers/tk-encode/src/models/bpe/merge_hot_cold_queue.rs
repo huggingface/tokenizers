@@ -227,11 +227,44 @@ fn heappush(heap: &mut Vec<u64>, key: u64) {
     heap[hole] = key;
 }
 
+/// Ablation (E7): the classic top-down sift.
+#[cfg(tk_std_heappop)]
+#[inline(always)]
+fn heappop(heap: &mut Vec<u64>) -> u64 {
+    let top = heap[0];
+    let tail = heap.pop().unwrap();
+    let len = heap.len();
+    if len == 0 {
+        return top;
+    }
+    let mut hole = 0usize;
+    loop {
+        let left_child = 2 * hole + 1;
+        if left_child >= len {
+            break;
+        }
+        let right_child = left_child + 1;
+        let child = if right_child < len && heap[right_child] < heap[left_child] {
+            right_child
+        } else {
+            left_child
+        };
+        if heap[child] >= tail {
+            break;
+        }
+        heap[hole] = heap[child];
+        hole = child;
+    }
+    heap[hole] = tail;
+    top
+}
+
 /// Removes and returns the smallest key. The heap must not be empty.
 ///
 /// Floyd's bottom-up form: walk the hole down to a leaf along the smaller child, chosen without
 /// a branch, then sift the tail key up from there. The tail came from the bottom, so it rarely
 /// climbs far, and the descent has no data-dependent exit to mispredict.
+#[cfg(not(tk_std_heappop))]
 #[inline(always)]
 fn heappop(heap: &mut Vec<u64>) -> u64 {
     let top = heap[0];

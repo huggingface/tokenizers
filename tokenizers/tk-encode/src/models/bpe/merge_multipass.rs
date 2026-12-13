@@ -259,3 +259,88 @@ fn merge_once(
         merged_length: state.write_cursor,
     }
 }
+
+#[cfg(tk_mpc)]
+/// [`merge_multipass`] with the pair values kept in `values` (`values[i]` is the value of
+/// `(symbols[i], symbols[i + 1])`, as `convert_multipass_values` fills it) instead of looked up
+/// again at every position of every pass. A pass then reads each pair's value from the array and
+/// looks up only the pairs a merge creates: about two per merge, where the plain sweep pays one
+/// per position per pass.
+///
+/// The arrays are rewritten in place with the same two cursors as the plain sweep. The write side
+/// trails the read side, and a write to `values[write - 1]` always lands below the next
+/// `values[read]` to be read, so nothing is read after it is overwritten.
+pub(super) fn merge_multipass_cached(
+    tables: &BpeTables,
+    symbols: &mut Vec<u32>,
+    values: &mut [u64],
+    mut target_merge: u64,
+) {
+    let mut len = symbols.len();
+    if len < 2 || target_merge == NOT_LEGAL {
+        return;
+    }
+    debug_assert_eq!(values.len(), len - 1);
+    let syms = symbols.as_mut_slice();
+    loop {
+        let batched = batch_merging_is_safe(tables, target_merge);
+        let syms_pass = &mut syms[..len];
+        let vals = &mut values[..len - 1];
+        let mut read = 0usize;
+        let mut write = 0usize;
+        let mut was_merged = false;
+        let mut next_merge = NOT_LEGAL;
+        // The value of the pair (last written symbol, symbols[read]) when the last write was a copy
+        // of symbols[read - 1]: it is then the old pair at `read - 1`. `None` after a merge.
+        let mut carried: Option<u64> = None;
+        while read + 1 < len {
+            let pair_value = vals[read];
+            if pair_value == target_merge && (batched || !was_merged) {
+                was_merged = true;
+                let merged = (pair_value & ID_MASK) as u32;
+                read += 2;
+                syms_pass[write] = merged;
+                if write > 0 {
+                    let v = tables.get_value(&syms_pass[write - 1], &merged);
+                    vals[write - 1] = v;
+                    next_merge = cmp::min(next_merge, v);
+                }
+                write += 1;
+                carried = None;
+            } else {
+                let symbol = syms_pass[read];
+                read += 1;
+                syms_pass[write] = symbol;
+                if write > 0 {
+                    let v = match carried {
+                        Some(v) => v,
+                        None => tables.get_value(&syms_pass[write - 1], &symbol),
+                    };
+                    vals[write - 1] = v;
+                    next_merge = cmp::min(next_merge, v);
+                }
+                write += 1;
+                carried = Some(pair_value);
+            }
+        }
+        if read < len {
+            let symbol = syms_pass[read];
+            syms_pass[write] = symbol;
+            if write > 0 {
+                let v = match carried {
+                    Some(v) => v,
+                    None => tables.get_value(&syms_pass[write - 1], &symbol),
+                };
+                vals[write - 1] = v;
+                next_merge = cmp::min(next_merge, v);
+            }
+            write += 1;
+        }
+        len = write;
+        if next_merge == NOT_LEGAL || len < 2 {
+            break;
+        }
+        target_merge = next_merge;
+    }
+    symbols.truncate(len);
+}

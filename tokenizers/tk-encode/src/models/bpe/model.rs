@@ -6,6 +6,8 @@ use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
 use crate::models::bpe::merge_multipass::merge_multipass;
+#[cfg(tk_mpc)]
+use crate::models::bpe::merge_multipass::merge_multipass_cached;
 use crate::models::bpe::merge_refresh::merge_refresh;
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
@@ -15,7 +17,7 @@ use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
 
 const GATE_MULTI: u16 = 8;
-const GATE_ASCII: u16 = 24;
+const GATE_ASCII: u16 = 16;
 
 /// The gate, indexed by a word's first content byte: words no longer than their gate go to
 /// multipass, longer ones to the hot/cold queue.
@@ -212,6 +214,9 @@ impl BPE {
         // 44 KB of code, and the short-word path that English and code live on shared i-cache
         // and the decoded-uop cache with the queue and refresh engines it never runs.
         if sequence.len() <= gate as usize {
+            #[cfg(tk_mpc)]
+            self.merge_word_multipass_cached(sequence, symbols, queue_scratch);
+            #[cfg(not(tk_mpc))]
             self.merge_word_multipass(sequence, symbols);
         } else if sequence.len() > self.refresh_max_bytes {
             self.merge_word_queue(sequence, symbols, queue_scratch);
@@ -236,6 +241,20 @@ impl BPE {
     ) {
         self.convert_refresh(sequence, symbols, &mut scratch.values);
         merge_refresh(&self.tables, symbols, &mut scratch.values);
+    }
+
+    /// Ablation (E10): multipass with the pair values kept in an array.
+    #[cfg(tk_mpc)]
+    #[inline(never)]
+    fn merge_word_multipass_cached(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        scratch: &mut QueueScratch,
+    ) {
+        let values = &mut scratch.values;
+        let first_merge = self.convert_multipass_values(sequence, symbols, values);
+        merge_multipass_cached(&self.tables, symbols, values, first_merge);
     }
 
     #[cfg_attr(tk_inline_mp, inline(always))]
