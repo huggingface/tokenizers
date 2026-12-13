@@ -34,8 +34,8 @@ pub struct WordPieceConfig {
     pub unk_token: String,
     /// Prefix carried by every piece that is not the first of its word.
     pub continuing_subword_prefix: String,
-    /// A word longer than this, in characters, becomes one unk token.
-    pub max_input_chars_per_word: usize,
+    /// A word longer than this, in characters, becomes one unk token. `None` sets no limit.
+    pub max_input_chars_per_word: Option<usize>,
 }
 
 impl std::fmt::Debug for WordPieceConfig {
@@ -55,7 +55,7 @@ impl Default for WordPieceConfig {
             vocab: HashMap::new(),
             unk_token: String::from("[UNK]"),
             continuing_subword_prefix: String::from("##"),
-            max_input_chars_per_word: 100,
+            max_input_chars_per_word: Some(100),
         }
     }
 }
@@ -88,9 +88,11 @@ pub struct WordPiece {
     vocab_trie: yada::DoubleArray<Vec<u8>>,
     vocab_r: Box<[Option<Box<str>>]>,
     vocab_size: usize,
+    /// The longest token, in bytes.
+    max_token_len: usize,
     unk_token: Option<u32>,
     continuing_subword_prefix: String,
-    max_input_chars_per_word: usize,
+    max_input_chars_per_word: Option<usize>,
 }
 
 impl WordPiece {
@@ -107,6 +109,7 @@ impl WordPiece {
         let unk_token = vocab.get(&unk_token).copied();
 
         let keyset: Vec<(String, u32)> = vocab.into_iter().collect();
+        let max_token_len;
         let vocab_trie = {
             // yada cannot hold the empty token, and no pre-token can be "".
             // Some vocabs store it anyway.
@@ -118,6 +121,11 @@ impl WordPiece {
             if trie_keys.is_empty() {
                 return Err(Error::EmptyVocab.into());
             }
+            max_token_len = trie_keys
+                .iter()
+                .map(|(key, _)| key.len())
+                .max()
+                .unwrap_or(0);
             trie_keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
             DoubleArray::new(DoubleArrayBuilder::build(&trie_keys)?)?
         };
@@ -135,6 +143,7 @@ impl WordPiece {
             vocab_trie,
             vocab_r: vocab_r.into_boxed_slice(),
             vocab_size,
+            max_token_len,
         })
     }
 
@@ -150,8 +159,9 @@ impl WordPiece {
     ) -> Result<()> {
         let checkpoint = output.len();
 
-        let char_len = sequence.chars().count();
-        if char_len > self.max_input_chars_per_word {
+        if let Some(max_chars) = self.max_input_chars_per_word
+            && sequence.chars().count() > max_chars
+        {
             let unk_id = self.unk_token.ok_or(Error::MissingUnkToken)?;
             output.push(Token::from(unk_id));
             return Ok(());
@@ -168,7 +178,11 @@ impl WordPiece {
             } else {
                 0
             };
-            candidate.extend(sequence[start..].bytes().map(trie_byte));
+            let rest = &sequence.as_bytes()[start..];
+            let take = rest
+                .len()
+                .min(self.max_token_len.saturating_sub(prefix_len));
+            candidate.extend(rest[..take].iter().copied().map(trie_byte));
 
             // Matches must extend past the continuing-subword prefix: the
             // prefix alone (or a fragment of it) is not a valid subword here,
@@ -231,7 +245,7 @@ impl WordPiece {
         &self.continuing_subword_prefix
     }
 
-    pub fn max_input_chars_per_word(&self) -> usize {
+    pub fn max_input_chars_per_word(&self) -> Option<usize> {
         self.max_input_chars_per_word
     }
 }
@@ -241,7 +255,7 @@ impl pipeline::Tokenize for WordPiece {
 
     fn init_scratch(&self) -> Self::Scratch {
         Self::Scratch {
-            candidate: Vec::with_capacity(self.max_input_chars_per_word),
+            candidate: Vec::with_capacity(self.max_token_len),
             word_cache: WordCache::new(DEFAULT_CACHE_CAPACITY),
         }
     }
@@ -303,7 +317,7 @@ mod tests {
         .collect();
         let model = WordPieceConfig {
             vocab,
-            max_input_chars_per_word: 8,
+            max_input_chars_per_word: Some(8),
             ..Default::default()
         };
         WordPiece::from_config(model).unwrap()
@@ -355,6 +369,26 @@ mod tests {
         });
 
         assert_eq!(warm, cold);
+    }
+
+    #[test]
+    fn no_max_input_chars_per_word_splits_any_length() {
+        let vocab: Vocab = [("[UNK]", 0u32), ("a", 1), ("##a", 2)]
+            .into_iter()
+            .map(|(token, id)| (token.to_string(), id))
+            .collect();
+        let model = WordPieceConfig {
+            vocab,
+            max_input_chars_per_word: None,
+            ..Default::default()
+        };
+        let model = WordPiece::from_config(model).unwrap();
+        let mut scratch = pipeline::Tokenize::init_scratch(&model);
+
+        let ids = pipeline_ids(&model, &"a".repeat(500), &mut scratch);
+        assert_eq!(ids.len(), 500);
+        assert_eq!(ids[0], 1);
+        assert!(ids[1..].iter().all(|&id| id == 2));
     }
 
     #[test]
