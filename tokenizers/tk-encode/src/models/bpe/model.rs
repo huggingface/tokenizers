@@ -228,7 +228,8 @@ impl BPE {
         merge_refresh(&self.tables, symbols, &mut scratch.values);
     }
 
-    #[inline(never)]
+    #[cfg_attr(tk_inline_mp, inline(always))]
+    #[cfg_attr(not(tk_inline_mp), inline(never))]
     fn merge_word_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) {
         let first_merge = self.convert_multipass(sequence, symbols);
         merge_multipass(&self.tables, symbols, first_merge);
