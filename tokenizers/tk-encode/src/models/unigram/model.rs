@@ -18,7 +18,7 @@ pub(crate) type Vocab = Vec<(String, f64)>;
 pub struct Unigram {
     token_to_ids: BucketVocabStore,
     pub(crate) vocab: Vocab,
-    trie: Trie<u8>,
+    trie: Trie,
     min_score: f64,
     pub(super) unk_id: Option<u32>,
     bos_id: usize,
