@@ -5,7 +5,10 @@ use crate::{pipeline, tokenizer::Result};
 use super::utils::lowercases_to_self;
 
 use unicode_categories::UnicodeCategories;
-use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfd_quick};
+#[cfg(test)]
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
+use unicode_normalization::{IsNormalized, is_nfd_quick};
 
 /// Checks whether a character is whitespace
 fn is_whitespace(c: char) -> bool {
@@ -120,9 +123,6 @@ impl BertNormalizer {
     }
 
     fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
-        if strip_accents && !matches!(is_nfd_quick(input.chars()), IsNormalized::Yes) {
-            return false;
-        }
         let changes = |c: char| {
             // ASCII has no Chinese characters and no nonspacing marks, and lowercasing it is
             // `to_ascii_lowercase`: answer it without the Unicode table searches below.
@@ -135,13 +135,86 @@ impl BertNormalizer {
                 || (strip_accents && c.is_mark_nonspacing())
                 || (self.lowercase && !lowercases_to_self(c))
         };
+        // The per-character scan goes first: it stops at the first change, which for most text
+        // that is not a no-op comes early (a capital letter, a Chinese character), while the NFD
+        // quick check always walks the whole input.
         !input.chars().any(changes)
+            && (!strip_accents || matches!(is_nfd_quick(input.chars()), IsNormalized::Yes))
     }
 }
 
 impl BertNormalizer {
+    /// [`Self::normalize_chars`], with NFD streamed by hand instead of through `.nfd()`'s
+    /// iterator adaptor. It is the same algorithm `unicode_normalization`'s `Decompositions` runs,
+    /// on the same tables: decompose each character, hold non-starters back, and at the next
+    /// starter (or the end) stable-sort them by combining class and let them out. `pending` holds
+    /// them; it belongs to the caller so that a whole input reuses one buffer.
+    fn normalize_piece(
+        &self,
+        piece: &str,
+        strip_accents: bool,
+        pending: &mut Vec<(u8, char)>,
+        out: &mut String,
+    ) {
+        let emit = |c: char, out: &mut String| {
+            if strip_accents && c.is_mark_nonspacing() {
+                return;
+            }
+            if self.lowercase {
+                out.extend(c.to_lowercase());
+            } else {
+                out.push(c);
+            }
+        };
+        let mut feed = |c: char, out: &mut String| {
+            if !strip_accents {
+                emit(c, out);
+                return;
+            }
+            decompose_canonical(c, |d| {
+                let class = canonical_combining_class(d);
+                if class != 0 {
+                    pending.push((class, d));
+                    return;
+                }
+                if !pending.is_empty() {
+                    pending.sort_by_key(|&(class, _)| class);
+                    for &(_, mark) in pending.iter() {
+                        emit(mark, out);
+                    }
+                    pending.clear();
+                }
+                emit(d, out);
+            });
+        };
+        for c in piece.chars() {
+            if self.clean_text && clean_text_removes(c) {
+                continue;
+            }
+            let c = if self.clean_text {
+                clean_text_map(c)
+            } else {
+                c
+            };
+            if self.handle_chinese_chars && is_chinese_char(c) {
+                feed(' ', out);
+                feed(c, out);
+                feed(' ', out);
+            } else {
+                feed(c, out);
+            }
+        }
+        pending.sort_by_key(|&(class, _)| class);
+        for &(_, mark) in pending.iter() {
+            emit(mark, out);
+        }
+        pending.clear();
+    }
+
     /// The whole pipeline over `input`, a character at a time: clean, space out Chinese, then
-    /// (per config) NFD, drop nonspacing marks, lowercase. Appends to `out`.
+    /// (per config) NFD, drop nonspacing marks, lowercase. Appends to `out`. What `normalize`
+    /// computed before it was split up, kept as the oracle its tests compare against.
+    #[cfg(test)]
     fn normalize_chars(&self, input: &str, strip_accents: bool, out: &mut String) {
         let cleaned = input
             .chars()
@@ -178,7 +251,7 @@ impl BertNormalizer {
 }
 
 impl pipeline::Normalize for BertNormalizer {
-    /// [`BertNormalizer::normalize_chars`] over the whole input, with ASCII taken out of it.
+    /// [`BertNormalizer::normalize_piece`] over the whole input, with ASCII taken out of it.
     ///
     /// Every stage is per character except NFD, which reorders each run of combining marks
     /// (non-starters) between two starters. An ASCII character that survives cleaning is a starter
@@ -199,6 +272,7 @@ impl pipeline::Normalize for BertNormalizer {
         // stays UTF-8.
         let bytes = input.as_bytes();
         let mut piece_start: Option<usize> = None;
+        let mut pending = Vec::new();
         for (i, &byte) in bytes.iter().enumerate() {
             if !byte.is_ascii() {
                 piece_start.get_or_insert(i);
@@ -211,7 +285,12 @@ impl pipeline::Normalize for BertNormalizer {
                 continue;
             }
             if let Some(start) = piece_start.take() {
-                self.normalize_chars(&input[start..i], strip_accents, &mut normalized);
+                self.normalize_piece(
+                    &input[start..i],
+                    strip_accents,
+                    &mut pending,
+                    &mut normalized,
+                );
             }
             let mut out = if self.clean_text {
                 clean_text_map(ch) as u8
@@ -224,7 +303,12 @@ impl pipeline::Normalize for BertNormalizer {
             unsafe { normalized.as_mut_vec().push(out) };
         }
         if let Some(start) = piece_start {
-            self.normalize_chars(&input[start..], strip_accents, &mut normalized);
+            self.normalize_piece(
+                &input[start..],
+                strip_accents,
+                &mut pending,
+                &mut normalized,
+            );
         }
 
         Ok(Cow::Owned(normalized))
@@ -266,7 +350,7 @@ mod tests {
     #[test]
     fn ascii_fast_path_matches_the_character_pipeline() {
         use rand::{RngExt, SeedableRng};
-        let pool: Vec<char> = "aZ \t\n\r\u{0}\u{7}\u{b}\u{7f}\u{301}\u{316}\u{327}\u{1d165}\u{1d16d}\u{93f}éÉ中ǅİß\u{fffd}\u{a0}\u{3000}"
+        let pool: Vec<char> = "aZ \t\n\r\u{0}\u{7}\u{b}\u{7f}\u{301}\u{316}\u{327}\u{1d165}\u{1d16d}\u{93f}éÉ中ǅİß\u{fffd}\u{a0}\u{3000}한ệỆ\u{f900}\u{344}\u{93c}\u{94d}й\u{1e9e}"
             .chars()
             .collect();
         let mut rng = rand::rngs::StdRng::seed_from_u64(11);
@@ -281,7 +365,7 @@ mod tests {
                             lowercase,
                         );
                         let strip = strip_accents.unwrap_or(lowercase);
-                        for _ in 0..2_000 {
+                        for _ in 0..4_000 {
                             let len = rng.random_range(0..10);
                             let input: String = (0..len)
                                 .map(|_| pool[rng.random_range(0..pool.len())])
