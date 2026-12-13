@@ -29,8 +29,14 @@ fn is_control(c: char) -> bool {
 }
 
 /// Whether BERT text cleaning removes `c` entirely
+#[inline]
 fn clean_text_removes(c: char) -> bool {
-    c == '\0' || c == '\u{fffd}' || is_control(c)
+    // The ASCII `Cc` characters are exactly `is_ascii_control`, so ASCII never reaches the
+    // general-category table search in `is_control`.
+    if c.is_ascii() {
+        return c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r');
+    }
+    c == '\u{fffd}' || is_control(c)
 }
 
 /// The whitespace folding BERT text cleaning applies to kept characters
@@ -118,6 +124,12 @@ impl BertNormalizer {
             return false;
         }
         let changes = |c: char| {
+            // ASCII has no Chinese characters and no nonspacing marks, and lowercasing it is
+            // `to_ascii_lowercase`: answer it without the Unicode table searches below.
+            if c.is_ascii() {
+                return (self.clean_text && (clean_text_removes(c) || clean_text_map(c) != c))
+                    || (self.lowercase && c.is_ascii_uppercase());
+            }
             (self.clean_text && (clean_text_removes(c) || clean_text_map(c) != c))
                 || (self.handle_chinese_chars && is_chinese_char(c))
                 || (strip_accents && c.is_mark_nonspacing())
@@ -285,6 +297,16 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ascii_shortcuts_agree_with_the_tables() {
+        for byte in 0..128u8 {
+            let c = byte as char;
+            assert_eq!(clean_text_removes(c), c == '\0' || is_control(c), "{c:?}");
+            assert_eq!(c.is_ascii_uppercase(), !lowercases_to_self(c), "{c:?}");
+            assert!(!c.is_mark_nonspacing() && !is_chinese_char(c), "{c:?}");
         }
     }
 
