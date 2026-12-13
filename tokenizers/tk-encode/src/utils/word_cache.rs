@@ -125,13 +125,6 @@ impl<'a> WordCache {
         self.lookup_placed(placement_from(LookupKey(key), hash, self.placement_mask))
     }
 
-    /// Starts loading the home slot a later [`Self::probe_emit_keyed`] with this `hash` reads.
-    #[inline(always)]
-    pub fn prefetch_keyed(&self, hash: u64) {
-        let index = (hash & self.placement_mask) as usize;
-        crate::utils::prefetch(self.cached_words.as_ptr().wrapping_add(index));
-    }
-
     /// [`Self::lookup_keyed`] that emits straight into the caller's buffer.
     ///
     /// An inline hit writes its ids through `dst` and reports how many count, so the caller neither

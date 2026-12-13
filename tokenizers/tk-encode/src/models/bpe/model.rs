@@ -11,7 +11,9 @@ use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
-use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
+use crate::vocab::bucket_vocab_store::{
+    BucketVocabStore, INLINE_KEY_BYTES, key_and_hash, key_and_hash_readable,
+};
 use bitcannon::Span;
 
 const GATE_MULTI: u16 = 8;
@@ -315,10 +317,13 @@ impl pipeline::Tokenize for BPE {
         // local keeps that test in a register.
         let mut cache_slot = word_cache.as_mut();
 
-        // Words are looked up `AHEAD` spans before they are tokenized: the vocab entry and the
-        // word-cache slot of a word are cold DRAM lines in a large vocabulary, and issuing them
-        // early lets several misses overlap instead of stalling the loop on each word in turn.
-        // The (key, hash) pairs computed for the prefetch are kept in a ring and reused.
+        // Long words are looked up `AHEAD` spans before they are tokenized. In a large vocabulary
+        // their vocab entry is a cold DRAM line, and issuing it early lets several misses overlap
+        // instead of stalling the loop on each word in turn. Short words (an inline key, at most
+        // `INLINE_KEY_BYTES`) are skipped: they repeat, their lines are usually cached, and the
+        // look-ahead cost more than it saved on code and chat (measured on Qwen4). The word cache
+        // is not prefetched either, for the same reason. A long word's (key, hash) is kept in a
+        // ring and reused, so it is hashed once.
         const AHEAD: usize = 8;
         let readable = |span: &Span| chunk.len() - span.start as usize;
         let key_of = |span: &Span| {
@@ -326,26 +331,28 @@ impl pipeline::Tokenize for BPE {
             let bytes = unsafe { chunk.get_unchecked(span.range()) }.as_bytes();
             key_and_hash_readable(bytes, readable(span))
         };
+        let is_long = |span: &Span| span.range().len() > INLINE_KEY_BYTES;
         let mut ring = [(0u64, 0u64); AHEAD];
-        for (j, span) in spans.iter().take(AHEAD).enumerate() {
-            let kh = key_of(span);
-            self.vocab.prefetch_keyed(kh.1);
-            if let Some(cache) = cache_slot.as_deref() {
-                cache.prefetch_keyed(kh.1);
+        let ahead = |j: usize, ring: &mut [(u64, u64); AHEAD]| {
+            if let Some(span) = spans.get(j)
+                && is_long(span)
+            {
+                let kh = key_of(span);
+                self.vocab.prefetch_keyed(kh.1);
+                ring[j % AHEAD] = kh;
             }
-            ring[j] = kh;
+        };
+        for j in 0..AHEAD {
+            ahead(j, &mut ring);
         }
 
         for (i, (span, sequence)) in pre_tokens.iter().enumerate() {
-            let (key, hash) = ring[i % AHEAD];
-            if let Some(next) = spans.get(i + AHEAD) {
-                let kh = key_of(next);
-                self.vocab.prefetch_keyed(kh.1);
-                if let Some(cache) = cache_slot.as_deref() {
-                    cache.prefetch_keyed(kh.1);
-                }
-                ring[i % AHEAD] = kh;
-            }
+            let (key, hash) = if is_long(&span) {
+                ring[i % AHEAD]
+            } else {
+                key_of(&span)
+            };
+            ahead(i + AHEAD, &mut ring);
             if sequence.is_empty() {
                 continue;
             }
