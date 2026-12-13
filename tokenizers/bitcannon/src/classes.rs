@@ -4,7 +4,7 @@
 //! only one that keys on a literal char rather than an atom class.
 
 use crate::classify::{CONT, in_mask};
-use crate::{AUX_NONE, Blk, CODE_CONT, Lut, Out, Span, blocks, build_block, emit};
+use crate::{AUX_NONE, Blk, CODE_CONT, Lut, Out, Span, blocks, build_block, emit_with_fake};
 
 /// Atom tag -> dense 2-bit code, the whole grammar: `3` DROP, `2` ISOLATE, `1` KEEP_A, `0` other.
 /// The if-chain order is the precedence when the masks overlap.
@@ -109,7 +109,7 @@ pub fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
                     }
                 },
             );
-            emit(starts, fake, nblk, ntext, out)
+            emit_with_fake(starts, fake, nblk, ntext, out)
         },
     )
 }

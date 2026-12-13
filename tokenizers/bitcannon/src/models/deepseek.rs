@@ -239,7 +239,7 @@ pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mu
                 },
             );
 
-            emit(starts, &[], nblk, ntext, out)
+            emit(starts, nblk, ntext, out)
         },
     )
 }

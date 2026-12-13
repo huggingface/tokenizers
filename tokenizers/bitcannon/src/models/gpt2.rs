@@ -65,7 +65,7 @@ pub fn bitcannon_byte_level(
                     Out { st, patch, flag: 0 }
                 },
             );
-            emit(starts, &[], nblk, ntext, out)
+            emit(starts, nblk, ntext, out)
         },
     )
 }

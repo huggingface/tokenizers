@@ -643,11 +643,62 @@ fn digit_groups(
 
 // ── emit ────────────────────────────────────────────────────────────────────────────────────────
 
-/// `starts` bitmap → spans. Each set bit closes the previous token and opens the next; `tzcnt`
-/// walks them at ~3 ops per token. A bit also set in `fake` closes but opens nothing — that is how
-/// the class-run family expresses a *dropped* run: it is a boundary, not a token. Pass `&[]` when
-/// every start is a real one.
-pub(crate) fn emit(starts: &[u64], fake: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
+/// `starts` bitmap → spans. Position 0 always opens a token ([`blocks`] sets it), so each later
+/// set bit closes the token before it and opens the next: a span runs from one start to the next.
+///
+/// The per-token loop this replaces cost as much as the whole grammar (gpt2: half the time): its
+/// exit, after a different number of tokens in every word, missed about once a word. So each step
+/// writes 8 spans whatever the count and the branch is per 8 tokens: the surplus spans, past the
+/// word's last start, are overwritten by the next word or land past the returned length. That
+/// needs 64 spans of room after `w`; the last few words, without it, take the plain loop.
+pub(crate) fn emit(starts: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
+    debug_assert!(n > 0 && starts[0] & 1 == 1);
+    let (mut w, mut open) = (0usize, 0u32);
+    for (bi, &word) in starts.iter().enumerate().take(nblk) {
+        let mut m = if bi == 0 { word & !1 } else { word };
+        if m == 0 {
+            continue;
+        }
+        let base = (bi * 64) as u32;
+        let cnt = m.count_ones() as usize;
+        let last = base + 63 - m.leading_zeros();
+        if let Some(dst) = out.get_mut(w..w + 64) {
+            let mut i = 0;
+            while i < cnt {
+                let chunk: &mut [Span; 8] = (&mut dst[i..i + 8]).try_into().unwrap();
+                for s in chunk {
+                    let pos = base + m.trailing_zeros();
+                    *s = Span::new(open, pos);
+                    open = pos;
+                    m &= m.wrapping_sub(1);
+                }
+                i += 8;
+            }
+        } else {
+            for s in &mut out[w..w + cnt] {
+                let pos = base + m.trailing_zeros();
+                *s = Span::new(open, pos);
+                open = pos;
+                m &= m - 1;
+            }
+        }
+        open = last;
+        w += cnt;
+    }
+    out[w] = Span::new(open, n as u32);
+    w + 1
+}
+
+/// [`emit`] for the class-run splitter, whose `fake` bitmap marks boundaries that open nothing:
+/// a set bit closes the token before it and, when also set in `fake`, opens no new one — that is
+/// how the class-run family expresses a *dropped* run.
+pub(crate) fn emit_with_fake(
+    starts: &[u64],
+    fake: &[u64],
+    nblk: usize,
+    n: usize,
+    out: &mut [Span],
+) -> usize {
     let (mut w, mut open) = (0usize, u32::MAX);
     for (bi, &word) in starts.iter().enumerate().take(nblk) {
         let mut m = word;

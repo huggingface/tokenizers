@@ -509,5 +509,5 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         },
     );
 
-    crate::emit(starts, &[], nblk, ntext, out)
+    crate::emit(starts, nblk, ntext, out)
 }

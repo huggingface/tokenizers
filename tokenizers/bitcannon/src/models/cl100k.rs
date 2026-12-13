@@ -149,5 +149,5 @@ fn cl100k(
             }
         },
     );
-    emit(starts, &[], nblk, ntext, out)
+    emit(starts, nblk, ntext, out)
 }
