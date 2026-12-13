@@ -33,6 +33,14 @@ def test_prompt_ids_are_not_returned(gpt2):
     assert run_stream(DecodeStream(gpt2, ids=prompt.ids), generated) == " general Kenobi"
 
 
+def test_prompt_ending_inside_a_character_is_not_returned(gpt2):
+    # "世" and "界" take two byte-level tokens each; the prompt stops after the first byte of "世"
+    ids = gpt2.encode("Hello 世界").ids
+    prompt, generated = ids[:3], ids[3:]
+
+    assert run_stream(gpt2.decode_stream(ids=prompt), generated) == "世界"
+
+
 def test_keeps_special_tokens_by_default(llama3):
     ids = llama3.encode("Hello").ids
 
