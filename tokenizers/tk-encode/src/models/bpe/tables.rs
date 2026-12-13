@@ -30,7 +30,8 @@
 //!
 //! [`BpeTables::get_value`] tries two places: the dense grid (`top_index`/`top_values`) when both
 //! ids are < 512, which holds the most frequent merges thanks to the rank ordering, and the
-//! perfect-hash [`MphfMap`] for every other pair. Text is converted to its first symbols before
+//! perfect-hash [`MphfMap`] for every other pair, behind a per-symbol test ([`PairSig`]) that
+//! answers most pairs that do not merge without reaching it. Text is converted to its first symbols before
 //! any of this, through [`SparseFold`] and `byte_internal` (see the `convert` module).
 use ahash::{AHashMap, HashSet};
 use std::cmp;
@@ -67,10 +68,32 @@ pub(crate) struct BpeTables {
     /// hit is two.
     pub top_index: Box<[u16]>,
     pub top_values: Box<[u64]>,
+    /// Per-symbol summary of the pairs held in `pair_table`, consulted before it: see [`PairSig`].
+    pub pair_sig: Box<[PairSig]>,
     pub fold: SparseFold, // codepoint in vocab to internal id, sparse: see SparseFold
     pub byte_internal: [u32; 256], // byte -> internal id, for characters that do not fold
     /// False when every merge is safe, which lets multipass skip the per-pass SAFE test entirely.
     pub any_unsafe: bool,
+}
+
+/// Which partners a symbol has among the pairs of `pair_table`, as two 32-bit sets: bit
+/// `partner & 31` of `as_left` is set when the symbol is the left member of a pair with that
+/// partner, and likewise `as_right` for the pairs it is the right member of.
+///
+/// A pair `(a, b)` can only be in `pair_table` when `a.as_left` has `b`'s bit and `b.as_right`
+/// has `a`'s. Most looked-up pairs do not merge (half of them on english, three quarters on
+/// chinese or japanese), and for most of those one of the two bits is clear, which answers
+/// "no merge" without hashing the pair and without touching the perfect-hash table. That table is
+/// megabytes and a pair that is not in it still lands on an arbitrary slot of it, so its misses
+/// are the least cacheable loads of the merge loop. These records are indexed by symbol instead,
+/// and a document only uses a small set of symbols, so they stay in cache.
+///
+/// A set bit proves nothing: the pair is then looked up for real.
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(8))]
+pub(crate) struct PairSig {
+    as_left: u32,
+    as_right: u32,
 }
 
 impl BpeTables {
@@ -113,7 +136,6 @@ impl BpeTables {
             .map(|(p, r)| ((*r as u64) << 32) | *p as u64)
             .collect();
         products.sort_unstable();
-
         // this one is destroyed afterwards, does not matter if its big.
         let mut internal_id_map =
             vec![NO_SYMBOL; *vocab.values().max().unwrap_or(&0u32) as usize + 1];
@@ -155,6 +177,7 @@ impl BpeTables {
         let mut top_merges = vec![u64::MAX; 512 * 512];
         let mut values = Vec::new();
         let mut keys = Vec::new();
+        let mut pair_sig = vec![PairSig::default(); unmap.len()];
         let mut dropped = 0usize;
         let mut unsafe_merges = 0usize;
         for ((a, b), (rank, product)) in merges.iter() {
@@ -183,6 +206,8 @@ impl BpeTables {
             if (ia | ib) < 512 {
                 top_merges[(ia << 9 | ib) as usize] = value;
             } else {
+                pair_sig[ia as usize].as_left |= 1 << (ib & 31);
+                pair_sig[ib as usize].as_right |= 1 << (ia & 31);
                 keys.push((ia, ib));
                 values.push(value);
             }
@@ -217,6 +242,7 @@ impl BpeTables {
                 pair_table,
                 top_index,
                 top_values,
+                pair_sig: pair_sig.into_boxed_slice(),
                 fold,
                 byte_internal,
                 any_unsafe: unsafe_merges > 0,
@@ -269,6 +295,11 @@ impl BpeTables {
                 self.top_values.at(slot as usize)
             }
         } else {
+            let as_left = self.pair_sig.at(*a as usize).as_left;
+            let as_right = self.pair_sig.at(*b as usize).as_right;
+            if (as_left >> (b & 31)) & (as_right >> (a & 31)) & 1 == 0 {
+                return u64::MAX;
+            }
             self.pair_table.get(((*a as u64) << 32) | *b as u64)
         }
     }
@@ -278,7 +309,7 @@ impl BpeTables {
 mod test {
     use crate::models::bpe::{
         MergeMap, Vocab,
-        tables::{BpeTables, SAFE_MASK},
+        tables::{BpeTables, ID_MASK, SAFE_MASK},
     };
 
     #[test]
@@ -307,5 +338,48 @@ mod test {
         assert_eq!(tables.get_value(&0, &2), u64::MAX); // (a, c) is not a merge
         assert_eq!(tables.pair_table.get(1u64), u64::MAX); // and nowhere else
         assert_eq!(&*tables.unmap, &[0, 1, 2, 3]);
+    }
+
+    /// Every pair outside the dense grid goes through the `PairSig` test first. It may only ever
+    /// answer "no merge" for a pair that has none.
+    #[test]
+    fn pair_sig_never_rejects_a_merge() {
+        // 600 one-character tokens, so that the alphabet alone overflows the 512-wide grid, and
+        // merges whose operands sit on both sides of that limit.
+        let alphabet = 600u32;
+        let token = |id: u32| char::from_u32(0x4E00 + id).unwrap().to_string();
+        let mut vocab = Vocab::from_iter((0..alphabet).map(|id| (token(id), id)));
+        let mut merges = MergeMap::new();
+        let mut next = alphabet;
+        for a in (0..alphabet).step_by(7) {
+            for b in [a / 2, 511 + a % 80, (a * 13 + 5) % alphabet] {
+                if merges.contains_key(&(a, b)) {
+                    continue;
+                }
+                vocab.insert(format!("{}{}", token(a), token(b)), next);
+                merges.insert((a, b), (merges.len() as u32, next));
+                next += 1;
+            }
+        }
+        let (tables, internal) = BpeTables::build(&vocab, merges.clone(), false);
+        let mut outside_grid = 0;
+        for a in 0..next {
+            for b in 0..next {
+                let (ia, ib) = (internal[a as usize], internal[b as usize]);
+                outside_grid += usize::from((ia | ib) >= 512);
+                let value = tables.get_value(&ia, &ib);
+                match merges.get(&(a, b)) {
+                    Some(&(rank, product)) => {
+                        assert_eq!((value >> 32) as u32, rank, "({a}, {b}) lost its merge");
+                        assert_eq!((value & ID_MASK) as u32, internal[product as usize]);
+                    }
+                    None => assert_eq!(value, u64::MAX, "({a}, {b}) does not merge"),
+                }
+            }
+        }
+        assert!(
+            outside_grid > 0,
+            "the test must reach the perfect-hash table"
+        );
     }
 }
