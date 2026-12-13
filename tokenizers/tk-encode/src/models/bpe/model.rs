@@ -200,21 +200,54 @@ impl BPE {
         // Classify on the first content byte, not on the delimiter the pre-tokenizer prepended.
         let gate: u16 = self.byte_to_gate[bytes[content_start(bytes)] as usize];
 
+        // Each engine is its own out-of-line function: inlined together they made `merge_word`
+        // 44 KB of code, and the short-word path that English and code live on shared i-cache
+        // and the decoded-uop cache with the queue and refresh engines it never runs.
         if sequence.len() > self.refresh_max_bytes {
-            // conversion writes the entries and cold keys directly: no intermediate symbol array
-            self.convert_queue(sequence, symbols, queue_scratch);
-            merge_with_queue(&self.tables, symbols, queue_scratch);
+            self.merge_word_queue(sequence, symbols, queue_scratch);
         } else if sequence.len() > gate as usize {
-            self.convert_refresh(sequence, symbols, &mut queue_scratch.values);
-            merge_refresh(&self.tables, symbols, &mut queue_scratch.values);
+            self.merge_word_refresh(sequence, symbols, queue_scratch);
         } else if self.multipass_cached {
-            let values = &mut queue_scratch.values;
-            let first_merge = self.convert_multipass_values(sequence, symbols, values);
-            merge_multipass_cached(&self.tables, symbols, values, first_merge);
+            self.merge_word_multipass_cached(sequence, symbols, queue_scratch);
         } else {
-            let first_merge = self.convert_multipass(sequence, symbols);
-            merge_multipass(&self.tables, symbols, first_merge);
+            self.merge_word_multipass(sequence, symbols);
         }
+    }
+
+    #[inline(never)]
+    fn merge_word_queue(&self, sequence: &str, symbols: &mut Vec<u32>, scratch: &mut QueueScratch) {
+        // conversion writes the entries and cold keys directly: no intermediate symbol array
+        self.convert_queue(sequence, symbols, scratch);
+        merge_with_queue(&self.tables, symbols, scratch);
+    }
+
+    #[inline(never)]
+    fn merge_word_refresh(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        scratch: &mut QueueScratch,
+    ) {
+        self.convert_refresh(sequence, symbols, &mut scratch.values);
+        merge_refresh(&self.tables, symbols, &mut scratch.values);
+    }
+
+    #[inline(never)]
+    fn merge_word_multipass_cached(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        scratch: &mut QueueScratch,
+    ) {
+        let values = &mut scratch.values;
+        let first_merge = self.convert_multipass_values(sequence, symbols, values);
+        merge_multipass_cached(&self.tables, symbols, values, first_merge);
+    }
+
+    #[inline(never)]
+    fn merge_word_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) {
+        let first_merge = self.convert_multipass(sequence, symbols);
+        merge_multipass(&self.tables, symbols, first_merge);
     }
 }
 
