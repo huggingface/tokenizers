@@ -1,18 +1,9 @@
 //! Merge lookup for pairs outside the dense grid: a perfect-hash map from a packed
 //! `(left, right)` pair of internal ids to the pair's packed merge value. The `tables` module
 //! documents the value layout.
-use crate::utils::perfect_hash::{Mphf, splitmix64};
+use crate::utils::perfect_hash::Mphf;
 use ptr_hash::PtrHashParams;
 use std::cmp;
-
-// Fixed seeds so a given vocab always hashes identically (the hasher is also stored on the struct,
-// so build and query are guaranteed consistent regardless).
-const SEEDS: [u64; 4] = [
-    0x243F_6A88_85A3_08D3,
-    0x1319_8A2E_0370_7344,
-    0xA409_3822_299F_31D0,
-    0x082E_FA98_EC4E_6C89,
-];
 
 #[derive(Clone)]
 #[repr(C, align(16))]
@@ -36,9 +27,13 @@ fn filter_bits(hash: u64) -> u64 {
     (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63)) | (1u64 << ((hash >> 12) & 63))
 }
 
+/// Pair-key prehash: one folded 64x64->128 multiply (the mum step of wyhash), against two
+/// dependent multiplies for splitmix64 and ahash's portable fallback. It feeds the perfect hash
+/// (high bits pick the bucket, low bits the slot) and the Bloom filter (top bits pick the word).
 #[inline(always)]
 fn pair_hash(key: u64) -> u64 {
-    splitmix64(key)
+    let p = ((key ^ 0x243F_6A88_85A3_08D3) as u128) * 0x9E37_79B9_7F4A_7C15u128;
+    (p as u64) ^ ((p >> 64) as u64)
 }
 
 impl MphfMap {
