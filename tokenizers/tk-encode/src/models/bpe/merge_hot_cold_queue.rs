@@ -88,15 +88,35 @@ pub struct QueueScratch {
 }
 
 /// The two-tier priority queue over pair keys: a sorted vector for the pairs the word starts with,
-/// a binary min-heap for the pairs merges create. The module docs say why.
-#[derive(Default)]
+/// and for the pairs merges create a small fixed array that spills into a binary min-heap. The
+/// module docs say why.
 pub(crate) struct MergeQueue {
     /// Keys of the pairs the word starts with, in the order [`MergeQueue::sort_cold`] put them.
     cold: Vec<u64>,
-    /// Keys of the pairs merges create, as a binary min-heap.
-    hot: Vec<u64>,
     /// How far into `cold` [`MergeQueue::pop`] has walked.
     cold_cursor: usize,
+    /// Hot keys, unsorted in `small[..small_len]`, `EMPTY_KEY` past it. A CJK word keeps ~4-6 hot
+    /// keys live, so this holds nearly all of them, and its minimum is a fixed-shape tree of
+    /// selects: no loop exit and no sift step for the branch predictor to guess.
+    small: [u64; SMALL],
+    small_len: usize,
+    /// Hot keys that found `small` full, as a binary min-heap.
+    hot: Vec<u64>,
+}
+
+/// Slots in the hot tier's fixed array.
+const SMALL: usize = 8;
+
+impl Default for MergeQueue {
+    fn default() -> Self {
+        Self {
+            cold: Vec::new(),
+            cold_cursor: 0,
+            small: [EMPTY_KEY; SMALL],
+            small_len: 0,
+            hot: Vec::new(),
+        }
+    }
 }
 
 impl MergeQueue {
@@ -105,6 +125,8 @@ impl MergeQueue {
         self.cold.clear();
         self.cold.reserve(pairs);
         self.hot.clear();
+        self.small = [EMPTY_KEY; SMALL];
+        self.small_len = 0;
         self.cold_cursor = 0;
     }
 
@@ -118,7 +140,12 @@ impl MergeQueue {
     /// Queues a pair a merge created.
     #[inline(always)]
     fn push(&mut self, key: u64) {
-        heappush(&mut self.hot, key);
+        if self.small_len < SMALL {
+            self.small[self.small_len] = key;
+            self.small_len += 1;
+        } else {
+            heappush(&mut self.hot, key);
+        }
     }
 
     /// Sorts the cold tier, so that [`MergeQueue::pop`] can read it front to back. Called once,
@@ -135,13 +162,28 @@ impl MergeQueue {
             .get(self.cold_cursor)
             .copied()
             .unwrap_or(EMPTY_KEY);
-        let hot_key = self.hot.first().copied().unwrap_or(EMPTY_KEY);
+        let s = &self.small;
+        let small_key =
+            (s[0].min(s[1]).min(s[2].min(s[3]))).min(s[4].min(s[5]).min(s[6].min(s[7])));
+        let heap_key = self.hot.first().copied().unwrap_or(EMPTY_KEY);
+        let hot_key = small_key.min(heap_key);
         if cold_key <= hot_key {
             if cold_key == EMPTY_KEY {
                 return None;
             }
             self.cold_cursor += 1;
             Some(cold_key)
+        } else if small_key < heap_key {
+            // Keys are distinct (the low half is the entry index), so exactly one slot matches.
+            let mut at = 0usize;
+            for (index, &key) in s.iter().enumerate() {
+                at |= std::hint::select_unpredictable(key == small_key, index, 0);
+            }
+            let last = self.small_len - 1;
+            self.small[at] = self.small[last];
+            self.small[last] = EMPTY_KEY;
+            self.small_len = last;
+            Some(small_key)
         } else {
             Some(heappop(&mut self.hot))
         }
