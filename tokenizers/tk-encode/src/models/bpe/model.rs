@@ -5,7 +5,7 @@
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
-use crate::models::bpe::merge_multipass::merge_multipass;
+use crate::models::bpe::merge_multipass::{merge_multipass, merge_multipass_cached};
 use crate::models::bpe::merge_refresh::merge_refresh;
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
@@ -65,6 +65,8 @@ pub struct BPE {
     /// How many pre-tokens ahead `tokenize_spans` hashes and prefetches the vocab slot of; 0 off.
     /// A power of two at most `PREFETCH_RING`.
     pub(super) prefetch_distance: usize,
+    /// Multipass keeps pair values in an array instead of looking them up every pass (TK_MPC).
+    pub(super) multipass_cached: bool,
 }
 
 /// Ring of precomputed `(key, hash)` pairs in `tokenize_spans`.
@@ -211,6 +213,10 @@ impl BPE {
         } else if sequence.len() > gate as usize {
             self.convert_refresh(sequence, symbols, &mut queue_scratch.values);
             merge_refresh(&self.tables, symbols, &mut queue_scratch.values);
+        } else if self.multipass_cached {
+            let values = &mut queue_scratch.values;
+            let first_merge = self.convert_multipass_values(sequence, symbols, values);
+            merge_multipass_cached(&self.tables, symbols, values, first_merge);
         } else {
             let first_merge = self.convert_multipass(sequence, symbols);
             merge_multipass(&self.tables, symbols, first_merge);
