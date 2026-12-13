@@ -3252,6 +3252,7 @@ version = "0.1.0-rc.7.dev.0"
 dependencies = [
  "ahash",
  "assert_approx_eq",
+ "base64 0.22.1",
  "bitcannon",
  "daachorse 5.1.0",
  "dary_heap",
