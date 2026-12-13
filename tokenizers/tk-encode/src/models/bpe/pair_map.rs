@@ -1,8 +1,7 @@
 //! Merge lookup for pairs outside the dense grid: a perfect-hash map from a packed
 //! `(left, right)` pair of internal ids to the pair's packed merge value. The `tables` module
 //! documents the value layout.
-use crate::utils::perfect_hash::Mphf;
-use ahash::RandomState;
+use crate::utils::perfect_hash::{Mphf, splitmix64};
 use ptr_hash::PtrHashParams;
 use std::cmp;
 
@@ -24,8 +23,22 @@ struct Slot {
 
 pub struct MphfMap {
     mphf: Mphf,
-    hasher: RandomState,
     entries: Box<[Slot]>,
+    /// Register-blocked Bloom filter over the keys: one u64 per key, three bits set in it.
+    filter: Box<[u64]>,
+    /// `64 - log2(filter.len())`: the hash's top bits pick the filter word.
+    filter_shift: u32,
+}
+
+/// The three filter bits a hash sets, all inside the one word its top bits pick.
+#[inline(always)]
+fn filter_bits(hash: u64) -> u64 {
+    (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63)) | (1u64 << ((hash >> 12) & 63))
+}
+
+#[inline(always)]
+fn pair_hash(key: u64) -> u64 {
+    splitmix64(key)
 }
 
 impl MphfMap {
@@ -34,12 +47,10 @@ impl MphfMap {
             keys.len() == values.len(),
             "Keys and values must be of same lengths"
         );
-        let hasher = RandomState::with_seeds(SEEDS[0], SEEDS[1], SEEDS[2], SEEDS[3]);
-
         // 1. Pre-hash token bytes -> u64 keys using near perfect hash func
         let h_keys: Vec<u64> = keys
             .iter()
-            .map(|(a, b)| hasher.hash_one((*a as u64) << 32 | *b as u64))
+            .map(|(a, b)| pair_hash((*a as u64) << 32 | *b as u64))
             .collect();
 
         // 2. A perfect hash needs distinct keys. Collisions are astronomically unlikely
@@ -72,10 +83,21 @@ impl MphfMap {
             };
         }
 
+        let bits_per_key: usize = std::env::var("TK_BLOOM").ok().map(|v| v.parse().unwrap()).unwrap_or(16);
+        let words = cmp::max((keys.len() * bits_per_key).div_ceil(64).next_power_of_two(), 2);
+        let filter_shift = 64 - words.trailing_zeros();
+        let mut filter = vec![0u64; words];
+        if bits_per_key == 0 {
+            filter.fill(u64::MAX);
+        }
+        for &hash in &h_keys {
+            filter[(hash >> filter_shift) as usize & (words - 1)] |= filter_bits(hash);
+        }
         let new = Self {
             mphf,
-            hasher,
             entries: entries.into_boxed_slice(),
+            filter: filter.into_boxed_slice(),
+            filter_shift,
         };
 
         for (k, v) in keys.iter().zip(values) {
@@ -105,7 +127,14 @@ impl MphfMap {
     #[inline]
     // from the key pair, returns the rank, the flags and the new id.
     pub fn get(&self, key: u64) -> u64 {
-        let slot = self.mphf.index(&self.hasher.hash_one(key));
+        let hash = pair_hash(key);
+        let bits = filter_bits(hash);
+        // SAFETY: the shift leaves log2(filter.len()) bits; the mask keeps a 1-word filter in range.
+        let word = unsafe { *self.filter.get_unchecked((hash >> self.filter_shift) as usize & (self.filter.len() - 1)) };
+        if word & bits != bits {
+            return u64::MAX;
+        }
+        let slot = self.mphf.index(&hash);
         let e = &self.entries[slot];
         if e.key == key { e.val } else { u64::MAX }
     }
