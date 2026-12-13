@@ -169,6 +169,10 @@ fn heappush(heap: &mut Vec<u64>, key: u64) {
 }
 
 /// Removes and returns the smallest key. The heap must not be empty.
+///
+/// Floyd's bottom-up form: walk the hole down to a leaf along the smaller child, chosen without
+/// a branch, then sift the tail key up from there. The tail came from the bottom, so it rarely
+/// climbs far, and the descent has no data-dependent exit to mispredict.
 #[inline(always)]
 fn heappop(heap: &mut Vec<u64>) -> u64 {
     let top = heap[0];
@@ -177,25 +181,32 @@ fn heappop(heap: &mut Vec<u64>) -> u64 {
     if len == 0 {
         return top;
     }
-    let mut hole = 0usize;
-    loop {
-        let left_child = 2 * hole + 1;
-        if left_child >= len {
-            break;
+    let h = heap.as_mut_ptr();
+    // SAFETY: every index read or written below is < len: `child + 1 < len` guards the pair
+    // read, `child < len` the lone last child, and parents of a valid index are valid.
+    unsafe {
+        let mut hole = 0usize;
+        let mut child = 1usize;
+        while child + 1 < len {
+            let pick = child + (*h.add(child + 1) < *h.add(child)) as usize;
+            *h.add(hole) = *h.add(pick);
+            hole = pick;
+            child = 2 * hole + 1;
         }
-        let right_child = left_child + 1;
-        let child = if right_child < len && heap[right_child] < heap[left_child] {
-            right_child
-        } else {
-            left_child
-        };
-        if heap[child] >= tail {
-            break;
+        if child < len {
+            *h.add(hole) = *h.add(child);
+            hole = child;
         }
-        heap[hole] = heap[child];
-        hole = child;
+        while hole > 0 {
+            let parent = (hole - 1) / 2;
+            if *h.add(parent) <= tail {
+                break;
+            }
+            *h.add(hole) = *h.add(parent);
+            hole = parent;
+        }
+        *h.add(hole) = tail;
     }
-    heap[hole] = tail;
     top
 }
 
