@@ -11,7 +11,6 @@ pub(crate) use unrolled_regex::DEEPSEEK_PATTERNS;
 pub(crate) use unrolled_regex::{Grammar, is_deepseek, recognize};
 
 pub(crate) mod byte_level;
-pub(crate) mod huge_table;
 pub(crate) mod padding;
 pub(crate) mod perfect_hash;
 pub(crate) mod search;
