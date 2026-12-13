@@ -127,14 +127,10 @@ impl BertNormalizer {
     }
 }
 
-impl pipeline::Normalize for BertNormalizer {
-    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
-
-        if self.is_noop(input, strip_accents) {
-            return Ok(input.into());
-        }
-
+impl BertNormalizer {
+    /// The whole pipeline over `input`, a character at a time: clean, space out Chinese, then
+    /// (per config) NFD, drop nonspacing marks, lowercase. Appends to `out`.
+    fn normalize_chars(&self, input: &str, strip_accents: bool, out: &mut String) {
         let cleaned = input
             .chars()
             .filter(|&c| !(self.clean_text && clean_text_removes(c)))
@@ -154,18 +150,69 @@ impl pipeline::Normalize for BertNormalizer {
 
         // `.nfd()` changes the iterator's type, so the stage toggles can't be
         // plain `if`s mid-chain: each config combination gets its own
-        // statically-typed chain, all funneled into one pre-sized String.
-        let mut normalized = String::with_capacity(input.len());
+        // statically-typed chain.
         match (strip_accents, self.lowercase) {
-            (true, true) => normalized.extend(
+            (true, true) => out.extend(
                 cleaned
                     .nfd()
                     .filter(|c| !c.is_mark_nonspacing())
                     .flat_map(char::to_lowercase),
             ),
-            (true, false) => normalized.extend(cleaned.nfd().filter(|c| !c.is_mark_nonspacing())),
-            (false, true) => normalized.extend(cleaned.flat_map(char::to_lowercase)),
-            (false, false) => normalized.extend(cleaned),
+            (true, false) => out.extend(cleaned.nfd().filter(|c| !c.is_mark_nonspacing())),
+            (false, true) => out.extend(cleaned.flat_map(char::to_lowercase)),
+            (false, false) => out.extend(cleaned),
+        }
+    }
+}
+
+impl pipeline::Normalize for BertNormalizer {
+    /// [`BertNormalizer::normalize_chars`] over the whole input, with ASCII taken out of it.
+    ///
+    /// Every stage is per character except NFD, which reorders each run of combining marks
+    /// (non-starters) between two starters. An ASCII character that survives cleaning is a starter
+    /// that every stage maps to one ASCII byte, so the input is cut at those characters: they are
+    /// mapped directly, and only the text between them goes through the character pipeline. That
+    /// is exact because no reordering crosses a starter. An ASCII control that cleaning *removes*
+    /// does not cut: it is gone before NFD, so the marks on either side of it are one run there,
+    /// and it stays inside the piece for the character pipeline to drop.
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
+        let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
+
+        if self.is_noop(input, strip_accents) {
+            return Ok(input.into());
+        }
+
+        let mut normalized = String::with_capacity(input.len());
+        // SAFETY (of the `as_mut_vec` pushes below): only ASCII bytes are pushed, so `normalized`
+        // stays UTF-8.
+        let bytes = input.as_bytes();
+        let mut piece_start: Option<usize> = None;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if !byte.is_ascii() {
+                piece_start.get_or_insert(i);
+                continue;
+            }
+            let ch = byte as char;
+            if self.clean_text && clean_text_removes(ch) {
+                // Left where it is: inside a piece the character pipeline drops it, outside one
+                // there is nothing to drop it from.
+                continue;
+            }
+            if let Some(start) = piece_start.take() {
+                self.normalize_chars(&input[start..i], strip_accents, &mut normalized);
+            }
+            let mut out = if self.clean_text {
+                clean_text_map(ch) as u8
+            } else {
+                byte
+            };
+            if self.lowercase {
+                out = out.to_ascii_lowercase();
+            }
+            unsafe { normalized.as_mut_vec().push(out) };
+        }
+        if let Some(start) = piece_start {
+            self.normalize_chars(&input[start..], strip_accents, &mut normalized);
         }
 
         Ok(Cow::Owned(normalized))
@@ -201,6 +248,46 @@ mod tests {
     /// removed it, so it still encodes exactly what the two implementations agreed on.
     ///
     /// If this fires, print the pairs in the loop below and diff them to find the cell that moved.
+    /// The ASCII fast path against the character pipeline run over the whole input, which is
+    /// what `normalize` did before it, on random strings that put ASCII (kept and removed) between
+    /// combining marks of different classes, spacing marks included.
+    #[test]
+    fn ascii_fast_path_matches_the_character_pipeline() {
+        use rand::{RngExt, SeedableRng};
+        let pool: Vec<char> = "aZ \t\n\r\u{0}\u{7}\u{b}\u{7f}\u{301}\u{316}\u{327}\u{1d165}\u{1d16d}\u{93f}éÉ中ǅİß\u{fffd}\u{a0}\u{3000}"
+            .chars()
+            .collect();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        for clean_text in [true, false] {
+            for handle_chinese_chars in [true, false] {
+                for strip_accents in [None, Some(true), Some(false)] {
+                    for lowercase in [true, false] {
+                        let n = BertNormalizer::new(
+                            clean_text,
+                            handle_chinese_chars,
+                            strip_accents,
+                            lowercase,
+                        );
+                        let strip = strip_accents.unwrap_or(lowercase);
+                        for _ in 0..2_000 {
+                            let len = rng.random_range(0..10);
+                            let input: String = (0..len)
+                                .map(|_| pool[rng.random_range(0..pool.len())])
+                                .collect();
+                            let mut expected = String::new();
+                            n.normalize_chars(&input, strip, &mut expected);
+                            assert_eq!(
+                                pipeline::Normalize::normalize(&n, &input).unwrap(),
+                                expected,
+                                "{n:?} {input:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn pipeline_bert_sweep_digest() {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
