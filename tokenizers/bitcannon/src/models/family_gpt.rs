@@ -90,7 +90,28 @@ pub(crate) fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, code: u8) -
 /// apostrophe, whose predecessor is a letter, so it is already a run start in `st`.
 ///
 /// Returns `(opens, inner)` for this block; `carry` takes whatever landed past the edge.
+///
+/// Most blocks hold no opening apostrophe and nothing carried in: that check is inlined into the
+/// block loop, so only the blocks that need the scalar walk pay for a call, and for the
+/// caller-saved registers it clobbers.
+#[inline(always)]
 pub(crate) fn contractions(
+    text: &[u8],
+    st: u64,
+    apo: u64,
+    base: usize,
+    ntext: usize,
+    ci: bool,
+    carry: &mut (u64, u64),
+) -> (u64, u64) {
+    if st & apo == 0 && *carry == (0, 0) {
+        return (0, 0);
+    }
+    contractions_walk(text, st, apo, base, ntext, ci, carry)
+}
+
+#[inline(never)]
+fn contractions_walk(
     text: &[u8],
     st: u64,
     apo: u64,

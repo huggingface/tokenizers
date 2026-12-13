@@ -67,8 +67,14 @@ fn cjk_bits(w: &[u8; 66]) -> u64 {
 }
 
 /// Bit-planes 0..=3 of `lut.code[tag & 63]` for every tag of the block: the portable kernel's
-/// wide-LUT loop, done as four `vpshufb` (one per 16-entry quarter of the table, picked by
-/// compares) and one shift + `vpmovmskb` per plane.
+/// wide-LUT loop, done as four `vpshufb` and one shift + `vpmovmskb` per plane.
+///
+/// `vpshufb` reads only the low nibble of an index, and yields 0 when its bit 7 is set. With
+/// quarter `j` of the table at `T_j`, index `x + 0x70 - 16j` is valid exactly when
+/// `x < 16(j + 1)`, so XOR-ing the lookups of `T_j ^ T_{j+1}` (and of `T_3`) telescopes to
+/// `T_k` for `x` in quarter `k`. That is 4 shuffles, 4 adds and 3 XORs, every one a single
+/// µop on any vector port, where picking quarters with `vpblendvb` costs 2-3 µops a blend on
+/// Intel.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn planes(t: &[u8; 64], code: &[u8; 64]) -> [u64; 4] {
@@ -80,23 +86,21 @@ fn planes(t: &[u8; 64], code: &[u8; 64]) -> [u64; 4] {
         _mm256_setr_epi64x(q(0), q(1), q(0), q(1))
     };
     let (q0, q1, q2, q3) = (quarter(0), quarter(1), quarter(2), quarter(3));
+    let d = [
+        _mm256_xor_si256(q0, q1),
+        _mm256_xor_si256(q1, q2),
+        _mm256_xor_si256(q2, q3),
+        q3,
+    ];
     let codes = |at: usize| {
         let x = _mm256_and_si256(load32(t, at), _mm256_set1_epi8(0x3F));
-        let mut r = _mm256_shuffle_epi8(q0, x);
-        r = _mm256_blendv_epi8(
-            r,
-            _mm256_shuffle_epi8(q1, x),
-            _mm256_cmpgt_epi8(x, _mm256_set1_epi8(15)),
-        );
-        r = _mm256_blendv_epi8(
-            r,
-            _mm256_shuffle_epi8(q2, x),
-            _mm256_cmpgt_epi8(x, _mm256_set1_epi8(31)),
-        );
-        _mm256_blendv_epi8(
-            r,
-            _mm256_shuffle_epi8(q3, x),
-            _mm256_cmpgt_epi8(x, _mm256_set1_epi8(47)),
+        let look = |j: usize| {
+            let idx = _mm256_add_epi8(x, _mm256_set1_epi8((0x70 - 16 * j) as i8));
+            _mm256_shuffle_epi8(d[j], idx)
+        };
+        _mm256_xor_si256(
+            _mm256_xor_si256(look(0), look(1)),
+            _mm256_xor_si256(look(2), look(3)),
         )
     };
     let (a, b) = (codes(0), codes(32));

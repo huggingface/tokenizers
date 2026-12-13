@@ -104,10 +104,18 @@ pub(crate) fn any64_portable(text: &[u8], base: usize, b: u8) -> bool {
 /// block, zero-padded at the end of the input. Same predicate as [`crate::is_cjk_at`].
 #[inline(always)]
 fn cjk_leads(text: &[u8], base: usize, kernel: impl FnOnce(&[u8; 66]) -> u64) -> u64 {
-    let mut w = [0u8; 66];
-    let end = text.len().min(base + 66);
-    w[..end - base].copy_from_slice(&text[base..end]);
-    let leads = kernel(&w);
+    // Borrow the window in place when the input holds it all: copying it out costs a `memcpy`
+    // call (variable length), and loads that then stall on store forwarding.
+    // One kernel call site, so the kernel is inlined once.
+    let mut tail = [0u8; 66];
+    let w: &[u8; 66] = match text.get(base..base + 66) {
+        Some(w) => w.try_into().unwrap(),
+        None => {
+            tail[..text.len() - base].copy_from_slice(&text[base..]);
+            &tail
+        }
+    };
+    let leads = kernel(w);
     // `is_cjk_at` needs all three bytes in the input; refuse a truncated tail.
     let lim = text.len().saturating_sub(base + 2);
     if lim < 64 {
