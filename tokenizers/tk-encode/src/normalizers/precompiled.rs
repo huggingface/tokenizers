@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use crate::pipeline;
 use crate::tokenizer::Result;
@@ -22,7 +23,16 @@ struct CharsMap {
     /// common case of running text is a table read instead of a trie walk.
     /// Boxed: inline, it would make every `Normalizer` variant 1.5 KB.
     ascii: Box<[Option<(u32, u32)>; 128]>,
+    /// [`Self::transform`] of the non-ASCII BMP characters, worked out a page of [`PAGE`]
+    /// characters at a time, the first time one of them is looked up: [`Self::transform_bmp`].
+    bmp: Box<[OnceLock<Box<BmpPage>>]>,
 }
+
+/// Characters per page of [`CharsMap::bmp`].
+const PAGE: usize = 64;
+
+/// [`CharsMap::transform`] of each character of one page, as a range of `normalized`.
+type BmpPage = [Option<(u32, u32)>; PAGE];
 
 impl CharsMap {
     /// `[trie size in bytes: u32 LE][trie units: u32 LE...][replacement strings]`.
@@ -41,6 +51,7 @@ impl CharsMap {
             trie,
             normalized: normalized.into(),
             ascii: Box::new([None; 128]),
+            bmp: (0..0x10000 / PAGE).map(|_| OnceLock::new()).collect(),
         };
         let base = map.normalized.as_ptr() as usize;
         let ascii: [Option<(u32, u32)>; 128] = std::array::from_fn(|byte| {
@@ -58,6 +69,26 @@ impl CharsMap {
     fn transform_ascii(&self, byte: u8) -> Option<&str> {
         let (start, end) = self.ascii[byte as usize]?;
         // In bounds and on character boundaries: it was sliced out of `normalized` at parse.
+        self.normalized.get(start as usize..end as usize)
+    }
+
+    /// [`Self::transform`] of the single non-ASCII BMP character `c`.
+    #[inline]
+    fn transform_bmp(&self, c: char) -> Option<&str> {
+        let code = c as usize;
+        debug_assert!((0x80..0x10000).contains(&code));
+        let page = self.bmp[code / PAGE].get_or_init(|| {
+            let base = self.normalized.as_ptr() as usize;
+            let first = code / PAGE * PAGE;
+            Box::new(std::array::from_fn(|i| {
+                // Surrogates are not characters: their slots are never read.
+                let c = char::from_u32((first + i) as u32)?;
+                let found = self.transform(c.encode_utf8(&mut [0; 4]))?;
+                let start = found.as_ptr() as usize - base;
+                Some((start as u32, (start + found.len()) as u32))
+            }))
+        });
+        let (start, end) = page[code % PAGE]?;
         self.normalized.get(start as usize..end as usize)
     }
 
@@ -102,6 +133,70 @@ impl CharsMap {
     }
 }
 
+/// Whether `c` is one of the characters between any two of which UAX #29 always puts a grapheme
+/// boundary, whatever comes before or after them.
+///
+/// Those are the characters of `Grapheme_Cluster_Break` *Other*. Every rule that forbids a break
+/// needs another class on one side of it: `Extend`, `ZWJ` and `SpacingMark` after (GB9, GB9a),
+/// `Prepend` before (GB9b), the Hangul jamo and syllables (GB6-GB8), a pair of regional
+/// indicators (GB12, GB13), a `ZWJ` before an emoji (GB11), a virama before a consonant (GB9c,
+/// whose virama is `Extend`). `unicode_segmentation` keeps the property to itself, so it is
+/// read off the segmenter: `c` must break from `a` on both sides and from itself, keep a following
+/// combining mark (which `Control`, `CR` and `LF` do not), and break after an emoji `ZWJ` (which
+/// an emoji does not). That is *Other*, the `LV` and `LVT` syllables and no other class, and two
+/// syllables or a syllable and an *Other* always break too: the rules that join a syllable need a
+/// jamo, which breaks from itself.
+///
+/// Answered for the BMP, a character at a time the first time it is asked about (probing costs a
+/// few thousand instructions, and a page of CJK ideographs is mostly characters a text never
+/// uses), and remembered for the process in two bits a character: known, and the answer. The
+/// answer depends on the character alone, so threads racing to fill a slot store the same bits.
+fn always_breaks(c: char) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const KNOWN: u64 = 0b01;
+    const BREAKS: u64 = 0b10;
+    static SLOTS: [AtomicU64; 0x10000 / 32] = [const { AtomicU64::new(0) }; 0x10000 / 32];
+    let code = c as usize;
+    let Some(slot) = SLOTS.get(code / 32) else {
+        return false;
+    };
+    let shift = code % 32 * 2;
+    let bits = slot.load(Ordering::Relaxed) >> shift;
+    if bits & KNOWN != 0 {
+        return bits & BREAKS != 0;
+    }
+    let breaks = probe_always_breaks(c);
+    slot.fetch_or(
+        (KNOWN | if breaks { BREAKS } else { 0 }) << shift,
+        Ordering::Relaxed,
+    );
+    breaks
+}
+
+/// [`always_breaks`], read off the segmenter. One string holds the four probes: `a c a`, `c c`,
+/// `c` and a combining mark, and an emoji `ZWJ` before `c`, each starting where the one before
+/// ends, or at a boundary the rules give whatever `c` is (an emoji after a mark).
+#[cold]
+fn probe_always_breaks(c: char) -> bool {
+    let mut buf = [0; 4];
+    let c = &*c.encode_utf8(&mut buf);
+    let mut probe = String::new();
+    let mut starts = [0; 8];
+    for (start, part) in
+        starts
+            .iter_mut()
+            .zip(["a", c, "a", c, c, "\u{301}", "\u{1F600}\u{200D}", c])
+    {
+        *start = probe.len();
+        probe.push_str(part);
+    }
+    // The graphemes *Other* gives: `a|c|a|c|c◌́|😀‍|c`.
+    let expected = [
+        starts[0], starts[1], starts[2], starts[3], starts[4], starts[6], starts[7],
+    ];
+    probe.grapheme_indices(true).map(|(at, _)| at).eq(expected)
+}
+
 /// The `Precompiled` normalizer, together with the `precompiled_charsmap` bytes it was parsed from.
 ///
 /// The bytes are kept because they are this normalizer's whole configuration: a writer needs them
@@ -136,26 +231,56 @@ impl pipeline::Normalize for PrecompiledNormalizer {
     /// is looked up on its own. A replaced piece is swapped for its replacement, everything else is
     /// kept, and the input comes back borrowed when nothing was replaced.
     ///
-    /// Segmenting into graphemes is the expensive part, and most of it can be skipped: between two
+    /// Segmenting into graphemes is the expensive part, and most of it can be skipped. Between two
     /// ASCII characters there is always a grapheme boundary, except inside `\r\n` (UAX #29: every
-    /// other rule that forbids a break needs a non-ASCII character on one side). So the input is cut
-    /// at those guaranteed boundaries. A one-byte piece is a single ASCII grapheme, answered from a
-    /// table; only the pieces with a non-ASCII character (or a `\r\n`) are segmented, and
-    /// segmenting such a piece on its own gives what segmenting the whole input would, since both
-    /// of its ends are boundaries and no rule looks back across an ASCII character.
+    /// other rule that forbids a break needs a non-ASCII character on one side), and between two
+    /// characters of [`always_breaks`] there is one too. So the input is cut at those guaranteed
+    /// boundaries. A piece of one character is a grapheme of one character, answered from a
+    /// table; only longer pieces are segmented, and segmenting such a piece on its own gives what
+    /// segmenting the whole input would, since both of its ends are boundaries and no rule looks
+    /// back across one.
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         let map = &self.parsed;
         let bytes = input.as_bytes();
         let mut edits = Edits::new(input);
 
-        let guaranteed_boundary = |i: usize| {
-            let (before, after) = (bytes[i - 1], bytes[i]);
-            before.is_ascii() && after.is_ascii() && !(before == b'\r' && after == b'\n')
+        // Printable ASCII and the space are `Grapheme_Cluster_Break` *Other*, like the characters
+        // of `always_breaks`.
+        let ascii_breaks = |byte: u8| (b' '..=b'~').contains(&byte);
+        let char_breaks = |at: usize| {
+            input[at..]
+                .chars()
+                .next()
+                .is_some_and(|c| (c as u32) < 0x10000 && always_breaks(c))
         };
+        // Whether the last non-ASCII character the loop has looked at is one of those: when a
+        // non-ASCII byte comes right before `end`, it is the character that ends there.
+        let mut last_breaks = !bytes.first().is_some_and(u8::is_ascii) && char_breaks(0);
         let mut start = 0;
         for end in 1..=bytes.len() {
-            if end < bytes.len() && !guaranteed_boundary(end) {
-                continue;
+            if end < bytes.len() {
+                let (before, after) = (bytes[end - 1], bytes[end]);
+                let boundary = if after.is_ascii() {
+                    if before.is_ascii() {
+                        !(before == b'\r' && after == b'\n')
+                    } else {
+                        last_breaks && ascii_breaks(after)
+                    }
+                } else if input.is_char_boundary(end) {
+                    let before_breaks = if before.is_ascii() {
+                        ascii_breaks(before)
+                    } else {
+                        last_breaks
+                    };
+                    last_breaks = char_breaks(end);
+                    before_breaks && last_breaks
+                } else {
+                    // Inside a character.
+                    false
+                };
+                if !boundary {
+                    continue;
+                }
             }
             if end - start == 1 {
                 // A one-byte piece is one ASCII character: non-ASCII characters are longer.
@@ -163,11 +288,30 @@ impl pipeline::Normalize for PrecompiledNormalizer {
                     edits.replace(start, end, replacement);
                 }
             } else {
-                normalize_graphemes(map, &input[start..end], start, &mut edits);
+                self.normalize_piece(&input[start..end], start, &mut edits);
             }
             start = end;
         }
         Ok(edits.finish())
+    }
+}
+
+impl PrecompiledNormalizer {
+    /// One piece between two guaranteed boundaries, longer than a byte, which starts at `offset`
+    /// in the input. A piece of one character is one grapheme of one character, answered from
+    /// the map's table.
+    fn normalize_piece(&self, piece: &str, offset: usize, edits: &mut Edits) {
+        let map = &self.parsed;
+        let mut chars = piece.chars();
+        if let (Some(c), None) = (chars.next(), chars.next())
+            && (c as u32) < 0x10000
+        {
+            if let Some(replacement) = map.transform_bmp(c) {
+                edits.replace(offset, offset + piece.len(), replacement);
+            }
+            return;
+        }
+        normalize_graphemes(map, piece, offset, edits);
     }
 }
 
@@ -368,6 +512,115 @@ mod tests {
                 .map(|_| pool[rng.random_range(0..pool.len())])
                 .collect();
             check(&input);
+        }
+    }
+
+    /// The characters `always_breaks` picks out must break from one another whatever comes before
+    /// the first and after the second: every BMP character of them against representatives of the
+    /// classes it can meet (Other, the Hangul syllables, emoji, an Indic consonant a virama can join),
+    /// after each kind of character that can join what follows it, and a random sample of pairs.
+    #[test]
+    fn always_breaks_characters_break_from_one_another() {
+        use rand::{RngExt, SeedableRng};
+
+        let breaking: Vec<char> = (0x80..0x10000u32)
+            .filter_map(char::from_u32)
+            .filter(|&c| always_breaks(c))
+            .collect();
+        assert!(breaking.len() > 40_000, "{}", breaking.len());
+        // (Not `©`, an emoji: an emoji `ZWJ` before it joins it.)
+        for c in ['a', ' ', 'Ж', '中', '가', '각', 'क', 'ก', 'ア', 'ﾀ'] {
+            assert!(c.is_ascii() || always_breaks(c), "{c:?}");
+        }
+        // Not *Other*: these join their neighbours, or are controls (and `©`, an emoji, is left out).
+        for c in [
+            '©', '\u{301}', '\u{200d}', '\u{93e}', '\u{600}', '\u{1100}', '\u{1161}', '\u{11a8}',
+            '\u{85}', '\u{e33}', '\u{94d}',
+        ] {
+            assert!(!always_breaks(c), "{c:?}");
+        }
+        let befores = [
+            "",
+            "a",
+            "\u{301}",
+            "\u{200d}",
+            "\u{1F600}\u{200d}",
+            "क\u{94d}",
+            "\u{1F1EB}",
+            "\u{600}",
+            "\u{1100}",
+            "\u{1161}",
+            "\r",
+        ];
+        let afters = ["", "a", "\u{301}", "\u{93e}", "\u{1161}", "\u{11a8}"];
+        let partners = ['a', 'Ж', '中', '가', '각', '©', 'क', 'ก', '\u{a0}'];
+        let mut input = String::new();
+        let mut check = |first: char, second: char, before: &str, after: &str| {
+            input.clear();
+            input.push_str(before);
+            input.push(first);
+            let at = input.len();
+            input.push(second);
+            input.push_str(after);
+            assert!(
+                input.grapheme_indices(true).any(|(i, _)| i == at),
+                "no break in {input:?} at {at}"
+            );
+        };
+        for &c in &breaking {
+            for &p in &partners {
+                for before in befores {
+                    check(c, p, before, "");
+                    check(p, c, before, "");
+                }
+                for after in afters {
+                    check(c, p, "", after);
+                    check(p, c, "", after);
+                }
+            }
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(29);
+        for _ in 0..300_000 {
+            let first = breaking[rng.random_range(0..breaking.len())];
+            let second = breaking[rng.random_range(0..breaking.len())];
+            let before = befores[rng.random_range(0..befores.len())];
+            let after = afters[rng.random_range(0..afters.len())];
+            check(first, second, before, after);
+        }
+    }
+
+    /// Every BMP character, alone and among neighbours that a grapheme can join it to or that the
+    /// map rewrites, normalized with the guaranteed-boundary cuts and the per-character table
+    /// against the uncut grapheme walk.
+    #[test]
+    fn normalize_matches_the_grapheme_walk_on_the_whole_bmp() {
+        use crate::pipeline::Normalize;
+
+        let Some(charsmap) = real_charsmap() else {
+            eprintln!("skipped: run `make data` for the albert fixture");
+            return;
+        };
+        let ours = PrecompiledNormalizer::from_charsmap(&charsmap).unwrap();
+        let mut input = String::new();
+        for c in (0x80..0x10000u32).filter_map(char::from_u32) {
+            for (before, after) in [
+                ("", ""),
+                ("a", "b"),
+                ("", "\u{301}"),
+                ("Ａ", "ﬁ"),
+                ("x\u{94d}", "\u{93e}"),
+                ("\u{1F600}\u{200d}", "\r\n"),
+                ("\u{1100}", "\u{1161}"),
+            ] {
+                input.clear();
+                input.push_str(before);
+                input.push(c);
+                input.push(c);
+                input.push_str(after);
+                let mut edits = Edits::new(&input);
+                normalize_graphemes(&ours.parsed, &input, 0, &mut edits);
+                assert_eq!(ours.normalize(&input).unwrap(), edits.finish(), "{input:?}");
+            }
         }
     }
 
