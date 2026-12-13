@@ -63,6 +63,7 @@ impl Literal {
 /// `text[base + i..][..needle.len()] == needle`, so the last `needle.len() - 1` bits of the block
 /// depend on bytes past it — the shift-and simply reads them from `text`, which is why this takes
 /// the whole slice rather than a block.
+#[inline(always)]
 fn match_bits(text: &[u8], needle: &[u8], base: usize) -> u64 {
     let last = text.len().saturating_sub(needle.len() - 1); // one past the last possible start
     let room = last.saturating_sub(base).min(64);
@@ -90,14 +91,14 @@ fn match_bits(text: &[u8], needle: &[u8], base: usize) -> u64 {
 
 /// Cheap "is `b` in this block at all", the gate in front of [`match_bits`]. Answers `true` on a
 /// ragged tail -- it may only ever be pessimistic, never miss.
-#[inline]
+#[inline(always)]
 fn any_bits(text: &[u8], base: usize, b: u8) -> bool {
     base + 64 > text.len() || crate::simd::any64(text, base, b)
 }
 
 /// `text[base..base + 64] == b`, as a bitmap. Falls back to a byte loop on a ragged tail, which is
 /// correct everywhere and only pays on the last block.
-#[inline]
+#[inline(always)]
 fn eq_bits(text: &[u8], base: usize, b: u8) -> u64 {
     if base + 64 <= text.len() {
         return crate::simd::eq64(text, base, b);
@@ -135,16 +136,33 @@ impl Iterator for Matches<'_> {
                     return Some(at);
                 }
             }
-            if self.next_block >= self.text.len() {
+            // the block scan runs in the widest ISA copy, so the kernels inline into it
+            if !crate::isa::widest(
+                #[inline(always)]
+                || self.refill(),
+            ) {
                 return None;
             }
+        }
+    }
+}
+
+impl Matches<'_> {
+    /// Advance block by block to the next one holding a match; `false` at the end of the text.
+    #[inline(always)]
+    fn refill(&mut self) -> bool {
+        while self.next_block < self.text.len() {
             self.base = self.next_block;
             self.next_block += 64;
             // A match can only start where `needle[0]` is, so a block without it needs no bitmap.
             if any_bits(self.text, self.base, self.needle[0]) {
                 self.word = match_bits(self.text, self.needle, self.base);
+                if self.word != 0 {
+                    return true;
+                }
             }
         }
+        false
     }
 }
 

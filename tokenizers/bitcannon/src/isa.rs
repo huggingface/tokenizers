@@ -34,6 +34,24 @@ pub(crate) fn widest<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Proof that this CPU runs AVX2: the only way to get one is [`v3`], after detection (or for free
+/// when the build already targets AVX2). The explicit AVX2 kernels in [`crate::simd`] take it,
+/// so they cannot be reached on a CPU that lacks the instructions.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+pub(crate) struct V3(());
+
+/// A [`V3`] token if this CPU runs x86-64-v3 code and `BITCANNON_ISA` does not ask for the
+/// baseline. One relaxed load once detected.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn v3() -> Option<V3> {
+    #[cfg(target_feature = "avx2")]
+    return Some(V3(()));
+    #[cfg(not(target_feature = "avx2"))]
+    x86::has_v3().then_some(V3(()))
+}
+
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 pub(crate) mod x86 {
     use std::sync::atomic::{AtomicU8, Ordering};

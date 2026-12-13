@@ -20,6 +20,9 @@
 //! Byte-exact with [`crate::build_block_scalar`] (`tests::build64_matches_scalar`).
 use crate::{AUX_CJK, AUX_NONE, AUX_SLASH, Blk, Lut, lead_run};
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// One full block of `s` starting at `base`. The single bounds check every kernel pays.
 #[inline(always)]
 fn block(s: &[u8], base: usize) -> &[u8; 64] {
@@ -80,7 +83,7 @@ fn fill(x: u64, cont: u64, carry: bool) -> u64 {
 
 /// 64 bytes of `text[base..]` compared against `b`, as a bitmap.
 #[inline]
-pub(crate) fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
+pub(crate) fn eq64_portable(text: &[u8], base: usize, b: u8) -> u64 {
     let c = block(text, base);
     bits(|i| c[i] == b)
 }
@@ -88,7 +91,7 @@ pub(crate) fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
 /// Is `b` anywhere in `text[base..base + 64]`? An OR-reduction of the compares: the gate in front of
 /// [`eq64`], cheaper than the full pack.
 #[inline]
-pub(crate) fn any64(text: &[u8], base: usize, b: u8) -> bool {
+pub(crate) fn any64_portable(text: &[u8], base: usize, b: u8) -> bool {
     block(text, base)
         .iter()
         .fold(0u8, |a, &x| a | u8::from(x == b))
@@ -100,18 +103,11 @@ pub(crate) fn any64(text: &[u8], base: usize, b: u8) -> bool {
 /// E9 BE [80-A5]. A lane reads two bytes past itself, so the window runs two bytes into the next
 /// block, zero-padded at the end of the input. Same predicate as [`crate::is_cjk_at`].
 #[inline(always)]
-fn cjk_leads(text: &[u8], base: usize) -> u64 {
+fn cjk_leads(text: &[u8], base: usize, kernel: impl FnOnce(&[u8; 66]) -> u64) -> u64 {
     let mut w = [0u8; 66];
     let end = text.len().min(base + 66);
     w[..end - base].copy_from_slice(&text[base..end]);
-    let leads = bits(|i| {
-        let (b0, b1, b2) = (w[i], w[i + 1], w[i + 2]);
-        let kana = b0 == 0xE3 && b1.wrapping_sub(0x81) <= 2;
-        let e4 = b0 == 0xE4 && b1 >= 0xB8;
-        let mid = b0.wrapping_sub(0xE5) <= 3;
-        let e9 = b0 == 0xE9 && (b1 < 0xBE || (b1 == 0xBE && b2 <= 0xA5));
-        kana | e4 | mid | e9
-    });
+    let leads = kernel(&w);
     // `is_cjk_at` needs all three bytes in the input; refuse a truncated tail.
     let lim = text.len().saturating_sub(base + 2);
     if lim < 64 {
@@ -121,11 +117,59 @@ fn cjk_leads(text: &[u8], base: usize) -> u64 {
     }
 }
 
+/// The CJK predicate at each of the 64 leads of a [`cjk_leads`] window, in portable Rust.
+#[inline(always)]
+fn cjk_bits_portable(w: &[u8; 66]) -> u64 {
+    bits(|i| {
+        let (b0, b1, b2) = (w[i], w[i + 1], w[i + 2]);
+        let kana = b0 == 0xE3 && b1.wrapping_sub(0x81) <= 2;
+        let e4 = b0 == 0xE4 && b1 >= 0xB8;
+        let mid = b0.wrapping_sub(0xE5) <= 3;
+        let e9 = b0 == 0xE9 && (b1 < 0xBE || (b1 == 0xBE && b2 <= 0xA5));
+        kana | e4 | mid | e9
+    })
+}
+
 /// Build one **full** 64-byte block. `cur_code`/`cur_aux` describe the char open before it, so a
 /// block opening mid-char keeps inheriting its lead's class. Returns the block's last filled code.
-/// Byte-exact with [`crate::build_block_scalar`].
+/// Byte-exact with [`crate::build_block_scalar`]. Runs the AVX2 kernel when this CPU has it.
 #[inline(always)]
 pub(crate) fn build64<const AUX: u8, const P3: bool>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    lut: &Lut,
+    cur_code: u8,
+    cur_aux: bool,
+) -> (Blk, u8) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v) = crate::isa::v3() {
+        return avx2::build64::<AUX, P3>(v, text, tags, base, lut, cur_code, cur_aux);
+    }
+    build64_portable::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
+}
+
+/// 64 bytes of `text[base..]` compared against `b`, as a bitmap.
+#[inline(always)]
+pub(crate) fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v) = crate::isa::v3() {
+        return avx2::eq64(v, text, base, b);
+    }
+    eq64_portable(text, base, b)
+}
+
+/// Is `b` anywhere in `text[base..base + 64]`? Always the portable OR-reduction: compare + OR is
+/// what LLVM vectorizes well on its own, and inside the AVX2 copy it beats an explicit kernel
+/// that has to re-check the ISA token every block.
+#[inline(always)]
+pub(crate) fn any64(text: &[u8], base: usize, b: u8) -> bool {
+    any64_portable(text, base, b)
+}
+
+/// [`build64`] in portable Rust.
+#[inline(always)]
+pub(crate) fn build64_portable<const AUX: u8, const P3: bool>(
     text: &[u8],
     tags: &[u8],
     base: usize,
@@ -147,6 +191,30 @@ pub(crate) fn build64<const AUX: u8, const P3: bool>(
             *rk |= (acc >> (8 * k) & 0xFF) << (8 * w);
         }
     }
+    finish::<AUX, P3>(
+        text,
+        base,
+        r,
+        cur_code,
+        cur_aux,
+        || eq64_portable(text, base, b'/'),
+        cjk_bits_portable,
+    )
+}
+
+/// Everything after the table lookup, shared by both builders: `r[k]` is bit `k` of every lane's
+/// unfilled code; `slash` is the block's `/` bitmap, computed only for [`AUX_SLASH`]; `cjk` is the
+/// CJK predicate over a [`cjk_leads`] window, run only for [`AUX_CJK`] blocks with a lead byte.
+#[inline(always)]
+fn finish<const AUX: u8, const P3: bool>(
+    text: &[u8],
+    base: usize,
+    r: [u64; 4],
+    cur_code: u8,
+    cur_aux: bool,
+    slash: impl FnOnce() -> u64,
+    cjk: impl FnOnce(&[u8; 66]) -> u64,
+) -> (Blk, u8) {
     let [r0, r1, r2, r3] = r;
     let r3 = if P3 { r3 } else { 0 };
     // Code 7 (`CODE_CONT`) is reserved for continuation bytes in every grammar's table (pinned by
@@ -167,7 +235,7 @@ pub(crate) fn build64<const AUX: u8, const P3: bool>(
     match AUX {
         AUX_NONE => {}
         // single ASCII byte: never continued, so no fill.
-        AUX_SLASH => b.aux = eq64(text, base, b'/'),
+        AUX_SLASH => b.aux = slash(),
         AUX_CJK => {
             // Every CJK char in the range has a lead in E3..E9: gate the whole test on that.
             let c = block(text, base);
@@ -175,7 +243,7 @@ pub(crate) fn build64<const AUX: u8, const P3: bool>(
                 .fold(0u8, |a, &x| a | u8::from(x.wrapping_sub(0xE3) <= 6))
                 != 0
             {
-                let leads = cjk_leads(text, base);
+                let leads = cjk_leads(text, base, cjk);
                 // every char in the range is 3 bytes; one cut by the block edge is picked up on
                 // the other side by `cur_aux`.
                 b.aux = leads | (leads << 1) | (leads << 2);
@@ -223,19 +291,31 @@ mod tests {
         for base in (0..text.len().saturating_sub(63)).step_by(7) {
             for (code, aux) in [(0, false), (5, true), (lut.code[0x0F], false)] {
                 let aux = aux && AUX == AUX_CJK; // only deepseek seeds an aux carry; the rest pass `false`
-                let (a, ca) = build64::<AUX, P3>(text, tags, base, lut, code, aux);
                 let (r, cr) = build_block_scalar::<AUX, P3>(text, tags, base, 64, lut, code, aux);
-                let ctx = || format!("AUX={AUX} P3={P3} base={base} code={code} aux={aux}");
-                assert_eq!(ca, cr, "last code, {}", ctx());
-                for (x, y, n) in [
-                    (a.cont, r.cont, "cont"),
-                    (a.p0, r.p0, "p0"),
-                    (a.p1, r.p1, "p1"),
-                    (a.p2, r.p2, "p2"),
-                    (a.p3, r.p3, "p3"),
-                    (a.aux, r.aux, "aux"),
+                // the dispatching builder (AVX2 where the CPU has it) and the portable one
+                for (kernel, (a, ca)) in [
+                    (
+                        "dispatch",
+                        build64::<AUX, P3>(text, tags, base, lut, code, aux),
+                    ),
+                    (
+                        "portable",
+                        build64_portable::<AUX, P3>(text, tags, base, lut, code, aux),
+                    ),
                 ] {
-                    assert_eq!(x, y, "{n}, {}", ctx());
+                    let ctx =
+                        || format!("{kernel} AUX={AUX} P3={P3} base={base} code={code} aux={aux}");
+                    assert_eq!(ca, cr, "last code, {}", ctx());
+                    for (x, y, n) in [
+                        (a.cont, r.cont, "cont"),
+                        (a.p0, r.p0, "p0"),
+                        (a.p1, r.p1, "p1"),
+                        (a.p2, r.p2, "p2"),
+                        (a.p3, r.p3, "p3"),
+                        (a.aux, r.aux, "aux"),
+                    ] {
+                        assert_eq!(x, y, "{n}, {}", ctx());
+                    }
                 }
             }
         }
@@ -274,6 +354,8 @@ mod tests {
                 let r = (0..64).fold(0u64, |m, i| m | u64::from(text[base + i] == b) << i);
                 assert_eq!(eq64(&text, base, b), r);
                 assert_eq!(any64(&text, base, b), r != 0);
+                assert_eq!(eq64_portable(&text, base, b), r);
+                assert_eq!(any64_portable(&text, base, b), r != 0);
             }
         }
     }
