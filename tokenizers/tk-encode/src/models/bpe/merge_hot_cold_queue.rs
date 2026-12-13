@@ -104,6 +104,9 @@ pub(crate) struct MergeQueue {
     hot: Vec<u64>,
 }
 
+/// Cold tiers up to this many keys are rank-sorted; a power of two.
+const COLD_RANK_SORT: usize = 16;
+
 /// Slots in the hot tier's fixed array.
 const SMALL: usize = 8;
 
@@ -151,7 +154,21 @@ impl MergeQueue {
     /// Sorts the cold tier, so that [`MergeQueue::pop`] can read it front to back. Called once,
     /// after the conversion has pushed every cold key.
     fn sort_cold(&mut self) {
-        self.cold.sort_unstable();
+        let n = self.cold.len();
+        if n <= COLD_RANK_SORT {
+            // Rank sort: each key's position is the number of keys below it (keys are distinct).
+            // n^2 compares, but no data-dependent branch: a CJK word has ~8-10 cold keys, where
+            // the std small sort's insertion steps were 8% of all mispredicts.
+            let mut sorted = [0u64; COLD_RANK_SORT];
+            let keys = &self.cold[..n];
+            for &key in keys {
+                let rank: usize = keys.iter().map(|&other| (other < key) as usize).sum();
+                sorted[rank & (COLD_RANK_SORT - 1)] = key;
+            }
+            self.cold.copy_from_slice(&sorted[..n]);
+        } else {
+            self.cold.sort_unstable();
+        }
     }
 
     /// The lowest key of the two tiers, `None` once both are drained.
