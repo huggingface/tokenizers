@@ -47,6 +47,10 @@ yada = { version = "0.7.0", optional = true }
 # The n-best heap in `models/unigram/lattice.rs`, which is `unigram`-gated.
 dary_heap = { version = "0.3.9", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `madvise(MADV_HUGEPAGE)` for the large lookup tables, see `utils/huge_table.rs`.
+libc = "0.2"
+
 [features]
 default = ["bpe"]
 bpe = []

@@ -1,6 +1,7 @@
 //! Merge lookup for pairs outside the dense grid: a perfect-hash map from a packed
 //! `(left, right)` pair of internal ids to the pair's packed merge value. The `tables` module
 //! documents the value layout.
+use crate::utils::huge_table::HugeTable;
 use crate::utils::perfect_hash::Mphf;
 use ahash::RandomState;
 use ptr_hash::PtrHashParams;
@@ -15,7 +16,7 @@ const SEEDS: [u64; 4] = [
     0x082E_FA98_EC4E_6C89,
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct Slot {
     key: u64, // holds (a << 32 | b), u64::MAX when the slot is empty
@@ -25,7 +26,7 @@ struct Slot {
 pub struct MphfMap {
     mphf: Mphf,
     hasher: RandomState,
-    entries: Box<[Slot]>,
+    entries: HugeTable<Slot>,
 }
 
 impl MphfMap {
@@ -75,7 +76,7 @@ impl MphfMap {
         let new = Self {
             mphf,
             hasher,
-            entries: entries.into_boxed_slice(),
+            entries: HugeTable::new(&entries),
         };
 
         for (k, v) in keys.iter().zip(values) {

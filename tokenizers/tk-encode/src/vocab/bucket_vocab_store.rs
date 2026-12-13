@@ -7,6 +7,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 
 use crate::Result;
+use crate::utils::huge_table::HugeTable;
 use crate::utils::perfect_hash::{Mphf, mix};
 
 /// Keyed per process, from the OS: with a published seed an attacker picks *both* sides of a
@@ -210,7 +211,7 @@ pub(crate) struct BucketVocabStore {
     mphf: Mphf,
     /// All token bytes, concatenated. Ordered by MPHF slot.
     bytes: Box<[u8]>,
-    entries: Box<[Entry]>,
+    entries: HugeTable<Entry>,
     spans: Box<[Span]>,
     /// `id_to_slot[token_id] -> entry_idx` -> index into entries as the entries are not really sorted.
     id_to_slot: Box<[u32]>,
@@ -330,7 +331,7 @@ impl BucketVocabStore {
         Ok(Self {
             mphf,
             bytes: bytes.into_boxed_slice(),
-            entries: entries.into_boxed_slice(),
+            entries: HugeTable::new(&entries),
             spans: spans.into_boxed_slice(),
             id_to_slot: id_to_slot.into_boxed_slice(),
             n,
@@ -343,7 +344,7 @@ impl BucketVocabStore {
         Self {
             mphf: Mphf::new(&empty, PtrHashParams::default_fast()),
             bytes: Box::new([]),
-            entries: Box::new([]),
+            entries: HugeTable::new(&[]),
             spans: Box::new([]),
             id_to_slot: Box::new([]),
             n: 0,
