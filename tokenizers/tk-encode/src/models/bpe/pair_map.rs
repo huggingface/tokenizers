@@ -83,8 +83,14 @@ impl MphfMap {
             };
         }
 
-        let bits_per_key: usize = std::env::var("TK_BLOOM").ok().map(|v| v.parse().unwrap()).unwrap_or(16);
-        let words = cmp::max((keys.len() * bits_per_key).div_ceil(64).next_power_of_two(), 2);
+        let bits_per_key: usize = std::env::var("TK_BLOOM")
+            .ok()
+            .map(|v| v.parse().unwrap())
+            .unwrap_or(16);
+        let words = cmp::max(
+            (keys.len() * bits_per_key).div_ceil(64).next_power_of_two(),
+            2,
+        );
         let filter_shift = 64 - words.trailing_zeros();
         let mut filter = vec![0u64; words];
         if bits_per_key == 0 {
@@ -103,7 +109,7 @@ impl MphfMap {
         for (k, v) in keys.iter().zip(values) {
             // we check that we keys and values were properly sorted
             assert_eq!(
-                new.get((k.0 as u64) << 32 | k.1 as u64),
+                new.get::<true>((k.0 as u64) << 32 | k.1 as u64),
                 v,
                 "The values stored for one of the keys is wrong. This probably means a wrong index in values"
             );
@@ -126,13 +132,19 @@ impl MphfMap {
 
     #[inline]
     // from the key pair, returns the rank, the flags and the new id.
-    pub fn get(&self, key: u64) -> u64 {
+    pub fn get<const FILTER: bool>(&self, key: u64) -> u64 {
         let hash = pair_hash(key);
-        let bits = filter_bits(hash);
-        // SAFETY: the shift leaves log2(filter.len()) bits; the mask keeps a 1-word filter in range.
-        let word = unsafe { *self.filter.get_unchecked((hash >> self.filter_shift) as usize & (self.filter.len() - 1)) };
-        if word & bits != bits {
-            return u64::MAX;
+        if FILTER {
+            let bits = filter_bits(hash);
+            // SAFETY: the shift leaves log2(filter.len()) bits; the mask keeps a 1-word filter in range.
+            let word = unsafe {
+                *self
+                    .filter
+                    .get_unchecked((hash >> self.filter_shift) as usize & (self.filter.len() - 1))
+            };
+            if word & bits != bits {
+                return u64::MAX;
+            }
         }
         let slot = self.mphf.index(&hash);
         let e = &self.entries[slot];
@@ -156,6 +168,6 @@ mod test {
             .unzip();
         let pair_table = MphfMap::build(keys, values);
         let value = 1u64 << 32 | 5_u64;
-        assert_eq!(pair_table.get(1u64 << 32 | 2u64), value);
+        assert_eq!(pair_table.get::<true>(1u64 << 32 | 2u64), value);
     }
 }

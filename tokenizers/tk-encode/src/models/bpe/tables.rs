@@ -261,6 +261,14 @@ impl BpeTables {
 
     #[inline(always)]
     pub fn get_value(&self, a: &u32, b: &u32) -> u64 {
+        self.get_value_f::<false>(a, b)
+    }
+
+    /// [`get_value`](Self::get_value), with the off-grid lookup going through the pair map's
+    /// Bloom filter when `FILTER`: a win where most lookups miss (long CJK words in the queue),
+    /// an extra load where most hit (short words in multipass).
+    #[inline(always)]
+    pub fn get_value_f<const FILTER: bool>(&self, a: &u32, b: &u32) -> u64 {
         if (a | b) < 512 {
             let slot = self.top_index.at((a << 9 | b) as usize);
             if slot == u16::MAX {
@@ -269,7 +277,8 @@ impl BpeTables {
                 self.top_values.at(slot as usize)
             }
         } else {
-            self.pair_table.get(((*a as u64) << 32) | *b as u64)
+            self.pair_table
+                .get::<FILTER>(((*a as u64) << 32) | *b as u64)
         }
     }
 }
@@ -305,7 +314,7 @@ mod test {
         assert_eq!(tables.get_value(&3, &0), 1u64 << 32 | 3);
         assert!(tables.any_unsafe);
         assert_eq!(tables.get_value(&0, &2), u64::MAX); // (a, c) is not a merge
-        assert_eq!(tables.pair_table.get(1u64), u64::MAX); // and nowhere else
+        assert_eq!(tables.pair_table.get::<true>(1u64), u64::MAX); // and nowhere else
         assert_eq!(&*tables.unmap, &[0, 1, 2, 3]);
     }
 }

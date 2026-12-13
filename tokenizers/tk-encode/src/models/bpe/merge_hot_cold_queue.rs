@@ -226,7 +226,7 @@ impl Entry {
         if self.left_pair_index != NONE {
             // the pair to the left becomes (its own left symbol, merged_symbol)
             let left_pair = &mut entries[self.left_pair_index as usize];
-            let merge = tables.get_value(&left_pair.left_symbol, &self.merged_symbol);
+            let merge = tables.get_value_f::<true>(&left_pair.left_symbol, &self.merged_symbol);
             left_pair.right_symbol = self.merged_symbol;
             left_pair.rank = (merge >> 32) as u32;
             left_pair.merged_symbol = (merge & ID_MASK) as u32;
@@ -239,7 +239,7 @@ impl Entry {
         if self.right_pair_index != NONE {
             // the pair to the right becomes (merged_symbol, its own right symbol)
             let right_pair = &mut entries[self.right_pair_index as usize];
-            let merge = tables.get_value(&self.merged_symbol, &right_pair.right_symbol);
+            let merge = tables.get_value_f::<true>(&self.merged_symbol, &right_pair.right_symbol);
             right_pair.left_symbol = self.merged_symbol;
             right_pair.rank = (merge >> 32) as u32;
             right_pair.merged_symbol = (merge & ID_MASK) as u32;

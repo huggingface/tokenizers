@@ -47,6 +47,8 @@ const UTF8_LEN: [u8; 256] = {
 /// rather than a runtime flag so the conversion loops are compiled once per engine, without a
 /// per-symbol test.
 trait SinkMode {
+    /// Whether pair lookups go through the Bloom filter (worth it where most lookups miss).
+    const FILTER: bool;
     /// Records the looked-up value of the pair the last two symbols form.
     fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32);
     /// Records the symbol itself.
@@ -61,6 +63,7 @@ struct MultipassSink<'a> {
 }
 
 impl SinkMode for MultipassSink<'_> {
+    const FILTER: bool = false;
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
         self.lowest_merge = self.lowest_merge.min(merge);
@@ -78,6 +81,7 @@ struct RefreshSink<'a> {
 }
 
 impl SinkMode for RefreshSink<'_> {
+    const FILTER: bool = true;
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
         self.values.push(merge);
@@ -96,6 +100,7 @@ struct QueueSink<'a> {
 }
 
 impl SinkMode for QueueSink<'_> {
+    const FILTER: bool = true;
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, previous: u32, symbol: u32) {
         let index = self.entries.len() as u32;
@@ -147,7 +152,11 @@ impl<M: SinkMode> SymbolSink<M> {
     #[inline(always)]
     fn push_symbol(&mut self, tables: &BpeTables, symbol: u32) {
         if self.previous_symbol != NO_SYMBOL {
-            let merge = tables.get_value(&self.previous_symbol, &symbol);
+            let merge = if M::FILTER {
+                tables.get_value_f::<true>(&self.previous_symbol, &symbol)
+            } else {
+                tables.get_value_f::<false>(&self.previous_symbol, &symbol)
+            };
             self.mode.record_pair(merge, self.previous_symbol, symbol);
         }
         self.previous_symbol = symbol;
@@ -193,7 +202,12 @@ impl BPE {
     }
 
     /// Converts one pretoken to symbols plus the value of each adjacent pair, for `merge_refresh`.
-    pub(super) fn convert_refresh(&self, sequence: &str, symbols: &mut Vec<u32>, values: &mut Vec<u64>) {
+    pub(super) fn convert_refresh(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        values: &mut Vec<u64>,
+    ) {
         symbols.clear();
         values.clear();
         symbols.reserve(sequence.len());

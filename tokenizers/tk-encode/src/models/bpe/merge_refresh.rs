@@ -43,10 +43,10 @@ pub(super) fn merge_refresh(tables: &BpeTables, symbols: &mut Vec<u32>, values: 
         vals.copy_within(at + 1.., at);
         n -= 1;
         if at > 0 {
-            vals[at - 1] = tables.get_value(&syms[at - 1], &product);
+            vals[at - 1] = tables.get_value_f::<true>(&syms[at - 1], &product);
         }
         if at < n {
-            vals[at] = tables.get_value(&product, &syms[at + 1]);
+            vals[at] = tables.get_value_f::<true>(&product, &syms[at + 1]);
         }
     }
     symbols.truncate(n + 1);
