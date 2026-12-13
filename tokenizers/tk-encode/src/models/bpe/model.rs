@@ -6,6 +6,7 @@ use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
 use crate::models::bpe::merge_multipass::merge_multipass;
+use crate::models::bpe::merge_refresh::merge_refresh;
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
@@ -58,6 +59,9 @@ pub struct BPE {
     pub(super) byte_to_gate: [u16; 256],
     /// Slots for the per-scratch word cache, from the config. `None` disables it.
     pub(super) cache_capacity: Option<usize>,
+    /// Words longer than their gate but at most this many bytes merge with `merge_refresh`;
+    /// longer ones with the hot/cold queue.
+    pub(super) refresh_max_bytes: usize,
 }
 
 // A `BPE` holds exactly one `Atoms`, so `Chars`' 1 KB byte-fallback table costs nothing.
@@ -194,10 +198,13 @@ impl BPE {
         // Classify on the first content byte, not on the delimiter the pre-tokenizer prepended.
         let gate: u16 = self.byte_to_gate[bytes[content_start(bytes)] as usize];
 
-        if sequence.len() > gate as usize {
+        if sequence.len() > self.refresh_max_bytes {
             // conversion writes the entries and cold keys directly: no intermediate symbol array
             self.convert_queue(sequence, symbols, queue_scratch);
             merge_with_queue(&self.tables, symbols, queue_scratch);
+        } else if sequence.len() > gate as usize {
+            self.convert_refresh(sequence, symbols, &mut queue_scratch.values);
+            merge_refresh(&self.tables, symbols, &mut queue_scratch.values);
         } else {
             let first_merge = self.convert_multipass(sequence, symbols);
             merge_multipass(&self.tables, symbols, first_merge);

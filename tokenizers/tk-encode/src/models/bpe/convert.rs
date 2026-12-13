@@ -71,6 +71,23 @@ impl SinkMode for MultipassSink<'_> {
     }
 }
 
+/// The symbols plus every adjacent pair's value, for the neighbour-refresh engine.
+struct RefreshSink<'a> {
+    symbols: &'a mut Vec<u32>,
+    values: &'a mut Vec<u64>,
+}
+
+impl SinkMode for RefreshSink<'_> {
+    #[inline(always)]
+    fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
+        self.values.push(merge);
+    }
+    #[inline(always)]
+    fn push_symbol(&mut self, symbol: u32) {
+        self.symbols.push(symbol);
+    }
+}
+
 /// The pair entries and cold queue keys, built as the symbols are produced, so the hot/cold queue
 /// needs no intermediate array to read back.
 struct QueueSink<'a> {
@@ -175,6 +192,16 @@ impl BPE {
         sink.mode.lowest_merge
     }
 
+    /// Converts one pretoken to symbols plus the value of each adjacent pair, for `merge_refresh`.
+    pub(super) fn convert_refresh(&self, sequence: &str, symbols: &mut Vec<u32>, values: &mut Vec<u64>) {
+        symbols.clear();
+        values.clear();
+        symbols.reserve(sequence.len());
+        values.reserve(sequence.len());
+        let mut sink = self.make_sink(RefreshSink { symbols, values });
+        self.convert(sequence, &mut sink);
+    }
+
     /// Converts one pretoken to pair entries and cold queue keys for the hot/cold queue.
     ///
     /// A pretoken of fewer than two symbols has no pairs and so no entries; its single symbol is
@@ -185,7 +212,7 @@ impl BPE {
         symbols: &mut Vec<u32>,
         scratch: &mut QueueScratch,
     ) {
-        let QueueScratch { entries, queue } = scratch;
+        let QueueScratch { entries, queue, .. } = scratch;
         symbols.clear();
         entries.clear();
         // a word never has more symbols than bytes, so one reserve covers every push

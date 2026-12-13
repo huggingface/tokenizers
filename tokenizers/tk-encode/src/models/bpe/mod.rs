@@ -6,6 +6,7 @@ mod convert;
 mod fold;
 mod merge_hot_cold_queue;
 mod merge_multipass;
+mod merge_refresh;
 mod model;
 mod pair_map;
 mod serialization;

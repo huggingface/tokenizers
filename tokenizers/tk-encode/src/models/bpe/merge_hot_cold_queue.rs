@@ -34,7 +34,7 @@ const EMPTY_KEY: u64 = u64::MAX;
 /// Merges the word whose pair entries and queue keys `scratch` holds (filled by `convert_queue`),
 /// writing the merged word into `symbols` as internal ids.
 pub fn merge_with_queue(tables: &BpeTables, symbols: &mut Vec<u32>, scratch: &mut QueueScratch) {
-    let QueueScratch { entries, queue } = scratch;
+    let QueueScratch { entries, queue, .. } = scratch;
     if entries.is_empty() {
         return;
     }
@@ -83,6 +83,8 @@ pub struct QueueScratch {
     /// One [`Entry`] per adjacent pair of the word, linked left/right.
     pub(crate) entries: Vec<Entry>,
     pub(crate) queue: MergeQueue,
+    /// Pair values for `merge_refresh`, which reuses this scratch.
+    pub(crate) values: Vec<u64>,
 }
 
 /// The two-tier priority queue over pair keys: a sorted vector for the pairs the word starts with,
