@@ -74,4 +74,4 @@ libc = "0.2"
 
 [lints.rust]
 # Ablation switches for the BPE queue engine (experiments; see merge_hot_cold_queue.rs).
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tk_heap_hot)", "cfg(tk_std_sort)", "cfg(tk_ahash_pair)", "cfg(tk_inline_mp)", "cfg(tk_mpc)", "cfg(tk_std_heappop)", "cfg(tk_filter_mp)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tk_plain_mp)"] }

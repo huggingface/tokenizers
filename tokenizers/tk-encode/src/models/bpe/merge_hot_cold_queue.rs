@@ -83,43 +83,20 @@ pub struct QueueScratch {
     /// One [`Entry`] per adjacent pair of the word, linked left/right.
     pub(crate) entries: Vec<Entry>,
     pub(crate) queue: MergeQueue,
-    /// Pair values for `merge_refresh`, which reuses this scratch.
+    /// Pair values for `merge_refresh` and cached multipass, which reuse this scratch.
     pub(crate) values: Vec<u64>,
 }
 
 /// The two-tier priority queue over pair keys: a sorted vector for the pairs the word starts with,
-/// and for the pairs merges create a small fixed array that spills into a binary min-heap. The
-/// module docs say why.
+/// a binary min-heap for the pairs merges create. The module docs say why.
+#[derive(Default)]
 pub(crate) struct MergeQueue {
     /// Keys of the pairs the word starts with, in the order [`MergeQueue::sort_cold`] put them.
     cold: Vec<u64>,
+    /// Keys of the pairs merges create, as a binary min-heap.
+    hot: Vec<u64>,
     /// How far into `cold` [`MergeQueue::pop`] has walked.
     cold_cursor: usize,
-    /// Hot keys, unsorted in `small[..small_len]`, `EMPTY_KEY` past it. A CJK word keeps ~4-6 hot
-    /// keys live, so this holds nearly all of them, and its minimum is a fixed-shape tree of
-    /// selects: no loop exit and no sift step for the branch predictor to guess.
-    small: [u64; SMALL],
-    small_len: usize,
-    /// Hot keys that found `small` full, as a binary min-heap.
-    hot: Vec<u64>,
-}
-
-/// Cold tiers up to this many keys are rank-sorted; a power of two.
-const COLD_RANK_SORT: usize = 16;
-
-/// Slots in the hot tier's fixed array.
-const SMALL: usize = 8;
-
-impl Default for MergeQueue {
-    fn default() -> Self {
-        Self {
-            cold: Vec::new(),
-            cold_cursor: 0,
-            small: [EMPTY_KEY; SMALL],
-            small_len: 0,
-            hot: Vec::new(),
-        }
-    }
 }
 
 impl MergeQueue {
@@ -128,8 +105,6 @@ impl MergeQueue {
         self.cold.clear();
         self.cold.reserve(pairs);
         self.hot.clear();
-        self.small = [EMPTY_KEY; SMALL];
-        self.small_len = 0;
         self.cold_cursor = 0;
     }
 
@@ -143,32 +118,13 @@ impl MergeQueue {
     /// Queues a pair a merge created.
     #[inline(always)]
     fn push(&mut self, key: u64) {
-        if cfg!(not(tk_heap_hot)) && self.small_len < SMALL {
-            self.small[self.small_len] = key;
-            self.small_len += 1;
-        } else {
-            heappush(&mut self.hot, key);
-        }
+        heappush(&mut self.hot, key);
     }
 
     /// Sorts the cold tier, so that [`MergeQueue::pop`] can read it front to back. Called once,
     /// after the conversion has pushed every cold key.
     fn sort_cold(&mut self) {
-        let n = self.cold.len();
-        if cfg!(not(tk_std_sort)) && n <= COLD_RANK_SORT {
-            // Rank sort: each key's position is the number of keys below it (keys are distinct).
-            // n^2 compares, but no data-dependent branch: a CJK word has ~8-10 cold keys, where
-            // the std small sort's insertion steps were 8% of all mispredicts.
-            let mut sorted = [0u64; COLD_RANK_SORT];
-            let keys = &self.cold[..n];
-            for &key in keys {
-                let rank: usize = keys.iter().map(|&other| (other < key) as usize).sum();
-                sorted[rank & (COLD_RANK_SORT - 1)] = key;
-            }
-            self.cold.copy_from_slice(&sorted[..n]);
-        } else {
-            self.cold.sort_unstable();
-        }
+        self.cold.sort_unstable();
     }
 
     /// The lowest key of the two tiers, `None` once both are drained.
@@ -179,28 +135,13 @@ impl MergeQueue {
             .get(self.cold_cursor)
             .copied()
             .unwrap_or(EMPTY_KEY);
-        let s = &self.small;
-        let small_key =
-            (s[0].min(s[1]).min(s[2].min(s[3]))).min(s[4].min(s[5]).min(s[6].min(s[7])));
-        let heap_key = self.hot.first().copied().unwrap_or(EMPTY_KEY);
-        let hot_key = small_key.min(heap_key);
+        let hot_key = self.hot.first().copied().unwrap_or(EMPTY_KEY);
         if cold_key <= hot_key {
             if cold_key == EMPTY_KEY {
                 return None;
             }
             self.cold_cursor += 1;
             Some(cold_key)
-        } else if small_key < heap_key {
-            // Keys are distinct (the low half is the entry index), so exactly one slot matches.
-            let mut at = 0usize;
-            for (index, &key) in s.iter().enumerate() {
-                at |= std::hint::select_unpredictable(key == small_key, index, 0);
-            }
-            let last = self.small_len - 1;
-            self.small[at] = self.small[last];
-            self.small[last] = EMPTY_KEY;
-            self.small_len = last;
-            Some(small_key)
         } else {
             Some(heappop(&mut self.hot))
         }
@@ -227,8 +168,7 @@ fn heappush(heap: &mut Vec<u64>, key: u64) {
     heap[hole] = key;
 }
 
-/// Ablation (E7): the classic top-down sift.
-#[cfg(tk_std_heappop)]
+/// Removes and returns the smallest key. The heap must not be empty.
 #[inline(always)]
 fn heappop(heap: &mut Vec<u64>) -> u64 {
     let top = heap[0];
@@ -256,49 +196,6 @@ fn heappop(heap: &mut Vec<u64>) -> u64 {
         hole = child;
     }
     heap[hole] = tail;
-    top
-}
-
-/// Removes and returns the smallest key. The heap must not be empty.
-///
-/// Floyd's bottom-up form: walk the hole down to a leaf along the smaller child, chosen without
-/// a branch, then sift the tail key up from there. The tail came from the bottom, so it rarely
-/// climbs far, and the descent has no data-dependent exit to mispredict.
-#[cfg(not(tk_std_heappop))]
-#[inline(always)]
-fn heappop(heap: &mut Vec<u64>) -> u64 {
-    let top = heap[0];
-    let tail = heap.pop().unwrap();
-    let len = heap.len();
-    if len == 0 {
-        return top;
-    }
-    let h = heap.as_mut_ptr();
-    // SAFETY: every index read or written below is < len: `child + 1 < len` guards the pair
-    // read, `child < len` the lone last child, and parents of a valid index are valid.
-    unsafe {
-        let mut hole = 0usize;
-        let mut child = 1usize;
-        while child + 1 < len {
-            let pick = child + (*h.add(child + 1) < *h.add(child)) as usize;
-            *h.add(hole) = *h.add(pick);
-            hole = pick;
-            child = 2 * hole + 1;
-        }
-        if child < len {
-            *h.add(hole) = *h.add(child);
-            hole = child;
-        }
-        while hole > 0 {
-            let parent = (hole - 1) / 2;
-            if *h.add(parent) <= tail {
-                break;
-            }
-            *h.add(hole) = *h.add(parent);
-            hole = parent;
-        }
-        *h.add(hole) = tail;
-    }
     top
 }
 

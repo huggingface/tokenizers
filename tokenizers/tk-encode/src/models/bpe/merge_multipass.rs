@@ -108,6 +108,7 @@ use std::cmp;
 
 const NOT_LEGAL: u64 = u64::MAX;
 
+#[cfg(tk_plain_mp)]
 /// Iteratively merges a word in place until it has no legal merge left
 pub(super) fn merge_multipass(tables: &BpeTables, symbols: &mut Vec<u32>, mut target_merge: u64) {
     let mut len = symbols.len();
@@ -143,6 +144,7 @@ fn batch_merging_is_safe(tables: &BpeTables, target_merge: u64) -> bool {
     !tables.any_unsafe || (target_merge & SAFE_MASK != 0)
 }
 
+#[cfg(tk_plain_mp)]
 /// One pass's cursors and running result.
 ///
 /// The read cursor marks the start of what is left of the old word, the write cursor
@@ -156,6 +158,7 @@ struct MergeState {
     next_merge: u64,
 }
 
+#[cfg(tk_plain_mp)]
 impl MergeState {
     fn new(target_merge: u64, batched: bool) -> Self {
         Self {
@@ -224,11 +227,13 @@ impl MergeState {
     }
 }
 
+#[cfg(tk_plain_mp)]
 struct MergeOnceOutput {
     next_merge: u64,
     merged_length: usize,
 }
 
+#[cfg(tk_plain_mp)]
 /// One pass: walk the first `len` elements of `symbols` and merge occurrences of `target_merge`.
 ///
 /// Returns the next pass's target (`u64::MAX` when no pair in the rewritten word merges), and the number of symbols written.
@@ -260,7 +265,6 @@ fn merge_once(
     }
 }
 
-#[cfg(tk_mpc)]
 /// [`merge_multipass`] with the pair values kept in `values` (`values[i]` is the value of
 /// `(symbols[i], symbols[i + 1])`, as `convert_multipass_values` fills it) instead of looked up
 /// again at every position of every pass. A pass then reads each pair's value from the array and

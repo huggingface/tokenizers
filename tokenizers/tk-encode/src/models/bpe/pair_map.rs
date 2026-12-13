@@ -30,24 +30,10 @@ fn filter_bits(hash: u64) -> u64 {
 /// Pair-key prehash: one folded 64x64->128 multiply (the mum step of wyhash), against two
 /// dependent multiplies for splitmix64 and ahash's portable fallback. It feeds the perfect hash
 /// (high bits pick the bucket, low bits the slot) and the Bloom filter (top bits pick the word).
-#[cfg(not(tk_ahash_pair))]
 #[inline(always)]
 fn pair_hash(key: u64) -> u64 {
     let p = ((key ^ 0x243F_6A88_85A3_08D3) as u128) * 0x9E37_79B9_7F4A_7C15u128;
     (p as u64) ^ ((p >> 64) as u64)
-}
-
-/// Ablation: the baseline's ahash prehash (portable fallback, two folded multiplies).
-#[cfg(tk_ahash_pair)]
-#[inline(always)]
-fn pair_hash(key: u64) -> u64 {
-    static H: ahash::RandomState = ahash::RandomState::with_seeds(
-        0x243F_6A88_85A3_08D3,
-        0x1319_8A2E_0370_7344,
-        0xA409_3822_299F_31D0,
-        0x082E_FA98_EC4E_6C89,
-    );
-    H.hash_one(key)
 }
 
 impl MphfMap {

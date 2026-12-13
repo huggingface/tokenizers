@@ -55,6 +55,7 @@ trait SinkMode {
     fn push_symbol(&mut self, symbol: u32);
 }
 
+#[cfg(tk_plain_mp)]
 /// The flat symbol array plus the lowest-ranked adjacent pair, which is the first merge multipass
 /// applies.
 struct MultipassSink<'a> {
@@ -62,8 +63,9 @@ struct MultipassSink<'a> {
     lowest_merge: u64,
 }
 
+#[cfg(tk_plain_mp)]
 impl SinkMode for MultipassSink<'_> {
-    const FILTER: bool = cfg!(tk_filter_mp);
+    const FILTER: bool = false;
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
         self.lowest_merge = self.lowest_merge.min(merge);
@@ -74,7 +76,6 @@ impl SinkMode for MultipassSink<'_> {
     }
 }
 
-#[cfg(tk_mpc)]
 /// The symbols, every adjacent pair's value and the lowest of them, for cached multipass.
 struct MultipassValuesSink<'a> {
     symbols: &'a mut Vec<u32>,
@@ -82,7 +83,6 @@ struct MultipassValuesSink<'a> {
     lowest_merge: u64,
 }
 
-#[cfg(tk_mpc)]
 impl SinkMode for MultipassValuesSink<'_> {
     const FILTER: bool = false;
     #[inline(always)]
@@ -209,6 +209,7 @@ impl BPE {
         }
     }
 
+    #[cfg(tk_plain_mp)]
     /// Converts one pretoken to internal IDs, returning the lowest-ranked adjacent pair,
     /// `u64::MAX` when no pair merges.
     pub(super) fn convert_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) -> u64 {
@@ -223,7 +224,6 @@ impl BPE {
         sink.mode.lowest_merge
     }
 
-    #[cfg(tk_mpc)]
     /// Converts one pretoken to symbols plus each adjacent pair's value, for cached multipass.
     /// Returns the lowest pair value, the first merge to apply.
     pub(super) fn convert_multipass_values(

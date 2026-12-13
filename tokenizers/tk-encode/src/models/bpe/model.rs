@@ -5,8 +5,8 @@
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
+#[cfg(tk_plain_mp)]
 use crate::models::bpe::merge_multipass::merge_multipass;
-#[cfg(tk_mpc)]
 use crate::models::bpe::merge_multipass::merge_multipass_cached;
 use crate::models::bpe::merge_refresh::merge_refresh;
 use crate::models::bpe::tables::BpeTables;
@@ -214,9 +214,9 @@ impl BPE {
         // 44 KB of code, and the short-word path that English and code live on shared i-cache
         // and the decoded-uop cache with the queue and refresh engines it never runs.
         if sequence.len() <= gate as usize {
-            #[cfg(tk_mpc)]
+            #[cfg(not(tk_plain_mp))]
             self.merge_word_multipass_cached(sequence, symbols, queue_scratch);
-            #[cfg(not(tk_mpc))]
+            #[cfg(tk_plain_mp)]
             self.merge_word_multipass(sequence, symbols);
         } else if sequence.len() > self.refresh_max_bytes {
             self.merge_word_queue(sequence, symbols, queue_scratch);
@@ -243,8 +243,8 @@ impl BPE {
         merge_refresh(&self.tables, symbols, &mut scratch.values);
     }
 
-    /// Ablation (E10): multipass with the pair values kept in an array.
-    #[cfg(tk_mpc)]
+    /// Multipass with the pair values kept in an array, so a pass looks up only the pairs a merge
+    /// created (E10).
     #[inline(never)]
     fn merge_word_multipass_cached(
         &self,
@@ -257,8 +257,8 @@ impl BPE {
         merge_multipass_cached(&self.tables, symbols, values, first_merge);
     }
 
-    #[cfg_attr(tk_inline_mp, inline(always))]
-    #[cfg_attr(not(tk_inline_mp), inline(never))]
+    #[cfg(tk_plain_mp)]
+    #[inline(never)]
     fn merge_word_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) {
         let first_merge = self.convert_multipass(sequence, symbols);
         merge_multipass(&self.tables, symbols, first_merge);
