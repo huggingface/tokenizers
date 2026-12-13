@@ -21,6 +21,22 @@ const GATE_ASCII: u16 = 16;
 
 /// The gate, indexed by a word's first content byte: words no longer than their gate go to
 /// multipass, longer ones to the hot/cold queue.
+/// The refresh engine's word-length ceiling, indexed like the gate. Experiment knobs, read once
+/// at load: TK_REFRESH sets every class, TK_REFRESH_ASCII / _2B / _3B override ASCII, 2-byte
+/// UTF-8 leads (Cyrillic, Greek, Arabic, Hebrew...) and 3/4-byte leads (CJK, Indic...).
+pub(super) fn build_byte_to_refresh() -> [u16; 256] {
+    let knob = |name: &str, default: u16| {
+        std::env::var(name)
+            .ok()
+            .map_or(default, |v| v.parse().unwrap())
+    };
+    let all = knob("TK_REFRESH", 0);
+    let mut t = [knob("TK_REFRESH_3B", all); 256];
+    t[..0x80].fill(knob("TK_REFRESH_ASCII", all));
+    t[0xC0..0xE0].fill(knob("TK_REFRESH_2B", all));
+    t
+}
+
 pub(super) fn build_byte_to_gate() -> [u16; 256] {
     // TK_GATE_ASCII / TK_GATE_MULTI: experiment knobs, read once at load.
     let knob = |name: &str, default: u16| {
@@ -73,7 +89,7 @@ pub struct BPE {
     pub(super) cache_capacity: Option<usize>,
     /// Words longer than their gate but at most this many bytes merge with `merge_refresh`;
     /// longer ones with the hot/cold queue.
-    pub(super) refresh_max_bytes: usize,
+    pub(super) refresh_max_bytes: [u16; 256],
 }
 
 // A `BPE` holds exactly one `Atoms`, so `Chars`' 1 KB byte-fallback table costs nothing.
@@ -208,7 +224,8 @@ impl BPE {
     ) {
         let bytes = sequence.as_bytes();
         // Classify on the first content byte, not on the delimiter the pre-tokenizer prepended.
-        let gate: u16 = self.byte_to_gate[bytes[content_start(bytes)] as usize];
+        let first = bytes[content_start(bytes)] as usize;
+        let gate: u16 = self.byte_to_gate[first];
 
         // Each engine is its own out-of-line function: inlined together they made `merge_word`
         // 44 KB of code, and the short-word path that English and code live on shared i-cache
@@ -218,7 +235,7 @@ impl BPE {
             self.merge_word_multipass_cached(sequence, symbols, queue_scratch);
             #[cfg(tk_plain_mp)]
             self.merge_word_multipass(sequence, symbols);
-        } else if sequence.len() > self.refresh_max_bytes {
+        } else if sequence.len() > self.refresh_max_bytes[first] as usize {
             self.merge_word_queue(sequence, symbols, queue_scratch);
         } else {
             self.merge_word_refresh(sequence, symbols, queue_scratch);

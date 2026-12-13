@@ -331,10 +331,7 @@ impl BPE {
             cache_capacity,
             vocab,
             byte_to_gate: build_byte_to_gate(),
-            refresh_max_bytes: std::env::var("TK_REFRESH")
-                .ok()
-                .map(|v| v.parse().unwrap())
-                .unwrap_or(0),
+            refresh_max_bytes: super::model::build_byte_to_refresh(),
         };
         // Every entry carries a foldable bit, so the encode path is one probe and one bit test
         // with no policy left in it. The policy is decided here, once: a config that declares
