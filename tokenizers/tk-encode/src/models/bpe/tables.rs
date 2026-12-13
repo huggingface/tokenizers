@@ -4,9 +4,11 @@
 //!
 //! The vocab's own ids ("external") are remapped to internal ids: first the alphabet (tokens that
 //! no merge produces) in vocab order, then every merge product in rank order. Frequent merges get
-//! small ids, so they land in the dense grid and stay hot in cache, and the engines can compare
-//! ranks without carrying rank and id side by side. `unmap` takes an internal id back to the
-//! external one; the model applies it once, when a word is done merging.
+//! small ids, so they land in the dense grid and stay hot in cache. Past the grid, the products
+//! are grouped by script and kept in rank order inside a group (see `group_by_script`), so the
+//! symbols of one document sit close together in the tables indexed by symbol. `unmap` takes
+//! an internal id back to the external one; the model applies it once, when a word is done
+//! merging.
 //!
 //! # The packed merge value
 //!
@@ -39,6 +41,7 @@ use std::cmp;
 use crate::models::bpe::fold::{self, SparseFold};
 use crate::models::bpe::pair_map::MphfMap;
 use crate::models::bpe::{At, MergeMap, Vocab};
+use crate::utils::byte_level::char_to_byte;
 
 /// The rank half of a packed merge value, for reusing a rank as the high half of a queue key.
 /// It keeps the rank alone: everything below bit 32 is dropped, flags and product id together, and
@@ -96,6 +99,68 @@ pub(crate) struct PairSig {
     as_right: u32,
 }
 
+/// Which group of [`group_by_script`] a token belongs to: the lead byte of its first character,
+/// past a word-boundary marker (a space, `Ġ` or `▁`), or 0 when that character is ASCII.
+///
+/// A UTF-8 lead byte is a coarse script id that needs no Unicode table: `D0`-`D3` are Cyrillic,
+/// `E3` kana, `E4`-`E9` Han, `EA`-`ED` Hangul. A byte-level token may start in the middle of a
+/// character; its first byte is then a continuation byte, which is as good a group as any.
+fn script_group(token: &str, byte_level: bool) -> u8 {
+    let first_byte = |character: char| {
+        if byte_level {
+            char_to_byte(character).unwrap_or(0)
+        } else {
+            character.encode_utf8(&mut [0; 4]).as_bytes()[0]
+        }
+    };
+    let mut characters = token.chars();
+    let Some(first) = characters.next() else {
+        return 0;
+    };
+    let is_marker = first == '▁' || first_byte(first) == b' ';
+    let content = match characters.next() {
+        Some(second) if is_marker => second,
+        _ => first,
+    };
+    match first_byte(content) {
+        byte if byte < 0x80 => 0,
+        byte => byte,
+    }
+}
+
+/// Reorders `products` (packed `rank << 32 | external id`, sorted by rank) so that the tokens of
+/// one script are contiguous, still by rank inside a script.
+///
+/// Internal ids are handed out in this order, and they index the per-symbol tables (`pair_sig`,
+/// `unmap`). A document is mostly written in one script, so the symbols it touches come from one
+/// or two groups. In rank order alone they are diluted among the tokens of every other script,
+/// roughly one symbol per cache line; grouped, the frequent symbols of a script share their lines.
+/// ASCII-led tokens form the first group and so keep the order they had.
+///
+/// A stable counting sort over the 256 groups: no comparison sort to instantiate, and rank order
+/// inside a group comes for free.
+fn group_by_script(products: &mut [u64], vocab: &Vocab, byte_level: bool) {
+    let id_space = vocab.values().max().map_or(0, |id| *id as usize + 1);
+    let mut group_of = vec![0u8; id_space];
+    for (token, id) in vocab.iter() {
+        group_of[*id as usize] = script_group(token, byte_level);
+    }
+    let group = |packed: u64| group_of.get(packed as u32 as usize).copied().unwrap_or(0) as usize;
+    let mut next_position = [0usize; 257];
+    for &packed in products.iter() {
+        next_position[group(packed) + 1] += 1;
+    }
+    for group in 0..256 {
+        next_position[group + 1] += next_position[group];
+    }
+    let rank_order = products.to_vec();
+    for packed in rank_order {
+        let position = &mut next_position[group(packed)];
+        products[*position] = packed;
+        *position += 1;
+    }
+}
+
 impl BpeTables {
     /// Returns the tables plus the dense `external id -> internal id` map built along the way.
     /// Callers that do not need the map just drop it; it is ~4 bytes per vocab entry.
@@ -136,6 +201,10 @@ impl BpeTables {
             .map(|(p, r)| ((*r as u64) << 32) | *p as u64)
             .collect();
         products.sort_unstable();
+        // Past the 512 ids the dense grid indexes, keep the tokens of one script together.
+        let grid_products = 512usize.saturating_sub(base).min(products.len());
+        group_by_script(&mut products[grid_products..], vocab, byte_level);
+
         // this one is destroyed afterwards, does not matter if its big.
         let mut internal_id_map =
             vec![NO_SYMBOL; *vocab.values().max().unwrap_or(&0u32) as usize + 1];
@@ -309,7 +378,7 @@ impl BpeTables {
 mod test {
     use crate::models::bpe::{
         MergeMap, Vocab,
-        tables::{BpeTables, ID_MASK, SAFE_MASK},
+        tables::{BpeTables, ID_MASK, SAFE_MASK, group_by_script, script_group},
     };
 
     #[test]
@@ -338,6 +407,32 @@ mod test {
         assert_eq!(tables.get_value(&0, &2), u64::MAX); // (a, c) is not a merge
         assert_eq!(tables.pair_table.get(1u64), u64::MAX); // and nowhere else
         assert_eq!(&*tables.unmap, &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn products_are_grouped_by_script_in_rank_order() {
+        // byte-level spelling: `Ġ` is the space, and a Cyrillic letter is two byte-characters
+        assert_eq!(script_group("Ġthe", true), 0);
+        assert_eq!(script_group("Ġ", true), 0);
+        assert_eq!(script_group("ÐŁ", true), 0xD0); // "П" as its two bytes
+        assert_eq!(script_group("ĠÐŁ", true), 0xD0);
+        // plain UTF-8 spelling, with the Metaspace marker
+        assert_eq!(script_group("▁中文", false), 0xE4);
+        assert_eq!(script_group("▁", false), 0xE2);
+        assert_eq!(script_group("", false), 0);
+
+        let vocab = Vocab::from_iter(
+            ["a", "中", "b", "文", "П", "c"]
+                .iter()
+                .enumerate()
+                .map(|(id, token)| (token.to_string(), id as u32)),
+        );
+        // rank == id here, so the input is in rank order
+        let mut products: Vec<u64> = (0..6u64).map(|id| id << 32 | id).collect();
+        group_by_script(&mut products, &vocab, false);
+        let order: Vec<u32> = products.iter().map(|packed| *packed as u32).collect();
+        // ASCII first, then П (D0), then the two Han characters (E4, E6), each by rank
+        assert_eq!(order, [0, 2, 5, 4, 1, 3]);
     }
 
     /// Every pair outside the dense grid goes through the `PairSig` test first. It may only ever
