@@ -20,12 +20,22 @@ const GATE_ASCII: u16 = 24;
 /// The gate, indexed by a word's first content byte: words no longer than their gate go to
 /// multipass, longer ones to the hot/cold queue.
 pub(super) fn build_byte_to_gate() -> [u16; 256] {
-    let mut b2g = [GATE_MULTI; 256];
-    b2g[..0x80].fill(GATE_ASCII);
+    // TK_GATE_ASCII / TK_GATE_MULTI: experiment knobs, read once at load.
+    let knob = |name: &str, default: u16| {
+        std::env::var(name)
+            .ok()
+            .map_or(default, |v| v.parse().unwrap())
+    };
+    let (gate_multi, gate_ascii) = (
+        knob("TK_GATE_MULTI", GATE_MULTI),
+        knob("TK_GATE_ASCII", GATE_ASCII),
+    );
+    let mut b2g = [gate_multi; 256];
+    b2g[..0x80].fill(gate_ascii);
     // Kept for a word that is *only* a delimiter (a run of spaces), where there is no content to
     // classify. Words with content are indexed past their delimiter -- see [`content_start`].
     for ws in *b" \t\n\r" {
-        b2g[ws as usize] = GATE_MULTI;
+        b2g[ws as usize] = gate_multi;
     }
     b2g
 }
@@ -201,12 +211,12 @@ impl BPE {
         // Each engine is its own out-of-line function: inlined together they made `merge_word`
         // 44 KB of code, and the short-word path that English and code live on shared i-cache
         // and the decoded-uop cache with the queue and refresh engines it never runs.
-        if sequence.len() > self.refresh_max_bytes {
-            self.merge_word_queue(sequence, symbols, queue_scratch);
-        } else if sequence.len() > gate as usize {
-            self.merge_word_refresh(sequence, symbols, queue_scratch);
-        } else {
+        if sequence.len() <= gate as usize {
             self.merge_word_multipass(sequence, symbols);
+        } else if sequence.len() > self.refresh_max_bytes {
+            self.merge_word_queue(sequence, symbols, queue_scratch);
+        } else {
+            self.merge_word_refresh(sequence, symbols, queue_scratch);
         }
     }
 
