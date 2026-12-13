@@ -261,3 +261,88 @@ fn sampling_is_never_cached() {
 
     assert_eq!(scratch.word_cache.lookup(b"abcd").hit(), None);
 }
+
+/// The ids the pipeline produced before `encode_ids`: the best path as strings, each looked up
+/// again, with byte fallback and `unk` for the misses.
+fn legacy_ids(model: &Unigram, sequence: &str) -> Vec<u32> {
+    let mut ids = vec![];
+    for piece in model.encode(sequence).unwrap() {
+        if let Some(id) = model.token_to_id(&piece) {
+            ids.push(id);
+            continue;
+        }
+        if model.byte_fallback() {
+            let bytes: Option<Vec<u32>> = piece
+                .bytes()
+                .map(|b| model.token_to_id(&format!("<0x{b:02X}>")))
+                .collect();
+            if let Some(bytes) = bytes {
+                ids.extend(bytes);
+                continue;
+            }
+        }
+        ids.push(model.unk_id.unwrap());
+    }
+    ids
+}
+
+#[test]
+fn encode_ids_matches_the_string_path() {
+    // `xy` is an entry, but neither `x` nor `y` is: an unk run that fuses into `xy` must be
+    // looked up again and come out as that entry. `é` has byte-fallback tokens for only one of
+    // its two bytes, so it falls through to `unk`; `ü` has both.
+    let vocab = vec![
+        ("<unk>".to_string(), 0.0),
+        ("a".to_string(), -2.0),
+        ("b".to_string(), -2.5),
+        ("ab".to_string(), -3.0),
+        ("abc".to_string(), -4.0),
+        ("c".to_string(), -2.0),
+        ("xy".to_string(), -40.0),
+        ("<0xC3>".to_string(), -1.0),
+        ("<0xBC>".to_string(), -1.0),
+        ("東".to_string(), -5.0),
+        ("東京".to_string(), -6.0),
+        // Duplicate entry: whichever id the store keeps, both paths must agree.
+        ("c".to_string(), -1.0),
+    ];
+    let inputs = [
+        "",
+        "a",
+        "abc",
+        "abcab",
+        "xy",
+        "axyb",
+        "xyxy",
+        "zz",
+        "é",
+        "ü",
+        "aéüb",
+        "東京京東",
+        "q東z京",
+        "🙂🙂a",
+    ];
+    for byte_fallback in [false, true] {
+        for fuse_unk in [false, true] {
+            let mut model = Unigram::from(vocab.clone(), Some(0), byte_fallback).unwrap();
+            model.set_fuse_unk(fuse_unk);
+            for input in inputs {
+                let mut scratch = Tokenize::init_scratch(&model);
+                assert_eq!(
+                    pipeline_ids(&model, input, &mut scratch),
+                    legacy_ids(&model, input),
+                    "{input:?} byte_fallback={byte_fallback} fuse_unk={fuse_unk}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn encode_ids_reports_a_missing_unk_like_the_string_path() {
+    let model = Unigram::from(abcd_vocab(), None, false).unwrap();
+    let mut scratch = Tokenize::init_scratch(&model);
+    let mut output = vec![];
+    assert!(Tokenize::tokenize(&model, "zz", &mut scratch, &mut output).is_err());
+    assert!(model.encode("zz").is_err());
+}

@@ -83,7 +83,6 @@ impl Unigram {
     ) -> Result<Self> {
         let n = vocab.len();
         let mut pairs: Vec<(Vec<u8>, u32)> = Vec::with_capacity(n);
-        let mut builder = TrieBuilder::default();
 
         if let Some(unk_id) = unk_id {
             if vocab.is_empty() {
@@ -99,12 +98,21 @@ impl Unigram {
         let mut min_score = f64::INFINITY;
         for (id, (token, score)) in vocab.iter().enumerate() {
             pairs.push((token.as_bytes().to_vec(), id as u32));
-            builder.push(token.as_bytes());
             if score < &min_score {
                 min_score = *score;
             }
         }
         let token_to_ids = BucketVocabStore::build(pairs)?;
+        // Each leaf carries the id the store answers for its token, so a prefix search hands back
+        // the id without hashing the match a second time. Asking the store (rather than using the
+        // enumeration index) keeps a duplicated token resolving to whichever id the store keeps.
+        let mut builder = TrieBuilder::default();
+        for (token, _) in vocab.iter() {
+            let id = token_to_ids
+                .token_to_id(token)
+                .expect("every vocab token was just stored");
+            builder.push(token.as_bytes(), id);
+        }
         let trie = builder.build();
         let fuse_unk = true;
         let is_optimized = true;
@@ -161,16 +169,15 @@ impl Unigram {
 
             let mut has_single_node = false;
 
-            for bytes in self
+            for (n, id) in self
                 .trie
-                .common_prefix_search(lattice.sentence.bytes().skip(begin_pos))
+                .common_prefix_search(&lattice.sentence.as_bytes()[begin_pos..])
             {
-                let n = bytes.len();
-                let tok = String::from_utf8(bytes).unwrap();
-                let id = self.token_to_ids.token_to_id(&tok).unwrap();
-
                 let item = &self.vocab[id as usize];
-                assert_eq!(item.0, tok);
+                debug_assert_eq!(
+                    item.0.as_bytes(),
+                    &lattice.sentence.as_bytes()[begin_pos..begin_pos + n]
+                );
                 let score: f64 = item.1;
                 lattice.insert(begin_pos, n, score, id.try_into().unwrap());
                 if !has_single_node && n == mblen {
@@ -232,15 +239,12 @@ impl Unigram {
             let best_path_score_till_here = best_path_ends_at[starts_at].best_path_score;
             let mut has_single_node = false;
             let mblen = sentence[starts_at..].chars().next().unwrap().len_utf8();
-            for tok_bytes in self
+            for (length, id) in self
                 .trie
-                .common_prefix_search(sentence.bytes().skip(starts_at))
+                .common_prefix_search(&sentence.as_bytes()[starts_at..])
             {
-                let key_pos = starts_at + tok_bytes.len();
-                let token: String = String::from_utf8(tok_bytes).unwrap();
+                let key_pos = starts_at + length;
                 let target_node = &mut best_path_ends_at[key_pos];
-                let length = key_pos - starts_at;
-                let id = self.token_to_ids.token_to_id(&token).unwrap();
                 let score = self.vocab.get(id as usize).unwrap().1;
                 let candidate_best_path_score = score + best_path_score_till_here;
                 if target_node.starts_at.is_none()
@@ -380,11 +384,169 @@ impl Unigram {
     }
 }
 
+/// One position of the best-path table: the best path that ends at this byte.
+#[derive(Clone, Copy)]
+pub(crate) struct BestPath {
+    score: f64,
+    /// Where the last piece of that path starts, [`NO_PATH`] while no path reaches here.
+    starts_at: u32,
+    id: u32,
+}
+
+const NO_PATH: u32 = u32::MAX;
+
+/// One piece of the best path, `sentence[start..end]`. `unk` pieces are looked up again by their
+/// text, since a run of them is fused and the fused text may itself be a vocabulary entry.
+#[derive(Clone, Copy)]
+pub(crate) struct Piece {
+    start: u32,
+    end: u32,
+    id: u32,
+    unk: bool,
+}
+
 // The `Tokenize::Scratch` of `Unigram`, public with `Tokenize`.
 #[doc(hidden)]
 pub struct UnigramScratch {
     /// Outlives the encode call that fills it, or it would never see a word twice.
     pub(crate) word_cache: WordCache,
+    /// Best-path table and backtracked pieces of [`Unigram::encode_ids`]; cleared, never shrunk.
+    pub(crate) best_path: Vec<BestPath>,
+    pub(crate) pieces: Vec<Piece>,
+}
+
+impl Unigram {
+    /// [`Unigram::encode_optimized`] followed by the piece-to-id lookup [`Tokenize::tokenize`]
+    /// used to run on its output, in one pass and without allocating: the trie hands back ids,
+    /// the best path lives in the scratch, and a piece is a range of `sentence` rather than a
+    /// `String`. Only for the best path (`!samples()`), which is the only thing
+    /// `encode_optimized` computes.
+    ///
+    /// The result is the same id for id. A piece that is not `unk` is the vocabulary entry whose
+    /// id the trie returned, so looking its text up again would return that id. A run of `unk`
+    /// pieces is still looked up by its text, then byte fallback, then `unk_id`, exactly as before.
+    fn encode_ids(
+        &self,
+        sentence: &str,
+        best_path: &mut Vec<BestPath>,
+        pieces: &mut Vec<Piece>,
+        output: &mut Vec<Token>,
+    ) -> Result<()> {
+        let bytes = sentence.as_bytes();
+        let size = bytes.len();
+        let unk_score = self.min_score - K_UNK_PENALTY;
+
+        best_path.clear();
+        best_path.resize(
+            size + 1,
+            BestPath {
+                score: 0.0,
+                starts_at: NO_PATH,
+                id: 0,
+            },
+        );
+        let mut starts_at = 0;
+        while starts_at < size {
+            let best_path_score_till_here = best_path[starts_at].score;
+            let mut has_single_node = false;
+            let mblen = utf8_len(bytes[starts_at]);
+            for (length, id) in self.trie.common_prefix_search(&bytes[starts_at..]) {
+                let target = &mut best_path[starts_at + length];
+                let candidate = self.vocab[id as usize].1 + best_path_score_till_here;
+                if target.starts_at == NO_PATH || candidate > target.score {
+                    target.score = candidate;
+                    target.starts_at = starts_at as u32;
+                    target.id = id;
+                }
+                if length == mblen {
+                    has_single_node = true;
+                }
+            }
+            if !has_single_node {
+                let unk_id = self.unk_id.ok_or(UnigramError::MissingUnkId)?;
+                let target = &mut best_path[starts_at + mblen];
+                let candidate = unk_score + best_path_score_till_here;
+                if target.starts_at == NO_PATH || candidate > target.score {
+                    target.score = candidate;
+                    target.starts_at = starts_at as u32;
+                    target.id = unk_id;
+                }
+            }
+            starts_at += mblen;
+        }
+
+        // Backtrack into `pieces`, last piece first, fusing consecutive `unk` pieces.
+        pieces.clear();
+        let mut ends_at = size;
+        while ends_at > 0 {
+            let node = best_path[ends_at];
+            let start = node.starts_at;
+            let unk = self.unk_id == Some(node.id);
+            match pieces.last_mut() {
+                Some(last) if self.fuse_unk && unk && last.unk => last.start = start,
+                _ => pieces.push(Piece {
+                    start,
+                    end: ends_at as u32,
+                    id: node.id,
+                    unk,
+                }),
+            }
+            ends_at = start as usize;
+        }
+
+        for piece in pieces.iter().rev() {
+            if !piece.unk {
+                output.push(Token::from(piece.id));
+                continue;
+            }
+            let text = &bytes[piece.start as usize..piece.end as usize];
+            if let Some(id) = self.token_to_ids.get_bytes(text) {
+                output.push(Token::from(id));
+                continue;
+            }
+            if self.byte_fallback && self.push_byte_fallback(text, output) {
+                continue;
+            }
+            output.push(Token::from(self.unk_id.ok_or(UnigramError::MissingUnkId)?));
+        }
+        Ok(())
+    }
+
+    /// Push the `<0xNN>` token of every byte of `text`, or nothing (and `false`) if any is missing.
+    fn push_byte_fallback(&self, text: &[u8], output: &mut Vec<Token>) -> bool {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let start = output.len();
+        for &byte in text {
+            let name = [
+                b'<',
+                b'0',
+                b'x',
+                HEX[(byte >> 4) as usize],
+                HEX[(byte & 0xF) as usize],
+                b'>',
+            ];
+            match self.token_to_ids.get_bytes(&name) {
+                Some(id) => output.push(Token::from(id)),
+                None => {
+                    output.truncate(start);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Length of the UTF-8 sequence a lead byte opens. `sentence` is a `&str` and the walk only ever
+/// stops on character boundaries, so `lead` is always a lead byte.
+#[inline(always)]
+fn utf8_len(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    }
 }
 
 impl pipeline::Tokenize for Unigram {
@@ -393,6 +555,8 @@ impl pipeline::Tokenize for Unigram {
     fn init_scratch(&self) -> Self::Scratch {
         Self::Scratch {
             word_cache: WordCache::new(DEFAULT_CACHE_CAPACITY),
+            best_path: Vec::new(),
+            pieces: Vec::new(),
         }
     }
 
@@ -419,6 +583,18 @@ impl pipeline::Tokenize for Unigram {
         }
 
         let start = output.len();
+        if self.is_optimized && !self.samples() {
+            let UnigramScratch {
+                word_cache,
+                best_path,
+                pieces,
+            } = scratch;
+            self.encode_ids(sequence, best_path, pieces, output)?;
+            if let Some(at) = placement {
+                word_cache.insert(at, output[start..].iter().map(|token| token.id()));
+            }
+            return Ok(());
+        }
         for string in self.encode(sequence)? {
             match self.token_to_ids.token_to_id(&string) {
                 Some(id) => {
