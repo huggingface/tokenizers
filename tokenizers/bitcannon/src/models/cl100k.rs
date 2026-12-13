@@ -4,6 +4,11 @@
 //! Rule 3's digit cap is the family's only knob, so it is a plain argument: 3 = cl100k / Llama-3 /
 //! GLM, 1 = **Qwen** (`\p{N}`), 0 or >= 64 = an unbounded `\p{N}+`.
 //!
+//! **Qwen3.5 / Qwen4** is Qwen's regex with marks moved into the letter class: rule 2's run is
+//! `[\p{L}\p{M}]+` and rule 4 is `[^\s\p{L}\p{M}\p{N}]+`. That is only a different atom table
+//! (`MARKS`), not different rules: rule 2's optional prefix still admits a mark, but a mark it takes
+//! would be part of the run anyway, so the span is the same.
+//!
 //! The atom table and the class decode are shared with GPT-2 in [`super::family_gpt`].
 
 use super::family_gpt::{cls, contractions};
@@ -23,7 +28,7 @@ pub fn bitcannon_cl100k(
 ) -> usize {
     crate::isa::widest(
         #[inline(always)]
-        || cl100k(text, tags, starts, flag, out, 3),
+        || cl100k::<false>(text, tags, starts, flag, out, 3),
     )
 }
 
@@ -38,12 +43,27 @@ pub fn bitcannon_qwen(
 ) -> usize {
     crate::isa::widest(
         #[inline(always)]
-        || cl100k(text, tags, starts, flag, out, 1),
+        || cl100k::<false>(text, tags, starts, flag, out, 1),
+    )
+}
+
+/// Qwen3.5 / Qwen4 — Qwen with `\p{M}` in the letter run (`[\p{L}\p{M}]+`) and out of rule 4.
+#[must_use]
+pub fn bitcannon_qwen4(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+    out: &mut [Span],
+) -> usize {
+    crate::isa::widest(
+        #[inline(always)]
+        || cl100k::<true>(text, tags, starts, flag, out, 1),
     )
 }
 
 #[inline(always)]
-fn cl100k(
+fn cl100k<const MARKS: bool>(
     text: &[u8],
     tags: &[u8],
     starts: &mut [u64],
@@ -69,7 +89,7 @@ fn cl100k(
         None,
         CODE_CONT,
         #[inline(always)]
-        |base, len, seed| cls(text, tags, base, len, seed),
+        |base, len, seed| cls::<MARKS>(text, tags, base, len, seed),
         #[inline(always)]
         |x, starts| {
             let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);

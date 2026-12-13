@@ -19,7 +19,7 @@ struct Scratch {
     out: Vec<Span>,
 }
 
-const GRAMMARS: [(&str, Grammar); 7] = [
+const GRAMMARS: [(&str, Grammar); 8] = [
     ("gpt2", |t, g, s| {
         bitcannon::bitcannon_byte_level(t, g, &mut s.starts, &mut s.flag, &mut s.out)
     }),
@@ -28,6 +28,9 @@ const GRAMMARS: [(&str, Grammar); 7] = [
     }),
     ("qwen", |t, g, s| {
         bitcannon::bitcannon_qwen(t, g, &mut s.starts, &mut s.flag, &mut s.out)
+    }),
+    ("qwen4", |t, g, s| {
+        bitcannon::bitcannon_qwen4(t, g, &mut s.starts, &mut s.flag, &mut s.out)
     }),
     ("o200k", |t, g, s| {
         bitcannon::bitcannon_o200k(t, g, &mut s.starts, &mut s.flag, &mut s.later, &mut s.out)

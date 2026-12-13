@@ -13,7 +13,7 @@ use bitcannon::Span;
 use bitcannon::classify::classify;
 use bitcannon::regexes::{
     CL100K, DEEPSEEK_BIG as DS_BIG, DEEPSEEK_CJK as DS_CJK, DEEPSEEK_NUM as DS_NUM, GPT2, KIMI_K2,
-    O200K, TEKKEN,
+    O200K, QWEN4, TEKKEN,
 };
 use onig::Regex;
 
@@ -78,6 +78,16 @@ fn bs_qwen(
     o: &mut [Span],
 ) -> usize {
     bitcannon::bitcannon_qwen(t, g, s, f, o)
+}
+fn bs_qwen4(
+    t: &[u8],
+    g: &[u8],
+    s: &mut [u64],
+    f: &mut [u64],
+    _l: &mut [u64],
+    o: &mut [Span],
+) -> usize {
+    bitcannon::bitcannon_qwen4(t, g, s, f, o)
 }
 fn bs_o200k(
     t: &[u8],
@@ -318,6 +328,30 @@ fn qwen_parity() {
     let o = Oracle::Whole(Regex::new(&qwen).unwrap());
     check("qwen", bs_qwen, &o);
     check_fuzz("qwen", bs_qwen, &o);
+}
+
+/// Combining marks wherever Qwen4's `[\p{L}\p{M}]+` and `[^\s\p{L}\p{M}\p{N}]+` can disagree with
+/// Qwen2's: a mark opening a run, after a space, a digit, punctuation, a newline, an apostrophe
+/// literal; a lone mark; mark runs; ZWJ/ZWNJ (`\p{Cf}`, not marks) and an Other_Alphabetic symbol
+/// (`\p{So}`); Indic and Hebrew text, where marks are everywhere.
+const MARKS: &str = "\u{0301} \u{0301}a a\u{0301}\u{0308}b 1\u{0301}2 !\u{0301}x !!\u{0301}x \
+     .\u{0301}\u{0301} \n\u{0301}\r\n\u{0301}a \u{0301}\u{0302}\u{0303} it's\u{0301} 's\u{0301}t \
+     a\u{200D}b \u{200C}\u{0301} \u{24B6}\u{0301}a e\u{20DD} \u{20DD}! \
+     नरेंद्र मोदी हिन्दी்  தமிழ் ক্ষ שָׁלוֹם 🇫🇷 👍🏽 \u{0301}";
+
+/// Qwen3.5 / Qwen4: Qwen with `\p{M}` in the letter run.
+#[test]
+fn qwen4_parity() {
+    let o = Oracle::Whole(Regex::new(QWEN4).unwrap());
+    assert_eq!(spans(bs_qwen4, MARKS), o.spans(MARKS), "qwen4: marks");
+    for off in 0..MARKS.len() {
+        if MARKS.is_char_boundary(off) {
+            let sub = &MARKS[off..];
+            assert_eq!(spans(bs_qwen4, sub), o.spans(sub), "qwen4: marks off={off}");
+        }
+    }
+    check("qwen4", bs_qwen4, &o);
+    check_fuzz("qwen4", bs_qwen4, &o);
 }
 
 #[test]

@@ -49,6 +49,10 @@ fn main() {
             bitcannon::bitcannon_cl100k(&text, &tags, &mut starts, &mut flag, &mut out)
         );
         g!(
+            "qwen4",
+            bitcannon::bitcannon_qwen4(&text, &tags, &mut starts, &mut flag, &mut out)
+        );
+        g!(
             "o200k",
             bitcannon::bitcannon_o200k(&text, &tags, &mut starts, &mut flag, &mut later, &mut out)
         );

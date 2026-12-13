@@ -31,6 +31,16 @@ pub(crate) const LUT: [u8; 64] = {
     t
 };
 
+/// [`LUT`] for the letter class `[\p{L}\p{M}]` (Qwen3.5 / Qwen4): `Mark` and Han marks join the
+/// letters. `AlphaSymMark` (0x16) is categorically `\p{S}` and `Zwj` (0x26) is `\p{Cf}`, so both stay
+/// "other", as in deepseek's table.
+pub(crate) const LUT_MARKS: [u8; 64] = {
+    let mut t = LUT;
+    t[0x06] = 0;
+    t[0x36] = 0;
+    t
+};
+
 streams!(
     /// One block's class streams. `other` folds the apostrophe code back in; only `l` needs the
     /// `valid` mask, since past the block end every plane reads 0, i.e. code 0.
@@ -47,16 +57,27 @@ streams!(
     }
 );
 
-/// Build one block's streams; returns the fill seed for the block after.
+/// Build one block's streams; returns the fill seed for the block after. `MARKS` picks
+/// [`LUT_MARKS`], where `\p{M}` counts as a letter.
 #[inline(always)]
-pub(crate) fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, code: u8) -> (Cls, u8) {
+pub(crate) fn cls<const MARKS: bool>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    code: u8,
+) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (b, last_code) = build_block::<{ AUX_NONE }, false>(
         text,
         tags,
         base,
         len,
-        &const { crate::Lut::new(LUT) },
+        if MARKS {
+            &const { crate::Lut::new(LUT_MARKS) }
+        } else {
+            &const { crate::Lut::new(LUT) }
+        },
         code,
         false,
     );

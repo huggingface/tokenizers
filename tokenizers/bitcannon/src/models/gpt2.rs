@@ -36,7 +36,7 @@ pub fn bitcannon_byte_level(
                 None,
                 CODE_CONT,
                 #[inline(always)]
-                |base, len, seed| cls(text, tags, base, len, seed),
+                |base, len, seed| cls::<false>(text, tags, base, len, seed),
                 #[inline(always)]
                 |x, _| {
                     let (cur, bk) = (&x.cur, &x.bk);

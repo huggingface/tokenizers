@@ -4,7 +4,7 @@
 
 // The canonical regexes are the recognition keys; the single source of truth is `bitcannon::regexes`.
 use bitcannon::Span;
-use bitcannon::regexes::{GPT2, KIMI_K2, O200K, TEKKEN};
+use bitcannon::regexes::{GPT2, KIMI_K2, O200K, QWEN4, TEKKEN};
 // cl100k is recognized structurally (see `cl100k_digit_cap`), so the exact pattern is only a test key.
 #[cfg(test)]
 use bitcannon::regexes::CL100K;
@@ -19,6 +19,9 @@ pub(crate) enum Grammar {
     /// cl100k family. `digit_cap` is rule 3's `\p{N}{1,cap}` bound: 3 = cl100k / Llama-3 / GLM-4.6,
     /// 1 = Qwen (`\p{N}`), `usize::MAX` = an unbounded `\p{N}+`.
     Cl100k { digit_cap: usize },
+    /// Qwen3.5 / Qwen4: Qwen's cl100k variant with `\p{M}` in the letter run (`[\p{L}\p{M}]+`)
+    /// and out of rule 4.
+    Qwen4,
     /// o200k / GPT-4o — and byte-for-byte the regex Llama-4, gpt-oss and MiniMax-M2 ship.
     O200k,
     /// Mistral tekken: o200k with no contraction suffix and one token per digit.
@@ -46,6 +49,7 @@ impl Grammar {
                 bitcannon::bitcannon_qwen(text, tags, starts, flag, out)
             }
             Grammar::Cl100k { .. } => bitcannon::bitcannon_cl100k(text, tags, starts, flag, out),
+            Grammar::Qwen4 => bitcannon::bitcannon_qwen4(text, tags, starts, flag, out),
             Grammar::O200k => bitcannon::bitcannon_o200k(text, tags, starts, flag, later, out),
             Grammar::Tekken => bitcannon::bitcannon_tekken(text, tags, starts, flag, later, out),
             Grammar::Kimi => bitcannon::bitcannon_kimi(text, tags, starts, flag, later, out),
@@ -76,6 +80,7 @@ pub fn recognize(pattern: &str) -> Option<Grammar> {
         O200K => Some(Grammar::O200k),
         TEKKEN => Some(Grammar::Tekken),
         KIMI_K2 => Some(Grammar::Kimi),
+        QWEN4 => Some(Grammar::Qwen4),
         _ => cl100k_digit_cap(pattern).map(|digit_cap| Grammar::Cl100k { digit_cap }),
     }
 }
@@ -142,6 +147,8 @@ mod tests {
         // Qwen2: cl100k with rule 3 = `\p{N}` → cap 1.
         let qwen2 = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
         assert_eq!(recognize(qwen2), Some(Grammar::Cl100k { digit_cap: 1 }));
+        // Qwen3.5 / Qwen4: marks in the letter run is its own grammar, not a digit cap.
+        assert_eq!(recognize(QWEN4), Some(Grammar::Qwen4));
         // Other in-family digit caps.
         let cap2 = CL100K.replace(r"\p{N}{1,3}", r"\p{N}{1,2}");
         assert_eq!(recognize(&cap2), Some(Grammar::Cl100k { digit_cap: 2 }));
