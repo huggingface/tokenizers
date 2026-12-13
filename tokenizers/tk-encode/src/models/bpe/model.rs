@@ -5,7 +5,7 @@
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
-use crate::models::bpe::merge_multipass::{merge_multipass, merge_multipass_cached};
+use crate::models::bpe::merge_multipass::merge_multipass;
 use crate::models::bpe::merge_refresh::merge_refresh;
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
@@ -62,8 +62,6 @@ pub struct BPE {
     /// Words longer than their gate but at most this many bytes merge with `merge_refresh`;
     /// longer ones with the hot/cold queue.
     pub(super) refresh_max_bytes: usize,
-    /// Multipass keeps pair values in an array instead of looking them up every pass (TK_MPC).
-    pub(super) multipass_cached: bool,
 }
 
 // A `BPE` holds exactly one `Atoms`, so `Chars`' 1 KB byte-fallback table costs nothing.
@@ -207,8 +205,6 @@ impl BPE {
             self.merge_word_queue(sequence, symbols, queue_scratch);
         } else if sequence.len() > gate as usize {
             self.merge_word_refresh(sequence, symbols, queue_scratch);
-        } else if self.multipass_cached {
-            self.merge_word_multipass_cached(sequence, symbols, queue_scratch);
         } else {
             self.merge_word_multipass(sequence, symbols);
         }
@@ -230,18 +226,6 @@ impl BPE {
     ) {
         self.convert_refresh(sequence, symbols, &mut scratch.values);
         merge_refresh(&self.tables, symbols, &mut scratch.values);
-    }
-
-    #[inline(never)]
-    fn merge_word_multipass_cached(
-        &self,
-        sequence: &str,
-        symbols: &mut Vec<u32>,
-        scratch: &mut QueueScratch,
-    ) {
-        let values = &mut scratch.values;
-        let first_merge = self.convert_multipass_values(sequence, symbols, values);
-        merge_multipass_cached(&self.tables, symbols, values, first_merge);
     }
 
     #[inline(never)]

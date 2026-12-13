@@ -71,3 +71,7 @@ serde_json = "1.0"
 [target.'cfg(unix)'.dev-dependencies]
 # Test-only: `fork` in the fork tests.
 libc = "0.2"
+
+[lints.rust]
+# Ablation switches for the BPE queue engine (experiments; see merge_hot_cold_queue.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tk_heap_hot)", "cfg(tk_std_sort)"] }

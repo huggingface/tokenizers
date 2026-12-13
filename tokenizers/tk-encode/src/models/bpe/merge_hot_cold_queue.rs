@@ -143,7 +143,7 @@ impl MergeQueue {
     /// Queues a pair a merge created.
     #[inline(always)]
     fn push(&mut self, key: u64) {
-        if self.small_len < SMALL {
+        if cfg!(not(tk_heap_hot)) && self.small_len < SMALL {
             self.small[self.small_len] = key;
             self.small_len += 1;
         } else {
@@ -155,7 +155,7 @@ impl MergeQueue {
     /// after the conversion has pushed every cold key.
     fn sort_cold(&mut self) {
         let n = self.cold.len();
-        if n <= COLD_RANK_SORT {
+        if cfg!(not(tk_std_sort)) && n <= COLD_RANK_SORT {
             // Rank sort: each key's position is the number of keys below it (keys are distinct).
             // n^2 compares, but no data-dependent branch: a CJK word has ~8-10 cold keys, where
             // the std small sort's insertion steps were 8% of all mispredicts.

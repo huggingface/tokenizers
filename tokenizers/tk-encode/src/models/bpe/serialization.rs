@@ -335,7 +335,6 @@ impl BPE {
                 .ok()
                 .map(|v| v.parse().unwrap())
                 .unwrap_or(0),
-            multipass_cached: std::env::var("TK_MPC").map_or(true, |v| v != "0"),
         };
         // Every entry carries a foldable bit, so the encode path is one probe and one bit test
         // with no policy left in it. The policy is decided here, once: a config that declares
