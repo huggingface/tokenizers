@@ -369,6 +369,27 @@ impl BucketVocabStore {
         Some(e.id & VOCAB_ID_MASK)
     }
 
+    /// The slot `hash` probes, with its entry's cache line requested: a later
+    /// [`get_slot_foldable`](Self::get_slot_foldable) on it then hits cache. The pilot table is
+    /// small enough to stay cached; the entries are not. `None` for an empty store.
+    #[inline(always)]
+    pub(crate) fn prefetch_slot(&self, hash: u64) -> usize {
+        if self.entries.is_empty() {
+            return usize::MAX;
+        }
+        let slot = self.mphf.index(&hash);
+        crate::utils::prefetch::prefetch_read(self.entries.as_ptr().wrapping_add(slot));
+        slot
+    }
+
+    /// [`get_keyed_foldable`](Self::get_keyed_foldable) with the slot already computed by
+    /// [`prefetch_slot`](Self::prefetch_slot).
+    #[inline(always)]
+    pub(crate) fn get_slot_foldable(&self, key: u64, slot: usize) -> Option<(u32, bool)> {
+        let e = *self.entries.get(slot)?;
+        (e.key == key).then_some((e.id & VOCAB_ID_MASK, e.id & FOLD_BIT != 0))
+    }
+
     #[inline]
     pub(crate) fn get_keyed_foldable(&self, key: u64, hash: u64) -> Option<(u32, bool)> {
         if self.entries.is_empty() {

@@ -13,6 +13,7 @@ pub(crate) use unrolled_regex::{Grammar, is_deepseek, recognize};
 pub(crate) mod byte_level;
 pub(crate) mod padding;
 pub(crate) mod perfect_hash;
+pub(crate) mod prefetch;
 pub(crate) mod search;
 pub(crate) mod truncation;
 
