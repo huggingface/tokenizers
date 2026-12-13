@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use crate::{pipeline, tokenizer::Result};
 
@@ -70,6 +71,183 @@ fn is_chinese_char(c: char) -> bool {
     )
 }
 
+/// What every stage of [`BertNormalizer`] does to one non-ASCII BMP character, for any config:
+/// the answers of `clean_text_removes`, `clean_text_map`, `is_chinese_char`,
+/// `is_mark_nonspacing`, the NFD tables and `to_lowercase`, which are table searches each.
+///
+/// Text in one script keeps to a few blocks of code points, so the answers are kept per page of
+/// [`CharInfo::PAGE`] code points, worked out the first time a character of the page is seen.
+/// Pages are shared by every normalizer in the process: they depend on the character alone.
+#[derive(Clone, Copy, Default)]
+struct CharInfo {
+    bits: u32,
+    /// With [`Self::STRIPPED`]: the one character NFD and `strip_accents` leave, and what it
+    /// lowercases to.
+    stripped: char,
+    stripped_lower: char,
+}
+
+impl CharInfo {
+    const PAGE: usize = 64;
+    /// The low 21 bits: what `to_lowercase` gives when that is one character, else 0 (no non-ASCII
+    /// character lowercases to NUL).
+    const LOWER: u32 = (1 << 21) - 1;
+    const REMOVED: u32 = 1 << 21;
+    const SPACE: u32 = 1 << 22;
+    const CHINESE: u32 = 1 << 23;
+    const NONSPACING: u32 = 1 << 24;
+    /// NFD leaves the character as it is, and it is a starter (combining class 0).
+    const STARTER_SELF: u32 = 1 << 25;
+    /// NFD changes the character or holds it back: the complement of `STARTER_SELF`, so that every
+    /// flag [`Self::changes`] tests is one that, when set, makes a stage change the character.
+    const NFD_CHANGES: u32 = 1 << 26;
+    /// Lowercasing changes the character.
+    const LOWER_CHANGES: u32 = 1 << 27;
+    /// NFD gives one starter, kept by `strip_accents` and lowercasing to one character, followed
+    /// only by nonspacing marks, which `strip_accents` drops: `é`, `Ά`, `ü`. The starter is in
+    /// [`Self::stripped`].
+    const STRIPPED: u32 = 1 << 28;
+    /// A precomposed Hangul syllable, which NFD splits into two or three conjoining jamo: all
+    /// starters, none of which any other stage changes.
+    const HANGUL: u32 = 1 << 29;
+
+    /// `None` for ASCII and outside the BMP, which keep the uncached path.
+    #[inline]
+    fn of(c: char) -> Option<Self> {
+        static PAGES: [OnceLock<Box<[CharInfo; CharInfo::PAGE]>>; 0x10000 / CharInfo::PAGE] =
+            [const { OnceLock::new() }; 0x10000 / CharInfo::PAGE];
+        let code = c as usize;
+        if !(0x80..=0xFFFF).contains(&code) {
+            return None;
+        }
+        let page = PAGES[code / Self::PAGE].get_or_init(|| {
+            let first = code / Self::PAGE * Self::PAGE;
+            Box::new(std::array::from_fn(|i| {
+                // Surrogates are not characters: their slots are never read.
+                char::from_u32((first + i) as u32).map_or(Self::default(), Self::compute)
+            }))
+        });
+        Some(page[code % Self::PAGE])
+    }
+
+    fn compute(c: char) -> Self {
+        let mut bits = 0;
+        let mut lower = c.to_lowercase();
+        if let (Some(l), None) = (lower.next(), lower.next()) {
+            bits |= l as u32;
+        }
+        if c.to_lowercase().ne([c]) {
+            bits |= Self::LOWER_CHANGES;
+        }
+        if clean_text_removes(c) {
+            bits |= Self::REMOVED;
+        }
+        if clean_text_map(c) != c {
+            bits |= Self::SPACE;
+        }
+        if is_chinese_char(c) {
+            bits |= Self::CHINESE;
+        }
+        if c.is_mark_nonspacing() {
+            bits |= Self::NONSPACING;
+        }
+        let mut decomposed = 0;
+        let mut itself = true;
+        // For `STRIPPED`: the starters NFD gives, the last of them, and whether every
+        // non-starter is a nonspacing mark that comes after them.
+        let mut starters = 0;
+        let mut starter = c;
+        let mut marks_only_after = true;
+        let mut seen_mark = false;
+        decompose_canonical(c, |d| {
+            decomposed += 1;
+            itself &= d == c;
+            if canonical_combining_class(d) == 0 {
+                starters += 1;
+                starter = d;
+                marks_only_after &= !seen_mark;
+            } else {
+                seen_mark = true;
+                marks_only_after &= d.is_mark_nonspacing();
+            }
+        });
+        let mut info = Self::default();
+        if decomposed == 1 && itself && canonical_combining_class(c) == 0 {
+            bits |= Self::STARTER_SELF;
+        } else {
+            bits |= Self::NFD_CHANGES;
+            let mut lower = starter.to_lowercase();
+            if let (1, true, false, Some(starter_lower), None) = (
+                starters,
+                marks_only_after,
+                starter.is_mark_nonspacing(),
+                lower.next(),
+                lower.next(),
+            ) {
+                bits |= Self::STRIPPED;
+                info.stripped = starter;
+                info.stripped_lower = starter_lower;
+            }
+        }
+        if ('\u{AC00}'..='\u{D7A3}').contains(&c) {
+            bits |= Self::HANGUL;
+        }
+        info.bits = bits;
+        info
+    }
+
+    /// The conjoining jamo NFD splits a Hangul syllable into (Unicode 3.12, "Conjoining Jamo
+    /// Behavior"): a leading consonant, a vowel and, unless the syllable has none, a trailing
+    /// consonant.
+    #[inline]
+    fn hangul_jamo(c: char) -> (char, char, Option<char>) {
+        const S_BASE: u32 = 0xAC00;
+        const L_BASE: u32 = 0x1100;
+        const V_BASE: u32 = 0x1161;
+        const T_BASE: u32 = 0x11A7;
+        const T_COUNT: u32 = 28;
+        const N_COUNT: u32 = 21 * T_COUNT;
+        let s = c as u32 - S_BASE;
+        // The bases plus in-range offsets are all jamo, never surrogates.
+        let jamo = |code: u32| char::from_u32(code).unwrap_or('\u{FFFD}');
+        let t = s % T_COUNT;
+        (
+            jamo(L_BASE + s / N_COUNT),
+            jamo(V_BASE + s % N_COUNT / T_COUNT),
+            (t != 0).then(|| jamo(T_BASE + t)),
+        )
+    }
+
+    /// The flags under which `normalizer` changes a character: a character with none of them set
+    /// comes out of every stage as it went in, so its bytes can be copied.
+    fn changes(normalizer: &BertNormalizer, strip_accents: bool) -> u32 {
+        let mut mask = 0;
+        if normalizer.clean_text {
+            mask |= Self::REMOVED | Self::SPACE;
+        }
+        if normalizer.handle_chinese_chars {
+            mask |= Self::CHINESE;
+        }
+        if strip_accents {
+            mask |= Self::NONSPACING | Self::NFD_CHANGES;
+        }
+        if normalizer.lowercase {
+            mask |= Self::LOWER_CHANGES;
+        }
+        mask
+    }
+
+    #[inline]
+    fn has(self, flag: u32) -> bool {
+        self.bits & flag != 0
+    }
+
+    #[inline]
+    fn lower(self) -> Option<char> {
+        char::from_u32(self.bits & Self::LOWER).filter(|&l| l != '\0')
+    }
+}
+
 /// All four fields are required -- including `strip_accents`, which is an `Option<bool>` but has no
 /// `#[serde(default)]`, so a config has to spell it, if only as `null`. That is not an oversight to
 /// tidy: `null` and *absent* would mean the same thing to the type (`None`, meaning "follow
@@ -123,12 +301,17 @@ impl BertNormalizer {
     }
 
     fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
+        let changes = CharInfo::changes(self, strip_accents);
         let changes = |c: char| {
             // ASCII has no Chinese characters and no nonspacing marks, and lowercasing it is
             // `to_ascii_lowercase`: answer it without the Unicode table searches below.
             if c.is_ascii() {
                 return (self.clean_text && (clean_text_removes(c) || clean_text_map(c) != c))
                     || (self.lowercase && c.is_ascii_uppercase());
+            }
+            if let Some(info) = CharInfo::of(c) {
+                // NFD is left to the quick check below, as for the other characters.
+                return info.bits & changes & !CharInfo::NFD_CHANGES != 0;
             }
             (self.clean_text && (clean_text_removes(c) || clean_text_map(c) != c))
                 || (self.handle_chinese_chars && is_chinese_char(c))
@@ -144,11 +327,69 @@ impl BertNormalizer {
 }
 
 impl BertNormalizer {
+    /// The last two stages on one character out of NFD: drop it if it is a nonspacing mark that
+    /// `strip_accents` removes, lowercase it if `lowercase` says so.
+    #[inline]
+    fn emit(&self, strip_accents: bool, c: char, out: &mut String) {
+        if strip_accents && c.is_mark_nonspacing() {
+            return;
+        }
+        if self.lowercase {
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+
+    /// Lets out the non-starters NFD held back, in canonical order: what a starter (or the end
+    /// of the input) does before it is emitted itself.
+    #[inline]
+    fn flush(&self, strip_accents: bool, pending: &mut Vec<(u8, char)>, out: &mut String) {
+        if pending.is_empty() {
+            return;
+        }
+        pending.sort_by_key(|&(class, _)| class);
+        for &(_, mark) in pending.iter() {
+            self.emit(strip_accents, mark, out);
+        }
+        pending.clear();
+    }
+
+    /// One character after cleaning and Chinese spacing, through NFD (when `strip_accents`) and
+    /// [`Self::emit`].
+    fn feed(&self, strip_accents: bool, c: char, pending: &mut Vec<(u8, char)>, out: &mut String) {
+        if !strip_accents {
+            self.emit(strip_accents, c, out);
+            return;
+        }
+        decompose_canonical(c, |d| {
+            let class = canonical_combining_class(d);
+            if class != 0 {
+                pending.push((class, d));
+                return;
+            }
+            self.flush(strip_accents, pending, out);
+            self.emit(strip_accents, d, out);
+        });
+    }
+
     /// [`Self::normalize_chars`], with NFD streamed by hand instead of through `.nfd()`'s
     /// iterator adaptor. It is the same algorithm `unicode_normalization`'s `Decompositions` runs,
     /// on the same tables: decompose each character, hold non-starters back, and at the next
     /// starter (or the end) stable-sort them by combining class and let them out. `pending` holds
     /// them; it belongs to the caller so that a whole input reuses one buffer.
+    ///
+    /// A non-ASCII BMP character goes through the same steps from its [`CharInfo`] instead of the
+    /// table searches, in the cases that cover most text:
+    /// - no stage changes it (most characters of most scripts): its bytes are copied, a run of
+    ///   such characters at a time;
+    /// - only the Chinese spacing changes it: it is copied between two spaces;
+    /// - under `strip_accents`, NFD splits it into one starter and dropped nonspacing marks
+    ///   (`é`), or it is a Hangul syllable split into jamo: the result is written out directly;
+    /// - cleaning keeps it and NFD (when it runs) leaves it a starter: it is emitted from the
+    ///   cached lowercase.
+    ///
+    /// Each of these is a starter, so each lets the pending marks out first, as NFD would.
     fn normalize_piece(
         &self,
         piece: &str,
@@ -156,38 +397,98 @@ impl BertNormalizer {
         pending: &mut Vec<(u8, char)>,
         out: &mut String,
     ) {
-        let emit = |c: char, out: &mut String| {
-            if strip_accents && c.is_mark_nonspacing() {
-                return;
-            }
-            if self.lowercase {
-                out.extend(c.to_lowercase());
-            } else {
-                out.push(c);
-            }
-        };
-        let mut feed = |c: char, out: &mut String| {
-            if !strip_accents {
-                emit(c, out);
-                return;
-            }
-            decompose_canonical(c, |d| {
-                let class = canonical_combining_class(d);
-                if class != 0 {
-                    pending.push((class, d));
-                    return;
-                }
-                if !pending.is_empty() {
-                    pending.sort_by_key(|&(class, _)| class);
-                    for &(_, mark) in pending.iter() {
-                        emit(mark, out);
+        let changes = CharInfo::changes(self, strip_accents);
+        // `piece[copied..i]` is a run of characters no stage changes, not written out yet. A run
+        // only starts once `pending` is empty: the first character of it is a starter, which lets
+        // the marks out first.
+        let mut copied = 0;
+        for (i, c) in piece.char_indices() {
+            let info = CharInfo::of(c);
+            if let Some(info) = info {
+                let changed = info.bits & changes;
+                if changed == 0 {
+                    if !pending.is_empty() {
+                        self.flush(strip_accents, pending, out);
                     }
-                    pending.clear();
+                    continue;
                 }
-                emit(d, out);
-            });
-        };
-        for c in piece.chars() {
+                // A Chinese character that only the spacing changes (the CJK ideographs all are).
+                if changed == CharInfo::CHINESE {
+                    if !pending.is_empty() {
+                        self.flush(strip_accents, pending, out);
+                    }
+                    if copied < i {
+                        out.push_str(&piece[copied..i]);
+                    }
+                    // `is_chinese_char` starts at U+3400 and `CharInfo` covers the BMP only, so
+                    // `c` is three bytes long.
+                    debug_assert_eq!(c.len_utf8(), 3);
+                    let b = &piece.as_bytes()[i..i + 3];
+                    let spaced = [b' ', b[0], b[1], b[2], b' '];
+                    // SAFETY: `spaced` is `c`'s whole UTF-8 encoding between two spaces.
+                    unsafe { out.as_mut_vec().extend_from_slice(&spaced) };
+                    copied = i + 3;
+                    continue;
+                }
+                // NFD splits it into starters that no stage changes after: let the pending marks
+                // out (the first piece is a starter), then the pieces.
+                let hangul = changed == CharInfo::NFD_CHANGES && info.has(CharInfo::HANGUL);
+                let stripped = changed & !(CharInfo::NFD_CHANGES | CharInfo::LOWER_CHANGES) == 0
+                    && info.has(CharInfo::STRIPPED);
+                if strip_accents && (hangul || stripped) {
+                    if !pending.is_empty() {
+                        self.flush(strip_accents, pending, out);
+                    }
+                    if copied < i {
+                        out.push_str(&piece[copied..i]);
+                    }
+                    if hangul {
+                        let (l, v, t) = CharInfo::hangul_jamo(c);
+                        out.push(l);
+                        out.push(v);
+                        if let Some(t) = t {
+                            out.push(t);
+                        }
+                    } else if self.lowercase {
+                        out.push(info.stripped_lower);
+                    } else {
+                        out.push(info.stripped);
+                    }
+                    copied = i + c.len_utf8();
+                    continue;
+                }
+            }
+            if copied < i {
+                out.push_str(&piece[copied..i]);
+            }
+            copied = i + c.len_utf8();
+            if let Some(info) = info {
+                if self.clean_text && info.has(CharInfo::REMOVED) {
+                    continue;
+                }
+                if !(self.clean_text && info.has(CharInfo::SPACE))
+                    && (!strip_accents || info.has(CharInfo::STARTER_SELF))
+                {
+                    if strip_accents {
+                        self.flush(strip_accents, pending, out);
+                    }
+                    let chinese = self.handle_chinese_chars && info.has(CharInfo::CHINESE);
+                    if chinese {
+                        out.push(' ');
+                    }
+                    if !(strip_accents && info.has(CharInfo::NONSPACING)) {
+                        match (self.lowercase, info.lower()) {
+                            (false, _) => out.push(c),
+                            (true, Some(lower)) => out.push(lower),
+                            (true, None) => out.extend(c.to_lowercase()),
+                        }
+                    }
+                    if chinese {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+            }
             if self.clean_text && clean_text_removes(c) {
                 continue;
             }
@@ -197,18 +498,15 @@ impl BertNormalizer {
                 c
             };
             if self.handle_chinese_chars && is_chinese_char(c) {
-                feed(' ', out);
-                feed(c, out);
-                feed(' ', out);
+                self.feed(strip_accents, ' ', pending, out);
+                self.feed(strip_accents, c, pending, out);
+                self.feed(strip_accents, ' ', pending, out);
             } else {
-                feed(c, out);
+                self.feed(strip_accents, c, pending, out);
             }
         }
-        pending.sort_by_key(|&(class, _)| class);
-        for &(_, mark) in pending.iter() {
-            emit(mark, out);
-        }
-        pending.clear();
+        out.push_str(&piece[copied..]);
+        self.flush(strip_accents, pending, out);
     }
 
     /// The whole pipeline over `input`, a character at a time: clean, space out Chinese, then
@@ -379,6 +677,53 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Every BMP character, alone and among combining marks that NFD has to hold back and
+    /// reorder around it, under every config: the `CharInfo` fast path and the cached no-op check
+    /// against the uncached character pipeline.
+    #[test]
+    fn char_info_path_matches_the_character_pipeline_on_the_whole_bmp() {
+        let configs: Vec<BertNormalizer> = [true, false]
+            .into_iter()
+            .flat_map(|clean| [true, false].map(move |chinese| (clean, chinese)))
+            .flat_map(|(clean, chinese)| {
+                [None, Some(true), Some(false)].map(move |strip| (clean, chinese, strip))
+            })
+            .flat_map(|(clean, chinese, strip)| {
+                [true, false].map(move |lower| BertNormalizer::new(clean, chinese, strip, lower))
+            })
+            .collect();
+        let mut input = String::new();
+        let mut expected = String::new();
+        for c in (0x80..0x10000).filter_map(char::from_u32) {
+            for n in &configs {
+                let strip = n.strip_accents.unwrap_or(n.lowercase);
+                for context in 0..3 {
+                    input.clear();
+                    match context {
+                        0 => input.push(c),
+                        1 => {
+                            // Spacing marks (`Mc`) with combining classes 224 and 9: unlike
+                            // the nonspacing ones, `strip_accents` keeps them, so the order NFD
+                            // lets them out in shows in the output.
+                            input.push_str("e\u{316}\u{302e}\u{1b44}\u{301}");
+                            input.push(c);
+                            input.push_str("\u{327}\u{302f}\u{1b44}");
+                        }
+                        _ => {
+                            input.push_str("\u{301}\u{b}");
+                            input.push(c);
+                            input.push_str("\u{b}\u{316}Y");
+                        }
+                    }
+                    expected.clear();
+                    n.normalize_chars(&input, strip, &mut expected);
+                    let got = pipeline::Normalize::normalize(n, &input).unwrap();
+                    assert!(got == expected, "{n:?} {input:?}: {got:?} != {expected:?}");
                 }
             }
         }
