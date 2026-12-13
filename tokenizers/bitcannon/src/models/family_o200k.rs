@@ -25,6 +25,8 @@
 //!     o200k glues it onto the letter token before it. So this uses `emit_contr_suffix`, which
 //!     *extends* the open token instead of opening one — the mirror image of `emit_contr`.
 
+use core::cell::Cell;
+
 use crate::{
     AUX_SLASH, Anl, CODE_CONT, CONT, Digits, Out, Span, blocks, build_block, contr_len,
     fill_to_last, later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
@@ -167,44 +169,117 @@ fn seed_at<const HAN: bool>(tags: &[u8], base: usize) -> u8 {
     lut::<HAN>()[tags[p] as usize]
 }
 
-/// `later_streams`: for every position, does an `l` occur at or after it inside the same letter run
-/// (`later[..nblk]`), and does a `cm` occur at or after it inside the same `uc`-run
+/// Blocks per [`Lookahead`] chunk: its streams are cached for the forward pass (16 words a block).
+const CHUNK: usize = 32;
+
+/// The `later` streams: for every position, does an `l` occur at or after it inside the same letter
+/// run (`later[..nblk]`), and does a `cm` occur at or after it inside the same `uc`-run
 /// (`later[nblk..]`)?
 ///
 /// These are the only questions in the family that look forward past one block: a letter run can
-/// span any number of blocks, so the answer cannot be produced by the forward pass's one-block
-/// lookahead. Resolved here once, right to left, as their own streams -- a self-contained kernel
-/// with no scalar walk in it, which is what lets the grammar stay pure bit algebra.
-#[inline(always)]
-pub(crate) fn later_streams<const AUX: u8, const HAN: bool>(
-    text: &[u8],
-    tags: &[u8],
-    later: &mut [u64],
-) {
-    let ntext = text.len();
-    let nblk = ntext.div_ceil(64);
-    let (mut l_carry, mut cm_carry) = (false, false);
-    for bi in (0..nblk).rev() {
+/// span any number of blocks, so the forward pass's one-block lookahead cannot answer them. They
+/// are resolved right to left, as streams of their own — but a chunk at a time, just ahead of the
+/// forward pass, which then takes each block's streams from the chunk instead of building them a
+/// second time. (One backward pass over the whole input first built every block twice: about a
+/// third of the grammar's time.) The one input a chunk's backward pass needs from beyond it — is
+/// there an `l` (a `cm`) later in the run that crosses its right edge? — comes from [`Self::probe`],
+/// which reads forward only as far as that run goes, almost always within one block.
+struct Lookahead<const AUX: u8, const HAN: bool> {
+    cls: [Cls; CHUNK],
+    /// the block `cls[0]` holds; the cache covers `first..first + CHUNK`
+    first: usize,
+}
+
+impl<const AUX: u8, const HAN: bool> Lookahead<AUX, HAN> {
+    fn new() -> Self {
+        // far from every block index, so the first request misses (`bi - first` wraps high)
+        Self {
+            cls: [Cls::default(); CHUNK],
+            first: usize::MAX / 2,
+        }
+    }
+
+    #[inline(always)]
+    fn block(text: &[u8], tags: &[u8], bi: usize) -> (Cls, u64, usize) {
         let base = bi * 64;
-        let len = (ntext - base).min(64);
+        let len = (text.len() - base).min(64);
         let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
         let (c, _) = cls::<AUX, HAN>(text, tags, base, len, seed_at::<HAN>(tags, base));
-        let (letter, l) = (c.letter, c.l);
-        let uc = letter & !l;
-        let cm = (c.c | c.mark) & letter;
-        let mut la = later_in_run(l, letter);
-        let mut ca = later_in_run(cm, uc);
-        // a run leaving this block to the right inherits the answer from the block after it
-        if l_carry && letter >> (len - 1) & 1 != 0 {
-            la |= trail_run(letter, valid, len);
+        (c, valid, len)
+    }
+
+    /// Block `bi`'s streams, filling the chunk that starts there first if it is not cached. The
+    /// forward pass asks in order, so a miss is always the next chunk's first block.
+    #[inline(always)]
+    fn get(&mut self, text: &[u8], tags: &[u8], later: &[Cell<u64>], bi: usize) -> Cls {
+        if bi.wrapping_sub(self.first) >= CHUNK {
+            self.fill(text, tags, later, bi);
         }
-        if cm_carry && uc >> (len - 1) & 1 != 0 {
-            ca |= trail_run(uc, valid, len);
+        self.cls[bi - self.first]
+    }
+
+    /// Out of line, so the forward loop stays small — and so dispatched again, once a chunk.
+    #[inline(never)]
+    fn fill(&mut self, text: &[u8], tags: &[u8], later: &[Cell<u64>], c0: usize) {
+        crate::isa::widest(
+            #[inline(always)]
+            || self.fill_chunk(text, tags, later, c0),
+        );
+    }
+
+    #[inline(always)]
+    fn fill_chunk(&mut self, text: &[u8], tags: &[u8], later: &[Cell<u64>], c0: usize) {
+        let nblk = text.len().div_ceil(64);
+        let c1 = (c0 + CHUNK).min(nblk);
+        self.first = c0;
+        let (mut l_carry, mut cm_carry) = Self::probe(text, tags, c1);
+        for bi in (c0..c1).rev() {
+            let (c, valid, len) = Self::block(text, tags, bi);
+            self.cls[bi - c0] = c;
+            let (letter, l) = (c.letter, c.l);
+            let uc = letter & !l;
+            let cm = (c.c | c.mark) & letter;
+            let mut la = later_in_run(l, letter);
+            let mut ca = later_in_run(cm, uc);
+            // a run leaving this block to the right inherits the answer from the block after it
+            if l_carry && letter >> (len - 1) & 1 != 0 {
+                la |= trail_run(letter, valid, len);
+            }
+            if cm_carry && uc >> (len - 1) & 1 != 0 {
+                ca |= trail_run(uc, valid, len);
+            }
+            later[bi].set(la);
+            later[nblk + bi].set(ca);
+            l_carry = letter & 1 != 0 && la & 1 != 0;
+            cm_carry = uc & 1 != 0 && ca & 1 != 0;
         }
-        later[bi] = la;
-        later[nblk + bi] = ca;
-        l_carry = letter & 1 != 0 && la & 1 != 0;
-        cm_carry = uc & 1 != 0 && ca & 1 != 0;
+    }
+
+    /// The backward pass's carry INTO block `bi - 1`: does the letter run starting at block `bi`'s
+    /// first byte hold an `l`, and the `uc`-run there a `cm`? Read forward block by block, as far
+    /// as the run goes; past the input, nothing.
+    #[inline(always)]
+    fn probe(text: &[u8], tags: &[u8], mut bi: usize) -> (bool, bool) {
+        let nblk = text.len().div_ceil(64);
+        let (mut l, mut cm) = (None, None);
+        while bi < nblk && (l.is_none() || cm.is_none()) {
+            let (c, valid, _) = Self::block(text, tags, bi);
+            let uc = c.letter & !c.l;
+            let look = |slot: &mut Option<bool>, run_of: u64, hit: u64| {
+                if slot.is_none() {
+                    let run = lead_run(run_of, valid);
+                    if run & hit != 0 {
+                        *slot = Some(true);
+                    } else if run != !0 {
+                        *slot = Some(false); // the run ends in this block
+                    }
+                }
+            };
+            look(&mut l, c.letter, c.l);
+            look(&mut cm, uc, (c.c | c.mark) & c.letter);
+            bi += 1;
+        }
+        (l.unwrap_or(false), cm.unwrap_or(false))
     }
 }
 
@@ -232,7 +307,8 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
             && later.len() >= 2 * nblk
             && out.len() >= ntext
     );
-    later_streams::<AUX, HAN>(text, tags, later);
+    let later = Cell::from_mut(later).as_slice_of_cells();
+    let mut ahead = Lookahead::<AUX, HAN>::new();
     let mut cy = Carry::default();
 
     blocks(
@@ -241,7 +317,7 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         None,
         CODE_CONT,
         #[inline(always)]
-        |base, len, seed| cls::<AUX, HAN>(text, tags, base, len, seed),
+        |base, _, _| (ahead.get(text, tags, later, base / 64), CODE_CONT),
         #[inline(always)]
         |x, starts| {
             let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
@@ -421,8 +497,8 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
             } else {
                 uc & lead
                     & ((cm << 1) | u64::from(was(pv.c) || was(pv.mark)))
-                    & !later[nblk + x.bi]
-                    & !later[x.bi]
+                    & !later[nblk + x.bi].get()
+                    & !later[x.bi].get()
             };
 
             // ── kimi's `[\p{Han}]+`, ahead of everything else. Zero for the other two.
