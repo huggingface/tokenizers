@@ -12,6 +12,7 @@ use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
+use bitcannon::Span;
 
 const GATE_MULTI: u16 = 8;
 const GATE_ASCII: u16 = 24;
@@ -314,7 +315,37 @@ impl pipeline::Tokenize for BPE {
         // local keeps that test in a register.
         let mut cache_slot = word_cache.as_mut();
 
-        for (span, sequence) in pre_tokens.iter() {
+        // Words are looked up `AHEAD` spans before they are tokenized: the vocab entry and the
+        // word-cache slot of a word are cold DRAM lines in a large vocabulary, and issuing them
+        // early lets several misses overlap instead of stalling the loop on each word in turn.
+        // The (key, hash) pairs computed for the prefetch are kept in a ring and reused.
+        const AHEAD: usize = 8;
+        let readable = |span: &Span| chunk.len() - span.start as usize;
+        let key_of = |span: &Span| {
+            // SAFETY: `PreTokens` guarantees every span is a char-boundary range of `chunk`.
+            let bytes = unsafe { chunk.get_unchecked(span.range()) }.as_bytes();
+            key_and_hash_readable(bytes, readable(span))
+        };
+        let mut ring = [(0u64, 0u64); AHEAD];
+        for (j, span) in spans.iter().take(AHEAD).enumerate() {
+            let kh = key_of(span);
+            self.vocab.prefetch_keyed(kh.1);
+            if let Some(cache) = cache_slot.as_deref() {
+                cache.prefetch_keyed(kh.1);
+            }
+            ring[j] = kh;
+        }
+
+        for (i, (span, sequence)) in pre_tokens.iter().enumerate() {
+            let (key, hash) = ring[i % AHEAD];
+            if let Some(next) = spans.get(i + AHEAD) {
+                let kh = key_of(next);
+                self.vocab.prefetch_keyed(kh.1);
+                if let Some(cache) = cache_slot.as_deref() {
+                    cache.prefetch_keyed(kh.1);
+                }
+                ring[i % AHEAD] = kh;
+            }
             if sequence.is_empty() {
                 continue;
             }
@@ -329,10 +360,9 @@ impl pipeline::Tokenize for BPE {
                 destination = unsafe { output.as_mut_ptr().add(cursor) };
             }
 
-            // 1. We compute the key and hash of the word through the BucketVocabStore
-            // That key indexes both the cache and the model's vocabulary!
-            let (key, hash) =
-                key_and_hash_readable(sequence.as_bytes(), chunk.len() - span.start as usize);
+            // 1. The key and hash of the word (computed AHEAD spans ago, see above) index both
+            // the cache and the model's vocabulary.
+            let _ = span;
 
             // Fold before cache. Most words of running text are vocabulary entries, so the cache
             // keeps its slots for the words that need a merge.

@@ -369,6 +369,15 @@ impl BucketVocabStore {
         Some(e.id & VOCAB_ID_MASK)
     }
 
+    /// Starts loading the entry a later [`Self::get_keyed_foldable`] with this `hash` reads.
+    #[inline(always)]
+    pub(crate) fn prefetch_keyed(&self, hash: u64) {
+        if !self.entries.is_empty() {
+            let slot = self.mphf.index(&hash);
+            crate::utils::prefetch(self.entries.as_ptr().wrapping_add(slot));
+        }
+    }
+
     #[inline]
     pub(crate) fn get_keyed_foldable(&self, key: u64, hash: u64) -> Option<(u32, bool)> {
         if self.entries.is_empty() {

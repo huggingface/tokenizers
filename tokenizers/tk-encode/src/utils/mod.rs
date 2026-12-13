@@ -18,3 +18,16 @@ pub(crate) mod truncation;
 
 #[cfg(feature = "normalizers")]
 pub(crate) mod unicode;
+
+/// Hints the CPU to start loading the cache line holding `p` (a no-op where unsupported). It reads
+/// nothing and cannot fault, so `p` may be any address.
+#[inline(always)]
+pub(crate) fn prefetch<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is only a hint; it never dereferences `p` architecturally.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p.cast::<i8>())
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
