@@ -65,6 +65,19 @@ impl<'a> PreTokens<'a> {
         Self { chunk, spans }
     }
 
+    /// Checked [`Self::new_unchecked`], for tests that hand a model spans of their own.
+    #[cfg(test)]
+    pub(crate) fn checked(chunk: &'a str, spans: &'a [Span]) -> Self {
+        for span in spans {
+            assert!(
+                chunk.get(span.range()).is_some(),
+                "{span:?} is not a range of the chunk"
+            );
+        }
+        // SAFETY: every span was just checked to be a char-boundary range of `chunk`.
+        unsafe { Self::new_unchecked(chunk, spans) }
+    }
+
     pub fn chunk(&self) -> &'a str {
         self.chunk
     }

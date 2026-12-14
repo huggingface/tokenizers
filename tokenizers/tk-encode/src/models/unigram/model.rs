@@ -2,12 +2,13 @@ use super::{
     lattice::Lattice,
     trie::{Trie, TrieBuilder},
 };
+use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::word_cache::{Lookup, WordCache};
+use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash};
 use crate::{
-    pipeline::{self, Token},
+    pipeline::{self, PreTokens, Token},
     tokenizer::Result,
 };
-use crate::{utils::cache::DEFAULT_CACHE_CAPACITY, vocab::bucket_vocab_store::BucketVocabStore};
 
 use std::convert::TryInto;
 
@@ -571,9 +572,63 @@ impl pipeline::Tokenize for Unigram {
         if sequence.is_empty() {
             return Ok(());
         }
+        let key = (!self.samples()).then(|| key_and_hash(sequence.as_bytes()));
+        let UnigramScratch {
+            word_cache,
+            best_path,
+            pieces,
+        } = scratch;
+        self.tokenize_keyed(sequence, key, word_cache, best_path, pieces, output)
+    }
+
+    /// [`WordCache::for_each_word`], so the cache lines of the next words are requested ahead.
+    /// Sampling never reads the cache, so it keeps the plain loop.
+    fn tokenize_spans(
+        &self,
+        pre_tokens: PreTokens<'_>,
+        scratch: &mut Self::Scratch,
+        output: &mut Vec<pipeline::Token>,
+    ) -> Result<()> {
+        if self.samples() {
+            for (_, sequence) in pre_tokens.iter() {
+                self.tokenize(sequence, scratch, output)?;
+            }
+            return Ok(());
+        }
+        let UnigramScratch {
+            word_cache,
+            best_path,
+            pieces,
+        } = scratch;
+        word_cache.for_each_word(pre_tokens, |word_cache, sequence, key, hash| {
+            self.tokenize_keyed(
+                sequence,
+                Some((key, hash)),
+                word_cache,
+                best_path,
+                pieces,
+                output,
+            )
+        })
+    }
+}
+
+impl Unigram {
+    /// [`pipeline::Tokenize::tokenize`] on a non-empty word, with its cache key and hash when
+    /// the cache is in use (`None` when the model samples).
+    #[inline(always)]
+    fn tokenize_keyed(
+        &self,
+        sequence: &str,
+        key: Option<(u64, u64)>,
+        word_cache: &mut WordCache,
+        best_path: &mut Vec<BestPath>,
+        pieces: &mut Vec<Piece>,
+        output: &mut Vec<pipeline::Token>,
+    ) -> Result<()> {
         let mut placement = None;
-        if !self.samples() {
-            match scratch.word_cache.lookup(sequence.as_bytes()) {
+        if let Some((key, hash)) = key {
+            match word_cache.lookup_keyed(key, hash) {
                 Lookup::Hit(ids) => {
                     output.extend(ids.iter().copied().map(Token::from));
                     return Ok(());
@@ -584,11 +639,6 @@ impl pipeline::Tokenize for Unigram {
 
         let start = output.len();
         if self.is_optimized && !self.samples() {
-            let UnigramScratch {
-                word_cache,
-                best_path,
-                pieces,
-            } = scratch;
             self.encode_ids(sequence, best_path, pieces, output)?;
             if let Some(at) = placement {
                 word_cache.insert(at, output[start..].iter().map(|token| token.id()));
@@ -622,9 +672,7 @@ impl pipeline::Tokenize for Unigram {
         // Sampling skipped the lookup, so `placement` is `None` and this stores
         // nothing, which is what `samples` says has to happen.
         if let Some(at) = placement {
-            scratch
-                .word_cache
-                .insert(at, output[start..].iter().map(|token| token.id()));
+            word_cache.insert(at, output[start..].iter().map(|token| token.id()));
         }
         Ok(())
     }

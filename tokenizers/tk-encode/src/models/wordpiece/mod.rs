@@ -1,10 +1,11 @@
 //! [WordPiece](https://static.googleusercontent.com/media/research.google.com/en//pubs/archive/37842.pdf)
 //! model.
 
-use crate::pipeline::{self, Token};
+use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::word_cache::{Lookup, WordCache};
+use crate::vocab::bucket_vocab_store::key_and_hash;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use yada::DoubleArray;
@@ -262,7 +263,40 @@ impl pipeline::Tokenize for WordPiece {
             word_cache,
         } = scratch;
 
-        let placement = match word_cache.lookup(sequence.as_bytes()) {
+        let (key, hash) = key_and_hash(sequence.as_bytes());
+        self.tokenize_keyed(sequence, key, hash, candidate, word_cache, output)
+    }
+
+    /// [`WordCache::for_each_word`]: the cache lines of the next words are requested ahead.
+    fn tokenize_spans(
+        &self,
+        pre_tokens: PreTokens<'_>,
+        scratch: &mut Self::Scratch,
+        output: &mut Vec<pipeline::Token>,
+    ) -> Result<()> {
+        let WordPieceScratch {
+            candidate,
+            word_cache,
+        } = scratch;
+        word_cache.for_each_word(pre_tokens, |word_cache, sequence, key, hash| {
+            self.tokenize_keyed(sequence, key, hash, candidate, word_cache, output)
+        })
+    }
+}
+
+impl WordPiece {
+    /// [`pipeline::Model::tokenize`] for a word whose cache key and hash are already known.
+    #[inline(always)]
+    fn tokenize_keyed(
+        &self,
+        sequence: &str,
+        key: u64,
+        hash: u64,
+        candidate: &mut Vec<u8>,
+        word_cache: &mut WordCache,
+        output: &mut Vec<pipeline::Token>,
+    ) -> Result<()> {
+        let placement = match word_cache.lookup_keyed(key, hash) {
             Lookup::Hit(ids) => {
                 output.extend(ids.iter().copied().map(Token::from));
                 return Ok(());
@@ -313,6 +347,63 @@ mod tests {
         let mut output = vec![];
         pipeline::Tokenize::tokenize(model, sequence, scratch, &mut output).unwrap();
         output.iter().map(|token| token.id()).collect()
+    }
+
+    /// `tokenize_spans` looks the next words' keys up ahead of time and keeps them in a ring. Over
+    /// random chunks (shorter and longer than the lookahead, with empty spans, repeated words,
+    /// unk words and a cache small enough to evict), every word must come out as `tokenize_word`
+    /// makes it on its own.
+    #[test]
+    fn tokenize_spans_matches_word_by_word() {
+        use crate::pipeline::Span;
+        use rand::{RngExt, SeedableRng};
+        let model = pipeline_wordpiece();
+        let mut scratch = pipeline::Tokenize::init_scratch(&model);
+        // 16 slots: the windows overlap and evict, so hits, misses and stale slots all happen.
+        scratch.word_cache = WordCache::new(16);
+        let words = [
+            "hello",
+            "hellow",
+            "world",
+            "hell",
+            "o",
+            "hellohello",
+            "東京",
+            "x",
+            "worldhello",
+            "",
+            "abcdefgh",
+            "abcdefghi",
+        ];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(23);
+        for _ in 0..4000 {
+            let count = rng.random_range(0..13);
+            let mut chunk = String::new();
+            let mut spans = vec![];
+            for _ in 0..count {
+                let word = words[rng.random_range(0..words.len())];
+                if rng.random_bool(0.5) {
+                    chunk.push(' ');
+                }
+                let start = chunk.len() as u32;
+                chunk.push_str(word);
+                spans.push(Span::new(start, chunk.len() as u32));
+            }
+            let pre_tokens = PreTokens::checked(&chunk, &spans);
+
+            let mut output = vec![];
+            pipeline::Tokenize::tokenize_spans(&model, pre_tokens, &mut scratch, &mut output)
+                .unwrap();
+
+            let mut expected = vec![];
+            for (_, word) in pre_tokens.iter().filter(|(_, word)| !word.is_empty()) {
+                model
+                    .tokenize_word(word, &mut vec![], &mut expected)
+                    .unwrap();
+            }
+            let ids = |tokens: &[Token]| tokens.iter().map(|t| t.id()).collect::<Vec<_>>();
+            assert_eq!(ids(&output), ids(&expected), "{chunk:?}");
+        }
     }
 
     #[test]
