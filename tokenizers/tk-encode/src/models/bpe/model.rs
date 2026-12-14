@@ -11,7 +11,9 @@ use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
-use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
+use crate::vocab::bucket_vocab_store::{
+    BucketVocabStore, key_and_hash, key_and_hash_readable, key_and_hash_with_suffix,
+};
 
 const GATE_MULTI: u16 = 8;
 const GATE_ASCII: u16 = 24;
@@ -54,6 +56,10 @@ pub struct BPE {
     pub(super) unk: Option<Unk>,
     pub(super) tables: BpeTables,
     pub(super) affixes: Option<Affixes>,
+    /// What a pretoken gets before the fold probe: the `end_of_word_suffix`, since a whole word
+    /// encodes as `word + suffix`. `None` without a suffix, and under `ignore_merges`, which
+    /// looks the bare word up, as tokenizers 0.x does.
+    pub(super) fold_suffix: Option<Box<[u8]>>,
     pub(super) vocab: BucketVocabStore,
     pub(super) byte_to_gate: [u16; 256],
     /// Slots for the per-scratch word cache, from the config. `None` disables it.
@@ -137,9 +143,9 @@ impl BPE {
         let mut proven = vec![false; len];
         let mut symbols = Vec::with_capacity(64);
         let mut scratch = QueueScratch::default();
-        // With an `end_of_word_suffix`, a single-atom word is looked up as `atom + suffix`, so a
-        // bare single-atom entry is not its own encoding.
-        let has_suffix = self.affixes.as_ref().is_some_and(|a| !a.suffix.is_empty());
+        // Must be the suffix the encode path probes with, or a proof would vouch for a key
+        // that is never looked up.
+        let suffix = self.fold_suffix.as_deref();
         let byte_level = self.is_byte_level();
         for id in 0..len as u32 {
             let Some(bytes) = self.vocab.id_to_token_bytes(id) else {
@@ -150,19 +156,34 @@ impl BPE {
             let Ok(text) = std::str::from_utf8(bytes) else {
                 continue;
             };
+            // With an `end_of_word_suffix`, a folded pretoken `w` looks up `w + suffix`, so only
+            // vocabulary entries ending in `suffix` (with a non-empty stem `w`) can fold.
+            let stem = match suffix {
+                Some(sfx) => {
+                    let Some(stripped) = bytes.strip_suffix(sfx) else {
+                        continue;
+                    };
+                    if stripped.is_empty() {
+                        continue;
+                    }
+                    // `text` and `sfx` are valid UTF-8, so `stripped` is valid UTF-8.
+                    &text[..stripped.len()]
+                }
+                None => text,
+            };
             // In a byte-level model the atoms are individual bytes, not Unicode characters: a
             // multi-byte single character (e.g. a 3-byte Hangul syllable) still has to assemble
             // through the merge rules and may be unreachable.
             let is_single_atom = if byte_level {
-                bytes.len() == 1
+                stem.len() <= 1
             } else {
-                text.chars().count() == 1
+                stem.chars().nth(1).is_none()
             };
-            let foldable = if bytes.is_empty() || (is_single_atom && !has_suffix) {
+            let foldable = if is_single_atom {
                 // A single atom has no pair to merge and is trivially its own encoding.
                 true
             } else {
-                self.merge_word(text, &mut symbols, &mut scratch);
+                self.merge_word(stem, &mut symbols, &mut scratch);
                 symbols.len() == 1 && self.tables.unmap.at(symbols[0] as usize) == id
             };
             proven[id as usize] = foldable;
@@ -234,6 +255,10 @@ impl pipeline::Tokenize for BPE {
 
         let bytes = sequence.as_bytes();
         let (key, hash) = key_and_hash(bytes);
+        let (fold_key, fold_hash) = match self.fold_suffix.as_deref() {
+            Some(sfx) => key_and_hash_with_suffix(bytes, sfx),
+            None => (key, hash),
+        };
 
         let BpeScratch {
             symbols,
@@ -243,7 +268,7 @@ impl pipeline::Tokenize for BPE {
 
         // Fold before cache. Most words of running text are vocabulary entries, so the cache
         // keeps its slots for the words that need a merge.
-        if let Some(id) = self.fold_id_keyed(key, hash) {
+        if let Some(id) = self.fold_id_keyed(fold_key, fold_hash) {
             output.push(Token::from(id));
             return Ok(());
         }
@@ -313,6 +338,7 @@ impl pipeline::Tokenize for BPE {
         // `as_mut()` re-read its discriminant from memory; holding `Option<&mut WordCache>` in a
         // local keeps that test in a register.
         let mut cache_slot = word_cache.as_mut();
+        let suffix = self.fold_suffix.as_deref();
 
         for (span, sequence) in pre_tokens.iter() {
             if sequence.is_empty() {
@@ -331,12 +357,16 @@ impl pipeline::Tokenize for BPE {
 
             // 1. We compute the key and hash of the word through the BucketVocabStore
             // That key indexes both the cache and the model's vocabulary!
-            let (key, hash) =
-                key_and_hash_readable(sequence.as_bytes(), chunk.len() - span.start as usize);
+            let bytes = sequence.as_bytes();
+            let (key, hash) = key_and_hash_readable(bytes, chunk.len() - span.start as usize);
+            let (fold_key, fold_hash) = match suffix {
+                Some(sfx) => key_and_hash_with_suffix(bytes, sfx),
+                None => (key, hash),
+            };
 
             // Fold before cache. Most words of running text are vocabulary entries, so the cache
             // keeps its slots for the words that need a merge.
-            if let Some(id) = self.fold_id_keyed(key, hash) {
+            if let Some(id) = self.fold_id_keyed(fold_key, fold_hash) {
                 // SAFETY: the check above leaves at least `MAX_INLINE_IDS >= 1` slots past `cursor`.
                 unsafe { destination.write(Token::from(id)) };
                 cursor += 1;
