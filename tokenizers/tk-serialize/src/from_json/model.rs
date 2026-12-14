@@ -83,7 +83,8 @@ pub(super) fn read_wordpiece(cfg: &Json<'_>) -> Result<WordPieceConfig> {
     let max_chars = cfg
         .get("max_input_chars_per_word")
         .ok_or_else(|| -> tk_encode::Error {
-            "WordPiece model has no `max_input_chars_per_word` (spell it `null` for no limit)".into()
+            "WordPiece model has no `max_input_chars_per_word` (spell it `null` for no limit)"
+                .into()
         })?;
     config.max_input_chars_per_word = if max_chars.is_null() {
         None
