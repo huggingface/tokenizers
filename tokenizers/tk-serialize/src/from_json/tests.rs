@@ -142,6 +142,10 @@ const UNIGRAM: &[(&str, &str, &str, &[u32])] = &[];
 const WORDPIECE: &[(&str, &str, &str, &[u32])] = &[
     ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
         "max_input_chars_per_word": 100, "vocab": {"[UNK]": 0, "ab": 1, "@@c": 2}}"#, "abc", &[1, 2]),
+    ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
+        "max_input_chars_per_word": 2, "vocab": {"[UNK]": 0, "ab": 1, "@@c": 2}}"#, "abc", &[0]),
+    ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
+        "max_input_chars_per_word": null, "vocab": {"[UNK]": 0, "ab": 1, "@@c": 2}}"#, "abc", &[1, 2]),
 ];
 #[cfg(not(feature = "wordpiece"))]
 const WORDPIECE: &[(&str, &str, &str, &[u32])] = &[];
@@ -208,6 +212,8 @@ const REFUSED_UNIGRAM: &[(&str, &str, &str)] = &[];
 const REFUSED_WORDPIECE: &[(&str, &str, &str)] = &[
     ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
         "vocab": {"[UNK]": 0, "ab": 1}}"#, "max_input_chars_per_word"),
+    ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
+        "max_input_chars_per_word": "100", "vocab": {"[UNK]": 0, "ab": 1}}"#, "max_input_chars_per_word"),
 ];
 #[cfg(not(feature = "wordpiece"))]
 const REFUSED_WORDPIECE: &[(&str, &str, &str)] = &[];

@@ -260,6 +260,7 @@ const BERT: &[(&str, &str)] = &[];
 #[rustfmt::skip]
 const WORDPIECE: &[(&str, &str)] = &[
     ("model", r###"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##", "max_input_chars_per_word": 100, "vocab": {"[UNK]": 0, "a": 1, "##b": 2}}"###),
+    ("model", r###"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##", "max_input_chars_per_word": null, "vocab": {"[UNK]": 0, "a": 1, "##b": 2}}"###),
 ];
 #[cfg(not(feature = "wordpiece"))]
 const WORDPIECE: &[(&str, &str)] = &[];
