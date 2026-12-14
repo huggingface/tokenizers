@@ -209,14 +209,25 @@ fn probe_always_breaks(c: char) -> bool {
 pub struct PrecompiledNormalizer {
     parsed: CharsMap,
     charsmap: Option<Box<[u8]>>,
+    /// Whether the map leaves every printable ASCII character (`' '..='~'`) as it is, which
+    /// lets [`Normalize::normalize`](pipeline::Normalize::normalize) step over runs of them a
+    /// block at a time.
+    printable_ascii_kept: bool,
 }
+
+/// How many printable ASCII bytes the normalize loop steps over at once. Sixteen bytes are one
+/// vector compare.
+const ASCII_BLOCK: usize = 16;
 
 impl PrecompiledNormalizer {
     /// Parse a charsmap and keep it, which is what a reader does.
     pub fn from_charsmap(charsmap: &[u8]) -> Result<Self> {
+        let parsed = CharsMap::parse(charsmap)?;
+        let printable_ascii_kept = (b' '..=b'~').all(|byte| parsed.transform_ascii(byte).is_none());
         Ok(Self {
-            parsed: CharsMap::parse(charsmap)?,
+            parsed,
             charsmap: Some(charsmap.into()),
+            printable_ascii_kept,
         })
     }
 
@@ -257,7 +268,9 @@ impl pipeline::Normalize for PrecompiledNormalizer {
         // non-ASCII byte comes right before `end`, it is the character that ends there.
         let mut last_breaks = !bytes.first().is_some_and(u8::is_ascii) && char_breaks(0);
         let mut start = 0;
-        for end in 1..=bytes.len() {
+        let mut end = 0;
+        while end < bytes.len() {
+            end += 1;
             if end < bytes.len() {
                 let (before, after) = (bytes[end - 1], bytes[end]);
                 let boundary = if after.is_ascii() {
@@ -287,10 +300,27 @@ impl pipeline::Normalize for PrecompiledNormalizer {
                 if let Some(replacement) = map.transform_ascii(bytes[start]) {
                     edits.replace(start, end, replacement);
                 }
+                start = end;
+                // ASCII tends to follow ASCII. A block of printable ASCII is that many one-byte
+                // pieces: there is a boundary between any two of them (no `\r` among them), and
+                // none is replaced. So the loop goes straight to the block's last byte, as if it had
+                // emitted the pieces before it, and decides as usual whether a boundary follows
+                // that byte. Only tried here, after an ASCII piece, so that text in other scripts
+                // pays one compare per space rather than one per character.
+                if self.printable_ascii_kept
+                    && let Some(block) = bytes.get(start..start + ASCII_BLOCK)
+                    && ascii_breaks(block[0])
+                    && block
+                        .iter()
+                        .fold(true, |all, &byte| all & ascii_breaks(byte))
+                {
+                    start += ASCII_BLOCK - 1;
+                    end = start;
+                }
             } else {
                 self.normalize_piece(&input[start..end], start, &mut edits);
+                start = end;
             }
-            start = end;
         }
         Ok(edits.finish())
     }
@@ -621,6 +651,61 @@ mod tests {
                 normalize_graphemes(&ours.parsed, &input, 0, &mut edits);
                 assert_eq!(ours.normalize(&input).unwrap(), edits.finish(), "{input:?}");
             }
+        }
+    }
+
+    /// The printable-ASCII block skip, on random strings: runs of printable ASCII of every length
+    /// around `\r\n`, controls, combining marks, joiners, Hangul jamo and characters the map
+    /// rewrites, so blocks start and end at every kind of neighbour. Checked against the uncut
+    /// grapheme walk.
+    #[test]
+    fn ascii_blocks_match_the_grapheme_walk() {
+        use crate::pipeline::Normalize;
+        use rand::{RngExt, SeedableRng};
+
+        let Some(charsmap) = real_charsmap() else {
+            eprintln!("skipped: run `make data` for the albert fixture");
+            return;
+        };
+        let ours = PrecompiledNormalizer::from_charsmap(&charsmap).unwrap();
+        // Otherwise this would test nothing new.
+        assert!(ours.printable_ascii_kept);
+        let others = [
+            "\r",
+            "\n",
+            "\r\n",
+            "\t",
+            "\u{0}",
+            "\u{7f}",
+            "\u{301}",
+            "\u{200d}",
+            "\u{1F600}",
+            "\u{1100}",
+            "\u{1161}",
+            "Ａ",
+            "ﬁ",
+            "é",
+            "東",
+            "\u{94d}",
+            "\u{93e}",
+            "\u{a0}",
+        ];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(31);
+        let mut input = String::new();
+        for _ in 0..20_000 {
+            input.clear();
+            for _ in 0..rng.random_range(1..6) {
+                for _ in 0..rng.random_range(0..40) {
+                    input.push(rng.random_range(b' '..=b'~') as char);
+                }
+                input.push_str(others[rng.random_range(0..others.len())]);
+            }
+            for _ in 0..rng.random_range(0..40) {
+                input.push(rng.random_range(b' '..=b'~') as char);
+            }
+            let mut edits = Edits::new(&input);
+            normalize_graphemes(&ours.parsed, &input, 0, &mut edits);
+            assert_eq!(ours.normalize(&input).unwrap(), edits.finish(), "{input:?}");
         }
     }
 
