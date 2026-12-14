@@ -55,16 +55,11 @@ use std::fmt::Debug;
 use std::iter::Iterator;
 use wide::i8x16;
 
-use crate::pipeline::{PreTokens, Span};
 #[cfg(test)]
 use crate::vocab::bucket_vocab_store::INLINE_KEY_BYTES;
-use crate::vocab::bucket_vocab_store::{key_and_hash, key_and_hash_readable};
+use crate::vocab::bucket_vocab_store::key_and_hash;
 
 pub const MAX_INLINE_IDS: usize = 3;
-
-/// How many words ahead [`WordCache::for_each_word`] prefetches. A power of two, so the ring
-/// index is a mask.
-const LOOKAHEAD: usize = 4;
 
 /// A table mapping words (`[u8]`) to the token ids they encode to (`[u32]`)
 pub struct WordCache {
@@ -164,82 +159,6 @@ impl<'a> WordCache {
             Lookup::Hit(ids) => ProbeEmit::Hit(ids),
             Lookup::Miss(at) => ProbeEmit::Miss(at),
         }
-    }
-
-    /// Asks the CPU to start loading the lines a [`Self::lookup_keyed`] with this `hash` will read:
-    /// the tag window and the home slot. The table is larger than L2 for a full cache, and the
-    /// work done per word is longer than the out-of-order window, so without this every lookup
-    /// waits for its miss on its own. A caller that knows its next words can issue this a few
-    /// words ahead and have the lines in L1 by the time it looks them up.
-    ///
-    /// Only a hint: it changes no state and reads nothing, so a wrong or useless call costs only
-    /// the load it starts.
-    #[inline(always)]
-    #[allow(dead_code)]
-    pub fn prefetch(&self, hash: u64) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            let home = (hash & self.placement_mask) as usize;
-            // No indexing: a prefetch never dereferences its address, so a bounds check would
-            // only add work. The addresses are in bounds all the same, since both tables hold
-            // `next_pow2 + WINDOW_SIZE` entries and `home < next_pow2`.
-            let tags = self.quick_lookup.as_ptr().wrapping_add(home);
-            let slot = self.cached_words.as_ptr().wrapping_add(home);
-            // SAFETY: `_mm_prefetch` needs SSE, which every x86_64 target has; it does not
-            // dereference its argument.
-            unsafe {
-                _mm_prefetch::<_MM_HINT_T0>(tags.cast());
-                // The 16 tags straddle two lines when `home % 64 > 48`.
-                _mm_prefetch::<_MM_HINT_T0>(tags.wrapping_add(Self::WINDOW_SIZE - 1).cast());
-                _mm_prefetch::<_MM_HINT_T0>(slot.cast());
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = hash;
-    }
-
-    /// Calls `each` on every non-empty word of `pre_tokens` in order, with the word's cache key
-    /// and hash, while the cache lines of the word [`LOOKAHEAD`] places further on are
-    /// [prefetched](Self::prefetch). The table is past L2 at its default size and a word takes a
-    /// few hundred instructions end to end, so without the lookahead each lookup's miss is
-    /// waited for in turn. Each key is computed once, ahead, and held in a ring until its word
-    /// comes up.
-    #[inline(always)]
-    #[allow(dead_code)]
-    pub(crate) fn for_each_word<E>(
-        &mut self,
-        pre_tokens: PreTokens<'_>,
-        mut each: impl FnMut(&mut Self, &str, u64, u64) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let chunk_len = pre_tokens.chunk().len();
-        let key_of = |span: Span, word: &str| {
-            key_and_hash_readable(word.as_bytes(), chunk_len - span.start as usize)
-        };
-
-        let mut ring = [(0u64, 0u64); LOOKAHEAD];
-        let mut ahead = pre_tokens.iter();
-        for entry in ring.iter_mut() {
-            let Some((span, word)) = ahead.next() else {
-                break;
-            };
-            *entry = key_of(span, word);
-            self.prefetch(entry.1);
-        }
-
-        for (i, (_, word)) in pre_tokens.iter().enumerate() {
-            let entry = &mut ring[i % LOOKAHEAD];
-            let (key, hash) = *entry;
-            if let Some((span, next)) = ahead.next() {
-                *entry = key_of(span, next);
-                self.prefetch(entry.1);
-            }
-            if word.is_empty() {
-                continue;
-            }
-            each(self, word, key, hash)?;
-        }
-        Ok(())
     }
 
     #[inline]
