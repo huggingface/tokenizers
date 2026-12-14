@@ -18,6 +18,9 @@ pub(crate) type Vocab = Vec<(String, f64)>;
 pub struct Unigram {
     token_to_ids: BucketVocabStore,
     pub(crate) vocab: Vocab,
+    /// `vocab[id].1` for every id, packed: the best-path search reads one score per prefix it
+    /// finds, and a `(String, f64)` entry is four times the size of the `f64`.
+    scores: Box<[f64]>,
     trie: Trie,
     min_score: f64,
     pub(super) unk_id: Option<u32>,
@@ -118,6 +121,7 @@ impl Unigram {
         let is_optimized = true;
 
         Ok(Self {
+            scores: vocab.iter().map(|(_, score)| *score).collect(),
             vocab,
             token_to_ids,
             trie,
@@ -452,7 +456,7 @@ impl Unigram {
             let mblen = utf8_len(bytes[starts_at]);
             for (length, id) in self.trie.common_prefix_search(&bytes[starts_at..]) {
                 let target = &mut best_path[starts_at + length];
-                let candidate = self.vocab[id as usize].1 + best_path_score_till_here;
+                let candidate = self.scores[id as usize] + best_path_score_till_here;
                 if target.starts_at == NO_PATH || candidate > target.score {
                     target.score = candidate;
                     target.starts_at = starts_at as u32;

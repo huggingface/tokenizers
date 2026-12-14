@@ -346,3 +346,49 @@ fn encode_ids_reports_a_missing_unk_like_the_string_path() {
     assert!(Tokenize::tokenize(&model, "zz", &mut scratch, &mut output).is_err());
     assert!(model.encode("zz").is_err());
 }
+
+/// The best path `tokenize` takes (`encode_ids`, straight to ids through the trie and the packed
+/// scores) against the reference `encode`, whose pieces are then looked up by text, on random
+/// words over pieces whose scores decide between overlapping segmentations.
+#[test]
+fn tokenize_matches_the_reference_encode() {
+    use rand::{RngExt, SeedableRng};
+    let pieces = [
+        ("<unk>", 0.0),
+        ("a", -1.0),
+        ("b", -1.5),
+        ("c", -2.0),
+        ("ab", -2.2),
+        ("bc", -1.9),
+        ("abc", -4.5),
+        ("ca", -2.8),
+        ("cab", -3.1),
+        ("bca", -3.0),
+        ("aa", -1.7),
+        ("東", -3.3),
+        ("東京", -4.0),
+        ("京", -2.5),
+    ]
+    .map(|(piece, score)| (piece.to_string(), score))
+    .to_vec();
+    let model = Unigram::from(pieces, Some(0), false).unwrap();
+    let alphabet = ["a", "b", "c", "東", "京", "x"];
+    let mut rng = rand::rngs::StdRng::seed_from_u64(41);
+    for _ in 0..5000 {
+        let mut word = String::new();
+        for _ in 0..rng.random_range(1..12) {
+            word.push_str(alphabet[rng.random_range(0..alphabet.len())]);
+        }
+        let mut scratch = Tokenize::init_scratch(&model);
+        let mut output = vec![];
+        Tokenize::tokenize(&model, &word, &mut scratch, &mut output).unwrap();
+        let ids: Vec<u32> = output.iter().map(|token| token.id()).collect();
+        let expected: Vec<u32> = model
+            .encode(&word)
+            .unwrap()
+            .iter()
+            .map(|piece| model.token_to_id(piece).unwrap_or(0))
+            .collect();
+        assert_eq!(ids, expected, "{word:?}");
+    }
+}

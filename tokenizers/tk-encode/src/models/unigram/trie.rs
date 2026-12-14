@@ -3,7 +3,9 @@
 //! Built as a map-of-maps (which makes insertion simple), then flattened into one arena so the
 //! search -- run at every character of every word the cache misses -- touches flat arrays instead
 //! of chasing a hash map per byte. The root, which every search starts from and which has the most
-//! children, is a direct 256-entry table; every other node's children are a sorted run of labels.
+//! children, is a direct 256-entry table; every other node's children are a sorted block of edges.
+//! An edge carries what a step needs from the node it leads to (the id of the entry ending there,
+//! where that node's children are), so a step reads one block and nothing else.
 use ahash::AHashMap;
 
 const NONE: u32 = u32::MAX;
@@ -33,82 +35,102 @@ impl TrieBuilder {
 
     pub fn build(self) -> Trie {
         let mut trie = Trie {
-            root: Box::new([NONE; 256]),
-            nodes: Vec::new(),
-            labels: Vec::new(),
-            targets: Vec::new(),
+            root: Box::new([Edge::EMPTY; 256]),
+            edges: Vec::new(),
         };
-        // Breadth-first, so that a node's children are allocated (and laid out) together.
-        let mut queue: std::collections::VecDeque<(u32, BuildNode)> = Default::default();
-        let mut root_children: Vec<(u8, BuildNode)> = self.root.children.into_iter().collect();
-        root_children.sort_unstable_by_key(|&(label, _)| label);
-        for (label, child) in root_children {
-            let index = trie.alloc(child.value);
-            trie.root[label as usize] = index;
-            queue.push_back((index, child));
+        // Breadth-first, so that a node's children are laid out together, in one block. Each
+        // queued node remembers the edge that leads to it, which learns where the node's own
+        // block starts once that block is allocated.
+        let mut queue: std::collections::VecDeque<(Parent, BuildNode)> = Default::default();
+        for (label, child) in sorted(self.root.children) {
+            trie.root[label as usize] = Edge::to(&child, label);
+            queue.push_back((Parent::Root(label), child));
         }
-        while let Some((index, node)) = queue.pop_front() {
-            let mut children: Vec<(u8, BuildNode)> = node.children.into_iter().collect();
-            children.sort_unstable_by_key(|&(label, _)| label);
-            let start = trie.labels.len() as u32;
-            // Reserve the edge slots first: the children's own nodes are allocated after.
-            for &(label, _) in &children {
-                trie.labels.push(label);
-                trie.targets.push(NONE);
+        while let Some((parent, node)) = queue.pop_front() {
+            let start = trie.edges.len() as u32;
+            match parent {
+                Parent::Root(label) => trie.root[label as usize].children = start,
+                Parent::Edge(index) => trie.edges[index as usize].children = start,
             }
-            for (k, (_, child)) in children.into_iter().enumerate() {
-                let child_index = trie.alloc(child.value);
-                trie.targets[start as usize + k] = child_index;
-                queue.push_back((child_index, child));
+            for (label, child) in sorted(node.children) {
+                trie.edges.push(Edge::to(&child, label));
+                queue.push_back((Parent::Edge(trie.edges.len() as u32 - 1), child));
             }
-            let node = &mut trie.nodes[index as usize];
-            node.edges_start = start;
-            node.edges_end = trie.labels.len() as u32;
         }
         trie
     }
 }
 
+/// A node's children, by label.
+fn sorted(children: AHashMap<u8, BuildNode>) -> Vec<(u8, BuildNode)> {
+    let mut children: Vec<_> = children.into_iter().collect();
+    children.sort_unstable_by_key(|&(label, _)| label);
+    children
+}
+
+/// Where the edge leading to a queued node lives.
+enum Parent {
+    Root(u8),
+    Edge(u32),
+}
+
+/// The edge to a node, carrying everything a search step needs from that node: the id of the
+/// entry that ends there and where its own children are. A step therefore reads only the block of
+/// edges it scans, not the node it lands on.
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct Node {
-    /// The id of the entry that ends here, [`NONE`] if none does.
+struct Edge {
+    /// The node's children are `edges[children..children + count]`, sorted by label.
+    children: u32,
+    /// The id of the entry that ends at the node, [`NONE`] if none does.
     value: u32,
-    /// This node's children are `labels[edges_start..edges_end]`, sorted, with `targets` beside.
-    edges_start: u32,
-    edges_end: u32,
+    count: u16,
+    label: u8,
+}
+
+const _: () = assert!(size_of::<Edge>() == 12);
+
+impl Edge {
+    /// No node: no entry ends there and nothing continues from it, so a search stops.
+    const EMPTY: Edge = Edge {
+        children: 0,
+        value: NONE,
+        count: 0,
+        label: 0,
+    };
+
+    /// The edge to `node` under `label`, its children's block still to be placed.
+    fn to(node: &BuildNode, label: u8) -> Edge {
+        Edge {
+            children: 0,
+            value: node.value.unwrap_or(NONE),
+            // At most one child per byte value.
+            count: node.children.len() as u16,
+            label,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Trie {
-    /// The node each first byte leads to, [`NONE`] if no entry starts with it.
-    root: Box<[u32; 256]>,
-    nodes: Vec<Node>,
-    labels: Vec<u8>,
-    targets: Vec<u32>,
+    /// The edge each first byte takes, [`Edge::EMPTY`] if no entry starts with it.
+    root: Box<[Edge; 256]>,
+    /// Every other edge, each node's children in one block.
+    edges: Vec<Edge>,
 }
 
 impl Trie {
-    fn alloc(&mut self, value: Option<u32>) -> u32 {
-        self.nodes.push(Node {
-            value: value.unwrap_or(NONE),
-            edges_start: 0,
-            edges_end: 0,
-        });
-        (self.nodes.len() - 1) as u32
-    }
-
+    /// The edge labelled `label` among `edges[start..start + count]`.
     #[inline]
-    fn child(&self, node: u32, label: u8) -> Option<u32> {
-        let node = &self.nodes[node as usize];
-        let range = node.edges_start as usize..node.edges_end as usize;
-        let labels = &self.labels[range.clone()];
+    fn child(&self, start: u32, count: u16, label: u8) -> Option<Edge> {
+        let block = &self.edges[start as usize..start as usize + count as usize];
         // Most nodes have a handful of children: a scan beats a binary search there.
-        let k = if labels.len() <= 16 {
-            labels.iter().position(|&l| l == label)?
+        if block.len() <= 16 {
+            block.iter().find(|edge| edge.label == label).copied()
         } else {
-            labels.binary_search(&label).ok()?
-        };
-        Some(self.targets[range.start + k])
+            let k = block.binary_search_by_key(&label, |edge| edge.label).ok()?;
+            Some(block[k])
+        }
     }
 
     /// Every entry that is a prefix of `labels`, shortest first, as `(length, value)`.
@@ -118,7 +140,8 @@ impl Trie {
     pub fn common_prefix_search<'a>(&'a self, labels: &'a [u8]) -> TrieIterator<'a> {
         TrieIterator {
             trie: self,
-            node: NONE,
+            children: 0,
+            count: 0,
             labels,
             depth: 0,
         }
@@ -127,8 +150,9 @@ impl Trie {
 
 pub struct TrieIterator<'a> {
     trie: &'a Trie,
-    /// [`NONE`] before the first byte, which goes through the root table.
-    node: u32,
+    /// The block of edges the next byte is looked up in; the root table before the first byte.
+    children: u32,
+    count: u16,
     labels: &'a [u8],
     depth: usize,
 }
@@ -139,19 +163,19 @@ impl Iterator for TrieIterator<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let label = *self.labels.get(self.depth)?;
-            let next = if self.depth == 0 {
+            let edge = if self.depth == 0 {
                 self.trie.root[label as usize]
             } else {
-                self.trie.child(self.node, label)?
+                self.trie.child(self.children, self.count, label)?
             };
-            if next == NONE {
-                return None;
-            }
-            self.node = next;
             self.depth += 1;
-            let value = self.trie.nodes[next as usize].value;
-            if value != NONE {
-                return Some((self.depth, value));
+            self.children = edge.children;
+            self.count = edge.count;
+            if edge.value != NONE {
+                return Some((self.depth, edge.value));
+            }
+            if edge.count == 0 {
+                return None;
             }
         }
     }
