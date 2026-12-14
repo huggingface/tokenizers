@@ -20,16 +20,16 @@ Our goal with `tokenizers` is to develop and maintain the industry's standard to
   <img alt="tokenizers v1.0.0 progress" src="https://huggingface.co/spaces/sbrandeis/tokenizers-v1-compat/resolve/main/banner-light.png">
 </picture>
 
-### Release candidate: v1.0.0.rc.x
+### v1.0.0
 
-As we are switching from 0.23 to v1.0.0, the current library does not ship all features. See the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for what is missing, what is planned, and what to do in the meantime.
+v1.0.0 does not ship every feature of 0.23 yet. See the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for what is missing, what is planned, and what to do in the meantime.
 We will publish a blog about what breaking changes we introduced. We strived to keep them as small as possible.
 
 
 # Installation
 
 ```bash
-pip install --pre tokenizers
+pip install tokenizers
 ```
 
 For Rust, add the crate to your `Cargo.toml`:
