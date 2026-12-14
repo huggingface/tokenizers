@@ -7,7 +7,7 @@
     <a href="https://github.com/huggingface/tokenizers/actions"><img alt="Build" src="https://github.com/huggingface/tokenizers/workflows/Rust/badge.svg"></a>
     <a href="https://crates.io/crates/tokenizers"><img alt="Crates.io" src="https://img.shields.io/crates/v/tokenizers.svg"></a>
     <a href="https://docs.rs/tokenizers/"><img alt="Docs" src="https://docs.rs/tokenizers/badge.svg"></a>
-    <a href="#footprint"><img alt="Size" src="https://img.shields.io/badge/gzipped-325%20KB-brightgreen"></a>
+    <a href="#footprint"><img alt="Size" src="https://img.shields.io/badge/gzipped-148%20KB-brightgreen"></a>
     <a href="https://github.com/huggingface/tokenizers/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/github/license/huggingface/tokenizers.svg?color=blue&cachedrop"></a>
 </p>
 
@@ -65,11 +65,56 @@ Encoding(ids=[128000, 9906, 11, 379, 65948, 0, 2650, 527, 499, 27623, 223, 949],
 `Tokenizer` holds the `tokenizer.json` config and can be edited (e.g. `tokenizer.truncation = ...`);
 `compile()` builds the `CompiledTokenizer` that encodes and decodes.
 
-# Performances
+# Performance
 
+<img alt="tokenizers v1 vs 0.23: up to 50× encode throughput, 13× lower p99 latency, 72% of linear scaling on 8 cores, 1.9× less heap, 5.1× smaller minimal binary" src="UPLOAD_URL_PERF_IMAGE" />
 
-<img width="1238" height="677" alt="image" src="https://github.com/user-attachments/assets/49c672aa-f7c3-4eb5-a89c-99703f8ee38f" />
-For more details, checkout https://huggingface-tokenizers-v1.static.hf.space/index.html.
+<details>
+<summary>All numbers and how they were measured</summary>
+
+`tokenizers` v1 (`1.0.0-rc.6`) against `tokenizers 0.23.1`, measured with
+[tokbench](https://github.com/huggingface/tokbench). Throughput is single-threaded unless the row
+says otherwise; speedups are geometric means of per-pair ratios, rounded down.
+
+| | v1 vs 0.23 |
+|---|--:|
+| Encode throughput, best model and corpus (DeepSeek V4 on agentic SWE traces) | 50× |
+| Encode throughput, geometric mean of 110 model and corpus pairs | 11× |
+| p99 encode latency, 512-byte English, median of 8 models | 13× lower (11.9 µs vs 155.4 µs) |
+| Encode throughput on 8 threads | 14× (v1 reaches 72% of linear scaling) |
+| Decode throughput | 3.1× |
+| Heap memory while encoding | 1.9× lower |
+| Minimal binary, gzipped | 148.3 kB, 5.1× smaller than before the crate split ([details](#crate-size)) |
+
+Encode throughput speedup by script:
+
+| Hindi | Bengali | Arabic | Amharic | Korean | Chinese | Japanese |
+|--:|--:|--:|--:|--:|--:|--:|
+| 14.0× | 13.2× | 9.3× | 9.2× | 8.9× | 6.3× | 5.9× |
+
+Encode throughput speedup by model family:
+
+| BPE (GPT-2, Llama 3, DeepSeek V4) | WordPiece (BERT) | Unigram (T5) |
+|--:|--:|--:|
+| 21.5× | 5.9× | 2.9× |
+
+Encode throughput speedup by CPU:
+
+| AMD EPYC 7R13 | Intel Xeon 8375C | Intel Xeon 8488C | Apple M3 Ultra |
+|--:|--:|--:|--:|
+| 13.9× | 13.5× | 13.5× | 11.2× |
+
+- **Throughput**: Apple M3 Ultra, 22 natural-text corpora × 5 models (GPT-2, Llama 3, DeepSeek V4,
+  BERT, T5), synthetic added-token corpora excluded. The CPU table repeats the run on Hugging Face
+  Jobs (`cpu-performance`, `cpu-basic`, `sprx8`).
+- **Latency**: p99 of 1,000 English documents of 512 bytes per model, median over 8 BPE models
+  (GPT-2, Llama 3, DeepSeek V4, Qwen2, gpt-oss, GLM-5.2, MiniMax, Nemotron 3), on an Intel Xeon
+  8488C.
+- **Scaling**: 1 to 8 threads pinned to 8 physical cores of the same Xeon 8488C, the same 8 models
+  on English and Chinese; median efficiency at 8 threads.
+- **Size**: stripped x86-64 Linux executables compressed with `gzip -9`.
+
+</details>
 
 # Bindings
 
@@ -88,7 +133,32 @@ For more details, checkout https://huggingface-tokenizers-v1.static.hf.space/ind
 
 ## Crate size
 
-<img width="784" height="945" alt="image" src="https://github.com/user-attachments/assets/3cd1d537-2a39-4f1c-8863-c79c28c880a7" />
+| Build | Gzipped size |
+|---|--:|
+| `tokenizers` before the crate split | 758.3 kB |
+| `tk-encode`, BPE only, stable `minsize` profile | 296.9 kB |
+| `tk-encode`, BPE only, slimest (nightly, rebuilt std, `panic_immediate_abort`) | **148.3 kB** (5.1× smaller) |
+
+Each `tk-encode` feature adds, on top of BPE only:
+
+| Feature | | slimest | `minsize` |
+|---|---|--:|--:|
+| `unigram` | Unigram model | +13.1 kB | +16.6 kB |
+| `wordpiece` | WordPiece model | +9.6 kB | +11.2 kB |
+| `wordlevel` | WordLevel model | +3.1 kB | +3.5 kB |
+| `normalizers` | Unicode normalization | +91.8 kB | +96.1 kB |
+| `unicode-scripts` | script splitting | +11.9 kB | +12.1 kB |
+| `parallelism` | parallel batches | +26.1 kB | +28.6 kB |
+
+Each optional crate adds, on top of `tk-encode` (`minsize`):
+
+| Crate | | `minsize` |
+|---|---|--:|
+| `tk-serialize` | read `tokenizer.json` | +43.8 kB |
+| `tk-convert` | upgrade legacy JSON | +38.3 kB |
+| `tk-train` | train vocabularies | +37.6 kB |
+
+Stripped executables compressed with `gzip -9`, built for x86_64-unknown-linux-gnu at [`v1.0.0-rc.6`](https://github.com/huggingface/tokenizers/releases/tag/v1.0.0-rc.6).
 
 ## Sub-crates
 
