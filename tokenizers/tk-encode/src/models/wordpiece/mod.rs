@@ -120,13 +120,16 @@ impl WordPiece {
             if trie_keys.is_empty() {
                 return Err(Error::EmptyVocab.into());
             }
-            max_token_len = trie_keys
+            let max_token_len = trie_keys
                 .iter()
                 .map(|(key, _)| key.len())
                 .max()
                 .unwrap_or(0);
             trie_keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-            DoubleArray::new(DoubleArrayBuilder::build(&trie_keys)?)?
+            (
+                DoubleArray::new(DoubleArrayBuilder::build(&trie_keys)?)?,
+                max_token_len,
+            )
         };
         let vocab_size = keyset.len();
         let max_id = keyset.iter().map(|&(_, id)| id).max().unwrap_or(0) as usize;
@@ -169,19 +172,16 @@ impl WordPiece {
         let mut start = 0;
 
         while start < sequence.len() {
-            candidate.clear();
-            let prefix_len = if start > 0 {
-                let prefix = self.continuing_subword_prefix.as_bytes();
-                candidate.extend(prefix.iter().copied().map(trie_byte));
-                prefix.len()
+            let prefix = if start > 0 {
+                self.continuing_subword_prefix.as_str()
             } else {
-                0
+                ""
             };
-            let rest = &sequence.as_bytes()[start..];
-            let take = rest
-                .len()
-                .min(self.max_token_len.saturating_sub(prefix_len));
-            candidate.extend(rest[..take].iter().copied().map(trie_byte));
+            let budget = self.max_token_len.saturating_sub(prefix.len());
+
+            candidate.clear();
+            candidate.extend(prefix.bytes().map(trie_byte));
+            candidate.extend(sequence.bytes().skip(start).take(budget).map(trie_byte));
 
             // Matches must extend past the continuing-subword prefix: the
             // prefix alone (or a fragment of it) is not a valid subword here,
@@ -189,7 +189,7 @@ impl WordPiece {
             let Some((token_id, match_len)) = self
                 .vocab_trie
                 .common_prefix_search(&candidate)
-                .filter(|&(_, len)| len > prefix_len)
+                .filter(|&(_, len)| len > prefix.len())
                 .last()
             else {
                 let unk_id = self.unk_token.ok_or(Error::MissingUnkToken)?;
@@ -198,7 +198,7 @@ impl WordPiece {
                 return Ok(());
             };
             output.push(Token::from(token_id));
-            start += match_len - prefix_len;
+            start += match_len - prefix.len();
         }
         Ok(())
     }
