@@ -109,8 +109,7 @@ impl WordPiece {
         let unk_token = vocab.get(&unk_token).copied();
 
         let keyset: Vec<(String, u32)> = vocab.into_iter().collect();
-        let max_token_len;
-        let vocab_trie = {
+        let (vocab_trie, max_token_len) = {
             // yada cannot hold the empty token, and no pre-token can be "".
             // Some vocabs store it anyway.
             let mut trie_keys: Vec<(Cow<[u8]>, u32)> = keyset
