@@ -30,10 +30,15 @@ pub(super) fn build_byte_to_refresh() -> [u16; 256] {
             .ok()
             .map_or(default, |v| v.parse().unwrap())
     };
-    let all = knob("TK_REFRESH", 0);
-    let mut t = [knob("TK_REFRESH_3B", all); 256];
-    t[..0x80].fill(knob("TK_REFRESH_ASCII", all));
-    t[0xC0..0xE0].fill(knob("TK_REFRESH_2B", all));
+    // Defaults from HF job 6b1f0da8 (E18): refresh pays off for medium ASCII words
+    // (code identifiers) and 2-byte scripts (Cyrillic, Arabic), but not for
+    // 3-byte scripts (CJK, Devanagari), where the queue engine stays faster.
+    let all = std::env::var("TK_REFRESH")
+        .ok()
+        .map(|v| v.parse::<u16>().unwrap());
+    let mut t = [knob("TK_REFRESH_3B", all.unwrap_or(0)); 256];
+    t[..0x80].fill(knob("TK_REFRESH_ASCII", all.unwrap_or(32)));
+    t[0xC0..0xE0].fill(knob("TK_REFRESH_2B", all.unwrap_or(32)));
     t
 }
 
