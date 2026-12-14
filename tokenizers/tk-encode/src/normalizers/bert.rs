@@ -548,6 +548,9 @@ impl BertNormalizer {
     }
 }
 
+/// Bytes of printable ASCII [`BertNormalizer`] maps at a time.
+const ASCII_BLOCK: usize = 16;
+
 impl pipeline::Normalize for BertNormalizer {
     /// [`BertNormalizer::normalize_piece`] over the whole input, with ASCII taken out of it.
     ///
@@ -571,9 +574,43 @@ impl pipeline::Normalize for BertNormalizer {
         let bytes = input.as_bytes();
         let mut piece_start: Option<usize> = None;
         let mut pending = Vec::new();
-        for (i, &byte) in bytes.iter().enumerate() {
+        let mut i = 0;
+        // Where the next block may start: a block that was not all printable ASCII says the text
+        // around it is not, and checking again at the next space would mostly fail again.
+        let mut next_block = 0;
+        while i < bytes.len() {
+            // Printable ASCII is the common case, and every stage but lowercasing keeps it as it
+            // is (a space included): a block of it at a time, in a loop the compiler turns into a
+            // few vector instructions.
+            if piece_start.is_none()
+                && i >= next_block
+                && let Some(block) = bytes.get(i..i + ASCII_BLOCK)
+            {
+                let block: &[u8; ASCII_BLOCK] = block.try_into().unwrap();
+                let printable = block
+                    .iter()
+                    .fold(true, |all, &b| all & (b' '..=b'~').contains(&b));
+                if printable {
+                    let mut out = *block;
+                    if self.lowercase {
+                        for b in &mut out {
+                            *b |= (b.is_ascii_uppercase() as u8) << 5;
+                        }
+                    }
+                    unsafe { normalized.as_mut_vec().extend_from_slice(&out) };
+                    i += ASCII_BLOCK;
+                    continue;
+                }
+                next_block = i + ASCII_BLOCK;
+            }
+            let byte = bytes[i];
+            i += 1;
             if !byte.is_ascii() {
-                piece_start.get_or_insert(i);
+                piece_start.get_or_insert(i - 1);
+                // The rest of the run of non-ASCII bytes belongs to the piece too.
+                while bytes.get(i).is_some_and(|b| !b.is_ascii()) {
+                    i += 1;
+                }
                 continue;
             }
             let ch = byte as char;
@@ -584,7 +621,7 @@ impl pipeline::Normalize for BertNormalizer {
             }
             if let Some(start) = piece_start.take() {
                 self.normalize_piece(
-                    &input[start..i],
+                    &input[start..i - 1],
                     strip_accents,
                     &mut pending,
                     &mut normalized,
@@ -724,6 +761,52 @@ mod tests {
                     n.normalize_chars(&input, strip, &mut expected);
                     let got = pipeline::Normalize::normalize(n, &input).unwrap();
                     assert!(got == expected, "{n:?} {input:?}: {got:?} != {expected:?}");
+                }
+            }
+        }
+    }
+
+    /// Inputs long enough for the printable-ASCII blocks, with what interrupts a block (controls,
+    /// whitespace to fold, DEL, non-ASCII, combining marks that reorder) at random places.
+    #[test]
+    fn ascii_blocks_match_the_character_pipeline() {
+        use rand::{RngExt, SeedableRng};
+        let printable: Vec<char> = (b' '..=b'~').map(char::from).collect();
+        let others: Vec<char> = "\t\n\r\u{0}\u{b}\u{7f}\u{301}\u{316}\u{302e}\u{1b44}é中İ한\u{a0}"
+            .chars()
+            .collect();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(17);
+        for clean_text in [true, false] {
+            for handle_chinese_chars in [true, false] {
+                for strip_accents in [None, Some(true), Some(false)] {
+                    for lowercase in [true, false] {
+                        let n = BertNormalizer::new(
+                            clean_text,
+                            handle_chinese_chars,
+                            strip_accents,
+                            lowercase,
+                        );
+                        let strip = strip_accents.unwrap_or(lowercase);
+                        for _ in 0..1_500 {
+                            let len = rng.random_range(0..80);
+                            let input: String = (0..len)
+                                .map(|_| {
+                                    if rng.random_range(0..12) == 0 {
+                                        others[rng.random_range(0..others.len())]
+                                    } else {
+                                        printable[rng.random_range(0..printable.len())]
+                                    }
+                                })
+                                .collect();
+                            let mut expected = String::new();
+                            n.normalize_chars(&input, strip, &mut expected);
+                            assert_eq!(
+                                pipeline::Normalize::normalize(&n, &input).unwrap(),
+                                expected,
+                                "{n:?} {input:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
