@@ -76,6 +76,19 @@ impl PartialEq for Split {
 }
 
 impl Split {
+    /// Whether this split starts a piece at every occurrence of `delimiter` and nowhere else
+    /// (besides the start of the text): `MergedWithNext` on the plain string, not inverted. That
+    /// is the `Split` a `Metaspace` is converted with, and [`Metaspace::normalize_into_split`]
+    /// can then cut as it writes.
+    ///
+    /// [`Metaspace::normalize_into_split`]: crate::piece_normalizers::Metaspace::normalize_into_split
+    pub(crate) fn splits_before_each(&self, delimiter: char) -> bool {
+        let mut buf = [0; 4];
+        !self.invert
+            && self.behavior == SplitDelimiterBehavior::MergedWithNext
+            && matches!(&self.pattern, SplitPattern::String(s) if s == delimiter.encode_utf8(&mut buf))
+    }
+
     pub fn new<I: Into<SplitPattern>>(
         pattern: I,
         behavior: SplitDelimiterBehavior,

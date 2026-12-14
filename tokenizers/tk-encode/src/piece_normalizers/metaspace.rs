@@ -139,6 +139,93 @@ impl Metaspace {
     }
 }
 
+impl Metaspace {
+    /// [`Self::normalize_into`], cut as a `Split` on the delimiter with `MergedWithNext` would cut
+    /// the result: a piece starts at the start of `out` and at every delimiter. When `piece` has
+    /// no delimiter of its own, the only delimiters in `out` are the ones written here, so the
+    /// cuts are known as they are written and the search for them can be skipped.
+    ///
+    /// Returns `false`, with nothing written, when `piece` holds a delimiter or is too long for
+    /// `u32` offsets; the caller then normalizes and splits the usual way. Otherwise `out` holds
+    /// what [`Self::normalize_into`] writes, starting empty, and `spans` its pieces.
+    pub(crate) fn normalize_into_split(
+        &self,
+        piece: &str,
+        opens_sequence: bool,
+        scratch: &mut PreTokenizerScratch,
+        spans: &mut Vec<Span>,
+        out: &mut String,
+    ) -> bool {
+        debug_assert!(out.is_empty(), "spans are offsets into `out`");
+        let mut buf = [0; 4];
+        let delimiter = self.delimiter.encode_utf8(&mut buf).as_bytes();
+        // Every byte of `piece` becomes at most one delimiter, plus the one in front.
+        let longest = piece
+            .len()
+            .saturating_add(1)
+            .saturating_mul(delimiter.len());
+        if longest > u32::MAX as usize
+            || memchr::memmem::find(piece.as_bytes(), delimiter).is_some()
+        {
+            return false;
+        }
+        let add_prefix = match self.prepend {
+            PrependScheme::Always => true,
+            PrependScheme::First => opens_sequence,
+            PrependScheme::Never => false,
+        };
+        spans.clear();
+        match self.whitespace_match {
+            WhitespaceMatch::OnlySpace => {
+                // Each delimiter closes what came before it, if anything, and opens a piece.
+                let mut open = 0;
+                let mut cut = |out: &mut String| {
+                    let at = out.len() as u32;
+                    if at > open {
+                        spans.push(Span::new(open, at));
+                    }
+                    open = at;
+                    out.push(self.delimiter);
+                };
+                if add_prefix && !piece.is_empty() && !piece.starts_with(' ') {
+                    cut(out);
+                }
+                for (index, part) in split_at_spaces(piece).enumerate() {
+                    if index > 0 {
+                        cut(out);
+                    }
+                    out.push_str(part);
+                }
+                let end = out.len() as u32;
+                if end > open {
+                    spans.push(Span::new(open, end));
+                }
+            }
+            WhitespaceMatch::AnyUnicode => {
+                // `spans` holds the words first. Each word is one piece, from the delimiter in
+                // front of it, if it gets one, to the next word's, so each is overwritten in
+                // place with its piece once written.
+                scratch.split_on_bits(
+                    piece.as_bytes(),
+                    |text, tags, starts, fake, _, out| {
+                        class_runs_into::<{ mask::WS }, 0, 0>(text, tags, starts, fake, out)
+                    },
+                    spans,
+                );
+                for (index, span) in spans.iter_mut().enumerate() {
+                    let start = out.len() as u32;
+                    if index > 0 || add_prefix {
+                        out.push(self.delimiter);
+                    }
+                    out.push_str(&piece[span.range()]);
+                    *span = Span::new(start, out.len() as u32);
+                }
+            }
+        }
+        true
+    }
+}
+
 /// The parts of `piece` between its spaces, as `piece.split(' ')` gives them.
 // std's `split` finds the spaces without SIMD, which is slower on text with few of them.
 fn split_at_spaces(piece: &str) -> impl Iterator<Item = &str> {
@@ -154,6 +241,89 @@ fn split_at_spaces(piece: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `normalize_into_split` against `normalize_into` followed by the `Split` it stands in for,
+    /// on random pieces of every whitespace kind, in both whitespace modes and every prepend
+    /// scheme. A piece that holds the delimiter is left to the usual path.
+    #[test]
+    fn normalize_into_split_cuts_as_the_split_does() {
+        use crate::pipeline::PreTokenize;
+        use crate::pre_tokenizers::split::{Split, SplitPattern};
+        use crate::tokenizer::SplitDelimiterBehavior;
+        use rand::{RngExt, SeedableRng};
+
+        let split = Split::new(
+            SplitPattern::String("▁".into()),
+            SplitDelimiterBehavior::MergedWithNext,
+            false,
+        )
+        .unwrap();
+        assert!(split.splits_before_each('▁'));
+        let alphabet = [
+            " ", " ", "  ", "\t", "\n", "\u{3000}", "\u{a0}", "a", "bc", "é", "東", "’", "x y",
+        ];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(37);
+        let mut scratch = PreTokenizerScratch::default();
+        let (mut words, mut spans, mut expected_spans) = (vec![], vec![], vec![]);
+        let (mut out, mut expected) = (String::new(), String::new());
+        for whitespace_match in [WhitespaceMatch::OnlySpace, WhitespaceMatch::AnyUnicode] {
+            for prepend in [
+                PrependScheme::Always,
+                PrependScheme::First,
+                PrependScheme::Never,
+            ] {
+                let metaspace = Metaspace::new('▁', prepend, whitespace_match);
+                for round in 0..3000 {
+                    let mut piece = String::new();
+                    for _ in 0..rng.random_range(0..8) {
+                        piece.push_str(alphabet[rng.random_range(0..alphabet.len())]);
+                    }
+                    let holds_delimiter = round % 10 == 0;
+                    if holds_delimiter {
+                        let at: Vec<usize> = piece
+                            .char_indices()
+                            .map(|(at, _)| at)
+                            .chain([piece.len()])
+                            .collect();
+                        piece.insert(at[rng.random_range(0..at.len())], '▁');
+                    }
+                    let opens_sequence = rng.random_bool(0.5);
+
+                    out.clear();
+                    let fused = metaspace.normalize_into_split(
+                        &piece,
+                        opens_sequence,
+                        &mut scratch,
+                        &mut spans,
+                        &mut out,
+                    );
+                    if holds_delimiter {
+                        assert!(!fused && out.is_empty(), "{piece:?}");
+                        continue;
+                    }
+                    assert!(fused, "{piece:?}");
+
+                    expected.clear();
+                    metaspace.normalize_into(
+                        &piece,
+                        opens_sequence,
+                        &mut scratch,
+                        &mut words,
+                        &mut expected,
+                    );
+                    expected_spans.clear();
+                    split
+                        .pre_tokenize(&expected, &mut scratch, &mut expected_spans)
+                        .unwrap();
+                    assert_eq!(out, expected, "{piece:?} {whitespace_match:?} {prepend:?}");
+                    assert_eq!(
+                        spans, expected_spans,
+                        "{piece:?} {whitespace_match:?} {prepend:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// `AnyUnicode` finds whitespace with bitcannon's atom classes, which must cut on exactly the
     /// characters released 0.23 cut on: `char::is_whitespace`.

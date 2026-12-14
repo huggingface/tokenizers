@@ -61,7 +61,7 @@ impl<'a> PreTokens<'a> {
     /// - the start and the end of the span are inside the chunk
     /// - the span is not reversed
     /// - the span starts and ends on char boundaries
-    unsafe fn new_unchecked(chunk: &'a str, spans: &'a [Span]) -> Self {
+    pub(crate) unsafe fn new_unchecked(chunk: &'a str, spans: &'a [Span]) -> Self {
         Self { chunk, spans }
     }
 
