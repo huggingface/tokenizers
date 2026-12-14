@@ -124,8 +124,8 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
       <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">typical speedup across 110 model and corpus pairs</div>
     </div>
     <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
-      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">22×</div>
-      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">faster on BPE models (GPT-2, Llama 3, DeepSeek)</div>
+      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">Up to 19×</div>
+      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">faster p99 encode latency vs 0.23</div>
     </div>
     <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
       <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">3.2×</div>
@@ -153,6 +153,16 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
       </div>
     </div>
     <div class="divide-y divide-gray-200 dark:divide-gray-800 flex flex-col">
+      <div class="p-5 space-y-2.5">
+        <div class="space-y-1">
+          <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Microsecond time to first token</div>
+          <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">Median p99 encode latency, 512-byte English (lower is better)</div>
+        </div>
+        <div class="space-y-2 font-mono text-xs">
+          <div class="flex items-center gap-3"><span class="w-12 shrink-0 text-gray-900 dark:text-gray-100 font-semibold whitespace-nowrap">v1</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 7.7%"></div></div><span class="w-16 text-right text-gray-900 dark:text-gray-100 font-semibold whitespace-nowrap">11.9 µs</span></div>
+          <div class="flex items-center gap-3"><span class="w-12 shrink-0 text-gray-500 dark:text-gray-400 whitespace-nowrap">0.23</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-gray-400 dark:bg-gray-600" style="width: 100%"></div></div><span class="w-16 text-right text-gray-500 dark:text-gray-400 whitespace-nowrap">155.4 µs</span></div>
+        </div>
+      </div>
       <div class="p-5 space-y-2.5">
         <div class="space-y-1">
           <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Fast on every CPU</div>
@@ -189,7 +199,9 @@ box.
 > [`v1.0.0-rc.6`](https://github.com/huggingface/tokenizers/releases/tag/v1.0.0-rc.6) (2026-12-10)
 > against `tokenizers 0.23.1` on 22 corpora and 5 models. Speedups are geometric means of per-pair
 > ratios; the CPU panel adds the same run on Hugging Face Jobs (`cpu-basic`, `cpu-performance`,
-> `sprx8`).
+> `sprx8`). Latency is the p99 of 1,000 512-byte English documents per model, across 8 BPE models
+> (GPT-2, Llama 3, DeepSeek V4, Qwen2, gpt-oss, GLM-5.2, MiniMax, Nemotron 3) on an Intel Xeon
+> 8488C (`sprx8`).
 
 ## Get started
 
