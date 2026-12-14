@@ -67,54 +67,9 @@ Encoding(ids=[128000, 9906, 11, 379, 65948, 0, 2650, 527, 499, 27623, 223, 949],
 
 # Performance
 
-<img alt="tokenizers v1 vs 0.23: up to 50× encode throughput, 13× lower p99 latency, 72% of linear scaling on 8 cores, 1.9× less heap, 5.1× smaller minimal binary" src="UPLOAD_URL_PERF_IMAGE" />
-
-<details>
-<summary>All numbers and how they were measured</summary>
-
-`tokenizers` v1 (`1.0.0-rc.6`) against `tokenizers 0.23.1`, measured with
-[tokbench](https://github.com/huggingface/tokbench). Throughput is single-threaded unless the row
-says otherwise; speedups are geometric means of per-pair ratios, rounded down.
-
-| | v1 vs 0.23 |
-|---|--:|
-| Encode throughput, best model and corpus (DeepSeek V4 on agentic SWE traces) | 50× |
-| Encode throughput, geometric mean of 110 model and corpus pairs | 11× |
-| p99 encode latency, 512-byte English, median of 8 models | 13× lower (11.9 µs vs 155.4 µs) |
-| Encode throughput on 8 threads | 14× (v1 reaches 72% of linear scaling) |
-| Decode throughput | 3.1× |
-| Heap memory while encoding | 1.9× lower |
-| Minimal binary, gzipped | 148.3 kB, 5.1× smaller than before the crate split ([details](#crate-size)) |
-
-Encode throughput speedup by script:
-
-| Hindi | Bengali | Arabic | Amharic | Korean | Chinese | Japanese |
-|--:|--:|--:|--:|--:|--:|--:|
-| 14.0× | 13.2× | 9.3× | 9.2× | 8.9× | 6.3× | 5.9× |
-
-Encode throughput speedup by model family:
-
-| BPE (GPT-2, Llama 3, DeepSeek V4) | WordPiece (BERT) | Unigram (T5) |
-|--:|--:|--:|
-| 21.5× | 5.9× | 2.9× |
-
-Encode throughput speedup by CPU:
-
-| AMD EPYC 7R13 | Intel Xeon 8375C | Intel Xeon 8488C | Apple M3 Ultra |
-|--:|--:|--:|--:|
-| 13.9× | 13.5× | 13.5× | 11.2× |
-
-- **Throughput**: Apple M3 Ultra, 22 natural-text corpora × 5 models (GPT-2, Llama 3, DeepSeek V4,
-  BERT, T5), synthetic added-token corpora excluded. The CPU table repeats the run on Hugging Face
-  Jobs (`cpu-performance`, `cpu-basic`, `sprx8`).
-- **Latency**: p99 of 1,000 English documents of 512 bytes per model, median over 8 BPE models
-  (GPT-2, Llama 3, DeepSeek V4, Qwen2, gpt-oss, GLM-5.2, MiniMax, Nemotron 3), on an Intel Xeon
-  8488C.
-- **Scaling**: 1 to 8 threads pinned to 8 physical cores of the same Xeon 8488C, the same 8 models
-  on English and Chinese; median efficiency at 8 threads.
-- **Size**: stripped x86-64 Linux executables compressed with `gzip -9`.
-
-</details>
+v1 encodes up to 50× faster than 0.23 on a single thread, with lower latency and less memory.
+Throughput, latency, thread scaling, memory and binary size, with how each was measured, are on the
+[Performance](https://huggingface.co/docs/tokenizers/index#performance) section of the docs.
 
 # Bindings
 

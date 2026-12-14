@@ -114,77 +114,68 @@ console.log(tokenizer.decode(encoding.ids)); // "Hello, world!"
 ## Performance
 
 <div class="my-6 not-prose overview-card-wrapper white overflow-hidden">
-  <div class="grid grid-cols-2 md:grid-cols-5 border-b border-gray-200 dark:border-gray-800 md:divide-x divide-gray-200 dark:divide-gray-800">
-    <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
-      <div class="font-mono text-xl font-bold text-amber-700 dark:text-amber-400 whitespace-nowrap">Up to 50×</div>
-      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">single-thread throughput vs 0.23, 11× typical</div>
+  <div class="px-4 pt-3 text-xs font-mono text-gray-500 dark:text-gray-400">tokenizers v1 vs 0.23</div>
+  <div class="grid grid-cols-2 md:grid-cols-5 border-b border-gray-200 dark:border-gray-800">
+    <div class="px-4 pt-1 pb-4">
+      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">50×</div>
+      <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">peak throughput</div>
     </div>
-    <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
-      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">5.1×</div>
-      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">smaller minimal binary after the crate split</div>
-    </div>
-    <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
+    <div class="px-4 pt-1 pb-4">
       <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">13×</div>
-      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">lower p99 encode latency vs 0.23</div>
+      <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">lower p99 latency</div>
     </div>
-    <div class="p-4 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
+    <div class="px-4 pt-1 pb-4">
       <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">72%</div>
-      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">linear scaling across 8 cores</div>
+      <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">scaling on 8 cores</div>
     </div>
-    <div class="p-4 col-span-2 md:col-span-1">
+    <div class="px-4 pt-1 pb-4">
       <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">1.9×</div>
-      <div class="text-xs text-gray-600 dark:text-gray-400 mt-1.5">lower heap memory while encoding vs 0.23</div>
+      <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">less heap</div>
+    </div>
+    <div class="px-4 pt-1 pb-4">
+      <div class="font-mono text-xl font-bold text-gray-900 dark:text-gray-100 whitespace-nowrap">5.1×</div>
+      <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">smaller binary</div>
     </div>
   </div>
-  <div class="grid grid-cols-1 md:grid-cols-2 md:divide-x divide-gray-200 dark:divide-gray-800">
-    <div class="p-5 space-y-3 border-b md:border-b-0 border-gray-200 dark:border-gray-800">
-      <div class="space-y-1">
-        <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Fast on all scripts</div>
-        <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">Throughput speedup vs tokenizers 0.23</div>
-      </div>
-      <div class="space-y-2.5 font-mono text-xs">
-        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Hindi</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 100%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">14.0×</span></div>
-        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Bengali</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 94%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">13.2×</span></div>
-        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Arabic</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 67%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">9.3×</span></div>
-        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Amharic</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 66%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">9.2×</span></div>
-        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Korean</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 64%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">8.9×</span></div>
-        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Chinese</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 46%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">6.3×</span></div>
-        <div class="flex items-center gap-3"><span class="w-16 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Japanese</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 42%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">5.9×</span></div>
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-8 p-5 border-b border-gray-200 dark:border-gray-800">
+    <div class="space-y-3">
+      <div class="text-sm font-semibold text-gray-900 dark:text-gray-100">Encode speedup by script</div>
+      <div class="space-y-2 font-mono text-xs">
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Hindi</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 100.0%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">14.0×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Bengali</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 94.4%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">13.2×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Arabic</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 66.9%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">9.3×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Amharic</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 65.6%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">9.2×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Korean</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 63.9%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">8.9×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Chinese</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 45.4%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">6.3×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Japanese</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 42.3%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">5.9×</span></div>
       </div>
     </div>
-    <div class="divide-y divide-gray-200 dark:divide-gray-800 flex flex-col">
-      <div class="p-5 space-y-2.5">
-        <div class="space-y-1">
-          <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Microsecond time to first token</div>
-          <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">Median p99 encode latency, 512-byte English (lower is better)</div>
-        </div>
-        <div class="space-y-2 font-mono text-xs">
-          <div class="flex items-center gap-3"><span class="w-12 shrink-0 text-gray-900 dark:text-gray-100 font-semibold whitespace-nowrap">v1</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 7.7%"></div></div><span class="w-16 text-right text-gray-900 dark:text-gray-100 font-semibold whitespace-nowrap">11.9 µs</span></div>
-          <div class="flex items-center gap-3"><span class="w-12 shrink-0 text-gray-500 dark:text-gray-400 whitespace-nowrap">0.23</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-gray-400 dark:bg-gray-600" style="width: 100%"></div></div><span class="w-16 text-right text-gray-500 dark:text-gray-400 whitespace-nowrap">155.4 µs</span></div>
-        </div>
+    <div class="space-y-6">
+    <div class="space-y-3">
+      <div class="text-sm font-semibold text-gray-900 dark:text-gray-100">Encode speedup by model family</div>
+      <div class="space-y-2 font-mono text-xs">
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">BPE</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 100.0%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">21.5×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">WordPiece</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 27.5%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">5.9×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Unigram</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 13.9%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">2.9×</span></div>
       </div>
-      <div class="p-5 space-y-2.5">
-        <div class="space-y-1">
-          <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Fast on every CPU</div>
-          <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">Throughput speedup vs tokenizers 0.23</div>
-        </div>
-        <div class="space-y-2 font-mono text-xs">
-        <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">EPYC 7R13</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 100%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">13.9×</span></div>
-        <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Xeon 8375C</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 98%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">13.5×</span></div>
-        <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Xeon 8488C</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 97%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">13.5×</span></div>
-        <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">M3 Ultra</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 81%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">11.2×</span></div>
-        </div>
+    </div>
+    <div class="space-y-3">
+      <div class="text-sm font-semibold text-gray-900 dark:text-gray-100">Encode speedup by CPU</div>
+      <div class="space-y-2 font-mono text-xs">
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">EPYC 7R13</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 100.0%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">13.9×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Xeon 8375C</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 97.4%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">13.5×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">Xeon 8488C</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 97.0%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">13.5×</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">M3 Ultra</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 80.7%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">11.2×</span></div>
       </div>
-      <div class="p-5 space-y-2.5">
-        <div class="space-y-1">
-          <div class="text-sm font-semibold text-amber-700 dark:text-amber-400">Speedups across every model family</div>
-          <div class="text-[11px] font-mono text-gray-500 dark:text-gray-400">Throughput speedup vs tokenizers 0.23</div>
-        </div>
-        <div class="space-y-2 font-mono text-xs">
-        <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">BPE</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 100%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">21.5×</span></div>
-        <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">WordPiece</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 27%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">5.9×</span></div>
-        <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-700 dark:text-gray-300 whitespace-nowrap">Unigram</span><div class="flex-1 h-2.5 rounded-sm bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full bg-amber-500 dark:bg-amber-400" style="width: 14%"></div></div><span class="w-11 text-right text-gray-700 dark:text-gray-300">2.9×</span></div>
-        </div>
+    </div>
+    </div>
+  </div>
+  <div class="p-5">
+    <div class="space-y-3">
+      <div class="text-sm font-semibold text-gray-900 dark:text-gray-100">Median p99 encode latency, 512-byte English, 8 models</div>
+      <div class="space-y-2 font-mono text-xs">
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">v1</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-amber-400 dark:bg-amber-500" style="width: 7.7%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">11.9 µs</span></div>
+      <div class="flex items-center gap-3"><span class="w-20 shrink-0 text-gray-600 dark:text-gray-400">0.23</span><div class="flex-1 h-2 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"><div class="h-full rounded-full bg-gray-300 dark:bg-gray-600" style="width: 100.0%"></div></div><span class="w-16 shrink-0 text-right text-gray-900 dark:text-gray-100">155.4 µs</span></div>
       </div>
     </div>
   </div>
@@ -194,16 +185,12 @@ SIMD pre-tokenization accelerates GPT-2, cl100k, o200k, Tekken, DeepSeek, and Ki
 box.
 
 > [!TIP]
-> Measured single-threaded with [`tokbench`](https://github.com/huggingface/tokbench) on an
-> Apple M3 Ultra, comparing
-> [`v1.0.0-rc.6`](https://github.com/huggingface/tokenizers/releases/tag/v1.0.0-rc.6) (2026-12-10)
-> against `tokenizers 0.23.1` on 22 corpora and 5 models. Speedups are geometric means of per-pair
-> ratios, rounded down; the CPU panel adds the same run on Hugging Face Jobs (`cpu-basic`, `cpu-performance`,
-> `sprx8`). Latency is the p99 of 1,000 512-byte English documents per model, across 8 BPE models
-> (GPT-2, Llama 3, DeepSeek V4, Qwen2, gpt-oss, GLM-5.2, MiniMax, Nemotron 3) on an Intel Xeon
-> 8488C (`sprx8`). Scaling is the median 8-thread efficiency over the same 8 models on English and
-> Chinese, on 8 pinned physical cores of the same machine. Binary size compares gzipped, stripped x86-64 Linux executables: the slimest
-> BPE-only `tk-encode` build (148.3 kB) against `tokenizers` before the crate split (758.3 kB).
+> Measured with [`tokbench`](https://github.com/huggingface/tokbench),
+> [`v1.0.0-rc.6`](https://github.com/huggingface/tokenizers/releases/tag/v1.0.0-rc.6) against
+> `tokenizers 0.23.1`. Speedups are geometric means, rounded down, over 22 corpora and 5 models,
+> single-threaded on an Apple M3 Ultra; the CPU panel repeats the run on Hugging Face Jobs. Latency
+> and scaling: 8 BPE models on an Intel Xeon 8488C. Binary size: gzipped x86-64 Linux executables,
+> against `tokenizers` before the crate split.
 
 ## Get started
 
