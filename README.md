@@ -15,15 +15,9 @@ The SOTA tokenization library on all languages, all models, all hardwares.
 
 Our goal with `tokenizers` is to develop and maintain the industry's standard tokenization engine, making it the defacto place for everyone to contribute to the whole ecosystem.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://huggingface.co/spaces/sbrandeis/tokenizers-v1-compat/resolve/main/banner-dark.png">
-  <img alt="tokenizers v1.0.0 progress" src="https://huggingface.co/spaces/sbrandeis/tokenizers-v1-compat/resolve/main/banner-light.png">
-</picture>
-
 ### v1.0.0
 
 v1.0.0 does not ship every feature of 0.23 yet. See the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for what is missing, what is planned, and what to do in the meantime.
-We will publish a blog about what breaking changes we introduced. We strived to keep them as small as possible.
 
 
 # Installation
