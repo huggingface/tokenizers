@@ -83,7 +83,7 @@ class WordPiece(Model):
         *,
         unk_token: str = "[UNK]",
         continuing_subword_prefix: str = "##",
-        max_input_chars_per_word: int | None = 100,
+        max_input_chars_per_word: int | None = None,
     ) -> WordPiece: ...
     @property
     def continuing_subword_prefix(self, /) -> str | None: ...

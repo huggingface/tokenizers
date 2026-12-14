@@ -191,7 +191,7 @@ impl WordPiece {
         *,
         unk_token="[UNK]",
         continuing_subword_prefix="##",
-        max_input_chars_per_word=100,
+        max_input_chars_per_word=None,
     ))]
     fn new(
         vocab: Option<Vocab>,
