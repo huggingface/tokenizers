@@ -842,11 +842,15 @@ impl Tokenizer {
                                 let opens_sequence =
                                     offset == 0 && input_offset == 0 && piece_offset == 0;
                                 // A `Metaspace` followed by the `Split` on its delimiter cuts as it
-                                // writes, and the `Split` has nothing left to do.
-                                if let (
+                                // writes, and the `Split` has nothing left to do. Both ways end in
+                                // the one `tokenize_spans` below: a second call site would double
+                                // the model code inlined here, and the per-word `tokenize` stops
+                                // being inlined into it.
+                                let pre_tokens = if let (
                                     Some(PieceNormalizer::Metaspace(metaspace)),
                                     PreTokenizer::Split(split),
-                                ) = (&self.inner.piece_normalizer, &self.inner.pre_tokenizer)
+                                ) =
+                                    (&self.inner.piece_normalizer, &self.inner.pre_tokenizer)
                                     && split.splits_before_each(metaspace.delimiter())
                                     && {
                                         normalized_piece.clear();
@@ -857,47 +861,40 @@ impl Tokenizer {
                                             pre_tokens,
                                             normalized_piece,
                                         )
-                                    }
-                                {
+                                    } {
                                     debug_assert!(pre_tokens.iter().all(|span| {
                                         normalized_piece.get(span.range()).is_some()
                                     }));
                                     // SAFETY: `normalize_into_split` returned `true`, so every span
                                     // is a char-boundary range of `normalized_piece`: each starts and
                                     // ends where a whole delimiter or word was written.
-                                    let pre_tokens = unsafe {
+                                    unsafe {
                                         PreTokens::new_unchecked(normalized_piece, pre_tokens)
-                                    };
-                                    output.reserve(pre_tokens.spans().len());
-                                    self.inner.model.tokenize_spans(
-                                        pre_tokens,
-                                        model_scratch,
-                                        output,
-                                    )?;
-                                    continue;
-                                }
-                                let piece = match &self.inner.piece_normalizer {
-                                    None => piece,
-                                    Some(piece_normalizer) => {
-                                        normalized_piece.clear();
-                                        // The pre-tokenizer's buffers are free until it runs on the result.
-                                        piece_normalizer.normalize_into(
-                                            piece,
-                                            opens_sequence,
-                                            pre_tokenizer_scratch,
-                                            pre_tokens,
-                                            normalized_piece,
-                                        );
-                                        normalized_piece.as_str()
                                     }
+                                } else {
+                                    let piece = match &self.inner.piece_normalizer {
+                                        None => piece,
+                                        Some(piece_normalizer) => {
+                                            normalized_piece.clear();
+                                            // The pre-tokenizer's buffers are free until it runs on the result.
+                                            piece_normalizer.normalize_into(
+                                                piece,
+                                                opens_sequence,
+                                                pre_tokenizer_scratch,
+                                                pre_tokens,
+                                                normalized_piece,
+                                            );
+                                            normalized_piece.as_str()
+                                        }
+                                    };
+                                    // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
+                                    // so the length limit of `pre_tokens` applies to the normalized chunk.
+                                    self.inner.pre_tokenizer.pre_tokens(
+                                        piece,
+                                        pre_tokenizer_scratch,
+                                        pre_tokens,
+                                    )?
                                 };
-                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
-                                // so the length limit of `pre_tokens` applies to the normalized chunk.
-                                let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
-                                    piece,
-                                    pre_tokenizer_scratch,
-                                    pre_tokens,
-                                )?;
                                 output.reserve(pre_tokens.spans().len());
                                 self.inner.model.tokenize_spans(
                                     pre_tokens,
