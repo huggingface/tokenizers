@@ -237,6 +237,29 @@ impl CharInfo {
         mask
     }
 
+    /// For every two-byte character (U+0080..U+07FF: Latin-1 to Arabic and Syriac), whether no
+    /// stage `changes` touches it, as a bitset over code points. Hebrew, Arabic, Greek and
+    /// lowercase Cyrillic text is mostly made of these; reading one bit skips decoding the
+    /// character and fetching its page.
+    fn two_byte_kept(normalizer: &BertNormalizer, strip_accents: bool) -> &'static [u64; 32] {
+        static KEPT: [OnceLock<[u64; 32]>; 16] = [const { OnceLock::new() }; 16];
+        let config = normalizer.clean_text as usize
+            | (normalizer.handle_chinese_chars as usize) << 1
+            | (strip_accents as usize) << 2
+            | (normalizer.lowercase as usize) << 3;
+        KEPT[config].get_or_init(|| {
+            let changes = Self::changes(normalizer, strip_accents);
+            let mut kept = [0u64; 32];
+            for code in 0x80..0x800u32 {
+                let info = char::from_u32(code).and_then(Self::of);
+                if info.is_some_and(|info| info.bits & changes == 0) {
+                    kept[code as usize / 64] |= 1 << (code % 64);
+                }
+            }
+            kept
+        })
+    }
+
     #[inline]
     fn has(self, flag: u32) -> bool {
         self.bits & flag != 0
@@ -394,6 +417,7 @@ impl BertNormalizer {
         &self,
         piece: &str,
         strip_accents: bool,
+        kept: &[u64; 32],
         pending: &mut Vec<(u8, char)>,
         out: &mut String,
     ) {
@@ -402,7 +426,42 @@ impl BertNormalizer {
         // only starts once `pending` is empty: the first character of it is a starter, which lets
         // the marks out first.
         let mut copied = 0;
-        for (i, c) in piece.char_indices() {
+        let bytes = piece.as_bytes();
+        let mut next = 0;
+        while next < bytes.len() {
+            let i = next;
+            let lead = bytes[i];
+            // A two-byte character: `piece` is a `str`, so a continuation byte follows the lead.
+            if (0xC2..=0xDF).contains(&lead) {
+                let code = (lead as usize & 0x1F) << 6 | (bytes[i + 1] as usize & 0x3F);
+                if kept[code / 64] >> (code % 64) & 1 != 0 {
+                    // What the `changed == 0` branch below does, without decoding `c`.
+                    if !pending.is_empty() {
+                        self.flush(strip_accents, pending, out);
+                    }
+                    next = i + 2;
+                    continue;
+                }
+            }
+            // Decoded from the lead byte already in hand: `chars().next()` and `len_utf8` each
+            // re-derived the width from it. `piece` is a `str` and `i` a character boundary (it
+            // starts at 0 and moves past whole characters), so the continuation bytes are there.
+            let cont = |k: usize| bytes[i + k] as u32 & 0x3F;
+            let (code, width) = if lead < 0x80 {
+                (lead as u32, 1)
+            } else if lead < 0xE0 {
+                ((lead as u32 & 0x1F) << 6 | cont(1), 2)
+            } else if lead < 0xF0 {
+                ((lead as u32 & 0x0F) << 12 | cont(1) << 6 | cont(2), 3)
+            } else {
+                (
+                    (lead as u32 & 0x07) << 18 | cont(1) << 12 | cont(2) << 6 | cont(3),
+                    4,
+                )
+            };
+            // SAFETY: the UTF-8 encoding of a `str` decodes to a scalar value.
+            let c = unsafe { char::from_u32_unchecked(code) };
+            next = i + width;
             let info = CharInfo::of(c);
             if let Some(info) = info {
                 let changed = info.bits & changes;
@@ -574,6 +633,7 @@ impl pipeline::Normalize for BertNormalizer {
         let bytes = input.as_bytes();
         let mut piece_start: Option<usize> = None;
         let mut pending = Vec::new();
+        let kept = CharInfo::two_byte_kept(self, strip_accents);
         let mut i = 0;
         // Where the next block may start: a block that was not all printable ASCII says the text
         // around it is not, and checking again at the next space would mostly fail again.
@@ -623,6 +683,7 @@ impl pipeline::Normalize for BertNormalizer {
                 self.normalize_piece(
                     &input[start..i - 1],
                     strip_accents,
+                    kept,
                     &mut pending,
                     &mut normalized,
                 );
@@ -641,6 +702,7 @@ impl pipeline::Normalize for BertNormalizer {
             self.normalize_piece(
                 &input[start..],
                 strip_accents,
+                kept,
                 &mut pending,
                 &mut normalized,
             );
@@ -795,6 +857,54 @@ mod tests {
                                         others[rng.random_range(0..others.len())]
                                     } else {
                                         printable[rng.random_range(0..printable.len())]
+                                    }
+                                })
+                                .collect();
+                            let mut expected = String::new();
+                            n.normalize_chars(&input, strip, &mut expected);
+                            assert_eq!(
+                                pipeline::Normalize::normalize(&n, &input).unwrap(),
+                                expected,
+                                "{n:?} {input:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs of two-byte characters, the ones `CharInfo::two_byte_kept` lets through unread mixed
+    /// with the ones it does not (capitals, accented letters, marks, NBSP, controls), between
+    /// three- and four-byte characters (one of them Chinese), combining marks NFD holds back, and
+    /// ASCII.
+    #[test]
+    fn two_byte_runs_match_the_character_pipeline() {
+        use rand::{RngExt, SeedableRng};
+        let two_byte: Vec<char> = (0x80..0x800).filter_map(char::from_u32).collect();
+        let others: Vec<char> = "a \t\u{b}\u{301}\u{316}\u{302e}\u{1b44}中İ한\u{2028}😀\u{20000}"
+            .chars()
+            .collect();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(43);
+        for clean_text in [true, false] {
+            for handle_chinese_chars in [true, false] {
+                for strip_accents in [None, Some(true), Some(false)] {
+                    for lowercase in [true, false] {
+                        let n = BertNormalizer::new(
+                            clean_text,
+                            handle_chinese_chars,
+                            strip_accents,
+                            lowercase,
+                        );
+                        let strip = strip_accents.unwrap_or(lowercase);
+                        for _ in 0..1_500 {
+                            let len = rng.random_range(0..40);
+                            let input: String = (0..len)
+                                .map(|_| {
+                                    if rng.random_range(0..6) == 0 {
+                                        others[rng.random_range(0..others.len())]
+                                    } else {
+                                        two_byte[rng.random_range(0..two_byte.len())]
                                     }
                                 })
                                 .collect();
