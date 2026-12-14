@@ -55,6 +55,7 @@ use std::fmt::Debug;
 use std::iter::Iterator;
 use wide::i8x16;
 
+use crate::pipeline::Token;
 #[cfg(test)]
 use crate::vocab::bucket_vocab_store::INLINE_KEY_BYTES;
 use crate::vocab::bucket_vocab_store::key_and_hash;
@@ -158,6 +159,38 @@ impl<'a> WordCache {
         match self.lookup_placed(placement) {
             Lookup::Hit(ids) => ProbeEmit::Hit(ids),
             Lookup::Miss(at) => ProbeEmit::Miss(at),
+        }
+    }
+
+    /// Looks a word up and appends its ids to `output` on a hit. A miss appends nothing and returns
+    /// where the word's ids go once they are known.
+    ///
+    /// The word's home slot is read before its tag window: a word cached there (most of them, the
+    /// table being sparse) costs one cache line instead of two, and no out-of-line window scan.
+    // Only `unigram` and `wordpiece` call it; see `lookup`.
+    // `inline(always)`: as a plain `#[inline]` hint it stayed a call, and BERT/English paid ~7% more
+    // instructions than with the probe written out at the call site.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn lookup_into(&'a self, word: &[u8], output: &mut Vec<Token>) -> Option<InsertPlacement> {
+        let (key, hash) = key_and_hash(word);
+        output.reserve(MAX_INLINE_IDS);
+        let len = output.len();
+        // SAFETY: the reserve above leaves `MAX_INLINE_IDS` slots past `len`, and `Token` is a
+        // transparent `u32`.
+        let found =
+            unsafe { self.probe_emit_keyed(key, hash, output.as_mut_ptr().add(len).cast::<u32>()) };
+        match found {
+            ProbeEmit::Wrote(n) => {
+                // SAFETY: the probe initialized `n <= MAX_INLINE_IDS` ids in the reserved room.
+                unsafe { output.set_len(len + n) };
+                None
+            }
+            ProbeEmit::Hit(ids) => {
+                output.extend(ids.iter().copied().map(Token::from));
+                None
+            }
+            ProbeEmit::Miss(at) => Some(at),
         }
     }
 
@@ -587,6 +620,41 @@ mod tests {
                 Some(&[base, base + 1, base + 2][..]),
                 "{word:?}"
             );
+        }
+    }
+
+    /// `lookup_into` against `lookup` on a small, crowded table: words at home and pushed off it,
+    /// inline and spilled, plus words never stored. Every word a test stores lands in some other
+    /// word's window, so the home-slot shortcut sees slots holding other keys.
+    #[test]
+    fn lookup_into_agrees_with_lookup() {
+        let mut cache = WordCache::new(1 << 6);
+        let words: Vec<Vec<u8>> = (0u32..300).map(|i| format!("w{i}").into_bytes()).collect();
+        for (i, word) in words.iter().enumerate().filter(|(i, _)| i % 3 != 0) {
+            // 1 to 5 ids: both sides of the inline boundary
+            let ids: Vec<u32> = (0..1 + i as u32 % 5).map(|k| 10 * i as u32 + k).collect();
+            store(&mut cache, word, &ids);
+        }
+        let marker = Token::from(u32::MAX);
+        for word in &words {
+            let mut output = vec![marker];
+            let placement = cache.lookup_into(word, &mut output);
+            match cache.lookup(word) {
+                Lookup::Hit(ids) => {
+                    assert!(placement.is_none(), "{word:?}");
+                    let got: Vec<u32> = output.iter().map(|token| token.id()).collect();
+                    assert_eq!(got[0], u32::MAX, "{word:?}: the prefix was overwritten");
+                    assert_eq!(&got[1..], ids, "{word:?}");
+                }
+                Lookup::Miss(at) => {
+                    let into = placement.expect("a miss for one is a miss for both");
+                    assert_eq!(output.len(), 1, "{word:?}: a miss wrote ids");
+                    assert_eq!(
+                        (into.index, into.home, into.key),
+                        (at.index, at.home, at.key)
+                    );
+                }
+            }
         }
     }
 

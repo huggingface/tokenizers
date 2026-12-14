@@ -2,7 +2,7 @@ use super::{
     lattice::Lattice,
     trie::{Trie, TrieBuilder},
 };
-use crate::utils::word_cache::{Lookup, WordCache};
+use crate::utils::word_cache::WordCache;
 use crate::{
     pipeline::{self, Token},
     tokenizer::Result,
@@ -577,12 +577,9 @@ impl pipeline::Tokenize for Unigram {
         }
         let mut placement = None;
         if !self.samples() {
-            match scratch.word_cache.lookup(sequence.as_bytes()) {
-                Lookup::Hit(ids) => {
-                    output.extend(ids.iter().copied().map(Token::from));
-                    return Ok(());
-                }
-                Lookup::Miss(at) => placement = Some(at),
+            placement = scratch.word_cache.lookup_into(sequence.as_bytes(), output);
+            if placement.is_none() {
+                return Ok(());
             }
         }
 

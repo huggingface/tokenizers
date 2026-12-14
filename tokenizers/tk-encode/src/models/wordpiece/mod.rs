@@ -4,7 +4,7 @@
 use crate::pipeline::{self, Token};
 use crate::tokenizer::Result;
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
-use crate::utils::word_cache::{Lookup, WordCache};
+use crate::utils::word_cache::WordCache;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use yada::DoubleArray;
@@ -262,12 +262,8 @@ impl pipeline::Tokenize for WordPiece {
             word_cache,
         } = scratch;
 
-        let placement = match word_cache.lookup(sequence.as_bytes()) {
-            Lookup::Hit(ids) => {
-                output.extend(ids.iter().copied().map(Token::from));
-                return Ok(());
-            }
-            Lookup::Miss(at) => at,
+        let Some(placement) = word_cache.lookup_into(sequence.as_bytes(), output) else {
+            return Ok(());
         };
 
         let start = output.len();
