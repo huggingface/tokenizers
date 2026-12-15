@@ -203,12 +203,14 @@ mod models;
 pub mod regexes;
 mod simd;
 
-pub use models::cl100k::{bitcannon_cl100k, bitcannon_qwen};
-pub use models::deepseek::bitcannon_deepseek;
-pub use models::gpt2::bitcannon_byte_level;
-pub use models::kimi::bitcannon_kimi;
-pub use models::o200k::bitcannon_o200k;
-pub use models::tekken::bitcannon_tekken;
+pub use models::cl100k::{
+    bitcannon_cl100k, bitcannon_cl100k_starts, bitcannon_qwen, bitcannon_qwen_starts,
+};
+pub use models::deepseek::{bitcannon_deepseek, bitcannon_deepseek_starts};
+pub use models::gpt2::{bitcannon_byte_level, bitcannon_byte_level_starts};
+pub use models::kimi::{bitcannon_kimi, bitcannon_kimi_starts};
+pub use models::o200k::{bitcannon_o200k, bitcannon_o200k_starts};
+pub use models::tekken::{bitcannon_tekken, bitcannon_tekken_starts};
 
 /// A token span: byte offsets `[start, end)` into the input. `#[repr(C)]` so the output buffer has a
 /// stable `[start, end]` layout — the pipeline reuses it with zero conversion, and it can be

@@ -203,25 +203,19 @@ pub(crate) fn later_streams<const AUX: u8, const HAN: bool>(
 /// that; `_flag` is unused here — the scalar escape it fed is gone — and kept only so the family
 /// keeps one shape with its siblings.
 #[must_use]
-pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
+pub(crate) fn run_starts<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
     text: &[u8],
     tags: &[u8],
     starts: &mut [u64],
     _flag: &mut [u64],
     later: &mut [u64],
-    out: &mut [Span],
 ) -> usize {
     let ntext = text.len();
     if ntext == 0 {
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!(
-        tags.len() >= ntext
-            && starts.len() >= nblk
-            && later.len() >= 2 * nblk
-            && out.len() >= ntext
-    );
+    assert!(tags.len() >= ntext && starts.len() >= nblk && later.len() >= 2 * nblk);
     later_streams::<AUX, HAN>(text, tags, later);
     let mut cy = Carry::default();
 
@@ -497,5 +491,23 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         },
     );
 
+    nblk
+}
+
+#[must_use]
+pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+    later: &mut [u64],
+    out: &mut [Span],
+) -> usize {
+    let ntext = text.len();
+    if ntext == 0 {
+        return 0;
+    }
+    assert!(out.len() >= ntext);
+    let nblk = run_starts::<AUX, CONTR, DIGITS, HAN>(text, tags, starts, flag, later);
     crate::emit(starts, &[], nblk, ntext, out)
 }

@@ -76,6 +76,17 @@ impl PartialEq for Split {
 }
 
 impl Split {
+    /// If this split runs directly on a native `bitcannon` grammar (`Isolated && !invert`),
+    /// return that grammar so callers can consume its `starts` bitmap directly without `Vec<Span>`.
+    #[inline]
+    pub(crate) fn bitcannon_grammar(&self) -> Option<Grammar> {
+        if self.behavior == SplitDelimiterBehavior::Isolated && !self.invert {
+            self.fsm
+        } else {
+            None
+        }
+    }
+
     pub fn new<I: Into<SplitPattern>>(
         pattern: I,
         behavior: SplitDelimiterBehavior,

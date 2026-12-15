@@ -5,6 +5,19 @@
 
 use crate::{AUX_SLASH, Span};
 
+#[must_use]
+pub fn bitcannon_tekken_starts(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+    later: &mut [u64],
+) -> usize {
+    super::family_o200k::run_starts::<{ AUX_SLASH }, false, 1, false>(
+        text, tags, starts, flag, later,
+    )
+}
+
 /// Mistral tekken pre-tokenization.
 #[must_use]
 pub fn bitcannon_tekken(

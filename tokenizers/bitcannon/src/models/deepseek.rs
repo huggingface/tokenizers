@@ -115,12 +115,12 @@ fn cls(
 /// and returns the count. `tags` is `bitcannon::classify`'s output (len ≥ `text.len()`), `starts`
 /// is scratch for the token-start bitmap (len ≥ `text.len().div_ceil(64)`).
 #[must_use]
-pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+pub fn bitcannon_deepseek_starts(text: &[u8], tags: &[u8], starts: &mut [u64]) -> usize {
     let ntext = text.len();
     if ntext == 0 {
         return 0;
     }
-    assert!(tags.len() >= ntext && starts.len() >= ntext.div_ceil(64) && out.len() >= ntext);
+    assert!(tags.len() >= ntext && starts.len() >= ntext.div_ceil(64));
     let nblk = ntext.div_ceil(64);
     let mut cy = Carry::default();
 
@@ -223,5 +223,16 @@ pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mu
         },
     );
 
+    nblk
+}
+
+#[must_use]
+pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    let ntext = text.len();
+    if ntext == 0 {
+        return 0;
+    }
+    assert!(out.len() >= ntext);
+    let nblk = bitcannon_deepseek_starts(text, tags, starts);
     emit(starts, &[], nblk, ntext, out)
 }

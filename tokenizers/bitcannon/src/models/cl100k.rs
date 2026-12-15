@@ -12,6 +12,28 @@ use crate::{
     trail_run, was, will,
 };
 
+/// cl100k_base / Llama-3 / GLM-4.6 into `starts` bitmap only (returns `nblk`).
+#[must_use]
+pub fn bitcannon_cl100k_starts(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+) -> usize {
+    cl100k_starts(text, tags, starts, flag, 3)
+}
+
+/// Qwen2 / Qwen3 into `starts` bitmap only (returns `nblk`).
+#[must_use]
+pub fn bitcannon_qwen_starts(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+) -> usize {
+    cl100k_starts(text, tags, starts, flag, 1)
+}
+
 /// cl100k_base / Llama-3 / GLM-4.6 — rule 3 is `\p{N}{1,3}`.
 #[must_use]
 pub fn bitcannon_cl100k(
@@ -21,7 +43,13 @@ pub fn bitcannon_cl100k(
     flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    cl100k(text, tags, starts, flag, out, 3)
+    let ntext = text.len();
+    if ntext == 0 {
+        return 0;
+    }
+    assert!(out.len() >= ntext);
+    let nblk = cl100k_starts(text, tags, starts, flag, 3);
+    emit(starts, &[], nblk, ntext, out)
 }
 
 /// Qwen2 / Qwen3 — cl100k character-for-character except rule 3 is a bare `\p{N}`.
@@ -33,15 +61,20 @@ pub fn bitcannon_qwen(
     flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    cl100k(text, tags, starts, flag, out, 1)
+    let ntext = text.len();
+    if ntext == 0 {
+        return 0;
+    }
+    assert!(out.len() >= ntext);
+    let nblk = cl100k_starts(text, tags, starts, flag, 1);
+    emit(starts, &[], nblk, ntext, out)
 }
 
-fn cl100k(
+fn cl100k_starts(
     text: &[u8],
     tags: &[u8],
     starts: &mut [u64],
     _flag: &mut [u64],
-    out: &mut [Span],
     digit_cap: usize,
 ) -> usize {
     let ntext = text.len();
@@ -49,7 +82,7 @@ fn cl100k(
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!(tags.len() >= ntext && starts.len() >= nblk && out.len() >= ntext);
+    assert!(tags.len() >= ntext && starts.len() >= nblk);
     let mut nl_run = false;
     let mut dig = Digits::default();
     let mut prev_osf = false; // previous block's last byte belonged to a token-opening "other" char
@@ -140,5 +173,5 @@ fn cl100k(
             }
         },
     );
-    emit(starts, &[], nblk, ntext, out)
+    nblk
 }

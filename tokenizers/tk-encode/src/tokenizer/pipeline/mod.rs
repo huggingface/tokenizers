@@ -856,19 +856,31 @@ impl Tokenizer {
                                         normalized_piece.as_str()
                                     }
                                 };
-                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
-                                // so the length limit of `pre_tokens` applies to the normalized chunk.
-                                let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
-                                    piece,
-                                    pre_tokenizer_scratch,
-                                    pre_tokens,
-                                )?;
-                                output.reserve(pre_tokens.spans().len());
-                                self.inner.model.tokenize_spans(
-                                    pre_tokens,
-                                    model_scratch,
-                                    output,
-                                )?;
+                                // Fast fused path: native bitcannon pre-tokenizer -> BPE directly
+                                // from the `starts` bitmap, skipping `Vec<Span>` materialization.
+                                if let (Model::BPE(bpe), ModelScratch::BPE(bpe_scratch)) =
+                                    (&self.inner.model, &mut *model_scratch)
+                                    && let Some((starts, nblk)) = self
+                                        .inner
+                                        .pre_tokenizer
+                                        .bitcannon_starts(piece, pre_tokenizer_scratch)
+                                {
+                                    bpe.tokenize_starts(piece, starts, nblk, bpe_scratch, output)?;
+                                } else {
+                                    // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
+                                    // so the length limit of `pre_tokens` applies to the normalized chunk.
+                                    let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
+                                        piece,
+                                        pre_tokenizer_scratch,
+                                        pre_tokens,
+                                    )?;
+                                    output.reserve(pre_tokens.spans().len());
+                                    self.inner.model.tokenize_spans(
+                                        pre_tokens,
+                                        model_scratch,
+                                        output,
+                                    )?;
+                                }
                             }
                         }
                     }
