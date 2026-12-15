@@ -117,6 +117,16 @@ pub(crate) struct Cl100kCarries {
 /// One rule step: the cl100k-family algebra over one block, advancing `carries`. Stateless apart
 /// from `carries`, so the interleaved multi-cursor driver (one carry set per cursor, monomorphized)
 /// and the closure factory below share exactly this code.
+///
+/// BBT milestone 8, register pressure: the driver's `bk`/`fw` precompute materializes 18 planes
+/// (5 structs x 9 = the 45 live u64s the profile charges to this path), and the rule reads only
+/// six of them — `pv`/`cur`/`nx` already live in the driver, so the precompute lands on the
+/// stack and the rule reloads through a pointer. This rule therefore computes its six planes at
+/// their use sites instead: one shift pair each off planes already in hand, a few instructions
+/// of live range, dying in a register. Inlined into the driver (measured neutral on its own),
+/// that also lets LLVM dead-store the `bk`/`fw` precompute for this grammar — the other
+/// grammars' rules read the precomputed fields and keep them untouched.
+#[inline(always)]
 pub(crate) fn cl100k_step(
     carries: &mut Cl100kCarries,
     text: &[u8],
@@ -125,19 +135,28 @@ pub(crate) fn cl100k_step(
     x: &crate::Ctx<Cls>,
     starts: &mut [u64],
 ) -> Out {
-    let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
+    let (pv, cur, nx) = (&x.pv, &x.cur, &x.nx);
     let (valid, len, lead) = (x.valid, x.len, x.cur.lead);
+    // The carried shifts this rule reads, computed here (see the note above). `back`/`fwd`
+    // semantics, spelled per plane: `bk.x` is `cur.x` one position later carrying `pv.x`'s
+    // last bit; `fw.x` is `cur.x` one position earlier carrying `nx.x`'s first bit.
+    let bk_other = (cur.other << 1) | (pv.other >> 63);
+    let bk_sp = (cur.sp << 1) | (pv.sp >> 63);
+    let bk_ws = (cur.ws << 1) | (pv.ws >> 63);
+    let bk_nl = (cur.nl << 1) | (pv.nl >> 63);
+    let bk_l = (cur.l << 1) | (pv.l >> 63);
+    let fw_ws = (cur.ws >> 1) | (nx.ws << 63);
 
     // ── run starts ─────────────────────────────────────────────────────────────────────
-    let o_start = cur.other & lead & !bk.other & !bk.sp; // ` ?[^\s\p{L}\p{N}]+`
-    let ws_start = cur.ws & lead & !bk.ws;
+    let o_start = cur.other & lead & !bk_other & !bk_sp; // ` ?[^\s\p{L}\p{N}]+`
+    let ws_start = cur.ws & lead & !bk_ws;
     // `\s+(?!\S)`: the run's last char opens a token — but not a newline, which
     // `\s*[\r\n]+` has already swallowed.
     let (steal, steal_patch) =
-        to_lead(cur.ws & !cur.nl & x.lb & !x.eof & !fw.ws, cur.cont, pv.cont);
+        to_lead(cur.ws & !cur.nl & x.lb & !x.eof & !fw_ws, cur.cont, pv.cont);
     // `\s*[\r\n]+` runs through the run's LAST newline, so a token opens right after it
     // unless a further newline still follows inside the run (backward scan → reversal).
-    let after_nl = bk.nl & cur.ws & lead & !later_in_run(cur.nl, cur.ws);
+    let after_nl = bk_nl & cur.ws & lead & !later_in_run(cur.nl, cur.ws);
 
     // ── `[^\r\n\p{L}\p{N}]?\p{L}+`: the prefix is ANY non-newline non-letter non-digit
     // char, not just a space — so a punctuation char that opens a token is swallowed by a
@@ -158,13 +177,13 @@ pub(crate) fn cl100k_step(
     let osf =
         fill_to_last(((o_start << 1) | u64::from(carries.prev_osf)) & cur.cont, cur.cont) | o_start;
     let l_start =
-        cur.l & lead & !bk.l & !(bk.ws & !bk.nl) & !((osf << 1) | u64::from(carries.prev_osf));
+        cur.l & lead & !bk_l & !(bk_ws & !bk_nl) & !((osf << 1) | u64::from(carries.prev_osf));
 
     // ── rule 3 `\p{N}{1,digit_cap}`
     let groups = carries.dig.starts(digit_cap, cur.n, lead, cur.cont, was(pv.n));
 
     // ── the other-run's `[\r\n]*` tail swallows the newlines directly behind it.
-    let nl_m = ((bk.other & cur.nl & lead) as u128) | u128::from(carries.nl_run);
+    let nl_m = ((bk_other & cur.nl & lead) as u128) | u128::from(carries.nl_run);
     let nl_e = scanthru(nl_m, cur.nl as u128);
     let nl_span = nl_e.wrapping_sub(nl_m);
 
