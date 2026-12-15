@@ -35,7 +35,6 @@
 use ahash::{AHashMap, HashSet};
 use std::cmp;
 
-use crate::models::bpe::char_atoms::CharAtoms;
 use crate::models::bpe::fold::{self, SparseFold};
 use crate::models::bpe::pair_map::MphfMap;
 use crate::models::bpe::{At, MergeMap, Vocab};
@@ -65,7 +64,6 @@ pub(crate) struct BpeTables {
     /// Empty for non-byte-level models.
     pub pair_initial: Box<[u64]>,
     pub fold: SparseFold, // codepoint in vocab to internal id, sparse: see SparseFold
-    pub char_atoms: CharAtoms, // context-guarded multi-byte atoms + bigram cut filter
     pub byte_internal: [u32; 256], // byte -> internal id, for characters that do not fold
 }
 
@@ -129,38 +127,6 @@ impl BpeTables {
         }
         let (fold, byte_internal) =
             fold::build(vocab, &merges, &internal_id_map, &unmap, byte_level);
-
-        // For the SAFE flag: the cheapest rank at which a token appears as the left member of some
-        // merge, and as the right member. A merge is safe to batch when its product cannot reach a
-        // cheaper merge than the one being applied, on either side.
-        let mut min_rank_left = vec![u32::MAX; unmap.len()];
-        let mut min_rank_right = vec![u32::MAX; unmap.len()];
-        for ((a, b), (rank, _)) in merges.iter() {
-            if let Some(&ia) = internal_id_map.get(*a as usize)
-                && (ia as usize) < min_rank_left.len()
-            {
-                min_rank_left[ia as usize] = min_rank_left[ia as usize].min(*rank);
-            }
-            if let Some(&ib) = internal_id_map.get(*b as usize)
-                && (ib as usize) < min_rank_right.len()
-            {
-                min_rank_right[ib as usize] = min_rank_right[ib as usize].min(*rank);
-            }
-        }
-
-        let char_atoms = if byte_level {
-            CharAtoms::build(
-                vocab,
-                &merges,
-                &internal_id_map,
-                &byte_internal,
-                &min_rank_left,
-                &min_rank_right,
-                &unmap,
-            )
-        } else {
-            CharAtoms::empty()
-        };
 
         let mut top_merges = vec![u64::MAX; 512 * 512];
         let mut values = Vec::new();
@@ -253,7 +219,6 @@ impl BpeTables {
                 top_values,
                 pair_initial,
                 fold,
-                char_atoms,
                 byte_internal,
             },
             internal_id_map,

@@ -2,7 +2,6 @@
 use ahash::AHashMap;
 use std::collections::HashMap;
 
-mod char_atoms;
 mod convert;
 mod fold;
 mod merge_hot_cold_queue;

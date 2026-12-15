@@ -5,18 +5,17 @@
 use std::sync::OnceLock;
 
 use crate::models::bpe::At;
-use crate::models::bpe::char_atoms::merge_with_atoms;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
-use crate::models::bpe::merge_small::{merge_small_bytes, merge_small_linked};
+use crate::models::bpe::merge_small::{merge_small_bytes, merge_small_linked, merge_with_atoms};
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::word_cache::{
-    LONG_KEY, Lookup, MAX_INLINE_IDS, MAX_INLINE_KEY_BYTES, WordCache, WordCacheSeed, hash_key,
-    hash_long, is_long_cjk_lead, pack_key_at, prefetch_l1,
+    DEFERRED_LONG_KEY, Lookup, MAX_INLINE_IDS, MAX_INLINE_KEY_BYTES, WordCache, WordCacheSeed,
+    hash_key, hash_long_key, is_long_cjk_lead, pack_key_at, prefetch_l1,
 };
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash};
 
@@ -188,7 +187,7 @@ impl BPE {
         // For non-ASCII byte-level pretokens (CJK/Kana/Hangul/dense BMP blocks), pre-form
         // context-guarded multi-byte atoms and cut at unjoinable char bigrams.
         if self.affixes.is_none()
-            && self.tables.char_atoms.pays_off(bytes)
+            && self.tables.fold.pays_off(bytes)
             && merge_with_atoms(&self.tables, sequence, symbols)
         {
             return;
@@ -249,15 +248,16 @@ impl SpanChunk {
         let (key, hash) = if len <= MAX_INLINE_KEY_BYTES {
             let key = pack_key_at(sb, start, len);
             let hash = hash_key(key);
-            cache.prefetch_short_l2(hash);
+            cache.prefetch_l2_slot(hash);
             (key, hash)
         } else if is_long_cjk_lead(sb[start]) {
-            // Defer hashing/prefetching long CJK runs until second sighting in `process_pending_slow`.
-            (LONG_KEY, 0)
+            // Defer hashing/caching long CJK runs until second sighting in `process_pending_slow`.
+            // `DEFERRED_LONG_KEY` can never match an empty or live slot.
+            (DEFERRED_LONG_KEY, 0)
         } else {
-            let hash = hash_long(&sb[start..end]);
-            cache.prefetch_long(hash);
-            (LONG_KEY, hash)
+            let (key, hash) = hash_long_key(&sb[start..end]);
+            cache.prefetch_l2_slot(hash);
+            (key, hash)
         };
         // SAFETY: caller flushes whenever `n == SPAN_CHUNK`.
         unsafe {
@@ -422,11 +422,11 @@ impl BPE {
 
             // SAFETY: `p.hash & mask < slots.len()`.
             let e = unsafe { &*slots.add((p.hash as usize) & mask) };
-            let len = e.len as usize;
-            let hit = (e.key == p.key) & (len <= MAX_INLINE_IDS);
+            let len = e.ids_len as usize;
+            let hit = (e.key.0 == p.key) & (len <= MAX_INLINE_IDS);
             // SAFETY: reserved `MAX_INLINE_IDS` slots past `olen`; `Token` is transparent `u32`.
             unsafe {
-                std::ptr::copy_nonoverlapping(e.v.as_ptr(), optr.add(olen), MAX_INLINE_IDS);
+                std::ptr::copy_nonoverlapping(e.payload.as_ptr(), optr.add(olen), MAX_INLINE_IDS);
             }
             if hit {
                 olen += len;
@@ -459,60 +459,14 @@ impl BPE {
         queue: &mut QueueScratch,
         output: &mut Vec<Token>,
     ) {
-        if key == LONG_KEY {
-            let bytes = text.as_bytes();
-            let h = if hash == 0 {
-                // Long CJK run: compute hash once and gate `LongCache` on 2nd sighting
-                // so fresh unique CJK spans never touch `LongCache` or allocate arena memory.
-                let h = hash_long(bytes);
-                if !cache.saw_long(h) {
-                    if bytes.len() <= self.max_foldable_len
-                        && let Some(id) = self.fold_id_bytes(bytes)
-                    {
-                        output.push(Token::from(id));
-                    } else {
-                        self.merge_word(text, symbols, queue);
-                        output.extend(
-                            symbols
-                                .iter()
-                                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-                        );
-                    }
-                    return;
-                }
-                h
-            } else {
-                hash
-            };
-            if let Some(ids) = cache.get_long(bytes, h) {
-                output.extend(ids.iter().copied().map(Token::from));
-                return;
-            }
-            let start = output.len();
-            if bytes.len() <= self.max_foldable_len
-                && let Some(id) = self.fold_id_bytes(bytes)
-            {
-                output.push(Token::from(id));
-            } else {
-                self.merge_word(text, symbols, queue);
-                output.extend(
-                    symbols
-                        .iter()
-                        .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-                );
-            }
-            cache.insert_long(bytes, h, Token::cast_slice(&output[start..]));
-            return;
-        }
-
-        match cache.get_or_vacancy_promote(key, hash) {
-            Ok(ids) => {
-                output.extend(ids.iter().copied().map(Token::from));
-            }
-            Err(vacancy) => {
-                let start = output.len();
-                if !cache.is_seeded()
-                    && let Some(id) = self.fold_id_bytes(text.as_bytes())
+        let bytes = text.as_bytes();
+        let (key, hash) = if key == DEFERRED_LONG_KEY {
+            // Long CJK run (>15B): gate cache admission on 2nd sighting so unique fresh CJK runs
+            // never churn `spilled_buffer`, while repeated/warm CJK stays cached.
+            let (k, h) = hash_long_key(bytes);
+            if !cache.saw_long(h) {
+                if bytes.len() <= self.max_foldable_len
+                    && let Some(id) = self.fold_id_bytes(bytes)
                 {
                     output.push(Token::from(id));
                 } else {
@@ -523,7 +477,32 @@ impl BPE {
                             .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
                     );
                 }
-                cache.insert_short_at(key, hash, vacancy, Token::cast_slice(&output[start..]));
+                return;
+            }
+            (k, h)
+        } else {
+            (key, hash)
+        };
+
+        match cache.lookup_promote_keyed(key, hash) {
+            Lookup::Hit(ids) => {
+                output.extend(ids.iter().copied().map(Token::from));
+            }
+            Lookup::Miss(at) => {
+                let start = output.len();
+                let try_fold = (!cache.is_seeded() || bytes.len() > MAX_INLINE_KEY_BYTES)
+                    && bytes.len() <= self.max_foldable_len;
+                if try_fold && let Some(id) = self.fold_id_bytes(bytes) {
+                    output.push(Token::from(id));
+                } else {
+                    self.merge_word(text, symbols, queue);
+                    output.extend(
+                        symbols
+                            .iter()
+                            .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+                    );
+                }
+                cache.insert(at, output[start..].iter().map(|t| t.id()));
             }
         }
     }
