@@ -3256,6 +3256,7 @@ dependencies = [
  "daachorse 5.1.0",
  "dary_heap",
  "fancy-regex",
+ "icu_normalizer",
  "libc",
  "log",
  "memchr",

@@ -3,8 +3,9 @@ use std::borrow::Cow;
 use crate::pipeline;
 use crate::tokenizer::Result;
 
+use icu_normalizer::ComposingNormalizer;
 use unicode_normalization::{
-    IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick, is_nfkc_quick, is_nfkd_quick,
+    IsNormalized, UnicodeNormalization, is_nfd_quick, is_nfkc_quick, is_nfkd_quick,
 };
 
 #[derive(Default, Copy, Clone, Debug)]
@@ -35,7 +36,9 @@ impl pipeline::Normalize for NFKD {
 pub struct NFC;
 impl pipeline::Normalize for NFC {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfc_quick(input.chars()) {
+        // A combining mark can make the quick check return Maybe even for NFC text.
+        // Only use ICU to decide when to borrow. Keep the existing normalization tables.
+        if input.is_ascii() || ComposingNormalizer::new_nfc().is_normalized(input) {
             Ok(input.into())
         } else {
             Ok(Cow::Owned(input.nfc().collect()))
@@ -168,6 +171,15 @@ mod tests {
                 "input={input:?}"
             );
         }
+    }
+
+    #[test]
+    fn nfc_borrows_already_normalized_text_with_a_combining_mark() {
+        let text = "q\u{301}";
+        assert!(matches!(
+            pipeline::Normalize::normalize(&NFC, text).unwrap(),
+            Cow::Borrowed(s) if s == text
+        ));
     }
 
     /// Expectations come from Python's `unicodedata.normalize` -- an implementation independent
