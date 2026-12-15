@@ -15,10 +15,10 @@
 //! merge loop assembles them, which is always exact. The fold is a shortcut, never a
 //! requirement; a missing entry only costs speed.
 
-use ahash::AHashMap;
 use std::cmp;
 
-use crate::models::bpe::MergeMap;
+use crate::models::bpe::tables::NO_SYMBOL;
+use crate::models::bpe::{MergeMap, Vocab};
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 
 /// What one vocab token is worth to the fold table.
@@ -53,7 +53,7 @@ impl<'a> ByteLevelFold<'a> {
     }
 
     pub(super) fn new(
-        vocab: &AHashMap<String, u32>,
+        vocab: &Vocab,
         merges: &'a MergeMap,
         internal_id_map: &'a [u32],
         unmap: &'a [u32],
@@ -62,10 +62,10 @@ impl<'a> ByteLevelFold<'a> {
             internal_id_map
                 .get(external as usize)
                 .copied()
-                .unwrap_or(u32::MAX)
+                .unwrap_or(NO_SYMBOL)
         };
 
-        let mut byte_internal = [u32::MAX; 256];
+        let mut byte_internal = [NO_SYMBOL; 256];
         let mut buf = [0u8; 4];
         for b in 0..256usize {
             if let Some(&external) = vocab.get(&*BYTES_CHAR_LOOKUP[b].encode_utf8(&mut buf)) {
@@ -90,7 +90,7 @@ impl<'a> ByteLevelFold<'a> {
         self.internal_id_map
             .get(external as usize)
             .copied()
-            .unwrap_or(u32::MAX)
+            .unwrap_or(NO_SYMBOL)
     }
 
     /// Verdict for `token`, whose external id is `external`.
@@ -113,11 +113,12 @@ impl<'a> ByteLevelFold<'a> {
             .iter()
             .map(|&b| self.byte_internal[b as usize])
             .collect();
-        if running.contains(&u32::MAX) {
+        if running.contains(&NO_SYMBOL) {
             return Fold::Skip; // a byte with no token of its own: never assemblable
         }
         // Now we loop over the bytes of the char and apply bpe: loop on global merge, merge then
         // loop on global merge, merge, etc
+        let mut highest_rank = 0;
         while running.len() > 1 {
             let mut best: Option<(usize, u32, u32)> = None;
             // we loop on the ranks of the different global merges and comput the best
@@ -142,6 +143,15 @@ impl<'a> ByteLevelFold<'a> {
             }
             running[i] = product;
             running.remove(i + 1);
+            highest_rank = highest_rank.max(rank);
+        }
+        // A multi-byte character only exists after its highest-ranked step.
+        // No neighbour may merge with it at a lower rank.
+        if bytes.len() > 1
+            && (highest_rank >= self.merge_rank_right[running[0] as usize]
+                || highest_rank >= self.merge_rank_left[running[0] as usize])
+        {
+            return Fold::Unsafe;
         }
 
         debug_assert_eq!(running[0], self.iid(external));
@@ -155,7 +165,7 @@ impl<'a> ByteLevelFold<'a> {
 /// - right neighbour = the next character's FIRST byte -> ASCII or a lead byte, never 0x80..=0xBF
 /// - left  neighbour = the previous character's LAST byte -> never a lead byte, so always < 0xC0
 fn boundary_merge_ranks(
-    vocab: &AHashMap<String, u32>,
+    vocab: &Vocab,
     merges: &MergeMap,
     internal_id_map: &[u32],
     n_internal: usize,
@@ -186,14 +196,14 @@ fn boundary_merge_ranks(
         internal_id_map
             .get(external as usize)
             .copied()
-            .unwrap_or(u32::MAX)
+            .unwrap_or(NO_SYMBOL)
     };
     let mut left = vec![u32::MAX; internal_id_map.len()];
     let mut right = vec![u32::MAX; internal_id_map.len()];
     for ((a, b), (rank, _)) in merges.iter() {
         let (ia, ib) = (iid(*a), iid(*b));
-        if ia == u32::MAX
-            || ib == u32::MAX
+        if ia == NO_SYMBOL
+            || ib == NO_SYMBOL
             || ia as usize >= n_internal
             || ib as usize >= n_internal
         {
@@ -212,14 +222,13 @@ fn boundary_merge_ranks(
 #[cfg(test)]
 mod test {
     use super::{ByteLevelFold, Fold};
-    use crate::models::bpe::MergeMap;
+    use crate::models::bpe::{MergeMap, Vocab};
     use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
-    use ahash::AHashMap;
 
     /// 'é' is U+00E9 = bytes C3 A9; both are printable latin-1, so the byte-level names are the
     /// identity chars 'Ã' and '©' and the vocab spells the character "Ã©".
-    fn setup(extra_merge: bool) -> (AHashMap<String, u32>, MergeMap) {
-        let vocab = AHashMap::from_iter(vec![
+    fn setup(extra_merge: bool) -> (Vocab, MergeMap) {
+        let vocab = Vocab::from_iter(vec![
             ("Ã".to_string(), 0),  // byte 0xC3
             ("©".to_string(), 1),  // byte 0xA9
             ("Ã©".to_string(), 2), // the character é
@@ -253,6 +262,34 @@ mod test {
     }
 
     #[test]
+    fn rejects_a_merge_that_takes_the_finished_character_too_early() {
+        let vocab = Vocab::from_iter(vec![
+            ("a".to_string(), 0),
+            ("Ã".to_string(), 1),
+            ("©".to_string(), 2),
+            ("Ã©".to_string(), 3),
+            ("aÃ©".to_string(), 4),
+            ("aa".to_string(), 5),
+        ]);
+        let mut merges = MergeMap::new();
+        merges.insert((0, 3), (0, 4)); // a + Ã© -> aÃ©
+        merges.insert((0, 0), (1, 5)); // a + a -> aa
+        merges.insert((1, 2), (2, 3)); // Ã + © -> Ã©
+        let ids = [0, 1, 2, 3, 4, 5];
+        let f = ByteLevelFold::new(&vocab, &merges, &ids, &ids);
+        // é assembles at rank 2, but `a + é -> aÃ©` has priority(rank 0): a merge that consumes the
+        // *assembled* é would "steal" it, would change the order. Folding é makes it available from the start,
+        // so for "aaé" the rank-0 merge "a + é" outranks `a + a` @ rank 1:
+        //
+        //   folded     [a, a, é]     a+é  → [a, aÃ©]  = [0, 4]   ✗
+        //   unseeded   [a, a, Ã, ©]  a+a  → [aa, é] = [5, 3]   ✓
+        //
+        // Unseeded, é only exists after `Ã + ©` @ rank 2, so `a + a` forms first and the lone
+        // `a` that `a + é` needed is already gone. That's why we added highest rank check
+        assert!(matches!(f.fold("Ã©", 3), Fold::Unsafe));
+    }
+
+    #[test]
     fn skips_what_is_not_one_character() {
         let (vocab, merges) = setup(false);
         let ids = [0, 1, 2, 3, 4];
@@ -278,12 +315,12 @@ mod test {
         Continuation,
     }
 
-    fn cjk_vocab(thief: Thief) -> (AHashMap<String, u32>, MergeMap, Vec<u32>) {
+    fn cjk_vocab(thief: Thief) -> (Vocab, MergeMap, Vec<u32>) {
         assert_eq!(
             [0xE6u8, 0x9C, 0x9D].map(|b| BYTES_CHAR_LOOKUP[b as usize]),
             ['æ', 'ľ', 'Ŀ']
         );
-        let mut vocab = AHashMap::from_iter(vec![
+        let mut vocab = Vocab::from_iter(vec![
             ("æ".to_string(), 0),   // E6
             ("ľ".to_string(), 1),   // 9C
             ("Ŀ".to_string(), 2),   // 9D

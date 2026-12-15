@@ -13,7 +13,7 @@ use bitcannon::regexes::CL100K;
 /// `Isolated` split byte-for-byte. One variant per distinct regex; models sharing a regex share a
 /// variant (o200k covers Llama-4, gpt-oss and MiniMax-M2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Grammar {
+pub(crate) enum Grammar {
     /// GPT-2 / ByteLevel.
     Gpt2,
     /// cl100k family. `digit_cap` is rule 3's `\p{N}{1,cap}` bound: 3 = cl100k / Llama-3 / GLM-4.6,
@@ -80,37 +80,6 @@ pub fn recognize(pattern: &str) -> Option<Grammar> {
     }
 }
 
-/// `Pattern` that runs the native grammar on the legacy (`NormalizedString`) split path, so GPT
-/// pre-tokenizers need no system-regex backend. `Isolated` keeps every span and these grammars
-/// cover the input contiguously, so this is byte-for-byte the original regex `Isolated` split.
-pub struct GrammarPattern(pub Grammar);
-
-impl crate::tokenizer::pattern::Pattern for GrammarPattern {
-    fn find_matches(
-        &self,
-        inside: &str,
-    ) -> crate::tokenizer::Result<Vec<(crate::tokenizer::Offsets, bool)>> {
-        if inside.is_empty() {
-            return Ok(vec![((0, 0), false)]);
-        }
-        let bytes = inside.as_bytes();
-        let n = bytes.len();
-        let mut tags = vec![0u8; n];
-        bitcannon::classify::classify(bytes, &mut tags);
-        let words = n.div_ceil(64) + 1;
-        let (mut starts, mut flag) = (vec![0u64; words], vec![0u64; words]);
-        let mut later = vec![0u64; 2 * words];
-        let mut spans = vec![Span::default(); n + 1];
-        let k = self
-            .0
-            .split(bytes, &tags, &mut starts, &mut flag, &mut later, &mut spans);
-        Ok(spans[..k]
-            .iter()
-            .map(|sp| ((sp.start as usize, sp.end as usize), true))
-            .collect())
-    }
-}
-
 // deepseek-v3/v4's pre-tokenizer is a `Sequence` of these three Isolated `Split`s (+ a byte-map
 // `ByteLevel`), which `bitcannon::bitcannon_deepseek` collapses into one pass. Byte-exact with the
 // shipped tokenizer.json — the big pattern carries LITERAL CR/LF, spliced in via `concat!`.
@@ -130,7 +99,8 @@ const DS_BIG: &str = concat!(
 /// `bitcannon::regexes` escape CR/LF instead of embedding it, so the two are **not**
 /// interchangeable and [`is_deepseek`] rejects the escaped form -- anything rebuilding these
 /// patterns must use this constant or it silently falls off the native FSM onto the regex fallback.
-pub const DEEPSEEK_PATTERNS: [&str; 3] = [DS_NUM, DS_CJK, DS_BIG];
+#[cfg(test)]
+pub(crate) const DEEPSEEK_PATTERNS: [&str; 3] = [DS_NUM, DS_CJK, DS_BIG];
 
 /// True iff three `Split` patterns are exactly deepseek's `[\p{N}{1,3}, CJK-range, big-regex]` prefix →
 /// `bitcannon::bitcannon_deepseek` reproduces the whole composed Isolated split in one pass.
