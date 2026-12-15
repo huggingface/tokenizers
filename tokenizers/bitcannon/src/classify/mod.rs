@@ -10,7 +10,7 @@ mod tables;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 
-use atom_tables::ATOM_TABLES;
+pub(crate) use atom_tables::ATOM_TABLES;
 
 /// The per-codepoint "atom" categories or "tags" that are used by the finite state machine to emit
 /// spit boundaries.
@@ -150,15 +150,6 @@ pub(crate) fn classify_single(text: &[u8], p: usize) -> u8 {
 #[inline]
 pub(crate) fn classify_block(text: &[u8], base: usize, len: usize, out: &mut [u8]) {
     debug_assert!(base + len <= text.len() && out.len() >= len);
-    #[cfg(target_arch = "aarch64")]
-    if len == 64 && base + 80 <= text.len() {
-        let out64: &mut [u8; 64] = (&mut out[..64]).try_into().unwrap();
-        // SAFETY: `base + 80 <= text.len()`.
-        unsafe {
-            neon::classify_neon_64(text, base, out64);
-        }
-        return;
-    }
     // Scalar path for ragged tails or near end of buffer (reads lookahead from full `text`).
     let end = base + len;
     let mut i = base;
