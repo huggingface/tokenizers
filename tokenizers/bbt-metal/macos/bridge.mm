@@ -339,19 +339,9 @@ int bbt_metal_run(BbtMetal *m) {
         // Separate command buffers per stage: measured FASTER than one command
         // buffer with three encoders on this machine (encoder boundaries cost
         // ~7 ms/dispatch-set at 200 MB — see BBT-M9-REPORT.md).
-        BOOL time = getenv("BBT_METAL_TIME") != NULL;
-        NSDate *t0 = time ? [NSDate date] : nil;
         int s = [e dispatchSplit];
-        if (time) {
-            fprintf(stderr, "DBG run: split=%.2fms\n", [[NSDate date] timeIntervalSinceDate:t0] * 1e3);
-            t0 = [NSDate date];
-        }
         if (s != 0) return s;
-        s = [e dispatchEmit];
-        if (time) {
-            fprintf(stderr, "DBG run: emit=%.2fms\n", [[NSDate date] timeIntervalSinceDate:t0] * 1e3);
-        }
-        return s;
+        return [e dispatchEmit];
     }
 }
 

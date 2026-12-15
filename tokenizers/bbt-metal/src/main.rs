@@ -309,21 +309,6 @@ fn main() {
         assert_eq!(rc, 0, "bbt_metal_run failed: status {rc}");
         let t_gpu = t0.elapsed();
         gpu_times.push(t_gpu);
-        if std::env::var("BBT_METAL_STAGE").is_ok() {
-            // Stage breakdown in the interleaved context: split+patch, then emit.
-            let t0 = Instant::now();
-            assert_eq!(unsafe { bbt_metal_split_only(m) }, 0);
-            let d_sp = t0.elapsed();
-            let t0 = Instant::now();
-            assert_eq!(unsafe { bbt_metal_emit_only(m) }, 0);
-            let d_em = t0.elapsed();
-            eprintln!(
-                "stage[{r}]: full={:.2}ms split+patch={:.2}ms emit={:.2}ms",
-                t_gpu.as_secs_f64() * 1e3,
-                d_sp.as_secs_f64() * 1e3,
-                d_em.as_secs_f64() * 1e3
-            );
-        }
         // Checksum on the first pass (spans are deterministic).
         if r == 0 {
             let nblk = n.div_ceil(64);
