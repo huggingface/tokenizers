@@ -241,6 +241,40 @@ Where the remaining gap lives, in the order the evidence points:
 4. **Span-loop glue** (~19%): cursor/capacity/unmap bookkeeping — incremental work,
    not a structural lever.
 
+### Pivot assessment (the brief's step 4) — NEON emit is not implementable on this toolchain
+
+The residue tier's loss sends the brief to the milestone-6 pretokenizer levers, in
+expected-value order: NEON emit ("bulk position extraction to break the tzcnt-chain
+floor; emit = 39% of split cycles"), then rule register-pressure reduction. The first
+was assessed before attempting it, and the assessment is a hard block, not a budget
+call:
+
+- Bulk position extraction ("given a 64-bit mask, emit the set-bit indices in bulk")
+  needs a compaction or bit-permute primitive. **ARM64 NEON has neither** (no PEXT,
+  no `compact`, no masked/scatter stores) — the per-bit `tzcnt` walk is the only shape
+  NEON can express, and the M6 measurements already bound that shape: peel + pointer
+  cursor bought ~1–2%, and the remaining ~3.2 cycles/token is the serial chain
+  (`blsr` pair → `rbit`+`clz`), which no unroll shortens (the chain is data-dependent,
+  not branch-bound).
+- The ISA that does have the primitives — SVE's `compact`/`cntb`, SME — is **gated off
+  for userspace by Apple's toolchain on this machine**, verified three ways: the
+  assembler rejects SVE instructions with and without `-target-feature +sve/+sme`
+  ("instruction requires: sve or sme", flag ignored by the Apple driver); rustc 1.100
+  exposes no `std::arch::aarch64::sve` even under `-C target-feature=+sve`; and the
+  sysctl surface carries `FEAT_SME: 1` / `sme_max_svl_b: 64` in hardware but no SVE
+  vector keys. The milestone-6 report's "NEON emit" lever assumed a primitive this
+  platform does not expose.
+- Rule register-pressure reduction (~45 live u64s of pv/cur/nx/bk/fw; rule algebra =
+  40% of split cycles) remains open — it is a deep refactor of the rule engine with
+  real parity risk, and with the miss path now ~1% warm the expected payoff (~2–4%
+  end-to-end from a 10–20% split-cycle win) is below the fold-probe/vocab-layout
+  lever in the list above. It is the next milestone's work, not a dangling thread.
+
+So the pivot was taken as far as the evidence allows: the first named lever is blocked
+by the ISA/toolchain (documented above with the checks), the second is scoped and
+re-ordered against the new profile, and nothing was left half-built — the tree is the
+landed-cache state with every gate green.
+
 ## 7. Commits (this milestone)
 
 ```
