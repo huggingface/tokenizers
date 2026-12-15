@@ -1,6 +1,6 @@
 //! The different functions used to go from the serialized json vocab / merges to building the BPE.
 
-use super::model::{Atoms, BPE, Unk, build_byte_to_gate};
+use super::model::{Atoms, BPE, Unk};
 use crate::models::bpe::convert::{AFFIX_BUF, Affixes};
 use crate::models::bpe::tables::{BpeTables, NO_SYMBOL};
 use crate::models::bpe::{Error, MergeMap, Merges, Pair, Vocab};
@@ -330,7 +330,6 @@ impl BPE {
             affixes,
             cache_capacity,
             vocab,
-            byte_to_gate: build_byte_to_gate(),
             cache_seed: std::sync::OnceLock::new(),
             max_foldable_len: 0,
         };

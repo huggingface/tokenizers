@@ -6,7 +6,7 @@ mod char_atoms;
 mod convert;
 mod fold;
 mod merge_hot_cold_queue;
-mod merge_multipass;
+mod merge_small;
 mod model;
 mod pair_map;
 mod serialization;

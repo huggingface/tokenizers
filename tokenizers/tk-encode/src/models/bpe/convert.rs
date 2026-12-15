@@ -1,5 +1,5 @@
 //! Converting a pretoken into internal symbols, in the shape the merge engine that will process
-//! it (`merge_multipass` or `merge_hot_cold_queue`) wants to start from.
+//! it (`merge_small` or `merge_hot_cold_queue`) wants to start from.
 use crate::models::bpe::At;
 use crate::models::bpe::merge_hot_cold_queue::{Entry, MergeQueue, QueueScratch};
 use crate::models::bpe::model::{Atoms, BPE, Unk};
@@ -43,7 +43,7 @@ const UTF8_LEN: [u8; 256] = {
 };
 
 /// Collects the converted symbols of a sequence into whatever the engine that merges it needs.
-/// The implementing type picks which: [`MultipassSink`] or [`QueueSink`]. The mode is a type
+/// The implementing type picks which: [`SmallSink`] or [`QueueSink`]. The mode is a type
 /// rather than a runtime flag so the conversion loops are compiled once per engine, without a
 /// per-symbol test.
 trait SinkMode {
@@ -53,21 +53,38 @@ trait SinkMode {
     fn push_symbol(&mut self, symbol: u32);
 }
 
-/// The flat symbol array plus the lowest-ranked adjacent pair, which is the first merge multipass
-/// applies.
-struct MultipassSink<'a> {
-    symbols: &'a mut Vec<u32>,
-    lowest_merge: u64,
+/// Stack arrays of internal ids and initial pair merge values for [`super::merge_small`].
+pub(super) struct SmallSink<const N: usize> {
+    pub ids: [u32; N],
+    pub vals: [u64; N],
+    pub n: usize,
+    pub any_merge: bool,
 }
 
-impl SinkMode for MultipassSink<'_> {
+impl<const N: usize> SmallSink<N> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            ids: [0; N],
+            vals: [u64::MAX; N],
+            n: 0,
+            any_merge: false,
+        }
+    }
+}
+
+impl<const N: usize> SinkMode for SmallSink<N> {
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
-        self.lowest_merge = self.lowest_merge.min(merge);
+        self.vals[self.n - 1] = merge;
+        if merge != u64::MAX {
+            self.any_merge = true;
+        }
     }
     #[inline(always)]
     fn push_symbol(&mut self, symbol: u32) {
-        self.symbols.push(symbol);
+        self.ids[self.n] = symbol;
+        self.n += 1;
     }
 }
 
@@ -161,18 +178,13 @@ impl BPE {
         }
     }
 
-    /// Converts one pretoken to internal IDs, returning the lowest-ranked adjacent pair,
-    /// `u64::MAX` when no pair merges.
-    pub(super) fn convert_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) -> u64 {
-        symbols.clear();
-        // a word never has more symbols than bytes, so one reserve covers every push
-        symbols.reserve(sequence.len());
-        let mut sink = self.make_sink(MultipassSink {
-            symbols,
-            lowest_merge: u64::MAX,
-        });
+    /// Converts a word of at most `N` bytes into stack arrays of internal ids and initial pair
+    /// merge values in a single pass.
+    #[inline(always)]
+    pub(super) fn convert_small<const N: usize>(&self, sequence: &str) -> SmallSink<N> {
+        let mut sink = self.make_sink(SmallSink::<N>::new());
         self.convert(sequence, &mut sink);
-        sink.mode.lowest_merge
+        sink.mode
     }
 
     /// Converts one pretoken to pair entries and cold queue keys for the hot/cold queue.

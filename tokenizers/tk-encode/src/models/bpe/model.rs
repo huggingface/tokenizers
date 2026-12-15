@@ -1,14 +1,14 @@
 //! The pipeline BPE model: its tables, and how a pretokenized sequence is turned into tokens.
 //! Building it from a vocabulary and a merge list, and recovering the config back out of it, live
 //! in `serialization`. Conversion to symbols lives in `convert`; the merge engines are
-//! `merge_multipass` and `merge_hot_cold_queue`.
+//! `merge_small` and `merge_hot_cold_queue`.
 use std::sync::OnceLock;
 
 use crate::models::bpe::At;
 use crate::models::bpe::char_atoms::merge_with_atoms;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
-use crate::models::bpe::merge_multipass::{merge_multipass, merge_small_bytes};
+use crate::models::bpe::merge_small::{merge_small_bytes, merge_small_linked};
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
@@ -19,37 +19,6 @@ use crate::utils::word_cache::{
     hash_long, is_long_cjk_lead, pack_key_at, prefetch_l1,
 };
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash};
-
-const GATE_MULTI: u16 = 8;
-const GATE_ASCII: u16 = 24;
-
-/// The gate, indexed by a word's first content byte: words no longer than their gate go to
-/// multipass, longer ones to the hot/cold queue.
-pub(super) fn build_byte_to_gate() -> [u16; 256] {
-    let mut b2g = [GATE_MULTI; 256];
-    b2g[..0x80].fill(GATE_ASCII);
-    // Kept for a word that is *only* a delimiter (a run of spaces), where there is no content to
-    // classify. Words with content are indexed past their delimiter -- see [`content_start`].
-    for ws in *b" \t\n\r" {
-        b2g[ws as usize] = GATE_MULTI;
-    }
-    b2g
-}
-
-/// ByteLevel produces `" word"` or `"Ġword"`, Metaspace produces `"▁word"`. Indexing byte 0
-/// classifies the delimiter instead of the content.
-#[inline]
-fn content_start(bytes: &[u8]) -> usize {
-    match bytes {
-        // Metaspace `▁` (U+2581).
-        [0xE2, 0x96, 0x81, rest @ ..] if !rest.is_empty() => 3,
-        // ByteLevel `Ġ` (U+0120) -- the byte-level spelling of a leading space.
-        [0xC4, 0xA0, rest @ ..] if !rest.is_empty() => 2,
-        // A literal leading space, which a ByteLevel pre-tokenizer also hands over.
-        [ws, rest @ ..] if ws.is_ascii_whitespace() && !rest.is_empty() => 1,
-        _ => 0,
-    }
-}
 
 // The fused cache probe stores ids straight at a `*mut u32` pointing into the `Vec<Token>`
 // the caller is filling. That is only sound while a token is layout-identical to its id.
@@ -62,7 +31,6 @@ pub struct BPE {
     pub(super) tables: BpeTables,
     pub(super) affixes: Option<Affixes>,
     pub(super) vocab: BucketVocabStore,
-    pub(super) byte_to_gate: [u16; 256],
     /// Slots for the per-scratch word cache, from the config. `None` disables it.
     pub(super) cache_capacity: Option<usize>,
     /// Lazily-built pretoken cache seed holding every foldable 1..=15-byte UTF-8 vocab word.
@@ -226,16 +194,24 @@ impl BPE {
             return;
         }
 
-        // Classify on the first content byte, not on the delimiter the pre-tokenizer prepended.
-        let gate: u16 = self.byte_to_gate[bytes[content_start(bytes)] as usize];
-
-        if sequence.len() > gate as usize {
+        if sequence.len() <= 16 {
+            let mut small = self.convert_small::<16>(sequence);
+            if small.n < 2 || !small.any_merge {
+                symbols.clear();
+                symbols.extend_from_slice(&small.ids[..small.n]);
+            } else {
+                merge_small_linked::<16>(
+                    &self.tables,
+                    &mut small.ids,
+                    &mut small.vals,
+                    small.n,
+                    symbols,
+                );
+            }
+        } else {
             // conversion writes the entries and cold keys directly: no intermediate symbol array
             self.convert_queue(sequence, symbols, queue_scratch);
             merge_with_queue(&self.tables, symbols, queue_scratch);
-        } else {
-            let first_merge = self.convert_multipass(sequence, symbols);
-            merge_multipass(&self.tables, symbols, first_merge);
         }
     }
 }

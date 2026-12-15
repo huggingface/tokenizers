@@ -52,13 +52,6 @@ pub(super) const ID_MASK: u64 = (1 << 30) - 1;
 /// Sentinel value marking the absence of symbol
 pub(super) const NO_SYMBOL: u32 = u32::MAX;
 
-/// Bit 30: batching every occurrence of this pair in one multipass sweep is exact. It is only so
-/// when the product cannot reach a merge cheaper than the one being applied,
-/// `rank < min(min_rank_left[product], min_rank_right[product])` -- otherwise that cheaper merge is
-/// due before the pair's remaining occurrences, and the sweep has to stop at the first one.
-/// gpt2 and deepseek have no unsafe merges at all; llama-2 and llama-3 have ~22%.
-pub(super) const SAFE_MASK: u64 = 1 << 30;
-
 pub(crate) struct BpeTables {
     pub unmap: Box<[u32]>,   // unmap[internal_id] -> external_id
     pub pair_table: MphfMap, // MPHF! because memory efficiency + bitwise makes check not costly
@@ -74,8 +67,6 @@ pub(crate) struct BpeTables {
     pub fold: SparseFold, // codepoint in vocab to internal id, sparse: see SparseFold
     pub char_atoms: CharAtoms, // context-guarded multi-byte atoms + bigram cut filter
     pub byte_internal: [u32; 256], // byte -> internal id, for characters that do not fold
-    /// False when every merge is safe, which lets multipass skip the per-pass SAFE test entirely.
-    pub any_unsafe: bool,
 }
 
 impl BpeTables {
@@ -175,7 +166,6 @@ impl BpeTables {
         let mut values = Vec::new();
         let mut keys = Vec::new();
         let mut dropped = 0usize;
-        let mut unsafe_merges = 0usize;
         for ((a, b), (rank, product)) in merges.iter() {
             let ia = internal_id_map
                 .get(*a as usize)
@@ -194,10 +184,7 @@ impl BpeTables {
                 internal <= ID_MASK,
                 "product id {internal} overflows the 30-bit id field"
             );
-            let safe =
-                *rank < min_rank_left[internal as usize].min(min_rank_right[internal as usize]);
-            unsafe_merges += usize::from(!safe);
-            let value = (*rank as u64) << 32 | if safe { SAFE_MASK } else { 0 } | internal;
+            let value = ((*rank as u64) << 32) | internal;
             // if a and b < 512 -> Dense grid
             if (ia | ib) < 512 {
                 top_merges[(ia << 9 | ib) as usize] = value;
@@ -254,7 +241,7 @@ impl BpeTables {
             Box::new([])
         };
         info!(
-            "bpe tables: {base} alphabet + {} products (unique merges), {} merge in the dense grid, {dropped} merges dropped, {unsafe_merges} merges unsafe to batch",
+            "bpe tables: {base} alphabet + {} products (unique merges), {} merge in the dense grid, {dropped} merges dropped",
             products.len(),
             top_values.len()
         );
@@ -268,7 +255,6 @@ impl BpeTables {
                 fold,
                 char_atoms,
                 byte_internal,
-                any_unsafe: unsafe_merges > 0,
             },
             internal_id_map,
         )
@@ -325,10 +311,7 @@ impl BpeTables {
 
 #[cfg(test)]
 mod test {
-    use crate::models::bpe::{
-        MergeMap, Vocab,
-        tables::{BpeTables, SAFE_MASK},
-    };
+    use crate::models::bpe::{MergeMap, Vocab, tables::BpeTables};
 
     #[test]
     fn test_build() {
@@ -346,13 +329,8 @@ mod test {
         // so the alphabet is a,b and the ranks are ab and aba.
         // Both operands are < 512, so the merge lives in the dense grid, not the MPHF.
         // grid and pair table share the value layout, so both halves have to be right
-        // (a, b) -> ab: rank 0, internal 2, and SAFE because `ab` is in no merge of its own, so
-        // batching every occurrence of (a, b) in one sweep cannot skip a cheaper merge
-        assert_eq!(tables.get_value(&0, &1), SAFE_MASK | 2);
-        // (aba, a) -> aba: rank 1, internal 3, NOT safe: `aba` is the left member of that same
-        // rank-1 merge, so the product can immediately form a pair no dearer than the one applied
+        assert_eq!(tables.get_value(&0, &1), 2);
         assert_eq!(tables.get_value(&3, &0), 1u64 << 32 | 3);
-        assert!(tables.any_unsafe);
         assert_eq!(tables.get_value(&0, &2), u64::MAX); // (a, c) is not a merge
         assert_eq!(tables.pair_table.get(1u64), u64::MAX); // and nowhere else
         assert_eq!(&*tables.unmap, &[0, 1, 2, 3]);
