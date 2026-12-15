@@ -216,6 +216,9 @@ Rule for the whole track: every unsafe addition ships with (a) a safety comment,
    target's pretokenizer on the SIMD path. *(done — 35x, checksum bit-identical)*
 5. **Profile the merge path** — where the remaining 0.23 GB/s single-core goes
    (vocab probes, word cache, merge engines); Instruments/powermetrics counters.
+   *(done — `BBT-MERGE-PROFILE.md`: fold 85% / cache 10.6% / misses 4.4%; multipass
+   amplifies pair lookups 5x; rewrite landed: 85M → 31.6M lookups/run, +5–9% 1t,
+   checksums bit-identical)*
 6. **Pretoken-span extraction with safe split points** — multi-cursor bitcannon,
    parity-tested.
 7. **Multi-level pretoken cache** — L1 residue index behind the existing probe

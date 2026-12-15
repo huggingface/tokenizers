@@ -1,7 +1,7 @@
 # BBT milestone 5 — profiling the 248K-vocab BPE merge path
 
-Status: findings (milestone 5 of the BBT track). Measured 2026-12-15 on the
-Apple M4 Max (64 GB), branch `0xClandestine/bbt-tokenizer`.
+Status: findings + landed optimization (milestone 5 of the BBT track). Measured
+2026-12-15 on the Apple M4 Max (64 GB), branch `0xClandestine/bbt-tokenizer`.
 
 Machine and corpus as in `BBT-DESIGN.md` §2: enwik9, first 200 MB
 (`~/.cache/bbt-corpus/`, outside the repo), Qwen4 tokenizer (248,044 vocab /
@@ -124,3 +124,73 @@ single-core path, which is what scales to 16 threads.
 200 MB subset, 1 thread, warm, stats off: **0.19 GB/s** (checksum
 `fnv1a=0cc938f4a8210ca1 count=54874653`). The stats-instrumented build runs
 ~10% slower (atomics on the hot path) and is for counting only, never timing.
+## Landed: the multipass rewrite (commit `perf: multipass BPE merge keeps pair values`)
+
+`merge_multipass` now takes the pair-value array `convert_multipass` fills
+and applies one globally-lowest-ranked pair per step: two table lookups per
+merge (the pairs touching the merge site) plus an O(len) scan of the
+values array, with inline shift loops instead of `copy_within` (the libc
+memcpy dispatch on ~30-byte shifts profiled at 6% of encode time).
+The SAFE-bit batching is gone; one-at-a-time global-min order is exactly
+the hot/cold queue engine's semantics, so no result changes.
+
+Counters after (same 200 MB run, stats build):
+
+| counter | before | after |
+|---|---|---|
+| pair lookups | 85.1M | **31.6M** (-63%) |
+| — dense grid | 60.2M | 19.7M |
+| — MPHF | 24.9M | 11.9M |
+| merge applications | — | 13.0M (6.6 per merged word) |
+| checksum | `0cc938f4…` | identical |
+
+The re-profile after the rewrite shows the cost moved, not vanished:
+the sweep's self time dropped (23.9% -> 13.1%), but the MPHF chain
+(`MphfMap::get` + `ptr_hash` + `ahash`) is now ~11% and the values/symbols
+shifts ~3%. The lookup *count* is no longer the amplifier; per-lookup
+latency (the ~4 MB MPHF slab is L3-resident) is what is left on the miss
+path. That bounds further merge-engine work: the next lever on this path is
+the miss *count* (the multi-level cache of spec §4.3), not the engine.
+
+### Parity evidence
+
+- New `engines_agree` tests pin multipass against the hot/cold queue engine:
+  exhaustive over every word up to 5 bytes on a 6-symbol alphabet (93,312
+  words), 20,000 seeded-random words up to 40 bytes, plus ladder words.
+- Full tk-encode suite (229 tests) and tk-convert/tk-serialize/bitcannon
+  suites pass (one pre-existing failure, `round_trip_preserves_ids_on_every_real_config`,
+  is a missing `data/` fixture directory, fails identically on the clean tree).
+- 200 MB subset checksum identical before/after (`fnv1a=0cc938f4a8210ca1
+  count=54874653`).
+- Full enwik9 checksum reproduces bit-for-bit at 1 thread and 16 threads:
+  `fnv1a=1bb27409bc8babeb xor=00000000000207ca sum=2710312064928
+  count=297685529`.
+- GPT-2 fixture on enwik9 identical before/after: `fnv1a=b4f8a1666edc73a8
+  count=312043861`.
+
+### Measured throughput
+
+All timings below are interleaved A/B (before/after alternating launch by
+launch, median over repeats) on the M4 Max. The machine carried residual
+system load during the session (two unrelated jobs plus a Spotlight pass),
+which shows up as run-to-run spread — the A/B deltas, not the absolutes,
+are the signal; absolute 16t numbers sit below the quiet-machine milestone-4
+figures for the same reason.
+
+| config | before | after | delta |
+|---|---|---|---|
+| 200 MB subset, 1t (n=24) | 0.210 GB/s med | 0.220 GB/s med | **+4.8%** |
+| enwik9 full, 1t (n=18) | 0.220 GB/s med | 0.240 GB/s med | **+9.1%** |
+| enwik9 full, 16t (n=12) | 1.185 GB/s med | 1.210 GB/s med | **+2.1%** (mean +5.2%) |
+
+Checksums on every timed run, all bit-identical to the reference:
+full corpus `fnv1a=1bb27409bc8babeb count=297685529` at 1t and 16t, subset
+`fnv1a=0cc938f4a8210ca1 count=54874653`, GPT-2 `fnv1a=b4f8a1666edc73a8
+count=312043861`.
+
+The gain is modest because the profile bounded it: the rewrite removed the
+lookup *amplification* (85M -> 31.6M lookups/run) but the remaining miss-path
+cost is per-lookup latency (L3-resident MPHF slab) and the miss *count*
+(2M/run, near-unique long-tail words). Both point past the merge engine:
+wider dense grid or the multi-level cache (spec §4.3) are the next levers,
+and neither is a merge-engine change.
