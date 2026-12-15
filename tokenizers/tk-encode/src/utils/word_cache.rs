@@ -56,13 +56,10 @@ use std::iter::Iterator;
 use wide::i8x16;
 
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
+use crate::vocab::bucket_vocab_store::key_and_hash;
 
 pub const MAX_INLINE_IDS: usize = 3;
 pub const MAX_INLINE_KEY_BYTES: usize = 15;
-
-/// Sentinel key for deferred long CJK spans: top byte `16` (`bit 127 = 0`) can never equal empty
-/// (`0`), any `1..=15`-byte inline key, or any hashed key (`bit 127 = 1`).
-pub const DEFERRED_LONG_KEY: u128 = 16u128 << 120;
 
 const MAX_GROW_SLOTS: usize = 1 << 20; // 1M slots * 32B = 32 MiB cap
 
@@ -115,20 +112,10 @@ pub fn prefetch_l2(p: *const u8) {
     let _ = p;
 }
 
-/// True when a `>15`-byte span starts with a CJK/Kana/Hangul lead byte (`0xE3..=0xED`):
-/// in fresh text these long runs are almost always unique, so we gate caching on 2nd sighting.
-#[inline(always)]
-pub fn is_long_cjk_lead(b0: u8) -> bool {
-    (0xE3..=0xED).contains(&b0)
-}
-
-/// Branchless key+hash packer for any `word` (no `copy_from_slice` / `memmove`):
-/// - `len <= 15`: bit 127 = 0, length in byte 15, raw bytes in low 15 bytes.
-/// - `len > 15`: bit 127 = 1, 127-bit hash from two independent 64-bit mixes.
+/// Branchless key+hash packer for any `word` (no `memmove`).
 #[inline(always)]
 pub fn key_and_hash_u128(word: &[u8]) -> (u128, u64) {
-    let n = word.len();
-    if n <= MAX_INLINE_KEY_BYTES {
+    if word.len() <= MAX_INLINE_KEY_BYTES {
         let key = pack_inline_branchless(word);
         (key, hash_key(key))
     } else {
@@ -191,38 +178,11 @@ pub fn hash_key(key: u128) -> u64 {
     h
 }
 
-/// Fast 127-bit hashed key (bit 127 = 1) + 64-bit placement hash for words longer than 15 bytes.
-#[inline(never)]
+/// 127-bit hashed key (bit 127 = 1) + placement hash for `>15`-byte spans, reusing
+/// `bucket_vocab_store::key_and_hash`.
+#[inline]
 pub fn hash_long_key(b: &[u8]) -> (u128, u64) {
-    const K0: u64 = 0xA076_1D64_78BD_642F;
-    const K1: u64 = 0xE703_7ED1_A0B4_28DB;
-    const K2: u64 = 0x8EBC_6AF0_9C88_C6E3;
-    const K3: u64 = 0x5899_65CC_7537_4CC3;
-    #[inline(always)]
-    fn fold(a: u64, b: u64) -> u64 {
-        let p = (a as u128).wrapping_mul(b as u128);
-        (p as u64) ^ ((p >> 64) as u64)
-    }
-    let n = b.len();
-    let rd = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-    let mut acc0 = (n as u64).wrapping_mul(K2);
-    let mut acc1 = (n as u64).wrapping_mul(K3);
-    let mut i = 0usize;
-    let mut seed = K3;
-    while i + 16 <= n {
-        let a = rd(i);
-        let c = rd(i + 8);
-        acc0 = acc0.wrapping_add(fold(a ^ seed, c ^ K1));
-        acc1 = acc1.wrapping_add(fold(c ^ seed, a ^ K0));
-        seed = seed.wrapping_add(K0);
-        i += 16;
-    }
-    let a = rd(n - 16);
-    let c = rd(n - 8);
-    acc0 ^= fold(a ^ K1, c ^ K0);
-    acc1 ^= fold(c ^ K2, a ^ K3);
-    let h0 = fold(acc0 ^ K3, K1);
-    let h1 = fold(acc1 ^ K0, K2);
+    let (h0, h1) = key_and_hash(b);
     let key = (h0 as u128) | (((h1 | (1u64 << 63)) as u128) << 64);
     (key, hash_key(key))
 }
@@ -259,11 +219,17 @@ pub struct WordCacheSeed {
 }
 
 impl WordCacheSeed {
-    pub fn build<'a>(entries: impl Iterator<Item = (&'a [u8], u32)>, count: usize) -> Option<Self> {
-        if count == 0 {
+    /// Build a seed table ordered by ascending `id` (most frequent BPE tokens first), so hot
+    /// tokens claim their home slots and hit the 1-load fast path without runtime promotion.
+    pub fn build<'a>(entries: impl Iterator<Item = (&'a [u8], u32)>) -> Option<Self> {
+        let mut sorted: Vec<(&[u8], u32)> = entries
+            .filter(|(b, _)| !b.is_empty() && b.len() <= MAX_INLINE_KEY_BYTES)
+            .collect();
+        if sorted.is_empty() {
             return None;
         }
-        let next_pow2 = (count * 3).next_power_of_two().max(1 << 16);
+        sorted.sort_unstable_by_key(|&(_, id)| id);
+        let next_pow2 = (sorted.len() * 3).next_power_of_two().max(1 << 16);
         if next_pow2 > MAX_GROW_SLOTS {
             return None;
         }
@@ -272,10 +238,7 @@ impl WordCacheSeed {
         let mut cached_words = vec![WordCacheSlot::default(); n].into_boxed_slice();
         let mut quick_lookup = vec![0u8; n].into_boxed_slice();
         let mut occupied = 0usize;
-        for (bytes, id) in entries {
-            if bytes.is_empty() || bytes.len() > MAX_INLINE_KEY_BYTES {
-                continue;
-            }
+        for (bytes, id) in sorted {
             let key = pack_inline_branchless(bytes);
             let hash = hash_key(key);
             let InsertPlacement { home, key, tag, .. } =
@@ -295,18 +258,12 @@ impl WordCacheSeed {
             if dup {
                 continue;
             }
-            let Some(idx) = dst else {
-                // Window overflowed: refuse to mark as exhaustive seed.
-                return None;
-            };
+            let idx = dst?;
             cached_words[idx] = WordCacheSlot::new_self_contained(key, std::iter::once(id));
             quick_lookup[idx] = tag;
             occupied += 1;
         }
-        if occupied == 0 {
-            return None;
-        }
-        Some(Self {
+        (occupied > 0).then_some(Self {
             cached_words,
             quick_lookup,
             placement_mask,
@@ -417,16 +374,25 @@ impl<'a> WordCache {
         self.seen_long.saw(hash)
     }
 
-    /// Look up `(key, hash)` in the probe window, promoting a displaced hit to its home slot when
-    /// swapping keeps the previous home occupant inside its own 16-slot window.
+    /// Looks up a word in the cache.
+    /// On [Lookup::Hit], returns the ids it encodes to.
+    /// On [Lookup::Miss], returns the location in [Self::cached_words] where it should be inserted
     #[inline]
-    pub fn lookup_promote_keyed(&'a mut self, key: u128, hash: u64) -> Lookup<'a> {
-        let placement = placement_from(LookupKey(key), hash, self.placement_mask);
-        let InsertPlacement { key, home, tag, .. } = placement;
-        let tag_window = self.tag_window(home);
-        let (candidates, first_empty) = tag_window.find_matches_and_first_empty(tag);
+    // Only the models that key the cache on the word itself reach this -- `unigram` and
+    // `wordpiece`. `bpe` computes the key once and goes through `lookup_keyed`, so a build with
+    // neither of those two features on has no caller.
+    #[allow(dead_code)]
+    pub fn lookup(&'a self, word: &[u8]) -> Lookup<'a> {
+        self.lookup_placed(make_lookup_key(word, self.placement_mask))
+    }
 
-        let mut hit_idx = None;
+    /// Same as [`Self::lookup_keyed`], promoting a displaced hit into its home slot when swapping
+    /// keeps the previous home occupant inside its own 16-slot window.
+    #[inline]
+    pub fn lookup_keyed_promote(&'a mut self, key: u128, hash: u64) -> Lookup<'a> {
+        let InsertPlacement { key, home, tag, .. } =
+            placement_from(LookupKey(key), hash, self.placement_mask);
+        let (candidates, first_empty) = self.tag_window(home).find_matches_and_first_empty(tag);
         for candidate in candidates {
             let slot = &self.cached_words[candidate];
             if slot.key == key {
@@ -438,42 +404,25 @@ impl<'a> WordCache {
                         tag,
                     });
                 }
-                hit_idx = Some(candidate);
-                break;
-            }
-        }
-        if let Some(mut idx) = hit_idx {
-            if idx != home {
-                let prev_home = self.cached_words[home];
-                let prev_home_origin = (hash_key(prev_home.key.0) & self.placement_mask) as usize;
-                // Only swap if the previous home occupant still lands inside its 16-slot window.
-                if idx >= prev_home_origin && idx - prev_home_origin < Self::WINDOW_SIZE {
-                    self.cached_words.swap(home, idx);
-                    self.quick_lookup.swap(home, idx);
-                    idx = home;
+                let mut idx = candidate;
+                if idx != home {
+                    let prev_origin =
+                        (hash_key(self.cached_words[home].key.0) & self.placement_mask) as usize;
+                    if idx >= prev_origin && idx - prev_origin < Self::WINDOW_SIZE {
+                        self.cached_words.swap(home, idx);
+                        self.quick_lookup.swap(home, idx);
+                        idx = home;
+                    }
                 }
+                return Lookup::Hit(self.get_cached_ids(&self.cached_words[idx]));
             }
-            return Lookup::Hit(self.get_cached_ids(&self.cached_words[idx]));
         }
-
         Lookup::Miss(InsertPlacement {
             index: first_empty.unwrap_or(home),
             home,
             key,
             tag,
         })
-    }
-
-    /// Looks up a word in the cache.
-    /// On [Lookup::Hit], returns the ids it encodes to.
-    /// On [Lookup::Miss], returns the location in [Self::cached_words] where it should be inserted
-    #[inline]
-    // Only the models that key the cache on the word itself reach this -- `unigram` and
-    // `wordpiece`. `bpe` computes the key once and goes through `lookup_keyed`, so a build with
-    // neither of those two features on has no caller.
-    #[allow(dead_code)]
-    pub fn lookup(&'a self, word: &[u8]) -> Lookup<'a> {
-        self.lookup_placed(make_lookup_key(word, self.placement_mask))
     }
 
     #[inline]
