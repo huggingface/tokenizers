@@ -388,29 +388,37 @@ pub(super) fn build(
         }
         folder.into_guards()
     } else {
+        const BIGRAM_BITS: usize = 1 << 19; // 64 KB
+        let mut bigrams = vec![0u64; BIGRAM_BITS / 64].into_boxed_slice();
         for (s, external) in vocab.iter() {
             let mut it = s.chars();
-            if let (Some(ch), None) = (it.next(), it.next()) {
-                let id = internal_id_map
-                    .get(*external as usize)
-                    .copied()
-                    .unwrap_or(NO_SYMBOL);
-                place(
-                    &mut cp_to_internal_id,
-                    &mut cp_to_rule,
-                    &mut non_bmp,
-                    ch,
-                    id,
-                    0,
-                );
-                folded += 1;
+            if let Some(first) = it.next() {
+                if let Some(second) = it.next() {
+                    let mut prev = first as u32;
+                    for ch in std::iter::once(second).chain(it) {
+                        let cur = ch as u32;
+                        let bit = bigram_bit(((prev as u64) << 21) | (cur as u64), BIGRAM_BITS);
+                        bigrams[bit >> 6] |= 1u64 << (bit & 63);
+                        prev = cur;
+                    }
+                } else {
+                    let id = internal_id_map
+                        .get(*external as usize)
+                        .copied()
+                        .unwrap_or(NO_SYMBOL);
+                    place(
+                        &mut cp_to_internal_id,
+                        &mut cp_to_rule,
+                        &mut non_bmp,
+                        first,
+                        id,
+                        0,
+                    );
+                    folded += 1;
+                }
             }
         }
-        (
-            vec![AtomRule::default()],
-            vec![0],
-            Box::new([0u64]) as Box<[u64]>,
-        )
+        (vec![AtomRule::default()], vec![0], bigrams)
     };
     info!(
         "fold table: {folded} unconditional + {guarded} context-guarded atoms, {unsafe_chars} boundary-unsafe"

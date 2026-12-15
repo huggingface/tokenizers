@@ -8,7 +8,7 @@ use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
 use crate::models::bpe::merge_small::{merge_small_bytes, merge_small_linked, merge_with_atoms};
-use crate::models::bpe::tables::BpeTables;
+use crate::models::bpe::tables::{BpeTables, NO_SYMBOL};
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
@@ -584,11 +584,41 @@ impl pipeline::Tokenize for BPE {
 
         if let Some(cache) = word_cache.as_mut() {
             let sb = chunk.as_bytes();
+            let char_cut = matches!(self.atoms, Atoms::Chars { .. }) && self.affixes.is_none();
+            let fold = &self.tables.fold;
             span_chunk.n = 0;
             for span in spans {
                 let start = span.start as usize;
                 let end = span.end as usize;
                 if start >= end {
+                    continue;
+                }
+                // For char-level SentencePiece BPE with no/inert pre-tokenizer (e.g. Llama-2,
+                // Gemma-3), cut long spans between adjacent in-vocab chars that never co-occur in
+                // any vocab token so words hit `WordCache` instead of running one huge heap merge.
+                if char_cut && end - start > 32 {
+                    let sub = unsafe { chunk.get_unchecked(start..end) };
+                    let mut seg_start = start;
+                    let mut prev_cp = u32::MAX;
+                    for (rel, ch) in sub.char_indices() {
+                        let ok = fold.get_char(ch) != NO_SYMBOL;
+                        let cp = ch as u32;
+                        if ok && prev_cp != u32::MAX && !fold.joinable(prev_cp, cp) {
+                            let cut = start + rel;
+                            span_chunk.harvest(cache, sb, seg_start, cut);
+                            if span_chunk.n == SPAN_CHUNK {
+                                self.probe_emit(cache, chunk, span_chunk, symbols, queue, output);
+                                span_chunk.n = 0;
+                            }
+                            seg_start = cut;
+                        }
+                        prev_cp = if ok { cp } else { u32::MAX };
+                    }
+                    span_chunk.harvest(cache, sb, seg_start, end);
+                    if span_chunk.n == SPAN_CHUNK {
+                        self.probe_emit(cache, chunk, span_chunk, symbols, queue, output);
+                        span_chunk.n = 0;
+                    }
                     continue;
                 }
                 span_chunk.harvest(cache, sb, start, end);
