@@ -170,11 +170,12 @@ impl PreTokenizerScratch {
         unsafe { out.set_len(base + k) };
     }
 
-    /// Run `bitcannon` classification and bitmap grammar without materializing `Vec<Span>`,
-    /// returning `(&[u64], nblk)`.
+    /// Run `bitcannon` directly from `bytes` (zero `tags` pass when `needs_tags == false`)
+    /// without materializing `Vec<Span>`, returning `(&[u64], nblk)`.
     pub(crate) fn compute_bit_starts(
         &mut self,
         bytes: &[u8],
+        needs_tags: bool,
         run: impl FnOnce(&[u8], &[u8], &mut [u64], &mut [u64], &mut [u64]) -> usize,
     ) -> (&[u64], usize) {
         let n = bytes.len();
@@ -188,19 +189,24 @@ impl PreTokenizerScratch {
             later,
             ..
         } = self;
-        if tags.len() < n {
-            tags.resize(n, 0);
-        }
         let words = n.div_ceil(64) + 1;
         if starts.len() < words {
             starts.resize(words, 0);
             flags.resize(words, 0);
             later.resize(2 * words, 0);
         }
-        classify(bytes, &mut tags[..n]);
+        let tag_slice: &[u8] = if needs_tags || (bytes[0] >= 0x80 && bytes[n / 2] >= 0x80) {
+            if tags.len() < n {
+                tags.resize(n, 0);
+            }
+            classify(bytes, &mut tags[..n]);
+            &tags[..n]
+        } else {
+            &[]
+        };
         let nblk = run(
             bytes,
-            &tags[..n],
+            tag_slice,
             &mut starts[..words],
             &mut flags[..words],
             &mut later[..2 * words],
@@ -256,14 +262,21 @@ impl PreTokenizer {
         match self {
             Self::Split(s) => {
                 let g = s.bitcannon_grammar()?;
-                Some(scratch.compute_bit_starts(text.as_bytes(), |t, tags, starts, flags, later| {
-                    g.starts(t, tags, starts, flags, later)
-                }))
+                let needs_tags = !matches!(
+                    g,
+                    crate::utils::Grammar::Gpt2 | crate::utils::Grammar::Cl100k { .. }
+                );
+                Some(scratch.compute_bit_starts(
+                    text.as_bytes(),
+                    needs_tags,
+                    |t, tags, starts, flags, later| g.starts(t, tags, starts, flags, later),
+                ))
             }
             Self::Sequence(seq) => {
                 if seq.is_deepseek() {
                     return Some(scratch.compute_bit_starts(
                         text.as_bytes(),
+                        false,
                         |t, tags, starts, _flags, _later| {
                             bitcannon::bitcannon_deepseek_starts(t, tags, starts)
                         },
@@ -275,8 +288,13 @@ impl PreTokenizer {
                     .filter(|c| !matches!(c, PreTokenizer::None));
                 if let (Some(PreTokenizer::Split(s)), None) = (work.next(), work.next()) {
                     let g = s.bitcannon_grammar()?;
+                    let needs_tags = !matches!(
+                        g,
+                        crate::utils::Grammar::Gpt2 | crate::utils::Grammar::Cl100k { .. }
+                    );
                     return Some(scratch.compute_bit_starts(
                         text.as_bytes(),
+                        needs_tags,
                         |t, tags, starts, flags, later| g.starts(t, tags, starts, flags, later),
                     ));
                 }

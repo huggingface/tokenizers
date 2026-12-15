@@ -344,6 +344,79 @@ pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
     }
 }
 
+/// Build one block directly from `text` (no pre-computed `tags` buffer needed when `tags` is empty).
+#[inline]
+pub(crate) fn build_block_direct<const AUX: u8, const P3: bool>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    lut: &[u8; 64],
+    ascii_lo: &[u8; 64],
+    ascii_hi: &[u8; 64],
+    cur_code: u8,
+    cur_aux: bool,
+) -> (Blk, u8) {
+    if !tags.is_empty() {
+        return build_block::<AUX, P3>(text, tags, base, len, lut, cur_code, cur_aux);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len == 64 {
+        // SAFETY: `len == 64` means `base + 64 <= text.len()`.
+        return unsafe {
+            crate::simd::neon::build64_direct::<AUX, P3>(
+                text, base, lut, ascii_lo, ascii_hi, cur_code, cur_aux,
+            )
+        };
+    }
+    // Ragged tail (or non-aarch64): classify into stack `[u8; 64]` and build scalar.
+    let _ = (ascii_lo, ascii_hi);
+    let mut local_tags = [0u8; 64];
+    crate::classify::classify_block(text, base, len, &mut local_tags[..len]);
+    build_block_scalar_local::<AUX, P3>(text, &local_tags[..len], base, len, lut, cur_code, cur_aux)
+}
+
+/// Scalar block builder reading `local_tags[0..len]` instead of `tags[base..base+len]`.
+fn build_block_scalar_local<const AUX: u8, const P3: bool>(
+    text: &[u8],
+    local_tags: &[u8],
+    base: usize,
+    len: usize,
+    lut: &[u8; 64],
+    mut cur_code: u8,
+    mut cur_aux: bool,
+) -> (Blk, u8) {
+    let mut b = Blk::default();
+    for j in 0..len {
+        let t = local_tags[j];
+        let bit = 1u64 << j;
+        if t == CONT {
+            b.cont |= bit;
+        } else {
+            cur_code = lut[t as usize];
+            if AUX != AUX_NONE {
+                cur_aux = aux_at::<AUX>(text, base + j);
+            }
+        }
+        if cur_code & 1 != 0 {
+            b.p0 |= bit;
+        }
+        if cur_code & 2 != 0 {
+            b.p1 |= bit;
+        }
+        if cur_code & 4 != 0 {
+            b.p2 |= bit;
+        }
+        if P3 && cur_code & 8 != 0 {
+            b.p3 |= bit;
+        }
+        if AUX != AUX_NONE && cur_aux {
+            b.aux |= bit;
+        }
+    }
+    (b, cur_code)
+}
+
 /// Build one block. Full blocks go through the NEON kernel; the ragged tail (and every other
 /// target) uses the portable byte-at-a-time reference. Both produce the identical `Blk`.
 /// `lut` is the grammar's tag → dense code table.

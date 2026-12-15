@@ -23,7 +23,7 @@ pub fn bitcannon_byte_level_starts(
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!(tags.len() >= ntext && starts.len() >= nblk);
+    assert!((tags.is_empty() || tags.len() >= ntext) && starts.len() >= nblk);
     let mut carry = (0u64, 0u64);
     blocks(
         ntext,

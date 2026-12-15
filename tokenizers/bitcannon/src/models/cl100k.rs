@@ -82,7 +82,7 @@ fn cl100k_starts(
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!(tags.len() >= ntext && starts.len() >= nblk);
+    assert!((tags.is_empty() || tags.len() >= ntext) && starts.len() >= nblk);
     let mut nl_run = false;
     let mut dig = Digits::default();
     let mut prev_osf = false; // previous block's last byte belonged to a token-opening "other" char

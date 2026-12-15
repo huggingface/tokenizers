@@ -119,6 +119,56 @@ pub const CONT: u8 = Atom::Cont as u8;
 ))]
 pub(crate) const MB: u8 = Atom::MultiByte as u8;
 
+/// Compose a grammar's tag->code `lut` with `ATOM_TABLES.ascii_{lo,hi}` at compile time
+/// so an all-ASCII 64-byte block maps bytes directly to dense codes in one NEON pass
+/// without writing or reading a `tags: Vec<u8>` buffer.
+pub(crate) const fn compose_ascii_lut(lut: &[u8; 64]) -> ([u8; 64], [u8; 64]) {
+    let mut lo = [0u8; 64];
+    let mut hi = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        lo[i] = lut[ATOM_TABLES.ascii_lo[i] as usize];
+        hi[i] = lut[ATOM_TABLES.ascii_hi[i] as usize];
+        i += 1;
+    }
+    (lo, hi)
+}
+
+/// Classify `text[base..base + len]` into `out[..len]` using lookahead into `text` for any
+/// multi-byte character straddling `base + len`. Bit-identical to `classify(text)[base..base+len]`.
+#[inline]
+pub(crate) fn classify_block(text: &[u8], base: usize, len: usize, out: &mut [u8]) {
+    debug_assert!(base + len <= text.len() && out.len() >= len);
+    #[cfg(target_arch = "aarch64")]
+    if len == 64 && base + 80 <= text.len() {
+        let out64: &mut [u8; 64] = (&mut out[..64]).try_into().unwrap();
+        // SAFETY: `base + 80 <= text.len()`.
+        unsafe {
+            neon::classify_neon_64(text, base, out64);
+        }
+        return;
+    }
+    // Scalar path for ragged tails or near end of buffer (reads lookahead from full `text`).
+    let end = base + len;
+    let mut i = base;
+    while i < end {
+        let b = text[i];
+        if b & 0xC0 == 0x80 {
+            out[i - base] = CONT;
+            i += 1;
+            continue;
+        }
+        out[i - base] = ATOM_TABLES.classify_char(text, i);
+        let w = char_len(b);
+        let mut j = 1;
+        while j < w && i + j < end {
+            out[i + j - base] = CONT;
+            j += 1;
+        }
+        i += w;
+    }
+}
+
 /// Classify `text` under scheme `S` into `tags` (`tags.len() == text.len()`) — the single arch
 /// dispatcher. aarch64: NEON at compile time (baseline). x86_64: AVX-512 VBMI → SSE4.1 → scalar,
 /// runtime-detected. wasm32 with `simd128`: SIMD128. Everything else: the portable scalar walk. All
