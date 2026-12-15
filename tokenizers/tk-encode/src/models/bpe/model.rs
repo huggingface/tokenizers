@@ -2,6 +2,8 @@
 //! Building it from a vocabulary and a merge list, and recovering the config back out of it, live
 //! in `serialization`. Conversion to symbols lives in `convert`; the merge engines are
 //! `merge_multipass` and `merge_hot_cold_queue`.
+use std::sync::OnceLock;
+
 use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
@@ -10,8 +12,12 @@ use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
-use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
-use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
+use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
+use crate::utils::word_cache::{
+    LONG_KEY, Lookup, MAX_INLINE_IDS, MAX_INLINE_KEY_BYTES, WordCache, WordCacheSeed, hash_key,
+    hash_long, pack_key_at, prefetch_l1,
+};
+use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash};
 
 const GATE_MULTI: u16 = 8;
 const GATE_ASCII: u16 = 24;
@@ -58,6 +64,8 @@ pub struct BPE {
     pub(super) byte_to_gate: [u16; 256],
     /// Slots for the per-scratch word cache, from the config. `None` disables it.
     pub(super) cache_capacity: Option<usize>,
+    /// Lazily-built pretoken cache seed holding every foldable 1..=15-byte UTF-8 vocab word.
+    pub(super) cache_seed: OnceLock<Option<WordCacheSeed>>,
 }
 
 // A `BPE` holds exactly one `Atoms`, so `Chars`' 1 KB byte-fallback table costs nothing.
@@ -205,6 +213,59 @@ impl BPE {
     }
 }
 
+/// One harvested span ready for `probe_emit`.
+#[derive(Clone, Copy, Default)]
+struct Pending {
+    key: u128,
+    hash: u64,
+    start: u32,
+    end: u32,
+}
+
+const SPAN_CHUNK: usize = 256;
+const PROBE_AHEAD: usize = 16;
+
+/// L1-resident chunk of harvested spans with `PROBE_AHEAD` slack entries so the
+/// look-ahead prefetch reads unconditionally without bounds checks.
+pub(crate) struct SpanChunk {
+    p: [Pending; SPAN_CHUNK + PROBE_AHEAD],
+    n: usize,
+}
+
+impl SpanChunk {
+    fn new() -> Self {
+        Self {
+            p: [Pending::default(); SPAN_CHUNK + PROBE_AHEAD],
+            n: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn harvest(&mut self, cache: &WordCache, sb: &[u8], start: usize, end: usize) {
+        let len = end - start;
+        let (key, hash) = if len <= MAX_INLINE_KEY_BYTES {
+            let key = pack_key_at(sb, start, len);
+            let hash = hash_key(key);
+            cache.prefetch_short_l2(hash);
+            (key, hash)
+        } else {
+            let hash = hash_long(&sb[start..end]);
+            cache.prefetch_long(hash);
+            (LONG_KEY, hash)
+        };
+        // SAFETY: caller flushes whenever `n == SPAN_CHUNK`.
+        unsafe {
+            *self.p.get_unchecked_mut(self.n) = Pending {
+                key,
+                hash,
+                start: start as u32,
+                end: end as u32,
+            };
+        }
+        self.n += 1;
+    }
+}
+
 /// Per-thread scratch for BPE. Every buffer here is cleared, never reallocated, so tokenizing a
 /// sequence does not allocate.
 // The `Tokenize::Scratch` of `BPE`, public with `Tokenize`.
@@ -217,6 +278,129 @@ pub struct BpeScratch {
     /// Words already seen, so a repeat costs a probe instead of a merge. It lives in the scratch
     /// so it outlives the encode call that fills it -- otherwise it would never see a word twice.
     pub(crate) word_cache: Option<WordCache>,
+    /// Reusable span harvest chunk (~8.7 KB) for prefetched probing.
+    pub(crate) span_chunk: Box<SpanChunk>,
+}
+
+impl BPE {
+    #[inline(always)]
+    fn fold_id_bytes(&self, bytes: &[u8]) -> Option<u32> {
+        let (key, hash) = key_and_hash(bytes);
+        self.fold_id_keyed(key, hash)
+    }
+
+    /// Encode a chunk of harvested spans: branchless inline home-slot hits stay
+    /// in registers with 16-ahead L1 prefetch; displaced hits, misses, and long
+    /// spans go out of line to `process_pending_slow`.
+    #[inline(never)]
+    fn probe_emit(
+        &self,
+        cache: &mut WordCache,
+        chunk_str: &str,
+        spans_chunk: &SpanChunk,
+        symbols: &mut Vec<u32>,
+        queue: &mut QueueScratch,
+        output: &mut Vec<Token>,
+    ) {
+        let n = spans_chunk.n;
+        if n == 0 {
+            return;
+        }
+        let spans = &spans_chunk.p[..n];
+        output.reserve(MAX_INLINE_IDS * n);
+        let (mut slots, mut mask) = cache.slots_ptr_and_mask();
+        let (mut optr, mut olen) = (output.as_mut_ptr().cast::<u32>(), output.len());
+
+        for p in &spans_chunk.p[..PROBE_AHEAD] {
+            // SAFETY: `hash & mask < slots.len()`.
+            prefetch_l1(unsafe { slots.add((p.hash as usize) & mask) } as *const u8);
+        }
+
+        for (i, p) in spans.iter().enumerate() {
+            // SAFETY: `i + PROBE_AHEAD < spans_chunk.p.len()`.
+            let q = unsafe { spans_chunk.p.get_unchecked(i + PROBE_AHEAD) };
+            prefetch_l1(unsafe { slots.add((q.hash as usize) & mask) } as *const u8);
+
+            // SAFETY: `p.hash & mask < slots.len()`.
+            let e = unsafe { &*slots.add((p.hash as usize) & mask) };
+            let len = e.len as usize;
+            let hit = (e.key == p.key) & (len <= MAX_INLINE_IDS);
+            // SAFETY: reserved `MAX_INLINE_IDS` slots past `olen`; `Token` is transparent `u32`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(e.v.as_ptr(), optr.add(olen), MAX_INLINE_IDS);
+            }
+            if hit {
+                olen += len;
+                continue;
+            }
+
+            // SAFETY: `olen` counts tokens written so far.
+            unsafe { output.set_len(olen) };
+            // SAFETY: spans come from `PreTokens` over `chunk_str`.
+            let text = unsafe { chunk_str.get_unchecked(p.start as usize..p.end as usize) };
+            self.process_pending_slow(cache, text, p.key, p.hash, symbols, queue, output);
+            output.reserve(MAX_INLINE_IDS * (n - i));
+            (slots, mask) = cache.slots_ptr_and_mask();
+            (optr, olen) = (output.as_mut_ptr().cast::<u32>(), output.len());
+        }
+
+        // SAFETY: `olen` counts every token written.
+        unsafe { output.set_len(olen) };
+    }
+
+    #[inline(never)]
+    fn process_pending_slow(
+        &self,
+        cache: &mut WordCache,
+        text: &str,
+        key: u128,
+        hash: u64,
+        symbols: &mut Vec<u32>,
+        queue: &mut QueueScratch,
+        output: &mut Vec<Token>,
+    ) {
+        if key == LONG_KEY {
+            if let Some(ids) = cache.get_long(text.as_bytes(), hash) {
+                output.extend(ids.iter().copied().map(Token::from));
+                return;
+            }
+            let start = output.len();
+            if let Some(id) = self.fold_id_bytes(text.as_bytes()) {
+                output.push(Token::from(id));
+            } else {
+                self.merge_word(text, symbols, queue);
+                output.extend(
+                    symbols
+                        .iter()
+                        .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+                );
+            }
+            cache.insert_long(text.as_bytes(), hash, Token::cast_slice(&output[start..]));
+            return;
+        }
+
+        match cache.get_or_vacancy_promote(key, hash) {
+            Ok(ids) => {
+                output.extend(ids.iter().copied().map(Token::from));
+            }
+            Err(vacancy) => {
+                let start = output.len();
+                if !cache.is_seeded()
+                    && let Some(id) = self.fold_id_bytes(text.as_bytes())
+                {
+                    output.push(Token::from(id));
+                } else {
+                    self.merge_word(text, symbols, queue);
+                    output.extend(
+                        symbols
+                            .iter()
+                            .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+                    );
+                }
+                cache.insert_short_at(key, hash, vacancy, Token::cast_slice(&output[start..]));
+            }
+        }
+    }
 }
 
 impl pipeline::Tokenize for BPE {
@@ -233,23 +417,15 @@ impl pipeline::Tokenize for BPE {
         }
 
         let bytes = sequence.as_bytes();
-        let (key, hash) = key_and_hash(bytes);
-
         let BpeScratch {
             symbols,
             queue,
             word_cache,
+            ..
         } = scratch;
 
-        // Fold before cache. Most words of running text are vocabulary entries, so the cache
-        // keeps its slots for the words that need a merge.
-        if let Some(id) = self.fold_id_keyed(key, hash) {
-            output.push(Token::from(id));
-            return Ok(());
-        }
-
         let insert_at = if let Some(cache) = word_cache.as_mut() {
-            match cache.lookup_keyed(key, hash) {
+            match cache.lookup(bytes) {
                 Lookup::Hit(ids) => {
                     output.extend(ids.iter().copied().map(Token::from));
                     return Ok(());
@@ -260,9 +436,18 @@ impl pipeline::Tokenize for BPE {
             None
         };
 
+        if let Some(id) = self.fold_id_bytes(bytes) {
+            output.push(Token::from(id));
+            if let Some(cache) = word_cache.as_mut()
+                && let Some(at) = insert_at
+            {
+                cache.insert(at, std::iter::once(id));
+            }
+            return Ok(());
+        }
+
         let start = output.len();
         self.merge_word(sequence, symbols, queue);
-        // the merge engines work in internal ids; `unmap` takes them back to the vocab's own ids
         output.extend(
             symbols
                 .iter()
@@ -277,14 +462,6 @@ impl pipeline::Tokenize for BPE {
         Ok(())
     }
 
-    /// Every pre-token of a chunk in one call.
-    ///
-    /// Same work per word as [`Self::tokenize`]; what changes is what is *not* repeated.
-    /// The scratch is destructured once instead of once per word, the output is grown once for the
-    /// whole batch instead of being capacity-checked on every push, and the virtual call, the
-    /// slice and the `Result` happen once per chunk rather than once per pre-token.
-    // Inlining measure faster on x86
-    #[inline(always)]
     fn tokenize_spans(
         &self,
         pre_tokens: PreTokens<'_>,
@@ -295,115 +472,86 @@ impl pipeline::Tokenize for BPE {
             symbols,
             queue,
             word_cache,
+            span_chunk,
         } = scratch;
         let chunk = pre_tokens.chunk();
         let spans = pre_tokens.spans();
 
-        output.reserve(spans.len() + MAX_INLINE_IDS);
-        let mut capacity = output.capacity();
-        let mut cursor = output.len();
-        // A raw write cursor held across the chunk: `output.as_mut_ptr()` inside the loop had to
-        // be reloaded from memory every span, since the loop also calls `set_len`, `reserve` and
-        // `extend` on `output`. `destination` and `cursor` stay in registers and are refreshed only
-        // on the paths that can actually move the buffer.
-        // SAFETY: `cursor <= output.len() <= capacity`, so this is inside the allocation.
-        let mut destination = unsafe { output.as_mut_ptr().add(cursor) };
+        if let Some(cache) = word_cache.as_mut() {
+            let sb = chunk.as_bytes();
+            span_chunk.n = 0;
+            for span in spans {
+                let start = span.start as usize;
+                let end = span.end as usize;
+                if start >= end {
+                    continue;
+                }
+                span_chunk.harvest(cache, sb, start, end);
+                if span_chunk.n == SPAN_CHUNK {
+                    self.probe_emit(cache, chunk, span_chunk, symbols, queue, output);
+                    span_chunk.n = 0;
+                }
+            }
+            if span_chunk.n > 0 {
+                self.probe_emit(cache, chunk, span_chunk, symbols, queue, output);
+                span_chunk.n = 0;
+            }
+            return Ok(());
+        }
 
-        // Hoisted out of the loop: `word_cache` is an `Option` living in the scratch, so every
-        // `as_mut()` re-read its discriminant from memory; holding `Option<&mut WordCache>` in a
-        // local keeps that test in a register.
-        let mut cache_slot = word_cache.as_mut();
-
-        for (span, sequence) in pre_tokens.iter() {
+        // Uncached path (`cache_capacity: None`).
+        output.reserve(spans.len());
+        for (_span, sequence) in pre_tokens.iter() {
             if sequence.is_empty() {
                 continue;
             }
-
-            if cursor + MAX_INLINE_IDS > capacity {
-                // SAFETY: `cursor` counts what has been written so far.
-                unsafe { output.set_len(cursor) };
-                output.reserve(spans.len() + MAX_INLINE_IDS);
-                capacity = output.capacity();
-                // `reserve` may have moved the buffer.
-                // SAFETY: `cursor` is what was written so far, so it is within the new allocation.
-                destination = unsafe { output.as_mut_ptr().add(cursor) };
-            }
-
-            // 1. We compute the key and hash of the word through the BucketVocabStore
-            // That key indexes both the cache and the model's vocabulary!
-            let (key, hash) =
-                key_and_hash_readable(sequence.as_bytes(), chunk.len() - span.start as usize);
-
-            // Fold before cache. Most words of running text are vocabulary entries, so the cache
-            // keeps its slots for the words that need a merge.
-            if let Some(id) = self.fold_id_keyed(key, hash) {
-                // SAFETY: the check above leaves at least `MAX_INLINE_IDS >= 1` slots past `cursor`.
-                unsafe { destination.write(Token::from(id)) };
-                cursor += 1;
-                // SAFETY: one id written, and the capacity check reserved MAX_INLINE_IDS >= 1.
-                destination = unsafe { destination.add(1) };
+            if let Some(id) = self.fold_id_bytes(sequence.as_bytes()) {
+                output.push(Token::from(id));
                 continue;
             }
-
-            let mut placement = None;
-            if let Some(cache) = cache_slot.as_deref_mut() {
-                // SAFETY: the capacity check above leaves `MAX_INLINE_IDS` slots past `cursor`, and
-                // `Token` is a transparent `u32`.
-                let found = unsafe { cache.probe_emit_keyed(key, hash, destination.cast::<u32>()) };
-                match found {
-                    ProbeEmit::Wrote(n) => {
-                        cursor += n;
-                        // SAFETY: the probe wrote `n <= MAX_INLINE_IDS` ids, which the capacity
-                        // check above reserved room for.
-                        destination = unsafe { destination.add(n) };
-                        continue;
-                    }
-                    ProbeEmit::Hit(ids) => {
-                        // SAFETY: `cursor` counts what has been written so far.
-                        unsafe { output.set_len(cursor) };
-                        output.extend(ids.iter().map(|&id| Token::from(id)));
-                        cursor = output.len();
-                        capacity = output.capacity();
-                        // SAFETY: `cursor == output.len()`, inside the (possibly moved) allocation.
-                        destination = unsafe { output.as_mut_ptr().add(cursor) };
-                        continue;
-                    }
-                    ProbeEmit::Miss(at) => placement = Some(at),
-                }
-            }
-
-            // SAFETY: `cursor` counts what the fast paths wrote.
-            unsafe { output.set_len(cursor) };
-            let start = output.len();
             self.merge_word(sequence, symbols, queue);
-            // the merge engines work in internal ids; `unmap` takes them back to the vocab's own ids
             output.extend(
                 symbols
                     .iter()
                     .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
             );
-
-            // We know the merge, we can cache it now
-            if let Some(cache) = cache_slot.as_deref_mut()
-                && let Some(at) = placement
-            {
-                cache.insert(at, output[start..].iter().map(|token| token.id()));
-            }
-            cursor = output.len();
-            capacity = output.capacity();
-            // SAFETY: `cursor == output.len()`; `extend` above may have moved the buffer.
-            destination = unsafe { output.as_mut_ptr().add(cursor) };
         }
-        // SAFETY: `cursor` counts every token written, by the fast paths and the slow one alike.
-        unsafe { output.set_len(cursor) };
         Ok(())
     }
 
     fn init_scratch(&self) -> Self::Scratch {
+        let word_cache = self.cache_capacity.map(|cap| {
+            if cap >= DEFAULT_CACHE_CAPACITY {
+                let seed = self.cache_seed.get_or_init(|| {
+                    let count = self
+                        .vocab
+                        .iter_foldable_bytes()
+                        .filter(|(b, _)| {
+                            !b.is_empty()
+                                && b.len() <= MAX_INLINE_KEY_BYTES
+                                && std::str::from_utf8(b).is_ok()
+                        })
+                        .count();
+                    WordCacheSeed::build(
+                        self.vocab.iter_foldable_bytes().filter(|(b, _)| {
+                            !b.is_empty()
+                                && b.len() <= MAX_INLINE_KEY_BYTES
+                                && std::str::from_utf8(b).is_ok()
+                        }),
+                        count,
+                    )
+                });
+                if let Some(seed) = seed {
+                    return WordCache::from_seed(seed);
+                }
+            }
+            WordCache::new(cap)
+        });
         Self::Scratch {
             symbols: Vec::with_capacity(64),
             queue: QueueScratch::default(),
-            word_cache: self.cache_capacity.map(WordCache::new),
+            word_cache,
+            span_chunk: Box::new(SpanChunk::new()),
         }
     }
 }

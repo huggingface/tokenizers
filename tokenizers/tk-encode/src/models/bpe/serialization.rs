@@ -331,6 +331,7 @@ impl BPE {
             cache_capacity,
             vocab,
             byte_to_gate: build_byte_to_gate(),
+            cache_seed: std::sync::OnceLock::new(),
         };
         // Every entry carries a foldable bit, so the encode path is one probe and one bit test
         // with no policy left in it. The policy is decided here, once: a config that declares
