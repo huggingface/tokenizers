@@ -13,6 +13,12 @@
 //! 3. [`CharAtoms::bigrams`] is a 64 KB Bloom filter of every adjacent complete-character pair
 //!    appearing inside any vocab token. Whenever two adjacent atoms are not joinable, no merge can
 //!    cross between them, so a long CJK run splits into independent 1-3 atom segments.
+//!
+//! # Credit
+//!
+//! Inspired by [`fastokens`](https://github.com/crusoecloud/fastokens) (`CharAtoms` and
+//! `merge_with_atoms` in `crusoecloud/fastokens#74` and `#98`), which showed where our global
+//! `SparseFold` guard was leaving multi-byte CJK/non-Latin throughput on the table.
 
 use ahash::AHashMap;
 
