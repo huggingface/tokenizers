@@ -64,6 +64,9 @@ parallelism = ["dep:rayon"]
 # Merge-path counters for BBT profiling (see `models::bpe::stats`); off by default,
 # compiles away entirely when unset.
 bbt-stats = []
+# BBT milestone 7: swap the BPE word cache for the residue-indexed compact retention tier
+# (see `utils::residue_cache`). Off by default; the A/B candidate for the cache default.
+bbt-residue = []
 
 [dev-dependencies]
 # Test-only: one `#[cfg(test)]` cross-check in `vocab/buckets.rs`.

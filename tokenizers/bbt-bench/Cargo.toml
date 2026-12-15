@@ -21,3 +21,5 @@ unsafe_code = "forbid"
 # Merge-path counters (see `tk_encode::models::bpe::stats`); off by default so timing runs
 # measure the uninstrumented hot path.
 stats = ["tk-encode/bbt-stats"]
+# BBT milestone 7 A/B: build the bench against the residue-indexed retention tier.
+residue = ["tk-encode/bbt-residue"]
