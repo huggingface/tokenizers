@@ -217,6 +217,103 @@ pub(crate) fn blocks<C, S, B, R>(
     }
 }
 
+/// [`blocks`] over a block range `[lo, hi)`: one segment of a [`multi`] split. The differences
+/// from the full-text driver, and why they are safe, are argued in `multi`'s module docs:
+///
+/// - `pv0` seeds the previous block's streams (the halo's `pv`-seed block, built by the caller
+///   from a reconstructed fill seed), so the first ruled block sees the exact `bk` carry.
+/// - `skip_head` keeps the first block's starts word unwritten: it is the halo, its bits may
+///   carry the bounded seed-error zone, and nothing reads them — the straddling token's start
+///   comes from the previous segment's open-token chain instead.
+/// - `seed0`/`guess` play the same role as in [`blocks`]: the lookahead build is speculative and
+///   repaired on a straddling first byte, including for the last body block, whose `nx` is the
+///   next segment's first block (the text is whole; only the emit is segmented).
+///
+/// A retraction can never cross the boundary (the split condition forbids a whitespace byte at
+/// `E-1`, so the incoming `anl` carry is `None`), and the steal patch out of the halo block is
+/// zero (whitespace chars are single-byte, so a halo-bit-0 marker cannot walk into the previous
+/// word) — every write stays inside `[lo+1, hi)`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn blocks_range<C, S, B, R>(
+    ntext: usize,
+    tags: &[u8],
+    starts: &mut [u64],
+    mut flag: Option<&mut [u64]>,
+    seed0: S,
+    guess: S,
+    mut build: B,
+    mut rule: R,
+    lo: usize,
+    hi: usize,
+    pv0: C,
+    skip_head: bool,
+) where
+    C: Streams,
+    S: Copy,
+    B: FnMut(usize, usize, S) -> (C, S),
+    R: FnMut(&Ctx<C>, &mut [u64]) -> Out,
+{
+    let mut seed = seed0;
+    let blen = |bi: usize| (ntext - bi * 64).min(64);
+    let mut pv = pv0;
+    let (mut cur, s) = build(lo * 64, blen(lo), seed);
+    seed = s;
+
+    for bi in lo..hi {
+        let base = bi * 64;
+        let len = blen(bi);
+        let last_blk = base + len == ntext;
+        let nx = if last_blk {
+            C::default()
+        } else {
+            let nb = base + 64;
+            let real = seed;
+            let (c, s2) = build(nb, blen(bi + 1), guess);
+            seed = s2;
+            if tags[nb] == CONT {
+                build(nb, blen(bi + 1), real).0
+            } else {
+                c
+            }
+        };
+        let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+        let eof = if last_blk { 1u64 << (len - 1) } else { 0 };
+        let bk = cur.back(&pv);
+        let fw = cur.fwd(&nx);
+        let ctx = Ctx {
+            pv,
+            cur,
+            nx,
+            bk,
+            fw,
+            bi,
+            base,
+            len,
+            valid,
+            last_blk,
+            lb: (fw.lead() & valid) | eof,
+            eof,
+        };
+        let o = rule(&ctx, starts);
+        let mut st = o.st & cur.lead();
+        if bi == 0 {
+            st |= 1; // position 0 always opens a token
+        }
+        if !(skip_head && bi == lo) {
+            starts[bi] = st;
+            if let Some(f) = flag.as_deref_mut() {
+                f[bi] = st & o.flag;
+            }
+        }
+        if bi > 0 {
+            starts[bi - 1] |= o.patch;
+        }
+        pv = cur;
+        cur = nx;
+    }
+}
+
 pub mod classes;
 pub mod classify;
 pub mod literal;
@@ -225,7 +322,7 @@ pub(crate) mod multi;
 pub mod regexes;
 mod simd;
 
-pub use models::cl100k::{bitcannon_cl100k, bitcannon_qwen, bitcannon_qwen4};
+pub use models::cl100k::{bitcannon_cl100k, bitcannon_qwen, bitcannon_qwen4, bitcannon_qwen4_seg};
 pub use models::deepseek::bitcannon_deepseek;
 pub use models::gpt2::bitcannon_byte_level;
 pub use models::kimi::bitcannon_kimi;

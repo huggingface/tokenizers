@@ -31,6 +31,7 @@ struct Args {
     repeat: usize,
     limit_bytes: Option<usize>,
     stage: Stage,
+    cursors: usize,
 }
 
 fn parse_args() -> Args {
@@ -41,6 +42,7 @@ fn parse_args() -> Args {
     let mut repeat = 3usize;
     let mut limit_bytes = None;
     let mut stage = Stage::Full;
+    let mut cursors = 1usize;
 
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -57,6 +59,7 @@ fn parse_args() -> Args {
             "--limit-bytes" => {
                 limit_bytes = Some(value().parse().expect("--limit-bytes must be a number"))
             }
+            "--cursors" => cursors = value().parse().expect("--cursors must be a number"),
             "--stage" => {
                 stage = match value().as_str() {
                     "full" => Stage::Full,
@@ -83,6 +86,7 @@ fn parse_args() -> Args {
         repeat,
         limit_bytes,
         stage,
+        cursors,
     }
 }
 
@@ -207,7 +211,11 @@ fn run_pretok(args: &Args, text: &str, workers: usize) {
         classify_time += t0.elapsed();
         let t0 = Instant::now();
         let k = if do_split {
-            bitcannon::bitcannon_qwen4(bytes, &tags[..n], &mut starts[..words], &mut flags[..words], &mut spans[..n + 1])
+            if args.cursors > 1 {
+                bitcannon::bitcannon_qwen4_seg(bytes, &tags[..n], &mut starts[..words], &mut flags[..words], &mut spans[..n + 1], args.cursors)
+            } else {
+                bitcannon::bitcannon_qwen4(bytes, &tags[..n], &mut starts[..words], &mut flags[..words], &mut spans[..n + 1])
+            }
         } else {
             0
         };
@@ -216,9 +224,10 @@ fn run_pretok(args: &Args, text: &str, workers: usize) {
     }
     let gb = |d: std::time::Duration| total_bytes as f64 / d.as_secs_f64().max(1e-9) / 1e9;
     println!(
-        "serial    : classify {classify_time:.3?} ({:.2} GB/s)   split {split_time:.3?} ({:.2} GB/s)",
+        "serial    : classify {classify_time:.3?} ({:.2} GB/s)   split {split_time:.3?} ({:.2} GB/s)  [cursors: {}]",
         gb(classify_time),
-        gb(split_time)
+        gb(split_time),
+        args.cursors
     );
     println!("span checksum (serial): {}", chk.report());
 
