@@ -1,0 +1,17 @@
+[package]
+name = "bbt-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "BBT baseline harness: text GB/s, tokens/s and an id checksum for a tokenizer.json over a large corpus"
+
+[dependencies]
+tk-encode = { path = "../tk-encode", features = ["parallelism"] }
+# The Qwen4 pretokenizer regex is not yet recognized by bitcannon's structural recognizer
+# (its rule 2 is `[\p{L}\p{M}]+`, a Qwen4-only variant), so the reference path needs the
+# system-regex backend until the grammar lands. See BBT-DESIGN.md §2.
+tk-serialize = { path = "../tk-serialize", features = ["deserialize", "fancy-regex"] }
+tk-convert = { path = "../tk-convert" }
+
+[lints.rust]
+unsafe_code = "forbid"

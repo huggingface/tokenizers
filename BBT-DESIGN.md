@@ -56,7 +56,7 @@ thread pool (`pipeline/parallel.rs`), each chunk fused end-to-end with its own s
 | §4.3 L0 pretoken cache | `tk-encode/src/utils/word_cache.rs` — Swiss-table-style tag+slot cache of pretoken→ids inside the BPE model, ids inline, spill buffer for long encodings |
 | §4.4 BPE merge engines | `models/bpe/merge_multipass.rs` (short words) + `merge_hot_cold_queue.rs` (long words), gated by first content byte (`build_byte_to_gate`) |
 | §4.5 contiguous u32 output | `Token` is layout-identical to `u32` (asserted in `models/bpe/model.rs`); cache probes store ids straight into the output `Vec<Token>` |
-| Qwen4 pretokenizer on the SIMD path | its regex is recognized as `Grammar::Cl100k { digit_cap: 1 }` → `bitcannon_qwen` (`utils/unrolled_regex.rs`) |
+| Qwen4 pretokenizer | **not yet on the SIMD path**: its rule-2 `[\p{L}\p{M}]+` variant is unrecognized (§2); the `qwen4` grammar is roadmap milestone 4 |
 
 So BBT is **not** a from-scratch tokenizer: it is a bandwidth-engineering program on
 top of engines that already exist. The work is (a) measure where the current pipeline
@@ -69,13 +69,45 @@ is compute/cache-bound rather than DRAM-bound, (b) close the gaps the spec names
 
 - model: `BPE`, byte-level, 248,044 vocab / 247,587 merges, 33 added tokens
 - pretokenizer: `Sequence[ Split(regex, Isolated), ByteLevel ]` where the regex is
-  cl100k with `\p{N}` (no `{1,3}` cap) — the Qwen2/3/4 family, natively recognized
-  by bitcannon (`digit_cap: 1`), i.e. the SIMD path, not oniguruma/regex crate
+  cl100k-family with a bare `\p{N}` digit rule — **but not the Qwen2/3 pattern the
+  recognizer knows**. Qwen4 rule 2 is `[\p{L}\p{M}]+` (letters ∪ combining marks),
+  vs Qwen2/3's `\p{L}+`, and rule 4 excludes `\p{M}` from "other". The structural
+  recognizer (`tk-encode/src/utils/unrolled_regex.rs`) returns `None` for it, so today
+  the reference path falls back to the system-regex backend (`fancy-regex`).
+  **First BBT grammar target: a `qwen4` variant of the cl100k family** — the GPT-family
+  class LUT already has a `Mark` atom (6) sitting in "other"; Qwen4 needs a letter-run
+  stream of `l | mark` and "other" excluding marks. Parity-tested against the regex
+  oracle like every other grammar (`bitcannon/tests/parity.rs`).
 - no normalizer (empty), ByteLevel post-processor and decoder
 
 Drop-in compatibility therefore means: **same `tokenizer.json`, same component
 pipeline, identical `(id, offsets)` stream** — verified against the reference
 `Tokenizer::encode` on real corpora, not re-derived.
+
+### Baseline (milestone 3, measured 2026-12-15)
+
+Machine: **Apple M4 Max, 64 GB** (546 GB/s peak DRAM). Corpus: enwik9, 1,000,000,000
+bytes (public-domain Wikipedia text, `~/.cache/bbt-corpus/`, outside the repo).
+Tokenizer: Qwen4 (`qwen4-tokenizer.json`, v1.0 → canonicalized at load), `no_specials`.
+Harness: `tokenizers/bbt-bench`.
+
+| config | text GB/s | Mtok/s | note |
+|---|---|---|---|
+| 1 thread | 0.045 | 12.3 | 200 MB subset |
+| 4 threads, 8 MiB chunks | **0.12** | 32.4 | best observed |
+| 8 threads | 0.09 | 25.2 | regression |
+| 16 threads | 0.07–0.10 | 19–27 | regression; E-core contention suspected |
+| 16 threads, 1 GB full corpus, 64 MiB chunks | 0.06 | 17.9 | 15 chunks |
+
+Full-corpus reference checksum (the bit-identity target for every BBT stage):
+`fnv1a=1bb27409bc8babeb xor=00000000000207ca sum=2710312064928 count=297685529`.
+
+Reading: the reference pipeline is compute-bound at ~0.02% of peak bandwidth —
+2–3 orders of magnitude below the ≥40%-of-peak target. The regex-backend
+pretokenizer and the per-pretoken merge path dominate; neither streams. Threading
+scales sub-linearly and *regresses* past 4 threads, so the pool/E-core story is part
+of the problem, not the solution. This is the baseline every milestone must beat
+while holding the checksum.
 
 ## 3. Architecture: spec stages mapped onto the crate
 
@@ -156,17 +188,20 @@ Rule for the whole track: every unsafe addition ships with (a) a safety comment,
 ## 6. Roadmap (each milestone = commit; correctness before speed)
 
 1. **Survey** — this doc. *(done)*
-2. **Design doc** — committed. *(this commit)*
+2. **Design doc** — committed. *(done)*
 3. **Baseline harness** — `tokenizers/bbt-bench` binary: loads a tokenizer.json +
    corpus, reports text GB/s, tokens/s, ids checksum, per-thread scaling. Baseline
-   numbers for Qwen4 + enwik9 recorded here.
-4. **Pretoken-span extraction with safe split points** — multi-cursor bitcannon,
+   numbers for Qwen4 + enwik9 recorded in §2. *(done)*
+4. **Qwen4 grammar** — `bitcannon_qwen4`: cl100k family with `[\p{L}\p{M}]+` letter
+   runs, parity-tested vs the regex oracle; recognizer extended. Puts the primary
+   target's pretokenizer on the SIMD path. *(next)*
+5. **Pretoken-span extraction with safe split points** — multi-cursor bitcannon,
    parity-tested.
-5. **Multi-level pretoken cache** — L1 residue index behind the existing probe
+6. **Multi-level pretoken cache** — L1 residue index behind the existing probe
    interface, bit-identity tests.
-6. **SIMD/NEON tuning + prefetch/NT hints + P-core pinning** — profiled, gated.
-7. **Integration + exact-match suite** vs reference on both fixtures, warm/cold.
-8. **Bandwidth measurement + tuning** toward the ≥40%-of-peak target; roofline
+7. **SIMD/NEON tuning + prefetch/NT hints + P-core pinning** — profiled, gated.
+8. **Integration + exact-match suite** vs reference on both fixtures, warm/cold.
+9. **Bandwidth measurement + tuning** toward the ≥40%-of-peak target; roofline
    evidence that the kernel is memory-bound.
 
 Non-goals for v1 (spec §9): SentencePiece/Unigram BBT path, vocabulary training,

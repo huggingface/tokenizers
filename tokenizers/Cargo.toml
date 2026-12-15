@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["bitmap_gen", "bitcannon", "tk-encode", "tk-serialize", "tk-convert", "tk-train"]
+members = [
+  "bitmap_gen",
+  "bitcannon",
+  "tk-encode",
+  "tk-serialize",
+  "tk-convert",
+  "tk-train",
+  "bbt-bench",
+]
 
 [package]
 authors = [
