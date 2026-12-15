@@ -55,8 +55,6 @@ use std::fmt::Debug;
 use std::iter::Iterator;
 use wide::i8x16;
 
-#[cfg(feature = "bbt-stats")]
-use crate::models::bpe::stats::idx;
 #[cfg(test)]
 use crate::vocab::bucket_vocab_store::INLINE_KEY_BYTES;
 use crate::vocab::bucket_vocab_store::key_and_hash;
@@ -202,19 +200,6 @@ impl<'a> WordCache {
     /// The [InsertPlacement] comes from [`Lookup::Miss`]
     pub fn insert(&mut self, placement: InsertPlacement, ids: impl ExactSizeIterator<Item = u32>) {
         let len = ids.len();
-        // Fill composition by encoding length: the residue-tier design sizes its inline
-        // capacity from these shares (BBT milestone 7).
-        #[cfg(feature = "bbt-stats")]
-        {
-            let slot = if len <= 2 {
-                idx::CACHE_INS_LE2
-            } else if len == 3 {
-                idx::CACHE_INS_EQ3
-            } else {
-                idx::CACHE_INS_GT3
-            };
-            crate::models::bpe::stats::COUNTS[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         let InsertPlacement {
             mut index,
             home,
@@ -479,33 +464,6 @@ pub struct InsertPlacement {
     home: usize,
     key: LookupKey,
     tag: u8,
-}
-
-impl InsertPlacement {
-    /// The placement the residue tier hands back: `index` is the flat entry slot, and there is
-    /// no window, home, or tag to carry.
-    #[cfg(feature = "bbt-residue")]
-    pub(crate) fn residue(index: usize, key: u64) -> Self {
-        Self {
-            index,
-            home: index,
-            key: LookupKey(key),
-            tag: 0,
-        }
-    }
-
-    /// The write index. Reached by the residue tier's `insert`; the Swiss table builds its
-    /// placements in-module.
-    #[cfg(feature = "bbt-residue")]
-    pub(crate) fn index(&self) -> usize {
-        self.index
-    }
-
-    /// The raw lookup key the placement carries.
-    #[cfg(feature = "bbt-residue")]
-    pub(crate) fn key(&self) -> u64 {
-        self.key.0
-    }
 }
 
 pub enum Lookup<'a> {

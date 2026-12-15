@@ -12,10 +12,7 @@ use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
-use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit};
-// The retention tier: the Swiss table by default, the residue-indexed compact table under
-// `bbt-residue` (BBT milestone 7). Both implement the same probe/emit/insert interface.
-use crate::utils::WordCache;
+use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
 #[cfg(feature = "bbt-stats")]
 use std::sync::atomic::Ordering;
