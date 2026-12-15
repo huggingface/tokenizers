@@ -515,17 +515,22 @@ struct span2_t {
 // carry into the next chunk).
 kernel void bbt_emit_count(
     device const uint64_t* starts     [[buffer(0)]],
-    device uint*           chunk_cnt  [[buffer(1)]],
-    device uint*           chunk_last [[buffer(2)]],
-    constant uint&         nblk       [[buffer(3)]],
-    constant uint&         chunk      [[buffer(4)]],
+    device const uint64_t* patch      [[buffer(1)]],
+    device uint*           chunk_cnt  [[buffer(2)]],
+    device uint*           chunk_last [[buffer(3)]],
+    constant uint&         nblk       [[buffer(4)]],
+    constant uint&         chunk      [[buffer(5)]],
     uint gid [[thread_position_in_grid]]) {
     uint w0 = gid * chunk;
     uint w1 = min(w0 + chunk, nblk);
     uint cnt = 0;
     uint lastpos = 0; // meaningful only when cnt > 0
     for (uint w = w0; w < w1; w++) {
+        // The deferred patch OR rides here: word w receives block w+1's patch
+        // (the driver's `starts[bi-1] |= o.patch`), idempotently, and only
+        // after the split kernel — with all its retractions — has completed.
         uint64_t m = starts[w];
+        if (w + 1 < nblk) m |= patch[w + 1];
         if (m != 0) {
             cnt += bbt_popcount64(m);
             lastpos = w * 64 + (63 - bbt_clz64(m));
@@ -565,13 +570,14 @@ kernel void bbt_emit_prefix(
 // span (open, ntext).
 kernel void bbt_emit_write(
     device const uint64_t* starts     [[buffer(0)]],
-    device const uint*     chunk_open [[buffer(1)]],
-    device const uint*     chunk_base [[buffer(2)]],
-    device span2_t*        out        [[buffer(3)]],
-    constant uint&         ntext      [[buffer(4)]],
-    constant uint&         nblk       [[buffer(5)]],
-    constant uint&         chunk      [[buffer(6)]],
-    constant uint&         nchunk     [[buffer(7)]],
+    device const uint64_t* patch      [[buffer(1)]],
+    device const uint*     chunk_open [[buffer(2)]],
+    device const uint*     chunk_base [[buffer(3)]],
+    device span2_t*        out        [[buffer(4)]],
+    constant uint&         ntext      [[buffer(5)]],
+    constant uint&         nblk       [[buffer(6)]],
+    constant uint&         chunk      [[buffer(7)]],
+    constant uint&         nchunk     [[buffer(8)]],
     uint gid [[thread_position_in_grid]]) {
     uint w0 = gid * chunk;
     uint w1 = min(w0 + chunk, nblk);
@@ -581,6 +587,7 @@ kernel void bbt_emit_write(
 
     for (uint wi = w0; wi < w1; wi++) {
         uint64_t m = starts[wi];
+        if (wi + 1 < nblk) m |= patch[wi + 1]; // the deferred patch OR (see emit_count)
         while (m != 0) {
             uint pos = wi * 64 + bbt_ctz64(m);
             if (peel) {

@@ -15,63 +15,14 @@
 //! (straddling chars, ws/digit runs, contractions at every block phase), and a
 //! sampled 4-byte sweep.
 
-use std::os::raw::{c_char, c_int, c_void};
 use std::time::Instant;
 
-// ── FFI ─────────────────────────────────────────────────────────────────────
-
-unsafe extern "C" {
-    fn bbt_metal_new(msl: *const c_char, err: *mut *const c_char) -> *mut c_void;
-    fn bbt_metal_free(m: *mut c_void);
-    fn bbt_metal_device_name(m: *mut c_void) -> *const c_char;
-    #[allow(clippy::too_many_arguments)]
-    fn bbt_metal_setup(
-        m: *mut c_void,
-        text: *const u8,
-        ntext: u32,
-        tags: *const u8,
-        lut: *const u32,
-        seg_lo: *const u32,
-        seg_hi: *const u32,
-        nseg: u32,
-        chunk_words: u32,
-    ) -> c_int;
-    fn bbt_metal_run(m: *mut c_void) -> c_int;
-    fn bbt_metal_split_only(m: *mut c_void) -> c_int;
-    fn bbt_metal_emit_only(m: *mut c_void) -> c_int;
-    fn bbt_metal_selftest(m: *mut c_void) -> c_int;
-    fn bbt_metal_selftest_out(m: *mut c_void) -> *const u64;
-    fn bbt_metal_starts(m: *mut c_void) -> *mut u64;
-    fn bbt_metal_spans(m: *mut c_void) -> *mut u8;
-    fn bbt_metal_debug_carries(m: *mut c_void) -> c_int;
-    fn bbt_metal_carries_out(m: *mut c_void) -> *const u64;
-}
-
-// ── LUT_QWEN4 (mirrored from bitcannon/src/models/family_gpt.rs; the sweep
-// gate below exercises every entry — a drift fails the checksum, loudly) ─────
-
-fn lut_qwen4() -> [u32; 64] {
-    let mut t = [2u32; 64]; // other
-    t[0x00] = 0;
-    t[0x10] = 0;
-    t[0x20] = 0;
-    t[0x30] = 0; // Letter
-    t[0x01] = 1;
-    t[0x02] = 1;
-    t[0x31] = 1; // \p{N}
-    t[0x03] = 3; // Newline
-    t[0x04] = 4; // Space
-    t[0x05] = 5; // WsOther
-    t[0x36] = 2;
-    t[0x38] = 2;
-    t[0x3A] = 2;
-    t[0x09] = 6; // Apostrophe
-    t[0x0F] = 7; // CODE_CONT
-    // Qwen4: Mark (and Han marks) fold into the letter code.
-    t[0x06] = 0;
-    t[0x36] = 0;
-    t
-}
+use bbt_metal::{
+    selftest, gpu_segments, lut_qwen4, CHUNK_WORDS, MIN_GAP_BLOCKS, Span,
+    bbt_metal_carries_out, bbt_metal_debug_carries, bbt_metal_emit_only, bbt_metal_free,
+    bbt_metal_patch, bbt_metal_run, bbt_metal_selftest_out, bbt_metal_setup,
+    bbt_metal_split_only, bbt_metal_starts, bbt_metal_spans,
+};
 
 // ── span checksum (the bench's SpanChecksum contract) ───────────────────────
 
@@ -82,7 +33,7 @@ struct SpanChecksum {
 }
 
 impl SpanChecksum {
-    fn fold(&mut self, spans: &[bitcannon::Span]) {
+    fn fold(&mut self, spans: &[Span]) {
         self.fnv = (self.fnv ^ (spans.len() as u64)).wrapping_mul(0x100000001b3);
         for &s in spans {
             self.fnv = (self.fnv ^ u64::from(s.start)).wrapping_mul(0x100000001b3);
@@ -101,7 +52,7 @@ struct CpuScratch {
     tags: Vec<u8>,
     starts: Vec<u64>,
     flags: Vec<u64>,
-    spans: Vec<bitcannon::Span>,
+    spans: Vec<Span>,
 }
 
 fn cpu_split(text: &[u8], sc: &mut CpuScratch) -> (usize, std::time::Duration, std::time::Duration) {
@@ -114,7 +65,7 @@ fn cpu_split(text: &[u8], sc: &mut CpuScratch) -> (usize, std::time::Duration, s
     sc.flags.clear();
     sc.flags.resize(words, 0);
     sc.spans.clear();
-    sc.spans.resize(n + 1, bitcannon::Span::default());
+    sc.spans.resize(n + 1, Span::default());
     let t0 = Instant::now();
     bitcannon::classify::classify(text, &mut sc.tags[..n]);
     let t_classify = t0.elapsed();
@@ -128,75 +79,6 @@ fn cpu_split(text: &[u8], sc: &mut CpuScratch) -> (usize, std::time::Duration, s
     );
     let t_split = t0.elapsed();
     (k, t_classify, t_split)
-}
-
-// ── GPU segmentation (the safe-split condition, multi.rs) ───────────────────
-
-#[inline]
-fn is_ws_tag(tag: u8) -> bool {
-    matches!(tag & 0x0F, 3 | 4 | 5)
-}
-#[inline]
-fn is_ws_or_digit_tag(tag: u8) -> bool {
-    matches!(tag & 0x0F, 1 | 2 | 3 | 4 | 5)
-}
-
-/// Safe split edges: block edges E >= 256 with no ws byte at E-1 and no
-/// ws/digit byte at E-65, at least `min_gap_blocks` apart. Returns segment
-/// (first-body-block, one-past-last-body-block) pairs. Segment 0's lo is forced
-/// to 0 by the kernel; its entry here is 0.
-fn gpu_segments(tags: &[u8], ntext: usize, min_gap_blocks: usize) -> (Vec<u32>, Vec<u32>) {
-    let mut splits: Vec<usize> = vec![0];
-    let mut last = 0usize;
-    let gap = min_gap_blocks * 64;
-    let mut e = 256usize;
-    while e < ntext {
-        if e - last >= gap && !is_ws_tag(tags[e - 1]) && !is_ws_or_digit_tag(tags[e - 65]) {
-            splits.push(e);
-            last = e;
-        }
-        e += 64;
-    }
-    let mut lo = Vec::with_capacity(splits.len());
-    let mut hi = Vec::with_capacity(splits.len());
-    for i in 0..splits.len() {
-        let s0 = splits[i];
-        let s1 = if i + 1 < splits.len() { splits[i + 1] } else { ntext };
-        lo.push((s0 / 64) as u32);
-        hi.push(s1.div_ceil(64) as u32);
-    }
-    (lo, hi)
-}
-
-// ── selftest ────────────────────────────────────────────────────────────────
-
-fn run_selftest(m: *mut c_void) -> bool {
-    let rc = unsafe { bbt_metal_selftest(m) };
-    if rc != 0 {
-        eprintln!("selftest dispatch failed: status {rc}");
-        return false;
-    }
-    let out = unsafe { std::slice::from_raw_parts(bbt_metal_selftest_out(m), 10) };
-    let expect = [
-        40u64,                                   // ctz(1<<40)
-        0,                                       // clz(0x8000...)
-        23,                                      // clz(1<<40)
-        32,                                      // popcount(0xFF00FF00FF00FF00)
-        1u64 << 63,                              // reverse_bits(1)
-        0b1110,                                  // fill_to_last (op_tests case)
-        1u64 << 63,                              // to_lead(1,1,0).patch
-        0,                                       // to_lead(1,1,0).in
-        1u64 << 63,                              // to_lead(1<<63,0,0).in
-        0,                                       // to_lead(1<<63,0,0).patch
-    ];
-    let mut ok = true;
-    for (i, (&got, &exp)) in out.iter().zip(expect.iter()).enumerate() {
-        if got != exp {
-            eprintln!("selftest[{i}]: got {got:#x}, expect {exp:#x}");
-            ok = false;
-        }
-    }
-    ok
 }
 
 // ── sweep corpora (the systematic parity gate) ──────────────────────────────
@@ -316,8 +198,8 @@ fn main() {
     let mut corpus: Option<String> = None;
     let mut mode = "both";
     let mut repeat = 5usize;
-    let mut min_gap = 64usize;
-    let mut chunk_words = 256u32;
+    let mut min_gap = MIN_GAP_BLOCKS;
+    let mut chunk_words = CHUNK_WORDS;
     let mut sweep = false;
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -334,25 +216,9 @@ fn main() {
     }
 
     // Init Metal.
-    let msl: &str = include_str!("../metal/qwen4.metal");
-    // Rust string literals are not NUL-terminated — hand the bridge a copy that is.
-    let mut msl_c: Vec<u8> = msl.bytes().chain(std::iter::once(0)).collect();
-    let mut err: *const c_char = std::ptr::null();
-    let m = unsafe { bbt_metal_new(msl_c.as_mut_ptr().cast(), &mut err) };
-    std::mem::forget(msl_c); // lives for the process; freed with the device
-    if m.is_null() {
-        let msg = if err.is_null() {
-            "unknown".to_string()
-        } else {
-            unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().to_string()
-        };
-        panic!("bbt_metal_new failed: {msg}");
-    }
-    let dev = unsafe { std::ffi::CStr::from_ptr(bbt_metal_device_name(m)) }
-        .to_string_lossy()
-        .to_string();
+    let (m, dev) = bbt_metal::create();
     println!("metal device: {dev}");
-    if !run_selftest(m) {
+    if !selftest(m) {
         panic!("kernel selftest failed");
     }
     println!("selftest: OK (ctz/clz/popcount/reverse_bits/to_lead)");
@@ -368,6 +234,16 @@ fn main() {
     };
     let n = bytes.len();
     println!("corpus: {n} bytes{} ", if sweep { " (sweep)" } else { "" });
+
+    // Benchmark hygiene: report the machine's load at measurement time (a quiet
+    // GPU/machine is the precondition; the caveat goes in the report).
+    let loadavg = std::process::Command::new("sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    println!("load    : {loadavg}");
 
     // ── CPU path: checksum + scratch ──
     let mut sc = CpuScratch {
@@ -406,37 +282,72 @@ fn main() {
     assert_eq!(rc, 0, "bbt_metal_setup failed: {rc}");
 
     // Warm-up + timed runs, interleaved with CPU passes (A/B discipline).
+    // The scan is deterministic from the tags — measure it once and fold it into
+    // the GPU end-to-end number (classify is shared CPU work on both paths).
+    let t0 = Instant::now();
+    let (seg_lo2, seg_hi2) = gpu_segments(&sc.tags[..n], n, min_gap);
+    let t_scan = t0.elapsed();
+    assert_eq!((seg_lo2.len(), seg_hi2.len()), (nseg, nseg));
+    let _ = (seg_lo2, seg_hi2);
+
     let mut gpu_times: Vec<std::time::Duration> = Vec::new();
-    let mut cpu_times: Vec<std::time::Duration> = Vec::new();
+    let mut cpu_classify_times: Vec<std::time::Duration> = Vec::new();
+    let mut cpu_split_times: Vec<std::time::Duration> = Vec::new();
     let mut chk_gpu = SpanChecksum::default();
-    let mut gpu_spans: Vec<bitcannon::Span> = Vec::new();
+    let mut gpu_spans: Vec<Span> = Vec::new();
     for r in 0..repeat {
-        // CPU pass.
-        let t0 = Instant::now();
-        let (k, _, t_split) = cpu_split(&bytes, &mut sc);
-        cpu_times.push(t0.elapsed());
+        // CPU pass (classify + split, interleaved as one stage).
+        let (k, t_classify, t_split) = cpu_split(&bytes, &mut sc);
+        cpu_classify_times.push(t_classify);
+        cpu_split_times.push(t_split);
         if r == 0 {
             let _ = k;
         }
-        // GPU pass.
+        // GPU pass (kernels only; buffers resident).
         let t0 = Instant::now();
         let rc = unsafe { bbt_metal_run(m) };
         assert_eq!(rc, 0, "bbt_metal_run failed: status {rc}");
         let t_gpu = t0.elapsed();
         gpu_times.push(t_gpu);
+        if std::env::var("BBT_METAL_STAGE").is_ok() {
+            // Stage breakdown in the interleaved context: split+patch, then emit.
+            let t0 = Instant::now();
+            assert_eq!(unsafe { bbt_metal_split_only(m) }, 0);
+            let d_sp = t0.elapsed();
+            let t0 = Instant::now();
+            assert_eq!(unsafe { bbt_metal_emit_only(m) }, 0);
+            let d_em = t0.elapsed();
+            eprintln!(
+                "stage[{r}]: full={:.2}ms split+patch={:.2}ms emit={:.2}ms",
+                t_gpu.as_secs_f64() * 1e3,
+                d_sp.as_secs_f64() * 1e3,
+                d_em.as_secs_f64() * 1e3
+            );
+        }
         // Checksum on the first pass (spans are deterministic).
         if r == 0 {
             let nblk = n.div_ceil(64);
             let starts = unsafe { std::slice::from_raw_parts(bbt_metal_starts(m), nblk) };
-            // Span count = popcount of the starts bitmap (emit_plain contract).
-            let count: usize = starts.iter().map(|w| w.count_ones() as usize).sum();
-            gpu_spans.resize(count, bitcannon::Span::default());
-            let src = unsafe { std::slice::from_raw_parts(bbt_metal_spans(m) as *const bitcannon::Span, count) };
+            let patch = unsafe { std::slice::from_raw_parts(bbt_metal_patch(m), nblk) };
+            // Span count = popcount of the EFFECTIVE bitmap (starts | deferred
+            // patch OR — the emit kernels apply it; the raw starts buffer does
+            // not carry it).
+            let count: usize = (0..nblk)
+                .map(|w| {
+                    let mut m = starts[w];
+                    if w + 1 < nblk {
+                        m |= patch[w + 1];
+                    }
+                    m.count_ones() as usize
+                })
+                .sum();
+            gpu_spans.resize(count, Span::default());
+            let src = unsafe {
+                std::slice::from_raw_parts(bbt_metal_spans(m) as *const Span, count)
+            };
             gpu_spans.copy_from_slice(src);
             chk_gpu.fold(&gpu_spans);
             println!("gpu   : span checksum {}", chk_gpu.report());
-            // Kernel-only split time on a later pass; here just note the full-run time.
-            let _ = t_split;
         }
     }
 
@@ -444,13 +355,21 @@ fn main() {
         v.sort();
         v[v.len() / 2]
     };
-    let cpu_med = med(&mut cpu_times);
-    let gpu_med = med(&mut gpu_times);
+    println!("gpu   : run times (ms): {:?}", gpu_times.iter().map(|d| d.as_secs_f64() * 1e3).collect::<Vec<f64>>());
+    let cpu_classify_med = med(&mut cpu_classify_times);
+    let cpu_split_med = med(&mut cpu_split_times);
+    let gpu_run_med = med(&mut gpu_times);
+    let cpu_stage = cpu_classify_med + cpu_split_med;
+    let gpu_e2e = cpu_classify_med + t_scan + gpu_run_med;
+    let gb = |d: std::time::Duration| n as f64 / d.as_secs_f64() / 1e9;
     println!(
-        "A/B   : cpu split-stage {:.2} GB/s   gpu full-path {:.2} GB/s   ({:.1}x)",
-        n as f64 / cpu_med.as_secs_f64() / 1e9,
-        n as f64 / gpu_med.as_secs_f64() / 1e9,
-        cpu_med.as_secs_f64() / gpu_med.as_secs_f64(),
+        "A/B   : cpu split-stage {:.2} GB/s   gpu end-to-end {:.2} GB/s ({:.1}x)   gpu kernels-only {:.2} GB/s",
+        gb(cpu_stage), gb(gpu_e2e),
+        cpu_stage.as_secs_f64() / gpu_e2e.as_secs_f64(), gb(gpu_run_med),
+    );
+    println!(
+        "      : cpu classify {:.2} + split {:.2}   |   gpu classify {:.2} + scan + kernels {:.2}",
+        gb(cpu_classify_med), gb(cpu_split_med), gb(cpu_classify_med), gb(gpu_run_med),
     );
 
     // Kernel-only numbers (split+patch, then emit) on the final buffers.

@@ -9,6 +9,21 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 
+// Compiled once per process: the MSL source is a single constant, so every
+// handle (device + pipelines) shares one library. This keeps per-call handle
+// creation cheap — the integration path creates a handle per call (each
+// pipeline worker thread needs its own buffers).
+static id<MTLLibrary> g_library = nil;
+
+// Reuse-capable buffer management: shared-memory buffers are directly
+// writable, so updating contents is a memcpy — no allocation churn in steady
+// state, and the first-touch page-commit cost (measured: ~50 ms on a 366 MB
+// spans buffer at 200 MB) is paid once per worker thread, not once per call.
+static id<MTLBuffer> bbt_ensure_buffer(id<MTLDevice> device, id<MTLBuffer> current, size_t bytes) {
+    if (current != nil && current.length >= bytes) return current;
+    return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+}
+
 @interface BbtMetalEngine : NSObject {
 }
 @property (nonatomic, strong) id<MTLDevice> device;
@@ -55,12 +70,17 @@
         return nil;
     }
     _queue = [_device newCommandQueue];
-    NSError *libErr = nil;
-    id<MTLLibrary> library = [_device newLibraryWithSource:source options:nil error:&libErr];
-    if (!library) {
-        if (outErr) *outErr = libErr;
-        return nil;
+    @synchronized ([BbtMetalEngine class]) {
+        if (!g_library) {
+            NSError *libErr = nil;
+            g_library = [_device newLibraryWithSource:source options:nil error:&libErr];
+            if (!g_library) {
+                if (outErr) *outErr = libErr;
+                return nil;
+            }
+        }
     }
+    id<MTLLibrary> library = g_library;
     id<MTLComputePipelineState> (^mk)(NSString *) = ^id<MTLComputePipelineState>(NSString *name) {
         NSError *e = nil;
         id<MTLFunction> fn = [library newFunctionWithName:name];
@@ -123,6 +143,40 @@
     memset(_patchbuf.contents, 0, _nblk * sizeof(uint64_t));
 }
 
+- (int)setupReuseWithText:(const uint8_t *)text
+                    ntext:(uint32_t)ntext
+                     tags:(const uint8_t *)tags
+                      lut:(const uint32_t *)lut64
+                   segLo:(const uint32_t *)segLo
+                   segHi:(const uint32_t *)segHi
+                    nseg:(uint32_t)nseg
+             chunkWords:(uint32_t)chunkWords {
+    _ntext = ntext;
+    _nblk = (ntext + 63) / 64;
+    _nseg = nseg;
+    _chunk_words = chunkWords;
+    _nchunk = (_nblk + chunkWords - 1) / chunkWords;
+    if (_nchunk == 0) _nchunk = 1;
+    _text = bbt_ensure_buffer(_device, _text, ntext);
+    memcpy(_text.contents, text, ntext);
+    _tags = bbt_ensure_buffer(_device, _tags, ntext);
+    memcpy(_tags.contents, tags, ntext);
+    _lut = bbt_ensure_buffer(_device, _lut, 64 * sizeof(uint32_t));
+    memcpy(_lut.contents, lut64, 64 * sizeof(uint32_t));
+    _seg_lo = bbt_ensure_buffer(_device, _seg_lo, (size_t)nseg * sizeof(uint32_t));
+    memcpy(_seg_lo.contents, segLo, (size_t)nseg * sizeof(uint32_t));
+    _seg_hi = bbt_ensure_buffer(_device, _seg_hi, (size_t)nseg * sizeof(uint32_t));
+    memcpy(_seg_hi.contents, segHi, (size_t)nseg * sizeof(uint32_t));
+    _starts = bbt_ensure_buffer(_device, _starts, ((size_t)_nblk + 1) * sizeof(uint64_t));
+    _patchbuf = bbt_ensure_buffer(_device, _patchbuf, (size_t)_nblk * sizeof(uint64_t));
+    _spans = bbt_ensure_buffer(_device, _spans, (size_t)(ntext + 1) * 2 * sizeof(uint32_t));
+    _chunk_cnt = bbt_ensure_buffer(_device, _chunk_cnt, (size_t)_nchunk * sizeof(uint32_t));
+    _chunk_last = bbt_ensure_buffer(_device, _chunk_last, (size_t)_nchunk * sizeof(uint32_t));
+    _chunk_open = bbt_ensure_buffer(_device, _chunk_open, (size_t)_nchunk * sizeof(uint32_t));
+    _chunk_base = bbt_ensure_buffer(_device, _chunk_base, (size_t)_nchunk * sizeof(uint32_t));
+    return 0;
+}
+
 - (int)dispatchSplit {
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -164,10 +218,11 @@
     uint32_t nblk = _nblk, chunk = _chunk_words, nchunk = _nchunk, ntext = _ntext;
     [ce setComputePipelineState:_count_pipe];
     [ce setBuffer:_starts offset:0 atIndex:0];
-    [ce setBuffer:_chunk_cnt offset:0 atIndex:1];
-    [ce setBuffer:_chunk_last offset:0 atIndex:2];
-    [ce setBytes:&nblk length:sizeof(nblk) atIndex:3];
-    [ce setBytes:&chunk length:sizeof(chunk) atIndex:4];
+    [ce setBuffer:_patchbuf offset:0 atIndex:1];
+    [ce setBuffer:_chunk_cnt offset:0 atIndex:2];
+    [ce setBuffer:_chunk_last offset:0 atIndex:3];
+    [ce setBytes:&nblk length:sizeof(nblk) atIndex:4];
+    [ce setBytes:&chunk length:sizeof(chunk) atIndex:5];
     [ce dispatchThreads:MTLSizeMake(_nchunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
     [ce setComputePipelineState:_prefix_pipe];
@@ -180,13 +235,14 @@
 
     [ce setComputePipelineState:_write_pipe];
     [ce setBuffer:_starts offset:0 atIndex:0];
-    [ce setBuffer:_chunk_open offset:0 atIndex:1];
-    [ce setBuffer:_chunk_base offset:0 atIndex:2];
-    [ce setBuffer:_spans offset:0 atIndex:3];
-    [ce setBytes:&ntext length:sizeof(ntext) atIndex:4];
-    [ce setBytes:&nblk length:sizeof(nblk) atIndex:5];
-    [ce setBytes:&chunk length:sizeof(chunk) atIndex:6];
-    [ce setBytes:&nchunk length:sizeof(nchunk) atIndex:7];
+    [ce setBuffer:_patchbuf offset:0 atIndex:1];
+    [ce setBuffer:_chunk_open offset:0 atIndex:2];
+    [ce setBuffer:_chunk_base offset:0 atIndex:3];
+    [ce setBuffer:_spans offset:0 atIndex:4];
+    [ce setBytes:&ntext length:sizeof(ntext) atIndex:5];
+    [ce setBytes:&nblk length:sizeof(nblk) atIndex:6];
+    [ce setBytes:&chunk length:sizeof(chunk) atIndex:7];
+    [ce setBytes:&nchunk length:sizeof(nchunk) atIndex:8];
     [ce dispatchThreads:MTLSizeMake(_nchunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     [ce endEncoding];
     [cb commit];
@@ -266,16 +322,35 @@ int bbt_metal_setup(BbtMetal *m, const uint8_t *text, uint32_t ntext, const uint
                        nseg:nseg chunkWords:chunk_words];
 }
 
+int bbt_metal_setup_reuse(BbtMetal *m, const uint8_t *text, uint32_t ntext,
+                          const uint8_t *tags, const uint32_t *lut64,
+                          const uint32_t *seg_lo, const uint32_t *seg_hi,
+                          uint32_t nseg, uint32_t chunk_words) {
+    BbtMetalEngine *e = (__bridge BbtMetalEngine *)m;
+    return [e setupReuseWithText:text ntext:ntext tags:tags lut:lut64
+                          segLo:seg_lo segHi:seg_hi nseg:nseg chunkWords:chunk_words];
+}
+
 int bbt_metal_run(BbtMetal *m) {
     @autoreleasepool {
         BbtMetalEngine *e = (__bridge BbtMetalEngine *)m;
         // No output clearing needed: every starts word and every patch word is
         // written by the split kernel before any kernel reads them, on every run.
+        // Separate command buffers per stage: measured FASTER than one command
+        // buffer with three encoders on this machine (encoder boundaries cost
+        // ~7 ms/dispatch-set at 200 MB — see BBT-M9-REPORT.md).
+        BOOL time = getenv("BBT_METAL_TIME") != NULL;
+        NSDate *t0 = time ? [NSDate date] : nil;
         int s = [e dispatchSplit];
-        if (s != 0) return s;
-        s = [e dispatchPatch];
+        if (time) {
+            fprintf(stderr, "DBG run: split=%.2fms\n", [[NSDate date] timeIntervalSinceDate:t0] * 1e3);
+            t0 = [NSDate date];
+        }
         if (s != 0) return s;
         s = [e dispatchEmit];
+        if (time) {
+            fprintf(stderr, "DBG run: emit=%.2fms\n", [[NSDate date] timeIntervalSinceDate:t0] * 1e3);
+        }
         return s;
     }
 }
@@ -316,6 +391,11 @@ int bbt_metal_debug_carries(BbtMetal *m) {
 const uint64_t *bbt_metal_carries_out(BbtMetal *m) {
     BbtMetalEngine *e = (__bridge BbtMetalEngine *)m;
     return (const uint64_t *)e.carries_buf.contents;
+}
+
+void *bbt_metal_patch(BbtMetal *m) {
+    BbtMetalEngine *e = (__bridge BbtMetalEngine *)m;
+    return e.patchbuf.contents;
 }
 
 void *bbt_metal_spans(BbtMetal *m) {

@@ -33,8 +33,9 @@ fn main() {
     println!("cargo:rustc-link-search=native={out_dir}");
     println!("cargo:rustc-link-lib=static=bbt_metal");
     println!("cargo:rustc-link-lib=c++");
-    println!("cargo:rustc-link-arg=-framework");
-    println!("cargo:rustc-link-arg=Metal");
-    println!("cargo:rustc-link-arg=-framework");
-    println!("cargo:rustc-link-arg=Foundation");
+    // link-lib (not link-arg) so the frameworks propagate to every binary in
+    // the dependency graph — the encode-API integration links bbt-metal from
+    // downstream crates (bbt-bench, tk-encode consumers).
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }

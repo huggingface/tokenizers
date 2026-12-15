@@ -49,7 +49,17 @@ impl Grammar {
                 bitcannon::bitcannon_qwen(text, tags, starts, flag, out)
             }
             Grammar::Cl100k { .. } => bitcannon::bitcannon_cl100k(text, tags, starts, flag, out),
-            Grammar::Qwen4 => bitcannon::bitcannon_qwen4(text, tags, starts, flag, out),
+            Grammar::Qwen4 => {
+                // BBT milestone 9: the selectable Metal path (opt-in at runtime
+                // via BBT_METAL=1; the CPU path stays the default primary, spec
+                // §9). Bit-identical spans — the fnv1a span-checksum contract
+                // pins it (BBT-M9-REPORT.md).
+                #[cfg(feature = "bbt-metal")]
+                if bbt_metal::enabled() {
+                    return bbt_metal::split_qwen4(text, tags, out);
+                }
+                bitcannon::bitcannon_qwen4(text, tags, starts, flag, out)
+            }
             Grammar::O200k => bitcannon::bitcannon_o200k(text, tags, starts, flag, later, out),
             Grammar::Tekken => bitcannon::bitcannon_tekken(text, tags, starts, flag, later, out),
             Grammar::Kimi => bitcannon::bitcannon_kimi(text, tags, starts, flag, later, out),
