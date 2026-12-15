@@ -21,6 +21,3 @@ unsafe_code = "forbid"
 # Merge-path counters (see `tk_encode::models::bpe::stats`); off by default so timing runs
 # measure the uninstrumented hot path.
 stats = ["tk-encode/bbt-stats"]
-# BBT milestone 8 A/B: the flat open-addressing vocabulary layout (tk-encode
-# `bbt-flat-vocab`). Off by default; build both binaries and interleave launches.
-flat-vocab = ["tk-encode/bbt-flat-vocab"]

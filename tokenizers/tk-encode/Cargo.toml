@@ -64,10 +64,6 @@ parallelism = ["dep:rayon"]
 # Merge-path counters for BBT profiling (see `models::bpe::stats`); off by default,
 # compiles away entirely when unset.
 bbt-stats = []
-# BBT milestone 8: the vocabulary store's flat open-addressing layout (spec §5.4
-# bandwidth-aware direction) instead of the MPHF pilot chain. Off by default; the
-# two layouts answer every query identically, so the token stream is unchanged.
-bbt-flat-vocab = []
 
 [dev-dependencies]
 # Test-only: one `#[cfg(test)]` cross-check in `vocab/buckets.rs`.
