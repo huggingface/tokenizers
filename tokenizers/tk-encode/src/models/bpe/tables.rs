@@ -261,7 +261,16 @@ impl BpeTables {
 
     #[inline(always)]
     pub fn get_value(&self, a: &u32, b: &u32) -> u64 {
+        #[cfg(feature = "bbt-stats")]
+        {
+            use crate::models::bpe::stats::idx;
+            crate::models::bpe::stats::COUNTS[idx::PAIR_LOOKUPS]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if (a | b) < 512 {
+            #[cfg(feature = "bbt-stats")]
+            crate::models::bpe::stats::COUNTS[crate::models::bpe::stats::idx::GRID_LOOKUPS]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let slot = self.top_index.at((a << 9 | b) as usize);
             if slot == u16::MAX {
                 u64::MAX
@@ -269,6 +278,9 @@ impl BpeTables {
                 self.top_values.at(slot as usize)
             }
         } else {
+            #[cfg(feature = "bbt-stats")]
+            crate::models::bpe::stats::COUNTS[crate::models::bpe::stats::idx::MPHF_LOOKUPS]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.pair_table.get(((*a as u64) << 32) | *b as u64)
         }
     }

@@ -105,6 +105,8 @@
 //!
 use crate::models::bpe::tables::{BpeTables, ID_MASK, SAFE_MASK};
 use std::cmp;
+#[cfg(feature = "bbt-stats")]
+use std::sync::atomic::Ordering;
 
 const NOT_LEGAL: u64 = u64::MAX;
 
@@ -115,6 +117,9 @@ pub(super) fn merge_multipass(tables: &BpeTables, symbols: &mut Vec<u32>, mut ta
         return;
     }
     loop {
+        #[cfg(feature = "bbt-stats")]
+        crate::models::bpe::stats::COUNTS[crate::models::bpe::stats::idx::MULTIPASS_PASSES]
+            .fetch_add(1, Ordering::Relaxed);
         let MergeOnceOutput {
             next_merge,
             merged_length,

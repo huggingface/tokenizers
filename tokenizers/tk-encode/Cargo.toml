@@ -61,6 +61,9 @@ normalizers = [
 ]
 unicode-scripts = []
 parallelism = ["dep:rayon"]
+# Merge-path counters for BBT profiling (see `models::bpe::stats`); off by default,
+# compiles away entirely when unset.
+bbt-stats = []
 
 [dev-dependencies]
 # Test-only: one `#[cfg(test)]` cross-check in `vocab/buckets.rs`.

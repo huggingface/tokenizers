@@ -187,6 +187,10 @@ fn main() {
         .expect("warm-up encode failed");
     let warm = t0.elapsed();
     let warm_checksum = Checksum::of(&encodings);
+    // Drain the merge-path counters accumulated by the warm-up so every printed delta
+    // belongs to a timed run alone.
+    #[cfg(feature = "stats")]
+    let _ = tk_encode::models::bpe::stats::take();
     println!(
         "warm-up   : {warm:.3?}  {:.2} GB/s text   {:.2} Mtok/s",
         total_bytes as f64 / warm.as_secs_f64() / 1e9,
@@ -217,5 +221,7 @@ fn main() {
             total_bytes as f64 / elapsed.as_secs_f64() / 1e9,
             checksum.count as f64 / elapsed.as_secs_f64() / 1e6
         );
+        #[cfg(feature = "stats")]
+        tk_encode::models::bpe::stats::report(&tk_encode::models::bpe::stats::take());
     }
 }

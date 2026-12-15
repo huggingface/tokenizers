@@ -15,3 +15,8 @@ tk-convert = { path = "../tk-convert" }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[features]
+# Merge-path counters (see `tk_encode::models::bpe::stats`); off by default so timing runs
+# measure the uninstrumented hot path.
+stats = ["tk-encode/bbt-stats"]

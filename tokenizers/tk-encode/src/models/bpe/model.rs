@@ -6,12 +6,16 @@ use crate::models::bpe::At;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
 use crate::models::bpe::merge_multipass::merge_multipass;
+#[cfg(feature = "bbt-stats")]
+use crate::models::bpe::stats::idx;
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
+#[cfg(feature = "bbt-stats")]
+use std::sync::atomic::Ordering;
 
 const GATE_MULTI: u16 = 8;
 const GATE_ASCII: u16 = 24;
@@ -194,6 +198,18 @@ impl BPE {
         // Classify on the first content byte, not on the delimiter the pre-tokenizer prepended.
         let gate: u16 = self.byte_to_gate[bytes[content_start(bytes)] as usize];
 
+        #[cfg(feature = "bbt-stats")]
+        {
+            let slot = if sequence.len() > gate as usize {
+                idx::MERGE_QUEUE
+            } else {
+                idx::MERGE_MULTIPASS
+            };
+            crate::models::bpe::stats::COUNTS[slot].fetch_add(1, Ordering::Relaxed);
+            crate::models::bpe::stats::COUNTS[idx::MERGE_INPUT_BYTES]
+                .fetch_add(sequence.len() as u64, Ordering::Relaxed);
+        }
+
         if sequence.len() > gate as usize {
             // conversion writes the entries and cold keys directly: no intermediate symbol array
             self.convert_queue(sequence, symbols, queue_scratch);
@@ -334,9 +350,17 @@ impl pipeline::Tokenize for BPE {
             let (key, hash) =
                 key_and_hash_readable(sequence.as_bytes(), chunk.len() - span.start as usize);
 
+            #[cfg(feature = "bbt-stats")]
+            crate::models::bpe::stats::COUNTS[idx::PRETOKENS].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "bbt-stats")]
+            crate::models::bpe::stats::COUNTS[idx::PRETOKEN_BYTES]
+                .fetch_add(sequence.len() as u64, Ordering::Relaxed);
+
             // Fold before cache. Most words of running text are vocabulary entries, so the cache
             // keeps its slots for the words that need a merge.
             if let Some(id) = self.fold_id_keyed(key, hash) {
+                #[cfg(feature = "bbt-stats")]
+                crate::models::bpe::stats::COUNTS[idx::FOLD_HITS].fetch_add(1, Ordering::Relaxed);
                 // SAFETY: the check above leaves at least `MAX_INLINE_IDS >= 1` slots past `cursor`.
                 unsafe { destination.write(Token::from(id)) };
                 cursor += 1;
@@ -352,6 +376,9 @@ impl pipeline::Tokenize for BPE {
                 let found = unsafe { cache.probe_emit_keyed(key, hash, destination.cast::<u32>()) };
                 match found {
                     ProbeEmit::Wrote(n) => {
+                        #[cfg(feature = "bbt-stats")]
+                        crate::models::bpe::stats::COUNTS[idx::CACHE_HITS]
+                            .fetch_add(1, Ordering::Relaxed);
                         cursor += n;
                         // SAFETY: the probe wrote `n <= MAX_INLINE_IDS` ids, which the capacity
                         // check above reserved room for.
@@ -359,6 +386,9 @@ impl pipeline::Tokenize for BPE {
                         continue;
                     }
                     ProbeEmit::Hit(ids) => {
+                        #[cfg(feature = "bbt-stats")]
+                        crate::models::bpe::stats::COUNTS[idx::CACHE_HITS]
+                            .fetch_add(1, Ordering::Relaxed);
                         // SAFETY: `cursor` counts what has been written so far.
                         unsafe { output.set_len(cursor) };
                         output.extend(ids.iter().map(|&id| Token::from(id)));
@@ -368,7 +398,12 @@ impl pipeline::Tokenize for BPE {
                         destination = unsafe { output.as_mut_ptr().add(cursor) };
                         continue;
                     }
-                    ProbeEmit::Miss(at) => placement = Some(at),
+                    ProbeEmit::Miss(at) => {
+                        #[cfg(feature = "bbt-stats")]
+                        crate::models::bpe::stats::COUNTS[idx::CACHE_MISSES]
+                            .fetch_add(1, Ordering::Relaxed);
+                        placement = Some(at)
+                    }
                 }
             }
 

@@ -9,6 +9,8 @@ mod merge_multipass;
 mod model;
 mod pair_map;
 mod serialization;
+#[cfg(feature = "bbt-stats")]
+pub mod stats;
 mod tables;
 
 #[cfg(test)]
