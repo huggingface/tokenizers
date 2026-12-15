@@ -1,6 +1,6 @@
 //! The different functions used to go from the serialized json vocab / merges to building the BPE.
 
-use super::model::{Atoms, BPE, Unk, build_byte_to_gate};
+use super::model::{Atoms, BPE, Unk};
 use crate::models::bpe::convert::{AFFIX_BUF, Affixes};
 use crate::models::bpe::tables::{BpeTables, NO_SYMBOL};
 use crate::models::bpe::{Error, MergeMap, Merges, Pair, Vocab};
@@ -330,25 +330,24 @@ impl BPE {
             affixes,
             cache_capacity,
             vocab,
-            byte_to_gate: build_byte_to_gate(),
+            cache_seed: std::sync::OnceLock::new(),
+            max_foldable_len: 0,
         };
-        // Every entry carries a foldable bit, so the encode path is one probe and one bit test
-        // with no policy left in it. The policy is decided here, once: a config that declares
-        // `ignore_merges` asks for every hit to fold, so every entry gets the bit; otherwise only
-        // the entries that prove they reduce to themselves earn it.
-        //
-        // Two phases because the proof runs the merge engine, which borrows `built`: work out the
-        // answers first, then set the bit on each entry that earned it.
         let proven = if ignore_merges {
             vec![true; built.vocab.id_space()]
         } else {
             built.prove_fold()
         };
+        let mut max_foldable_len = 0usize;
         for (id, foldable) in proven.iter().enumerate() {
             if *foldable {
                 built.vocab.set_foldable(id as u32);
+                if let Some(b) = built.vocab.id_to_token_bytes(id as u32) {
+                    max_foldable_len = max_foldable_len.max(b.len());
+                }
             }
         }
+        built.max_foldable_len = max_foldable_len;
         Ok(built)
     }
 }
