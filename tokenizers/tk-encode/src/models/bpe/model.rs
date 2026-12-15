@@ -287,6 +287,100 @@ impl BPE {
         let (key, hash) = key_and_hash(bytes);
         self.fold_id_keyed(key, hash)
     }
+
+    /// Walk a `bitcannon` `starts` bitmap directly into `SpanChunk::harvest` -> `probe_emit`,
+    /// avoiding `bitcannon::emit`'s `Vec<Span>` materialization completely.
+    pub(crate) fn tokenize_starts(
+        &self,
+        chunk: &str,
+        starts: &[u64],
+        nblk: usize,
+        scratch: &mut BpeScratch,
+        output: &mut Vec<Token>,
+    ) -> Result<()> {
+        if chunk.is_empty() || nblk == 0 {
+            return Ok(());
+        }
+        let BpeScratch {
+            symbols,
+            queue,
+            word_cache,
+            span_chunk,
+        } = scratch;
+        let sb = chunk.as_bytes();
+        let n = sb.len();
+
+        if let Some(cache) = word_cache.as_mut() {
+            span_chunk.n = 0;
+            let mut open = usize::MAX;
+            for (bi, &word) in starts.iter().enumerate().take(nblk) {
+                let mut m = word;
+                let base = bi * 64;
+                while m != 0 {
+                    let pos = base + m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if open != usize::MAX && open < pos {
+                        span_chunk.harvest(cache, sb, open, pos);
+                        if span_chunk.n == SPAN_CHUNK {
+                            self.probe_emit(cache, chunk, span_chunk, symbols, queue, output);
+                            span_chunk.n = 0;
+                        }
+                    }
+                    open = pos;
+                }
+            }
+            if open != usize::MAX && open < n {
+                span_chunk.harvest(cache, sb, open, n);
+            }
+            if span_chunk.n > 0 {
+                self.probe_emit(cache, chunk, span_chunk, symbols, queue, output);
+                span_chunk.n = 0;
+            }
+            return Ok(());
+        }
+
+        // Uncached path (`cache_capacity: None`).
+        let mut open = usize::MAX;
+        for (bi, &word) in starts.iter().enumerate().take(nblk) {
+            let mut m = word;
+            let base = bi * 64;
+            while m != 0 {
+                let pos = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                if open != usize::MAX && open < pos {
+                    // SAFETY: bitcannon start bits are UTF-8 char boundaries in `chunk`.
+                    let seq = unsafe { chunk.get_unchecked(open..pos) };
+                    if let Some(id) = self.fold_id_bytes(seq.as_bytes()) {
+                        output.push(Token::from(id));
+                    } else {
+                        self.merge_word(seq, symbols, queue);
+                        output.extend(
+                            symbols
+                                .iter()
+                                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+                        );
+                    }
+                }
+                open = pos;
+            }
+        }
+        if open != usize::MAX && open < n {
+            // SAFETY: `open` is a UTF-8 char boundary in `chunk`.
+            let seq = unsafe { chunk.get_unchecked(open..n) };
+            if let Some(id) = self.fold_id_bytes(seq.as_bytes()) {
+                output.push(Token::from(id));
+            } else {
+                self.merge_word(seq, symbols, queue);
+                output.extend(
+                    symbols
+                        .iter()
+                        .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Encode a chunk of harvested spans: branchless inline home-slot hits stay
     /// in registers with 16-ahead L1 prefetch; displaced hits, misses, and long
     /// spans go out of line to `process_pending_slow`.

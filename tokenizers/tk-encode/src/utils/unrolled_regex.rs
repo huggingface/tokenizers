@@ -28,6 +28,27 @@ pub(crate) enum Grammar {
 }
 
 impl Grammar {
+    /// Compute the token-start bitmap into `starts` without emitting `Span`s, returning `nblk`.
+    pub fn starts(
+        self,
+        text: &[u8],
+        tags: &[u8],
+        starts: &mut [u64],
+        flag: &mut [u64],
+        later: &mut [u64],
+    ) -> usize {
+        match self {
+            Grammar::Gpt2 => bitcannon::bitcannon_byte_level_starts(text, tags, starts, flag),
+            Grammar::Cl100k { digit_cap: 1 } => {
+                bitcannon::bitcannon_qwen_starts(text, tags, starts, flag)
+            }
+            Grammar::Cl100k { .. } => bitcannon::bitcannon_cl100k_starts(text, tags, starts, flag),
+            Grammar::O200k => bitcannon::bitcannon_o200k_starts(text, tags, starts, flag, later),
+            Grammar::Tekken => bitcannon::bitcannon_tekken_starts(text, tags, starts, flag, later),
+            Grammar::Kimi => bitcannon::bitcannon_kimi_starts(text, tags, starts, flag, later),
+        }
+    }
+
     /// Write the token spans into `out`, returning the count. `starts`/`flag` are `u64` scratch
     /// bitmaps of length >= `text.len().div_ceil(64)`; `later` is 2x that, and only the o200k family
     /// reads it (it holds the two `later_in_run` streams).

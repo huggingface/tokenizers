@@ -26,8 +26,8 @@
 //!     *extends* the open token instead of opening one — the mirror image of `emit_contr`.
 
 use crate::{
-    AUX_SLASH, Anl, CODE_CONT, CONT, Digits, Out, Span, blocks, build_block, contr_len,
-    fill_to_last, later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
+    AUX_SLASH, Anl, CODE_CONT, CONT, Digits, Out, Span, blocks, contr_len, fill_to_last,
+    later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
 };
 
 /// Atom tag → dense 4-bit code. Unlike cl100k, `\p{M}` IS a letter here (both alt classes list
@@ -104,6 +104,9 @@ struct Carry {
     n_edge: bool,   // the previous block's last byte was in a digit group (not a Han token)
 }
 
+const ASCII_LUTS_PLAIN: ([u8; 64], [u8; 64]) = crate::classify::compose_ascii_lut(&lut::<false>());
+const ASCII_LUTS_HAN: ([u8; 64], [u8; 64]) = crate::classify::compose_ascii_lut(&lut::<true>());
+
 /// Build one block's streams; returns the fill seed and the Han carry for the block after.
 fn cls<const AUX: u8, const HAN: bool>(
     text: &[u8],
@@ -113,8 +116,22 @@ fn cls<const AUX: u8, const HAN: bool>(
     code: u8,
 ) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_code) =
-        build_block::<AUX, true>(text, tags, base, len, &lut::<HAN>(), code, false);
+    let (alo, ahi) = if HAN {
+        (&ASCII_LUTS_HAN.0, &ASCII_LUTS_HAN.1)
+    } else {
+        (&ASCII_LUTS_PLAIN.0, &ASCII_LUTS_PLAIN.1)
+    };
+    let (b, last_code) = crate::build_block_direct::<AUX, true>(
+        text,
+        tags,
+        base,
+        len,
+        &lut::<HAN>(),
+        alo,
+        ahi,
+        code,
+        false,
+    );
     let (p0, p1, p2, p3) = (b.p0, b.p1, b.p2, b.p3);
     let low = !p3;
     let a = low & !p2;
@@ -148,11 +165,17 @@ fn cls<const AUX: u8, const HAN: bool>(
 /// The fill seed for a block, recovered locally: only a block that opens mid-char needs one, and
 /// then the char's lead is at most three bytes back. That is what lets the backward pass below
 /// build each block on its own, with no forward dependency.
-fn seed_at<const HAN: bool>(tags: &[u8], base: usize) -> u8 {
+fn seed_at<const HAN: bool>(text: &[u8], tags: &[u8], base: usize) -> u8 {
     if base == 0 {
         return CODE_CONT;
     }
     let mut p = base - 1;
+    if tags.is_empty() {
+        while p > 0 && (text[p] & 0xC0) == 0x80 {
+            p -= 1;
+        }
+        return lut::<HAN>()[crate::classify::classify_single(text, p) as usize];
+    }
     while p > 0 && tags[p] == CONT {
         p -= 1;
     }
@@ -179,7 +202,7 @@ pub(crate) fn later_streams<const AUX: u8, const HAN: bool>(
         let base = bi * 64;
         let len = (ntext - base).min(64);
         let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-        let (c, _) = cls::<AUX, HAN>(text, tags, base, len, seed_at::<HAN>(tags, base));
+        let (c, _) = cls::<AUX, HAN>(text, tags, base, len, seed_at::<HAN>(text, tags, base));
         let (letter, l) = (c.letter, c.l);
         let uc = letter & !l;
         let cm = (c.c | c.mark) & letter;
@@ -203,13 +226,12 @@ pub(crate) fn later_streams<const AUX: u8, const HAN: bool>(
 /// that; `_flag` is unused here — the scalar escape it fed is gone — and kept only so the family
 /// keeps one shape with its siblings.
 #[must_use]
-pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
+pub(crate) fn run_starts<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
     text: &[u8],
     tags: &[u8],
     starts: &mut [u64],
     _flag: &mut [u64],
     later: &mut [u64],
-    out: &mut [Span],
 ) -> usize {
     let ntext = text.len();
     if ntext == 0 {
@@ -217,10 +239,7 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
     }
     let nblk = ntext.div_ceil(64);
     assert!(
-        tags.len() >= ntext
-            && starts.len() >= nblk
-            && later.len() >= 2 * nblk
-            && out.len() >= ntext
+        (tags.is_empty() || tags.len() >= ntext) && starts.len() >= nblk && later.len() >= 2 * nblk
     );
     later_streams::<AUX, HAN>(text, tags, later);
     let mut cy = Carry::default();
@@ -497,5 +516,23 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         },
     );
 
+    nblk
+}
+
+#[must_use]
+pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+    later: &mut [u64],
+    out: &mut [Span],
+) -> usize {
+    let ntext = text.len();
+    if ntext == 0 {
+        return 0;
+    }
+    assert!(out.len() >= ntext);
+    let nblk = run_starts::<AUX, CONTR, DIGITS, HAN>(text, tags, starts, flag, later);
     crate::emit(starts, &[], nblk, ntext, out)
 }

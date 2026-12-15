@@ -8,6 +8,21 @@
 
 use crate::{AUX_NONE, Span};
 
+/// kimi-k2 pre-tokenization into `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs for the zero-`tags` fused SIMD path, or a
+/// pre-classified slice (`tags.len() >= text.len()`) on non-ASCII-dominant inputs.
+#[must_use]
+pub fn bitcannon_kimi_starts(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+    later: &mut [u64],
+) -> usize {
+    super::family_o200k::run_starts::<{ AUX_NONE }, true, 3, true>(text, tags, starts, flag, later)
+}
+
 /// kimi-k2 pre-tokenization.
 #[must_use]
 pub fn bitcannon_kimi(

@@ -5,7 +5,9 @@
 //! differ (cl100k has `\s*[\r\n]+` and a `[^\r\n\p{L}\p{N}]?` letter prefix; GPT-2 has neither, and
 //! treats a newline as ordinary whitespace), so the grammars stay in their own modules.
 
-use crate::{AUX_NONE, CODE_CONT, build_block, contr_len};
+use crate::{AUX_NONE, CODE_CONT, build_block_direct, contr_len};
+
+const ASCII_LUTS: ([u8; 64], [u8; 64]) = crate::classify::compose_ascii_lut(&LUT);
 
 /// Atom tag → dense 3-bit code. Unlike deepseek's table, `Mark` is NOT a letter here (`\p{L}`
 /// excludes it, so it belongs to the "other" class), and `Apostrophe` gets its own code so the
@@ -50,8 +52,17 @@ streams!(
 /// Build one block's streams; returns the fill seed for the block after.
 pub(crate) fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, code: u8) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_code) =
-        build_block::<{ AUX_NONE }, false>(text, tags, base, len, &LUT, code, false);
+    let (b, last_code) = build_block_direct::<{ AUX_NONE }, false>(
+        text,
+        tags,
+        base,
+        len,
+        &LUT,
+        &ASCII_LUTS.0,
+        &ASCII_LUTS.1,
+        code,
+        false,
+    );
     let (p0, p1, p2) = (b.p0, b.p1, b.p2);
     let a = !p2 & !p1;
     let nl = !p2 & p1 & p0;
