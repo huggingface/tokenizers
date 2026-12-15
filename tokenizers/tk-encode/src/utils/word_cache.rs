@@ -55,6 +55,8 @@ use std::fmt::Debug;
 use std::iter::Iterator;
 use wide::i8x16;
 
+#[cfg(feature = "bbt-stats")]
+use crate::models::bpe::stats::idx;
 #[cfg(test)]
 use crate::vocab::bucket_vocab_store::INLINE_KEY_BYTES;
 use crate::vocab::bucket_vocab_store::key_and_hash;
@@ -200,6 +202,19 @@ impl<'a> WordCache {
     /// The [InsertPlacement] comes from [`Lookup::Miss`]
     pub fn insert(&mut self, placement: InsertPlacement, ids: impl ExactSizeIterator<Item = u32>) {
         let len = ids.len();
+        // Fill composition by encoding length (BBT milestone 7): what the cache is asked to
+        // store, split at the inline/spill boundaries.
+        #[cfg(feature = "bbt-stats")]
+        {
+            let slot = if len <= 2 {
+                idx::CACHE_INS_LE2
+            } else if len == 3 {
+                idx::CACHE_INS_EQ3
+            } else {
+                idx::CACHE_INS_GT3
+            };
+            crate::models::bpe::stats::COUNTS[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let InsertPlacement {
             mut index,
             home,
