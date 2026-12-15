@@ -200,6 +200,7 @@ pub mod classes;
 pub mod classify;
 pub mod literal;
 mod models;
+pub(crate) mod multi;
 pub mod regexes;
 mod simd;
 

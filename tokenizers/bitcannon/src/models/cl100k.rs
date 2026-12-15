@@ -6,7 +6,8 @@
 //!
 //! The atom table and the class decode are shared with GPT-2 in [`super::family_gpt`].
 
-use super::family_gpt::{Cls, cls, cls_qwen4, contractions};
+use super::family_gpt::{Cls, cls, contractions};
+pub(crate) use super::family_gpt::cls_qwen4;
 use crate::{
     Anl, CODE_CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, to_lead,
     trail_run, was, will,
