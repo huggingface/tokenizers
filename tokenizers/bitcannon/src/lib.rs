@@ -346,6 +346,7 @@ pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
 
 /// Build one block directly from `text` (no pre-computed `tags` buffer needed when `tags` is empty).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_block_direct<const AUX: u8, const P3: bool>(
     text: &[u8],
     tags: &[u8],
@@ -369,6 +370,15 @@ pub(crate) fn build_block_direct<const AUX: u8, const P3: bool>(
             )
         };
     }
+    #[cfg(target_arch = "x86_64")]
+    if len == 64 && has_ssse3() {
+        // SAFETY: `len == 64` bounds `text[base..base + 64]`, and SSSE3 is checked above.
+        return unsafe {
+            crate::simd::x86::build64_direct::<AUX, P3>(
+                text, base, lut, ascii_lo, ascii_hi, cur_code, cur_aux,
+            )
+        };
+    }
     // Ragged tail (or non-aarch64): classify into stack `[u8; 64]` and build scalar.
     let _ = (ascii_lo, ascii_hi);
     let mut local_tags = [0u8; 64];
@@ -377,6 +387,7 @@ pub(crate) fn build_block_direct<const AUX: u8, const P3: bool>(
 }
 
 /// Scalar block builder reading `local_tags[0..len]` instead of `tags[base..base+len]`.
+#[allow(clippy::too_many_arguments)]
 fn build_block_scalar_local<const AUX: u8, const P3: bool>(
     text: &[u8],
     local_tags: &[u8],
@@ -387,8 +398,7 @@ fn build_block_scalar_local<const AUX: u8, const P3: bool>(
     mut cur_aux: bool,
 ) -> (Blk, u8) {
     let mut b = Blk::default();
-    for j in 0..len {
-        let t = local_tags[j];
+    for (j, &t) in local_tags.iter().enumerate().take(len) {
         let bit = 1u64 << j;
         if t == CONT {
             b.cont |= bit;
@@ -853,5 +863,88 @@ mod op_tests {
             "landing only"
         );
         assert_eq!(fill_to_last(m, c), 0b01110, "span, landing excluded");
+    }
+
+    /// Zero-`tags` direct block building must match pre-classified `tags` bit-for-bit across every
+    /// grammar, including pure ASCII, contractions, CJK, emoji, and UTF-8 chars straddling 64-byte
+    /// block boundaries.
+    #[test]
+    fn direct_starts_match_preclassified_all_grammars() {
+        let mut corpus = String::new();
+        // Pure ASCII block (>64 bytes) with contractions, digits, slashes, newlines
+        corpus.push_str(
+            "Don't stop! Here's 1234567890 words/paths/foo   \r\n\nCamelCase HTTPServer y'all'd've.\n",
+        );
+        // 64-byte boundary straddlers (2-byte, 3-byte CJK, 4-byte emoji at offsets 61..65)
+        for pad in 0..8 {
+            corpus.push_str(&"a".repeat(60 + pad));
+            corpus.push_str("é机器学习模型訓練🚀日本語カタカナ한글!   \n");
+        }
+        // Ragged tail
+        corpus.push_str("tail 123 're 中文");
+
+        let bytes = corpus.as_bytes();
+        let n = bytes.len();
+        let words = n.div_ceil(64) + 1;
+        let mut tags = vec![0u8; n];
+        crate::classify::classify(bytes, &mut tags);
+
+        let mut st_ref = vec![0u64; words];
+        let mut st_dir = vec![0u64; words];
+        let mut fl_ref = vec![0u64; words];
+        let mut fl_dir = vec![0u64; words];
+        let mut lt_ref = vec![0u64; 2 * words];
+        let mut lt_dir = vec![0u64; 2 * words];
+
+        macro_rules! check_pair {
+            ($name:expr, $call_ref:expr, $call_dir:expr) => {{
+                st_ref.fill(0);
+                st_dir.fill(0);
+                fl_ref.fill(0);
+                fl_dir.fill(0);
+                lt_ref.fill(0);
+                lt_dir.fill(0);
+                let n1 = $call_ref;
+                let n2 = $call_dir;
+                assert_eq!(n1, n2, "{}: nblk mismatch", $name);
+                assert_eq!(&st_ref[..n1], &st_dir[..n2], "{}: starts mismatch", $name);
+            }};
+        }
+
+        check_pair!(
+            "gpt2",
+            crate::bitcannon_byte_level_starts(bytes, &tags, &mut st_ref, &mut fl_ref),
+            crate::bitcannon_byte_level_starts(bytes, &[], &mut st_dir, &mut fl_dir)
+        );
+        check_pair!(
+            "cl100k",
+            crate::bitcannon_cl100k_starts(bytes, &tags, &mut st_ref, &mut fl_ref),
+            crate::bitcannon_cl100k_starts(bytes, &[], &mut st_dir, &mut fl_dir)
+        );
+        check_pair!(
+            "qwen",
+            crate::bitcannon_qwen_starts(bytes, &tags, &mut st_ref, &mut fl_ref),
+            crate::bitcannon_qwen_starts(bytes, &[], &mut st_dir, &mut fl_dir)
+        );
+        check_pair!(
+            "deepseek",
+            crate::bitcannon_deepseek_starts(bytes, &tags, &mut st_ref),
+            crate::bitcannon_deepseek_starts(bytes, &[], &mut st_dir)
+        );
+        check_pair!(
+            "o200k",
+            crate::bitcannon_o200k_starts(bytes, &tags, &mut st_ref, &mut fl_ref, &mut lt_ref),
+            crate::bitcannon_o200k_starts(bytes, &[], &mut st_dir, &mut fl_dir, &mut lt_dir)
+        );
+        check_pair!(
+            "kimi",
+            crate::bitcannon_kimi_starts(bytes, &tags, &mut st_ref, &mut fl_ref, &mut lt_ref),
+            crate::bitcannon_kimi_starts(bytes, &[], &mut st_dir, &mut fl_dir, &mut lt_dir)
+        );
+        check_pair!(
+            "tekken",
+            crate::bitcannon_tekken_starts(bytes, &tags, &mut st_ref, &mut fl_ref, &mut lt_ref),
+            crate::bitcannon_tekken_starts(bytes, &[], &mut st_dir, &mut fl_dir, &mut lt_dir)
+        );
     }
 }

@@ -134,6 +134,17 @@ pub(crate) const fn compose_ascii_lut(lut: &[u8; 64]) -> ([u8; 64], [u8; 64]) {
     (lo, hi)
 }
 
+/// Classify a single UTF-8 character starting at `text[p]` (reading up to 4 bytes of lookahead).
+#[inline]
+pub(crate) fn classify_single(text: &[u8], p: usize) -> u8 {
+    let b = text[p];
+    if b & 0xC0 == 0x80 {
+        CONT
+    } else {
+        ATOM_TABLES.classify_char(text, p)
+    }
+}
+
 /// Classify `text[base..base + len]` into `out[..len]` using lookahead into `text` for any
 /// multi-byte character straddling `base + len`. Bit-identical to `classify(text)[base..base+len]`.
 #[inline]

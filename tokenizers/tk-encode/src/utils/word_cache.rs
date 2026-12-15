@@ -32,7 +32,11 @@ const KEEP_LOW_HALVES: ([u64; 16], [u64; 16]) = {
     let mut hi = [0u64; 16];
     let mut n = 0usize;
     while n < 16 {
-        lo[n] = if n >= 8 { u64::MAX } else { (1u64 << (n * 8)) - 1 };
+        lo[n] = if n >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (n * 8)) - 1
+        };
         hi[n] = if n <= 8 {
             0
         } else {

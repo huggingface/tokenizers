@@ -262,13 +262,9 @@ impl PreTokenizer {
         match self {
             Self::Split(s) => {
                 let g = s.bitcannon_grammar()?;
-                let needs_tags = !matches!(
-                    g,
-                    crate::utils::Grammar::Gpt2 | crate::utils::Grammar::Cl100k { .. }
-                );
                 Some(scratch.compute_bit_starts(
                     text.as_bytes(),
-                    needs_tags,
+                    false,
                     |t, tags, starts, flags, later| g.starts(t, tags, starts, flags, later),
                 ))
             }
@@ -288,13 +284,9 @@ impl PreTokenizer {
                     .filter(|c| !matches!(c, PreTokenizer::None));
                 if let (Some(PreTokenizer::Split(s)), None) = (work.next(), work.next()) {
                     let g = s.bitcannon_grammar()?;
-                    let needs_tags = !matches!(
-                        g,
-                        crate::utils::Grammar::Gpt2 | crate::utils::Grammar::Cl100k { .. }
-                    );
                     return Some(scratch.compute_bit_starts(
                         text.as_bytes(),
-                        needs_tags,
+                        false,
                         |t, tags, starts, flags, later| g.starts(t, tags, starts, flags, later),
                     ));
                 }

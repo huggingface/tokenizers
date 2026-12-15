@@ -16,8 +16,8 @@
 
 use ahash::AHashMap;
 
-use crate::models::bpe::MergeMap;
 use crate::models::bpe::tables::{BpeTables, ID_MASK, NO_SYMBOL};
+use crate::models::bpe::{MergeMap, Vocab};
 use crate::utils::byte_level::char_to_byte;
 
 const ATOM_ID_BITS: u32 = 18;
@@ -64,13 +64,8 @@ impl CharAtoms {
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.bmp.is_empty()
-    }
-
     pub(crate) fn build(
-        vocab: &AHashMap<String, u32>,
+        vocab: &Vocab,
         merges: &MergeMap,
         internal_id_map: &[u32],
         byte_internal: &[u32; 256],
@@ -138,7 +133,8 @@ impl CharAtoms {
                 if let Ok(s) = std::str::from_utf8(&r[pos..pos + clen]) {
                     let cp = s.chars().next().unwrap() as u32;
                     if prev_cp != u32::MAX {
-                        let bit = Self::bigram_bit(((prev_cp as u64) << 21) | (cp as u64), BIGRAM_BITS);
+                        let bit =
+                            Self::bigram_bit(((prev_cp as u64) << 21) | (cp as u64), BIGRAM_BITS);
                         bigrams[bit >> 6] |= 1u64 << (bit & 63);
                     }
                     prev_cp = cp;
@@ -179,7 +175,13 @@ impl CharAtoms {
             x[..f.len()].copy_from_slice(f);
             u64::from_le_bytes(x)
         };
-        let low_mask = |l: usize| if l == 8 { u64::MAX } else { (1u64 << (8 * l)) - 1 };
+        let low_mask = |l: usize| {
+            if l == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (8 * l)) - 1
+            }
+        };
 
         for (ext_id, cp, r) in candidates {
             let target_int = iid(ext_id);
@@ -207,7 +209,8 @@ impl CharAtoms {
                 w[i] = prod;
                 w.remove(i + 1);
             }
-            let min_op = min_rank_left[target_int as usize].min(min_rank_right[target_int as usize]);
+            let min_op =
+                min_rank_left[target_int as usize].min(min_rank_right[target_int as usize]);
             if w != [target_int] || min_op <= max_rank {
                 continue;
             }
@@ -254,10 +257,14 @@ impl CharAtoms {
                     .filter(|t| t.len() <= FRAG_MAX)
                     .map(|t| (pack8(t), low_mask(t.len())))
                     .collect();
-                let long_heads: Vec<Box<[u8]>> =
-                    raw_heads.into_iter().filter(|h| h.len() > FRAG_MAX).collect();
-                let long_tails: Vec<Box<[u8]>> =
-                    raw_tails.into_iter().filter(|t| t.len() > FRAG_MAX).collect();
+                let long_heads: Vec<Box<[u8]>> = raw_heads
+                    .into_iter()
+                    .filter(|h| h.len() > FRAG_MAX)
+                    .collect();
+                let long_tails: Vec<Box<[u8]>> = raw_tails
+                    .into_iter()
+                    .filter(|t| t.len() > FRAG_MAX)
+                    .collect();
                 let rule = AtomRule {
                     before,
                     after,
@@ -372,7 +379,7 @@ impl CharAtoms {
             .fold(false, |hit, &(k, m)| hit | ((w & m) == k))
             || r.long_heads
                 .iter()
-                .any(|h| h.len() <= i && &b[i - h.len()..i] == &h[..])
+                .any(|h| h.len() <= i && b[i - h.len()..i] == h[..])
     }
 
     #[inline(always)]
@@ -390,7 +397,7 @@ impl CharAtoms {
             .fold(false, |hit, &(k, m)| hit | ((w & m) == k))
             || r.long_tails
                 .iter()
-                .any(|t| t.len() <= left && &b[j..j + t.len()] == &t[..])
+                .any(|t| t.len() <= left && b[j..j + t.len()] == t[..])
     }
 
     #[inline(always)]
@@ -420,7 +427,12 @@ impl CharAtoms {
 /// Merge a small sub-segment of `n <= ATOM_SEG_MAX` internal symbols, appending the merged
 /// internal ids to `out`.
 #[inline(always)]
-fn merge_atom_segment(tables: &BpeTables, seg: &mut [u32; ATOM_SEG_MAX], n: usize, out: &mut Vec<u32>) {
+fn merge_atom_segment(
+    tables: &BpeTables,
+    seg: &mut [u32; ATOM_SEG_MAX],
+    n: usize,
+    out: &mut Vec<u32>,
+) {
     match n {
         0 => {}
         1 => out.push(seg[0]),

@@ -101,10 +101,22 @@ pub(crate) unsafe fn build64_direct<const AUX: u8, const P3: bool>(
             let thi = vld1q_u8_x4(ascii_hi.as_ptr());
             let sixty4 = vdupq_n_u8(64);
             let cd = [
-                vorrq_u8(vqtbl4q_u8(tlo, tv[0]), vqtbl4q_u8(thi, vsubq_u8(tv[0], sixty4))),
-                vorrq_u8(vqtbl4q_u8(tlo, tv[1]), vqtbl4q_u8(thi, vsubq_u8(tv[1], sixty4))),
-                vorrq_u8(vqtbl4q_u8(tlo, tv[2]), vqtbl4q_u8(thi, vsubq_u8(tv[2], sixty4))),
-                vorrq_u8(vqtbl4q_u8(tlo, tv[3]), vqtbl4q_u8(thi, vsubq_u8(tv[3], sixty4))),
+                vorrq_u8(
+                    vqtbl4q_u8(tlo, tv[0]),
+                    vqtbl4q_u8(thi, vsubq_u8(tv[0], sixty4)),
+                ),
+                vorrq_u8(
+                    vqtbl4q_u8(tlo, tv[1]),
+                    vqtbl4q_u8(thi, vsubq_u8(tv[1], sixty4)),
+                ),
+                vorrq_u8(
+                    vqtbl4q_u8(tlo, tv[2]),
+                    vqtbl4q_u8(thi, vsubq_u8(tv[2], sixty4)),
+                ),
+                vorrq_u8(
+                    vqtbl4q_u8(tlo, tv[3]),
+                    vqtbl4q_u8(thi, vsubq_u8(tv[3], sixty4)),
+                ),
             ];
             let last_code = vgetq_lane_u8::<15>(cd[3]);
             let plane = |bit: u8| {

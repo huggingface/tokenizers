@@ -1258,6 +1258,7 @@ impl Tokenize for Model {
 #[non_exhaustive]
 // The `Tokenize::Scratch` of `Model`, public with `Tokenize`.
 #[doc(hidden)]
+#[allow(clippy::large_enum_variant)]
 pub enum ModelScratch {
     BPE(BpeScratch),
     #[cfg(feature = "wordlevel")]

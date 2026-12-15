@@ -472,6 +472,7 @@ impl BPE {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn process_pending_slow(
         &self,
         cache: &mut WordCache,
