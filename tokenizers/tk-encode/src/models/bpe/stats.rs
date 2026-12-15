@@ -55,7 +55,13 @@ pub fn take() -> [u64; 12] {
 
 /// Prints the counter deltas as one `key=value` line to stderr.
 pub fn report(counts: &[u64; 12]) {
-    let mut line = String::from("bbt-stats");
+    report_labelled(counts, "bbt-stats");
+}
+
+/// [`report`] with a chosen label, so a harness can print several delta lines
+/// (warm-up vs timed runs) without them reading as one run.
+pub fn report_labelled(counts: &[u64; 12], label: &str) {
+    let mut line = String::from(label);
     for (name, &value) in NAMES.iter().zip(counts.iter()) {
         line.push_str(&format!(" {name}={value}"));
     }
