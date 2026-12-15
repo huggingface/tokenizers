@@ -14,6 +14,15 @@ use std::time::Instant;
 
 use tk_encode::pipeline::{EncodeOptions, Encoding, Tokenizer};
 
+/// What a run measures: the full pipeline, the pretokenizer alone (classify + grammar),
+/// or the classify pass alone. Milestone 6+ tooling.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Full,
+    Pretok,
+    Classify,
+}
+
 struct Args {
     tokenizer: String,
     corpus: String,
@@ -21,6 +30,7 @@ struct Args {
     chunk_mib: usize,
     repeat: usize,
     limit_bytes: Option<usize>,
+    stage: Stage,
 }
 
 fn parse_args() -> Args {
@@ -30,6 +40,7 @@ fn parse_args() -> Args {
     let mut chunk_mib = 64usize;
     let mut repeat = 3usize;
     let mut limit_bytes = None;
+    let mut stage = Stage::Full;
 
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -45,6 +56,14 @@ fn parse_args() -> Args {
             "--repeat" => repeat = value().parse().expect("--repeat must be a number"),
             "--limit-bytes" => {
                 limit_bytes = Some(value().parse().expect("--limit-bytes must be a number"))
+            }
+            "--stage" => {
+                stage = match value().as_str() {
+                    "full" => Stage::Full,
+                    "pretok" => Stage::Pretok,
+                    "classify" => Stage::Classify,
+                    other => panic!("--stage must be full|pretok|classify, got {other}"),
+                }
             }
             "--help" | "-h" => {
                 eprintln!(
@@ -63,6 +82,7 @@ fn parse_args() -> Args {
         chunk_mib,
         repeat,
         limit_bytes,
+        stage,
     }
 }
 
@@ -128,6 +148,120 @@ fn chunk_by_lines(text: &str, chunk_bytes: usize) -> Vec<&str> {
     chunks
 }
 
+/// Stable fold of a pretoken span stream: FNV-1a over `(count, start, end)` triples.
+/// Two pretokenizers that agree here emit the same spans in the same order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct SpanChecksum {
+    fnv: u64,
+    count: u64,
+}
+
+impl SpanChecksum {
+    fn fold(&mut self, spans: &[bitcannon::Span]) {
+        self.fnv = (self.fnv ^ (spans.len() as u64)).wrapping_mul(0x100000001b3);
+        for &s in spans {
+            self.fnv = (self.fnv ^ u64::from(s.start)).wrapping_mul(0x100000001b3);
+            self.fnv = (self.fnv ^ u64::from(s.end)).wrapping_mul(0x100000001b3);
+        }
+        self.count += spans.len() as u64;
+    }
+
+    fn report(&self) -> String {
+        format!("fnv1a={:016x} spans={}", self.fnv, self.count)
+    }
+}
+
+/// Milestone 6 harness: the pretokenizer alone (classify + native qwen4 grammar), no model.
+/// Reports per-pass GB/s and a span checksum, single- or multi-threaded over line-aligned
+/// chunks, so multi-cursor pretokenization can be measured without the merge path in the way.
+fn run_pretok(args: &Args, text: &str, workers: usize) {
+    let chunks = chunk_by_lines(text, args.chunk_mib * 1024 * 1024);
+    let total_bytes = text.len();
+    let do_split = args.stage == Stage::Pretok;
+    println!("stage     : {:?}   chunks: {}", args.stage, chunks.len());
+
+    let mut tags: Vec<u8> = Vec::new();
+    let mut starts: Vec<u64> = Vec::new();
+    let mut flags: Vec<u64> = Vec::new();
+    let mut spans: Vec<bitcannon::Span> = Vec::new();
+
+    // One serial pass first: establishes the checksum and warms everything.
+    let mut chk = SpanChecksum::default();
+    let mut classify_time = std::time::Duration::ZERO;
+    let mut split_time = std::time::Duration::ZERO;
+    for chunk in &chunks {
+        let bytes = chunk.as_bytes();
+        let n = bytes.len();
+        tags.clear();
+        tags.resize(n, 0);
+        let words = n.div_ceil(64) + 1;
+        starts.clear();
+        starts.resize(words, 0);
+        flags.clear();
+        flags.resize(words, 0);
+        spans.clear();
+        spans.resize(n + 1, bitcannon::Span::default());
+
+        let t0 = Instant::now();
+        bitcannon::classify::classify(bytes, &mut tags[..n]);
+        classify_time += t0.elapsed();
+        let t0 = Instant::now();
+        let k = if do_split {
+            bitcannon::bitcannon_qwen4(bytes, &tags[..n], &mut starts[..words], &mut flags[..words], &mut spans[..n + 1])
+        } else {
+            0
+        };
+        split_time += t0.elapsed();
+        chk.fold(&spans[..k]);
+    }
+    let gb = |d: std::time::Duration| total_bytes as f64 / d.as_secs_f64().max(1e-9) / 1e9;
+    println!(
+        "serial    : classify {classify_time:.3?} ({:.2} GB/s)   split {split_time:.3?} ({:.2} GB/s)",
+        gb(classify_time),
+        gb(split_time)
+    );
+    println!("span checksum (serial): {}", chk.report());
+
+    if workers > 1 {
+        let t0 = Instant::now();
+        let results: Vec<Vec<bitcannon::Span>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in &chunks {
+                let h = s.spawn(move || {
+                    let bytes = chunk.as_bytes();
+                    let n = bytes.len();
+                    let mut tags = vec![0u8; n];
+                    let words = n.div_ceil(64) + 1;
+                    let mut starts = vec![0u64; words];
+                    let mut flags = vec![0u64; words];
+                    let mut spans = vec![bitcannon::Span::default(); n + 1];
+                    bitcannon::classify::classify(bytes, &mut tags);
+                    let k = if do_split {
+                        bitcannon::bitcannon_qwen4(bytes, &tags, &mut starts, &mut flags, &mut spans)
+                    } else {
+                        0
+                    };
+                    spans.truncate(k);
+                    spans
+                });
+                handles.push(h);
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let elapsed = t0.elapsed();
+        let mut merged = SpanChecksum::default();
+        for chunk_spans in &results {
+            merged.fold(chunk_spans);
+        }
+        println!(
+            "parallel  : {elapsed:.3?}  {:.2} GB/s   checksum {}  (serial match: {})",
+            total_bytes as f64 / elapsed.as_secs_f64() / 1e9,
+            merged.report(),
+            merged == chk
+        );
+    }
+}
+
 fn main() {
     let args = parse_args();
 
@@ -166,6 +300,11 @@ fn main() {
         tk_encode::parallelism::set_max_threads(threads);
     }
     let workers = tk_encode::parallelism::max_threads();
+
+    if args.stage != Stage::Full {
+        run_pretok(&args, text, workers);
+        return;
+    }
 
     println!("tokenizer : {}", args.tokenizer);
     println!("corpus    : {} ({} bytes)", args.corpus, total_bytes);

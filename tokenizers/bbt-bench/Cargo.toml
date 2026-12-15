@@ -6,6 +6,7 @@ publish = false
 description = "BBT baseline harness: text GB/s, tokens/s and an id checksum for a tokenizer.json over a large corpus"
 
 [dependencies]
+bitcannon = { path = "../bitcannon" }
 tk-encode = { path = "../tk-encode", features = ["parallelism"] }
 # Qwen4's pretokenizer regex is recognized by bitcannon natively (Grammar::Qwen4), so the
 # reference path needs no system-regex backend. Keeping `fancy-regex` OFF here is the proof:
