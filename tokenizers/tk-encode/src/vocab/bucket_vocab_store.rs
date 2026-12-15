@@ -208,6 +208,13 @@ struct Span {
 #[derive(Clone)]
 pub(crate) struct BucketVocabStore {
     mphf: Mphf,
+    /// BBT milestone 8 (spec §5.4 bandwidth-aware direction, applied to the vocab): when
+    /// non-zero, `entries` is a power-of-two open-addressing slab and this is its mask —
+    /// a probe is `hash & mask` plus linear probing, with no MPHF pilot chain and no
+    /// remap. `0` means the legacy MPHF layout, where `mphf` indexes `entries`.
+    /// The two layouts answer every query identically (same 64-bit key verification),
+    /// so the token stream is bit-identical between them by construction.
+    flat_mask: usize,
     /// All token bytes, concatenated. Ordered by MPHF slot.
     bytes: Box<[u8]>,
     entries: Box<[Entry]>,
@@ -288,13 +295,38 @@ impl BucketVocabStore {
             );
         }
 
-        // 3. Build the (non-minimal) `FastPtrHash` via `PtrHashParams::default_fast()`; query with `.index()`.
-        let params = PtrHashParams::default_fast();
-        let mphf = Mphf::new(&unique_entries.into_keys().collect::<Vec<u64>>(), params);
-
-        // FastPtrHash is non-minimal: `index()` may return a slot up to `max_index()` (>= n),
-        // so `entries` must be sized to cover the whole slot range.
-        let n_slots = mphf.max_index();
+        // 3. Pick the layout. Legacy: the (non-minimal) `FastPtrHash` via
+        //    `PtrHashParams::default_fast()`; query with `.index()`. Flat (bbt-flat-vocab):
+        //    a power-of-two open-addressing slab, load factor <= 0.5 — the MPHF's
+        //    bucket/pilot/slot reduction chain (three dependent multiplies and a pilot
+        //    load) is replaced by one mask, and the probe is a single random 16 B load
+        //    in the common case.
+        #[cfg(feature = "bbt-flat-vocab")]
+        let (mphf, flat_mask, n_slots) = {
+            // `BBT_FLAT_VOCAB_SLOTS` overrides the slab size (rounded up to a power of
+            // two) for layout sweeps, the same role `BBT_WORD_CACHE_SLOTS` plays for the
+            // word cache. Default: at most half full, so the average probe chain stays
+            // near 1.5 slots.
+            let override_slots: usize = std::env::var("BBT_FLAT_VOCAB_SLOTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let cap = if override_slots > 0 {
+                override_slots.next_power_of_two()
+            } else {
+                (2 * n).next_power_of_two().max(2)
+            };
+            (Mphf::new(&[], PtrHashParams::default_fast()), cap - 1, cap)
+        };
+        #[cfg(not(feature = "bbt-flat-vocab"))]
+        let (mphf, flat_mask, n_slots) = {
+            let params = PtrHashParams::default_fast();
+            let mphf = Mphf::new(&unique_entries.into_keys().collect::<Vec<u64>>(), params);
+            // FastPtrHash is non-minimal: `index()` may return a slot up to `max_index()` (>= n),
+            // so `entries` must be sized to cover the whole slot range.
+            let n_slots = mphf.max_index();
+            (mphf, 0, n_slots)
+        };
 
         // 4. Place each token at its MPHF slot; build the slab and the id->slot reverse table.
         let total: usize = tokens.iter().map(|(s, _)| s.len()).sum();
@@ -317,6 +349,19 @@ impl BucketVocabStore {
                 "token id {id} needs bit 31, which holds FOLD_BIT"
             );
             let (key, hash) = key_and_hash(s.as_slice());
+            #[cfg(feature = "bbt-flat-vocab")]
+            let slot = {
+                // Linear probe from the hash's low bits. A duplicate (same key) lands on
+                // its first slot, where the assignment below overwrites the id — the
+                // "latest occurrence wins" semantics the MPHF layout had for free (same
+                // hash, same slot).
+                let mut i = hash as usize & flat_mask;
+                while entries[i].key != key && entries[i].key != VACANT_KEY {
+                    i = (i + 1) & flat_mask;
+                }
+                i
+            };
+            #[cfg(not(feature = "bbt-flat-vocab"))]
             let slot = mphf.index(&hash);
             entries[slot] = Entry { key, id: *id };
             spans[slot] = Span {
@@ -329,6 +374,7 @@ impl BucketVocabStore {
 
         Ok(Self {
             mphf,
+            flat_mask,
             bytes: bytes.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
             spans: spans.into_boxed_slice(),
@@ -342,11 +388,44 @@ impl BucketVocabStore {
         let empty: [u64; 0] = [];
         Self {
             mphf: Mphf::new(&empty, PtrHashParams::default_fast()),
+            flat_mask: 0,
             bytes: Box::new([]),
             entries: Box::new([]),
             spans: Box::new([]),
             id_to_slot: Box::new([]),
             n: 0,
+        }
+    }
+
+    /// Resolve `(key, hash)` to the slab entry whose key matches, or `None` when the word
+    /// is not in the vocabulary. Both layouts verify on the full 64-bit key — the flat
+    /// layout walks the probe chain until a key matches or a vacant slot ends the walk;
+    /// the MPHF layout indexes once and compares.
+    #[inline(always)]
+    fn probe_entry(&self, key: u64, hash: u64) -> Option<Entry> {
+        #[cfg(feature = "bbt-flat-vocab")]
+        {
+            if self.flat_mask != 0 {
+                let mut i = hash as usize & self.flat_mask;
+                loop {
+                    let e = self.entries[i];
+                    if e.key == key {
+                        return Some(e);
+                    }
+                    if e.key == VACANT_KEY {
+                        return None;
+                    }
+                    i = (i + 1) & self.flat_mask;
+                }
+            }
+            // Only the empty store (`new()`) reaches here: its `entries` is empty and the
+            // callers above bail before probing.
+            None
+        }
+        #[cfg(not(feature = "bbt-flat-vocab"))]
+        {
+            let e = self.entries[self.mphf.index(&hash)];
+            (e.key == key).then_some(e)
         }
     }
 
@@ -361,12 +440,8 @@ impl BucketVocabStore {
             return None;
         }
         let (key, hash) = key_and_hash(q);
-        let slot = self.mphf.index(&hash);
-        let e = self.entries[slot];
-        if e.key != key {
-            return None;
-        }
-        Some(e.id & VOCAB_ID_MASK)
+        self.probe_entry(key, hash)
+            .map(|e| e.id & VOCAB_ID_MASK)
     }
 
     #[inline]
@@ -374,10 +449,9 @@ impl BucketVocabStore {
         if self.entries.is_empty() {
             return None;
         }
-        let slot = self.mphf.index(&hash);
-        let e = self.entries[slot];
         // Same check as `get_bytes`, on the key the caller already has.
-        (e.key == key).then_some((e.id & VOCAB_ID_MASK, e.id & FOLD_BIT != 0))
+        self.probe_entry(key, hash)
+            .map(|e| (e.id & VOCAB_ID_MASK, e.id & FOLD_BIT != 0))
     }
 
     /// Records that this token folds to itself. Called once per entry at load, after the proof.
@@ -733,15 +807,23 @@ mod tests {
         // half of `mix(key)` -- or this test stops testing anything.
         let (qkey, qhash) = key_and_hash(query);
         let (_, thash) = key_and_hash(b"tokeniz");
-        let slot = vocab.mphf.index(&qhash);
-        assert_eq!(vocab.mphf.index(&thash), slot);
+        #[cfg(not(feature = "bbt-flat-vocab"))]
+        {
+            // MPHF-layout fixture checks: the forged query and the token land on the same
+            // slot, and the forged query carries the same length. The flat layout has no
+            // slots to collide on -- key comparison is the only verifier there -- so the
+            // fixture's slot properties are meaningless under it; the rejection asserts
+            // below still apply.
+            let slot = vocab.mphf.index(&qhash);
+            assert_eq!(vocab.mphf.index(&thash), slot);
+            // Same length as the token it collides with, so a length check does not save us either.
+            assert_eq!(query.len(), vocab.spans[slot].len as usize);
+        }
         assert_eq!(
             (thash >> 32) as u32,
             (qhash >> 32) as u32,
             "fixture no longer collides on the 32-bit digest: regenerating it needs unmix"
         );
-        // Same length as the token it collides with, so a length check does not save us either.
-        assert_eq!(query.len(), vocab.spans[slot].len as usize);
 
         assert_eq!(vocab.get_bytes(query), None);
         assert_eq!(vocab.get_keyed_foldable(qkey, qhash), None);
@@ -836,6 +918,7 @@ mod tests {
             };
             forged += 1;
             assert_ne!(short, *t);
+            #[cfg(not(feature = "bbt-flat-vocab"))]
             assert_eq!(
                 vocab.mphf.index(&key_and_hash(&short).1),
                 vocab.mphf.index(&hash)
@@ -851,5 +934,61 @@ mod tests {
             forged > 5,
             "only {forged} aliases derived: the fixture stopped exercising the bug"
         );
+    }
+
+    /// BBT milestone 8: the flat open-addressing layout answers every query the MPHF
+    /// layout answers, identically. Build the same token set, then walk it: every token
+    /// resolves to its own id through both entry points, every non-token misses, and a
+    /// duplicate resolves to the latest id (the "latest occurrence wins" the MPHF layout
+    /// gave for free via same-hash-same-slot).
+    #[cfg(feature = "bbt-flat-vocab")]
+    #[test]
+    fn flat_layout_agrees_with_the_mphpf_contract() {
+        let mut tokens: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut x = 0xfeed_face_dead_beefu64;
+        for id in 0..20_000u32 {
+            x = splitmix64(x);
+            let len = 1 + (x % 12) as usize;
+            let mut y = splitmix64(id as u64 ^ 0x51);
+            let mut t = Vec::with_capacity(len);
+            for _ in 0..len {
+                y = splitmix64(y);
+                t.push(b'a' + (y % 26) as u8);
+            }
+            tokens.push((t, id));
+        }
+        // A duplicate of an existing token, with a later id: latest wins.
+        tokens.push((tokens[7].0.clone(), 99_999));
+        let vocab = BucketVocabStore::build(tokens.clone()).unwrap();
+
+        // "Latest occurrence wins" for duplicates (the warning the build prints): the
+        // expectation is a latest-wins map, not the input order.
+        let mut expected: std::collections::HashMap<Vec<u8>, u32> =
+            std::collections::HashMap::new();
+        for (word, id) in &tokens {
+            expected.insert(word.clone(), *id);
+        }
+        for (word, _) in &tokens {
+            let expect = expected[word];
+            assert_eq!(vocab.get_bytes(word), Some(expect), "{word:?}");
+            let (key, hash) = key_and_hash(word);
+            let (got_id, _foldable) = vocab.get_keyed_foldable(key, hash).unwrap();
+            assert_eq!(got_id, expect, "{word:?}");
+        }
+        // Non-tokens miss: random long words and short words not in the set.
+        let mut y = splitmix64(12345);
+        for _ in 0..5_000 {
+            y = splitmix64(y);
+            let len = 13 + (y % 20) as usize;
+            let mut t = Vec::new();
+            for _ in 0..len {
+                y = splitmix64(y);
+                t.push(b'A' + (y % 26) as u8);
+            }
+            assert_eq!(vocab.get_bytes(&t), None, "{t:?} must miss");
+        }
+        // The footprint reports the flat slab.
+        let fp = vocab.footprint();
+        assert!(fp.n_slots.is_power_of_two() && fp.n_slots >= 2 * tokens.len());
     }
 }
