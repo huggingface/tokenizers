@@ -203,6 +203,13 @@ impl BPE {
         if matches!(&dropout, Some(dropout) if *dropout > 0.0) {
             return Err("BPE models with dropout not supported yet".into());
         }
+        // BBT milestone 7 experiments sweep the word-cache size with `BBT_WORD_CACHE_SLOTS`
+        // (unset: the config's own value stands, so a normal build is untouched). The read happens
+        // once per model load; nothing on the encode path sees it.
+        let cache_capacity = std::env::var("BBT_WORD_CACHE_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(cache_capacity);
         // A capacity of zero means "no cache"; anything else sizes the per-scratch table.
         let cache_capacity = Some(cache_capacity).filter(|&c| c > 0);
         let prefix = continuing_subword_prefix.unwrap_or_default();
