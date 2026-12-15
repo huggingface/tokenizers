@@ -733,30 +733,58 @@ pub(crate) fn emit(starts: &[u64], fake: &[u64], nblk: usize, n: usize, out: &mu
 }
 
 /// The no-`fake` emit: every GPT-family grammar passes `&[]`, so the per-token fake test (a load,
-/// a shift and a branch on every token) is dead weight — this is that path without it, with the
-/// block base hoisted out of the token loop. Same spans, same order, one less dependent op per
-/// token on the ~3.9 cycles/token the generic walk measured at.
+/// a shift and a branch on every token) is dead weight — this is that path without it. Two more
+/// things come off the hot loop: the first set bit is peeled off (it opens the first token and
+/// closes nothing), so every remaining token is just `(prev, pos)` — no "is there an open token"
+/// test at all — and the spans go through a pointer cursor, because the slice form forces a
+/// bounds check on every token that the callers' `out.len() >= ntext + 1` contract already
+/// guarantees away. Same spans, same order.
 fn emit_plain(starts: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
+    // SAFETY (all `dst.add(w).write` below): every caller allocates `out` with at least
+    // `ntext + 1` spans and emitted spans are non-empty, non-overlapping and inside `[0, n]`,
+    // so at most `n` are written — always within the allocation. `w` never exceeds the token
+    // count, which is bounded by `n`.
+    let dst = out.as_mut_ptr();
     let mut w = 0usize;
-    let mut open = u32::MAX;
-    for (bi, &word) in starts.iter().enumerate().take(nblk) {
+    // Peel the first set bit: it opens the first token, closes nothing.
+    let (mut bi, mut open) = (0usize, u32::MAX);
+    while bi < nblk {
+        let m = starts[bi];
+        if m != 0 {
+            open = (bi * 64 + m.trailing_zeros() as usize) as u32;
+            break;
+        }
+        bi += 1;
+    }
+    if open == u32::MAX {
+        return 0; // empty bitmap: no tokens
+    }
+    // Rest of the first word, then every later word: each bit closes the previous token.
+    let mut m = starts[bi] & (starts[bi] - 1);
+    let base = (bi * 64) as u32;
+    while m != 0 {
+        let pos = base + m.trailing_zeros();
+        // SAFETY: see above.
+        unsafe { dst.add(w).write(Span::new(open, pos)) };
+        w += 1;
+        open = pos;
+        m &= m - 1;
+    }
+    for bi in (bi + 1)..nblk {
         let base = (bi * 64) as u32;
-        let mut m = word;
+        let mut m = starts[bi];
         while m != 0 {
             let pos = base + m.trailing_zeros();
-            if open != u32::MAX {
-                out[w] = Span::new(open, pos);
-                w += 1;
-            }
+            // SAFETY: see above.
+            unsafe { dst.add(w).write(Span::new(open, pos)) };
+            w += 1;
             open = pos;
             m &= m - 1;
         }
     }
-    if open != u32::MAX {
-        out[w] = Span::new(open, n as u32);
-        w += 1;
-    }
-    w
+    // SAFETY: see above.
+    unsafe { dst.add(w).write(Span::new(open, n as u32)) };
+    w + 1
 }
 
 /// Byte length of the contraction at `i` (2 or 3), or 0. `ci` picks cl100k/o200k's `(?i:)` form
