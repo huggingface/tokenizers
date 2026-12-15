@@ -224,9 +224,12 @@ Rule for the whole track: every unsafe addition ships with (a) a safety comment,
    driver landed and parity-tested; interleaving measured slower (ILP hypothesis
    refuted), speculative build +8-9% kept; single cursor stays the default)*
 7. **Multi-level pretoken cache** — L1 residue index behind the existing probe
-   interface, bit-identity tests. *(the L0 "most-frequent" tier was built to spec
-   and reverted: 72.4% hit rate, 4.0-cycle hit path, but -8% end-to-end — see
-   `BBT-M6-REPORT.md`; the residue-index miss-count lever is still open)*
+   interface, bit-identity tests. *(resolved — `BBT-M7-REPORT.md`: the L0 "most-frequent"
+   tier was built to spec and reverted (milestone 6); the misses turned out to be ~54%
+   evicted repeats, not distinct words, and the spec's 100K–1M-entry sizing landed as the
+   existing Swiss table at 1M slots (+49% 1t warm); the residue-indexed compact tier was
+   built and measured to lose every regime, and was reverted — retention quality and
+   coverage dominate footprint and probe shape on this path)*
 8. **SIMD/NEON tuning + prefetch/NT hints + P-core pinning** — profiled, gated.
 9. **Integration + exact-match suite** vs reference on both fixtures, warm/cold.
 10. **Bandwidth measurement + tuning** toward the ≥40%-of-peak target; roofline
