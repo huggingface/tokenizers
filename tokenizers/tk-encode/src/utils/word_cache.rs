@@ -367,6 +367,40 @@ impl WordCacheSeed {
     }
 }
 
+/// Tiny 4 KB (32K-bit) first-sighting filter for long CJK spans (>15 bytes).
+/// Fresh running CJK text produces unique multi-char runs that never repeat; skipping
+/// `LongCache` probe/insert until the second sighting avoids DRAM misses and arena churn
+/// on fresh text while keeping full caching on repeated/warm text.
+#[derive(Clone)]
+struct SeenLong {
+    bits: Box<[u64; 512]>, // 4 KB = 32,768 bits, L1-resident
+}
+
+impl SeenLong {
+    fn new() -> Self {
+        Self {
+            bits: Box::new([0u64; 512]),
+        }
+    }
+
+    #[inline(always)]
+    fn saw(&mut self, hash: u64) -> bool {
+        let bit = (hash as usize) & 32_767;
+        let w = &mut self.bits[bit >> 6];
+        let mask = 1u64 << (bit & 63);
+        let seen = (*w & mask) != 0;
+        *w |= mask;
+        seen
+    }
+}
+
+/// True when a >15-byte span starts with a CJK/Kana/Hangul lead byte (`0xE3..=0xED`):
+/// in fresh text these long runs are almost always unique, so we gate `LongCache` on 2nd sighting.
+#[inline(always)]
+pub fn is_long_cjk_lead(b0: u8) -> bool {
+    (0xE3..=0xED).contains(&b0)
+}
+
 /// Per-scratch word cache mapping pretoken bytes to token ids.
 pub struct WordCache {
     slots: Box<[WordCacheSlot]>,
@@ -375,6 +409,7 @@ pub struct WordCache {
     max_cap: usize,
     spill: Vec<u32>,
     long: LongCache,
+    seen_long: SeenLong,
     seeded: bool,
 }
 
@@ -396,6 +431,7 @@ impl WordCache {
             max_cap,
             spill: Vec::new(),
             long: LongCache::new(),
+            seen_long: SeenLong::new(),
             seeded: false,
         }
     }
@@ -410,8 +446,14 @@ impl WordCache {
             max_cap,
             spill: Vec::new(),
             long: LongCache::new(),
+            seen_long: SeenLong::new(),
             seeded: true,
         }
+    }
+
+    #[inline(always)]
+    pub fn saw_long(&mut self, hash: u64) -> bool {
+        self.seen_long.saw(hash)
     }
 
     #[inline(always)]

@@ -68,6 +68,9 @@ pub(crate) struct BpeTables {
     /// hit is two.
     pub top_index: Box<[u16]>,
     pub top_values: Box<[u64]>,
+    /// Direct-indexed 256x256 byte-pair initial merge table for byte-level models (512 KB).
+    /// Empty for non-byte-level models.
+    pub pair_initial: Box<[u64]>,
     pub fold: SparseFold, // codepoint in vocab to internal id, sparse: see SparseFold
     pub char_atoms: CharAtoms, // context-guarded multi-byte atoms + bigram cut filter
     pub byte_internal: [u32; 256], // byte -> internal id, for characters that do not fold
@@ -222,6 +225,34 @@ impl BpeTables {
         let top_index = top_index.into_boxed_slice();
         let top_values = top_values.into_boxed_slice();
         let pair_table = MphfMap::build(keys, values);
+        let pair_initial = if byte_level {
+            let mut pi = vec![u64::MAX; 256 * 256];
+            for b0 in 0..256usize {
+                let ia = byte_internal[b0];
+                if ia == NO_SYMBOL {
+                    continue;
+                }
+                for b1 in 0..256usize {
+                    let ib = byte_internal[b1];
+                    if ib == NO_SYMBOL {
+                        continue;
+                    }
+                    pi[(b0 << 8) | b1] = if (ia | ib) < 512 {
+                        let slot = top_index[((ia << 9) | ib) as usize];
+                        if slot == u16::MAX {
+                            u64::MAX
+                        } else {
+                            top_values[slot as usize]
+                        }
+                    } else {
+                        pair_table.get(((ia as u64) << 32) | ib as u64)
+                    };
+                }
+            }
+            pi.into_boxed_slice()
+        } else {
+            Box::new([])
+        };
         info!(
             "bpe tables: {base} alphabet + {} products (unique merges), {} merge in the dense grid, {dropped} merges dropped, {unsafe_merges} merges unsafe to batch",
             products.len(),
@@ -233,6 +264,7 @@ impl BpeTables {
                 pair_table,
                 top_index,
                 top_values,
+                pair_initial,
                 fold,
                 char_atoms,
                 byte_internal,

@@ -103,10 +103,84 @@
 //! The merge is safe to batch merge only if the produced id (merged symbol) does not take part in other merges with lower rank (higher priority).
 //! This is enforced when building the lookup table and encoded in the `SAFE` bit.
 //!
-use crate::models::bpe::tables::{BpeTables, ID_MASK, SAFE_MASK};
+use crate::models::bpe::tables::{BpeTables, ID_MASK, NO_SYMBOL, SAFE_MASK};
 use std::cmp;
 
 const NOT_LEGAL: u64 = u64::MAX;
+
+/// Fast stack linked-array merger for short byte-level ASCII words (<= N bytes, no affixes):
+/// initializes `vals` via direct 1-load `tables.pair_initial`, then merges by scanning `vals`
+/// and refreshing only the 2 modified neighbors (vs full-word re-sweeps in `merge_multipass`).
+#[inline(always)]
+pub(super) fn merge_small_bytes<const N: usize>(
+    tables: &BpeTables,
+    bytes: &[u8],
+    symbols_out: &mut Vec<u32>,
+) -> bool {
+    let n = bytes.len();
+    debug_assert!(n > 0 && n <= N);
+    let mut ids = [0u32; N];
+    for (i, &b) in bytes.iter().enumerate() {
+        let sym = tables.byte_internal[b as usize];
+        if sym == NO_SYMBOL {
+            return false;
+        }
+        ids[i] = sym;
+    }
+    if n == 1 {
+        symbols_out.clear();
+        symbols_out.push(ids[0]);
+        return true;
+    }
+    let pi = &tables.pair_initial;
+    let mut vals = [NOT_LEGAL; N];
+    let mut next = [0u8; N];
+    let mut prev = [0u8; N];
+    for i in 0..n {
+        next[i] = (i + 1) as u8;
+        prev[i] = (i as u8).wrapping_sub(1);
+    }
+    for i in 0..n - 1 {
+        // SAFETY: `(bytes[i] << 8) | bytes[i + 1] < 65536 == pi.len()`.
+        vals[i] = unsafe { *pi.get_unchecked(((bytes[i] as usize) << 8) | bytes[i + 1] as usize) };
+    }
+    loop {
+        let mut best = NOT_LEGAL;
+        let mut i = 0usize;
+        for (j, &v) in vals[..n - 1].iter().enumerate() {
+            if v < best {
+                best = v;
+                i = j;
+            }
+        }
+        if best == NOT_LEGAL {
+            break;
+        }
+        let product = (best & ID_MASK) as u32;
+        let dead = next[i] as usize;
+        let new_right = next[dead] as usize;
+        let left = prev[i] as usize;
+        ids[i] = product;
+        next[i] = new_right as u8;
+        vals[dead] = NOT_LEGAL;
+        vals[i] = if new_right < n {
+            prev[new_right] = i as u8;
+            tables.get_value(&product, &ids[new_right])
+        } else {
+            NOT_LEGAL
+        };
+        if left < n {
+            vals[left] = tables.get_value(&ids[left], &product);
+        }
+    }
+    symbols_out.clear();
+    let mut cur = 0usize;
+    while cur < n {
+        symbols_out.push(ids[cur]);
+        cur = next[cur] as usize;
+    }
+    true
+}
 
 /// Iteratively merges a word in place until it has no legal merge left
 pub(super) fn merge_multipass(tables: &BpeTables, symbols: &mut Vec<u32>, mut target_merge: u64) {

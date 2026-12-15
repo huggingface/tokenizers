@@ -8,7 +8,7 @@ use crate::models::bpe::At;
 use crate::models::bpe::char_atoms::merge_with_atoms;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
-use crate::models::bpe::merge_multipass::merge_multipass;
+use crate::models::bpe::merge_multipass::{merge_multipass, merge_small_bytes};
 use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
@@ -16,7 +16,7 @@ use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::word_cache::{
     LONG_KEY, Lookup, MAX_INLINE_IDS, MAX_INLINE_KEY_BYTES, WordCache, WordCacheSeed, hash_key,
-    hash_long, pack_key_at, prefetch_l1,
+    hash_long, is_long_cjk_lead, pack_key_at, prefetch_l1,
 };
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash};
 
@@ -67,6 +67,8 @@ pub struct BPE {
     pub(super) cache_capacity: Option<usize>,
     /// Lazily-built pretoken cache seed holding every foldable 1..=15-byte UTF-8 vocab word.
     pub(super) cache_seed: OnceLock<Option<WordCacheSeed>>,
+    /// Maximum byte length of any foldable entry in `vocab` (lets long misses skip the MPHF).
+    pub(super) max_foldable_len: usize,
 }
 
 // A `BPE` holds exactly one `Atoms`, so `Chars`' 1 KB byte-fallback table costs nothing.
@@ -200,6 +202,21 @@ impl BPE {
         queue_scratch: &mut QueueScratch,
     ) {
         let bytes = sequence.as_bytes();
+        // Fast path for byte-level short ASCII words (no affixes): direct byte-pair table
+        // + stack linked-array merger.
+        if self.affixes.is_none()
+            && !self.tables.pair_initial.is_empty()
+            && bytes.len() <= 32
+            && bytes.iter().all(|&b| b < 0x80)
+        {
+            if bytes.len() <= 16 {
+                if merge_small_bytes::<16>(&self.tables, bytes, symbols) {
+                    return;
+                }
+            } else if merge_small_bytes::<32>(&self.tables, bytes, symbols) {
+                return;
+            }
+        }
         // For non-ASCII byte-level pretokens (CJK/Kana/Hangul/dense BMP blocks), pre-form
         // context-guarded multi-byte atoms and cut at unjoinable char bigrams.
         if self.affixes.is_none()
@@ -258,6 +275,9 @@ impl SpanChunk {
             let hash = hash_key(key);
             cache.prefetch_short_l2(hash);
             (key, hash)
+        } else if is_long_cjk_lead(sb[start]) {
+            // Defer hashing/prefetching long CJK runs until second sighting in `process_pending_slow`.
+            (LONG_KEY, 0)
         } else {
             let hash = hash_long(&sb[start..end]);
             cache.prefetch_long(hash);
@@ -463,12 +483,38 @@ impl BPE {
         output: &mut Vec<Token>,
     ) {
         if key == LONG_KEY {
-            if let Some(ids) = cache.get_long(text.as_bytes(), hash) {
+            let bytes = text.as_bytes();
+            let h = if hash == 0 {
+                // Long CJK run: compute hash once and gate `LongCache` on 2nd sighting
+                // so fresh unique CJK spans never touch `LongCache` or allocate arena memory.
+                let h = hash_long(bytes);
+                if !cache.saw_long(h) {
+                    if bytes.len() <= self.max_foldable_len
+                        && let Some(id) = self.fold_id_bytes(bytes)
+                    {
+                        output.push(Token::from(id));
+                    } else {
+                        self.merge_word(text, symbols, queue);
+                        output.extend(
+                            symbols
+                                .iter()
+                                .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+                        );
+                    }
+                    return;
+                }
+                h
+            } else {
+                hash
+            };
+            if let Some(ids) = cache.get_long(bytes, h) {
                 output.extend(ids.iter().copied().map(Token::from));
                 return;
             }
             let start = output.len();
-            if let Some(id) = self.fold_id_bytes(text.as_bytes()) {
+            if bytes.len() <= self.max_foldable_len
+                && let Some(id) = self.fold_id_bytes(bytes)
+            {
                 output.push(Token::from(id));
             } else {
                 self.merge_word(text, symbols, queue);
@@ -478,7 +524,7 @@ impl BPE {
                         .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
                 );
             }
-            cache.insert_long(text.as_bytes(), hash, Token::cast_slice(&output[start..]));
+            cache.insert_long(bytes, h, Token::cast_slice(&output[start..]));
             return;
         }
 
