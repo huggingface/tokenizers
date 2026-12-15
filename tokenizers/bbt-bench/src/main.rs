@@ -13,7 +13,7 @@
 
 use std::time::Instant;
 
-use tk_encode::pipeline::{EncodeOptions, Encoding, Tokenizer};
+use tk_encode::pipeline::{EncodeOptions, Encoding, Model, Tokenizer};
 
 /// What a run measures: the full pipeline, the pretokenizer alone (classify + grammar),
 /// or the classify pass alone. Milestone 6+ tooling.
@@ -333,6 +333,24 @@ fn main() {
     println!();
 
     let options = EncodeOptions::no_specials();
+
+    // BBT milestone 8: report the vocabulary store's layout once per run, so the fold-probe
+    // lever's footprint trade is visible next to the throughput numbers.
+    if let Model::BPE(bpe) = tokenizer.get_model() {
+        let fp = bpe.vocab_footprint();
+        let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+        println!(
+            "vocab store : n={} slots={} entries={:.2} MiB bytes={:.2} MiB spans={:.2} MiB \
+             id_to_slot={:.2} MiB total={:.2} MiB",
+            fp.n,
+            fp.n_slots,
+            mib(fp.entries_bytes),
+            mib(fp.bytes_slab),
+            mib(fp.spans_bytes),
+            mib(fp.id_to_slot_bytes),
+            mib(fp.total_bytes())
+        );
+    }
 
     // 3. Warm-up pass: page cache, branch predictors, cache tables all warm.
     let t0 = Instant::now();

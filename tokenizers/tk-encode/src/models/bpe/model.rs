@@ -130,6 +130,12 @@ impl BPE {
         self.vocab.len()
     }
 
+    /// The vocabulary store's memory layout, for BBT profiling (BBT milestone 8: the
+    /// fold-probe/vocab-layout lever). Public so the bench harness can report it.
+    pub fn vocab_footprint(&self) -> crate::vocab::VocabFootprint {
+        self.vocab.footprint()
+    }
+
     /// One bit per vocabulary id: can a pretoken equal to this entry be emitted as this entry,
     /// without running the merge loop?
     ///

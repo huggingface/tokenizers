@@ -426,6 +426,21 @@ impl BucketVocabStore {
         self.id_to_slot.len()
     }
 
+    /// The store's memory footprint, structure by structure, for BBT profiling: which layout
+    /// decision costs how many bytes. The fold probe's hot set is `entries_bytes` plus the
+    /// MPHF's internal pilots (~`n / lambda * 4` bytes, `lambda = 3.0` for the `default_fast`
+    /// build params); the rest is decode-path-only and never touched by `get_keyed_foldable`.
+    pub fn footprint(&self) -> VocabFootprint {
+        VocabFootprint {
+            n: self.n,
+            n_slots: self.entries.len(),
+            entries_bytes: self.entries.len() * size_of::<Entry>(),
+            bytes_slab: self.bytes.len(),
+            spans_bytes: self.spans.len() * size_of::<Span>(),
+            id_to_slot_bytes: self.id_to_slot.len() * size_of::<u32>(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
@@ -460,6 +475,32 @@ impl BucketVocabStore {
             .map(|e| e.id & VOCAB_ID_MASK)
             .filter_map(|id| self.id_to_token_bytes(id).map(|token| (token.to_vec(), id)))
             .collect()
+    }
+}
+
+/// One structure's byte counts of a [`BucketVocabStore`]; see [`BucketVocabStore::footprint`].
+/// Public so the bench harness can report a real config's layout without the store itself
+/// leaving the crate.
+#[derive(Clone, Copy, Debug)]
+pub struct VocabFootprint {
+    /// Real token count.
+    pub n: usize,
+    /// Slots in the entries slab: the MPHF's non-minimal slot range (`>= n`).
+    pub n_slots: usize,
+    /// `entries` slab bytes — the fold probe's single random-access target.
+    pub entries_bytes: usize,
+    /// Concatenated token bytes slab (decode path only).
+    pub bytes_slab: usize,
+    /// Per-slot span table (decode path only).
+    pub spans_bytes: usize,
+    /// id -> slot reverse table (decode path only).
+    pub id_to_slot_bytes: usize,
+}
+
+impl VocabFootprint {
+    /// Every structure's bytes summed.
+    pub fn total_bytes(&self) -> usize {
+        self.entries_bytes + self.bytes_slab + self.spans_bytes + self.id_to_slot_bytes
     }
 }
 
