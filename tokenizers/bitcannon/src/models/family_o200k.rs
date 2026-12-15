@@ -227,8 +227,10 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
 
     blocks(
         ntext,
+        tags,
         &mut *starts,
         None,
+        CODE_CONT,
         CODE_CONT,
         |base, len, seed| cls::<AUX, HAN>(text, tags, base, len, seed),
         |x, starts| {

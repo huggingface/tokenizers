@@ -127,16 +127,28 @@ pub(crate) fn will(v: u64) -> bool {
 /// and the starts assembly, plus the fill seed. A grammar supplies its atom table, its plane decode
 /// and its rules; nothing else. `rule` also gets `starts` because one rule (deepseek's `anl`) retracts a
 /// start it committed in an earlier block.
+///
+/// The lookahead block is built **speculatively**: the fill seed reaches only the continuation
+/// lanes at a block's head — i.e. only a char straddling the edge — so the build carries no
+/// dependence on the previous block's seed and can issue as soon as the iteration starts. A block
+/// that opens with a continuation byte is the one case where the guess leaked into the streams, and
+/// it is rebuilt with the real seed (`tags[nb] == CONT` is exactly that test: a straddling char,
+/// code seed or deepseek's CJK aux seed alike, always puts a continuation byte at the head). This
+/// is what breaks the build→seed→build serial chain that kept build, rule and emit from
+/// overlapping across iterations.
 #[inline]
 pub(crate) fn blocks<C, S, B, R>(
     ntext: usize,
+    tags: &[u8],
     starts: &mut [u64],
     mut flag: Option<&mut [u64]>,
     seed0: S,
+    guess: S,
     mut build: B,
     mut rule: R,
 ) where
     C: Streams,
+    S: Copy,
     B: FnMut(usize, usize, S) -> (C, S),
     R: FnMut(&Ctx<C>, &mut [u64]) -> Out,
 {
@@ -157,9 +169,18 @@ pub(crate) fn blocks<C, S, B, R>(
         let nx = if last_blk {
             C::default()
         } else {
-            let (c, s) = build(base + 64, blen(bi + 1), seed);
-            seed = s;
-            c
+            let nb = base + 64;
+            let real = seed;
+            let (c, s2) = build(nb, blen(bi + 1), guess);
+            // `last_code` (and deepseek's `last_cjk`) are seed-independent, so `s2` is the true
+            // next seed whether or not the repair below fires.
+            seed = s2;
+            if tags[nb] == CONT {
+                // a char straddles the edge: the guess leaked into the head lanes — rebuild.
+                build(nb, blen(bi + 1), real).0
+            } else {
+                c
+            }
         };
         let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
         let eof = if last_blk { 1u64 << (len - 1) } else { 0 };
@@ -683,6 +704,9 @@ fn digit_groups(
 /// the class-run family expresses a *dropped* run: it is a boundary, not a token. Pass `&[]` when
 /// every start is a real one.
 pub(crate) fn emit(starts: &[u64], fake: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
+    if fake.is_empty() {
+        return emit_plain(starts, nblk, n, out);
+    }
     let (mut w, mut open) = (0usize, u32::MAX);
     for (bi, &word) in starts.iter().enumerate().take(nblk) {
         let mut m = word;
@@ -698,6 +722,33 @@ pub(crate) fn emit(starts: &[u64], fake: &[u64], nblk: usize, n: usize, out: &mu
             } else {
                 pos
             };
+            m &= m - 1;
+        }
+    }
+    if open != u32::MAX {
+        out[w] = Span::new(open, n as u32);
+        w += 1;
+    }
+    w
+}
+
+/// The no-`fake` emit: every GPT-family grammar passes `&[]`, so the per-token fake test (a load,
+/// a shift and a branch on every token) is dead weight — this is that path without it, with the
+/// block base hoisted out of the token loop. Same spans, same order, one less dependent op per
+/// token on the ~3.9 cycles/token the generic walk measured at.
+fn emit_plain(starts: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
+    let mut w = 0usize;
+    let mut open = u32::MAX;
+    for (bi, &word) in starts.iter().enumerate().take(nblk) {
+        let base = (bi * 64) as u32;
+        let mut m = word;
+        while m != 0 {
+            let pos = base + m.trailing_zeros();
+            if open != u32::MAX {
+                out[w] = Span::new(open, pos);
+                w += 1;
+            }
+            open = pos;
             m &= m - 1;
         }
     }

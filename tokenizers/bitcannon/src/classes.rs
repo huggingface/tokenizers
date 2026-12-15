@@ -81,8 +81,10 @@ pub fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
     let l = lut::<DROP, ISOLATE, KEEP_A>();
     blocks(
         ntext,
+        tags,
         &mut *starts,
         Some(fake),
+        CODE_CONT,
         CODE_CONT,
         |base, len, seed| cls(text, tags, base, len, &l, seed),
         |x, _| {

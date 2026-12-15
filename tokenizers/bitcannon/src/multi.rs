@@ -110,6 +110,10 @@ mod tests {
         let mut out = vec![Span::default(); n + 1];
 
         let reps = 5;
+        // Warm-up rep, unmeasured: touches every buffer (the spans buffer alone is 8x the
+        // corpus) so the measured reps do not carry first-touch page faults.
+        classify(&text, &mut tags);
+        crate::bitcannon_qwen4(&text, &tags, &mut starts, &mut flags, &mut out);
         let mut t_cls = std::time::Duration::ZERO;
         let mut t_full = std::time::Duration::ZERO;
         let mut t_build = std::time::Duration::ZERO;
@@ -129,8 +133,10 @@ mod tests {
             let t0 = Instant::now();
             crate::blocks(
                 n,
+                &tags,
                 &mut starts[..],
                 None,
+                crate::CODE_CONT,
                 crate::CODE_CONT,
                 |base, len, seed| crate::models::cl100k::cls_qwen4(&text, &tags, base, len, seed),
                 |_, _| crate::Out { st: 0, patch: 0, flag: 0 },

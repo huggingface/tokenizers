@@ -126,8 +126,10 @@ pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mu
 
     blocks(
         ntext,
+        tags,
         &mut *starts,
         None,
+        (CODE_CONT, false),
         (CODE_CONT, false),
         |base, len, (code, cjk_in)| {
             let (c, last, last_cjk) = cls(text, tags, base, len, code, cjk_in);

@@ -74,8 +74,10 @@ fn cl100k(
     let mut carry = (0u64, 0u64);
     blocks(
         ntext,
+        tags,
         &mut *starts,
         None,
+        CODE_CONT,
         CODE_CONT,
         |base, len, seed| cls_fn(text, tags, base, len, seed),
         |x, starts| {

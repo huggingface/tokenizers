@@ -29,8 +29,10 @@ pub fn bitcannon_byte_level(
     let mut carry = (0u64, 0u64);
     blocks(
         ntext,
+        tags,
         &mut *starts,
         None,
+        CODE_CONT,
         CODE_CONT,
         |base, len, seed| cls(text, tags, base, len, seed),
         |x, _| {
