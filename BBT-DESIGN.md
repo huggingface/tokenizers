@@ -220,9 +220,13 @@ Rule for the whole track: every unsafe addition ships with (a) a safety comment,
    amplifies pair lookups 5x; rewrite landed: 85M → 31.6M lookups/run, +5–9% 1t,
    checksums bit-identical)*
 6. **Pretoken-span extraction with safe split points** — multi-cursor bitcannon,
-   parity-tested.
+   parity-tested. *(done — `BBT-M6-REPORT.md`: safe-split mechanism + interleaved
+   driver landed and parity-tested; interleaving measured slower (ILP hypothesis
+   refuted), speculative build +8-9% kept; single cursor stays the default)*
 7. **Multi-level pretoken cache** — L1 residue index behind the existing probe
-   interface, bit-identity tests.
+   interface, bit-identity tests. *(the L0 "most-frequent" tier was built to spec
+   and reverted: 72.4% hit rate, 4.0-cycle hit path, but -8% end-to-end — see
+   `BBT-M6-REPORT.md`; the residue-index miss-count lever is still open)*
 8. **SIMD/NEON tuning + prefetch/NT hints + P-core pinning** — profiled, gated.
 9. **Integration + exact-match suite** vs reference on both fixtures, warm/cold.
 10. **Bandwidth measurement + tuning** toward the ≥40%-of-peak target; roofline

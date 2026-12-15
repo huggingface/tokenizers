@@ -7,6 +7,7 @@
 //! Usage:
 //!   bbt-bench --tokenizer <tokenizer.json> --corpus <text-file>
 //!             [--threads N] [--chunk-mib N] [--repeat N] [--limit-bytes N]
+//!             [--stage full|pretok|classify] [--cursors N] [--interleaved]
 //!
 //! Corpora live outside the repo (e.g. `~/.cache/bbt-corpus/`); never commit them.
 
@@ -74,7 +75,8 @@ fn parse_args() -> Args {
             "--help" | "-h" => {
                 eprintln!(
                     "bbt-bench --tokenizer <tokenizer.json> --corpus <text-file> \
-                     [--threads N] [--chunk-mib N] [--repeat N] [--limit-bytes N]"
+                     [--threads N] [--chunk-mib N] [--repeat N] [--limit-bytes N] \
+                     [--stage full|pretok|classify] [--cursors N] [--interleaved]"
                 );
                 std::process::exit(0);
             }
