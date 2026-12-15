@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Counter slots, named. Kept as one array so `reset` and `dump` walk a single list.
-pub const NAMES: [&str; 12] = [
+pub const NAMES: [&str; 15] = [
     "pretokens",         // non-empty pretokens presented to the model
     "pretoken_bytes",    // bytes of those pretokens
     "fold_hits",         // pretokens resolved by the single vocab probe, no merge
@@ -24,9 +24,12 @@ pub const NAMES: [&str; 12] = [
     "pair_lookups",      // BpeTables::get_value calls
     "grid_lookups",      // of those, answered by the 512x512 dense grid
     "mphf_lookups",      // of those, answered by the perfect-hash map
+    "cache_ins_le2",     // cache inserts whose encoding is 1-2 ids (inline-fit)
+    "cache_ins_eq3",     // cache inserts whose encoding is exactly 3 ids
+    "cache_ins_gt3",     // cache inserts whose encoding spills (> 3 ids)
 ];
 
-pub static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+pub static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 /// Index constants, so hooks read as named slots rather than magic numbers.
 pub mod idx {
@@ -42,11 +45,14 @@ pub mod idx {
     pub const PAIR_LOOKUPS: usize = 9;
     pub const GRID_LOOKUPS: usize = 10;
     pub const MPHF_LOOKUPS: usize = 11;
+    pub const CACHE_INS_LE2: usize = 12;
+    pub const CACHE_INS_EQ3: usize = 13;
+    pub const CACHE_INS_GT3: usize = 14;
 }
 
 /// Reads every counter and zeroes it, so a caller can bracket a region and print the delta.
-pub fn take() -> [u64; 12] {
-    let mut out = [0u64; 12];
+pub fn take() -> [u64; 15] {
+    let mut out = [0u64; 15];
     for (slot, counter) in out.iter_mut().zip(COUNTS.iter()) {
         *slot = counter.swap(0, Ordering::Relaxed);
     }
@@ -54,13 +60,13 @@ pub fn take() -> [u64; 12] {
 }
 
 /// Prints the counter deltas as one `key=value` line to stderr.
-pub fn report(counts: &[u64; 12]) {
+pub fn report(counts: &[u64; 15]) {
     report_labelled(counts, "bbt-stats");
 }
 
 /// [`report`] with a chosen label, so a harness can print several delta lines
 /// (warm-up vs timed runs) without them reading as one run.
-pub fn report_labelled(counts: &[u64; 12], label: &str) {
+pub fn report_labelled(counts: &[u64; 15], label: &str) {
     let mut line = String::from(label);
     for (name, &value) in NAMES.iter().zip(counts.iter()) {
         line.push_str(&format!(" {name}={value}"));
