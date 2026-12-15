@@ -5,6 +5,7 @@
 use std::sync::OnceLock;
 
 use crate::models::bpe::At;
+use crate::models::bpe::char_atoms::merge_with_atoms;
 use crate::models::bpe::convert::Affixes;
 use crate::models::bpe::merge_hot_cold_queue::{QueueScratch, merge_with_queue};
 use crate::models::bpe::merge_multipass::merge_multipass;
@@ -199,6 +200,15 @@ impl BPE {
         queue_scratch: &mut QueueScratch,
     ) {
         let bytes = sequence.as_bytes();
+        // For non-ASCII byte-level pretokens (CJK/Kana/Hangul/dense BMP blocks), pre-form
+        // context-guarded multi-byte atoms and cut at unjoinable char bigrams.
+        if self.affixes.is_none()
+            && self.tables.char_atoms.pays_off(bytes)
+            && merge_with_atoms(&self.tables, sequence, symbols)
+        {
+            return;
+        }
+
         // Classify on the first content byte, not on the delimiter the pre-tokenizer prepended.
         let gate: u16 = self.byte_to_gate[bytes[content_start(bytes)] as usize];
 

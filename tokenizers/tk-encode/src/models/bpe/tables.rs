@@ -35,6 +35,7 @@
 use ahash::{AHashMap, HashSet};
 use std::cmp;
 
+use crate::models::bpe::char_atoms::CharAtoms;
 use crate::models::bpe::fold::{self, SparseFold};
 use crate::models::bpe::pair_map::MphfMap;
 use crate::models::bpe::{At, MergeMap, Vocab};
@@ -68,6 +69,7 @@ pub(crate) struct BpeTables {
     pub top_index: Box<[u16]>,
     pub top_values: Box<[u64]>,
     pub fold: SparseFold, // codepoint in vocab to internal id, sparse: see SparseFold
+    pub char_atoms: CharAtoms, // context-guarded multi-byte atoms + bigram cut filter
     pub byte_internal: [u32; 256], // byte -> internal id, for characters that do not fold
     /// False when every merge is safe, which lets multipass skip the per-pass SAFE test entirely.
     pub any_unsafe: bool,
@@ -152,6 +154,20 @@ impl BpeTables {
             }
         }
 
+        let char_atoms = if byte_level {
+            CharAtoms::build(
+                vocab,
+                &merges,
+                &internal_id_map,
+                &byte_internal,
+                &min_rank_left,
+                &min_rank_right,
+                &unmap,
+            )
+        } else {
+            CharAtoms::empty()
+        };
+
         let mut top_merges = vec![u64::MAX; 512 * 512];
         let mut values = Vec::new();
         let mut keys = Vec::new();
@@ -218,6 +234,7 @@ impl BpeTables {
                 top_index,
                 top_values,
                 fold,
+                char_atoms,
                 byte_internal,
                 any_unsafe: unsafe_merges > 0,
             },
