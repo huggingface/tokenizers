@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Counter slots, named. Kept as one array so `reset` and `dump` walk a single list.
-pub const NAMES: [&str; 13] = [
+pub const NAMES: [&str; 12] = [
     "pretokens",         // non-empty pretokens presented to the model
     "pretoken_bytes",    // bytes of those pretokens
     "fold_hits",         // pretokens resolved by the single vocab probe, no merge
@@ -24,10 +24,9 @@ pub const NAMES: [&str; 13] = [
     "pair_lookups",      // BpeTables::get_value calls
     "grid_lookups",      // of those, answered by the 512x512 dense grid
     "mphf_lookups",      // of those, answered by the perfect-hash map
-    "l0_hits",           // pretokens answered by the L0 cache, vocab probe skipped (milestone 6)
 ];
 
-pub static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+pub static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// Index constants, so hooks read as named slots rather than magic numbers.
 pub mod idx {
@@ -43,12 +42,11 @@ pub mod idx {
     pub const PAIR_LOOKUPS: usize = 9;
     pub const GRID_LOOKUPS: usize = 10;
     pub const MPHF_LOOKUPS: usize = 11;
-    pub const L0_HITS: usize = 12;
 }
 
 /// Reads every counter and zeroes it, so a caller can bracket a region and print the delta.
-pub fn take() -> [u64; 13] {
-    let mut out = [0u64; 13];
+pub fn take() -> [u64; 12] {
+    let mut out = [0u64; 12];
     for (slot, counter) in out.iter_mut().zip(COUNTS.iter()) {
         *slot = counter.swap(0, Ordering::Relaxed);
     }
@@ -56,7 +54,7 @@ pub fn take() -> [u64; 13] {
 }
 
 /// Prints the counter deltas as one `key=value` line to stderr.
-pub fn report(counts: &[u64; 13]) {
+pub fn report(counts: &[u64; 12]) {
     let mut line = String::from("bbt-stats");
     for (name, &value) in NAMES.iter().zip(counts.iter()) {
         line.push_str(&format!(" {name}={value}"));
