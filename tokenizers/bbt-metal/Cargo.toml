@@ -1,0 +1,13 @@
+[package]
+name = "bbt-metal"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "BBT milestone 9 — Metal pretokenization prototype (qwen4 span parity + A/B)"
+
+[dependencies]
+bitcannon = { path = "../bitcannon" }
+
+[[bin]]
+name = "bbt-metal"
+path = "src/main.rs"

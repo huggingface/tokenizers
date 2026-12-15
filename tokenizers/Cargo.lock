@@ -170,6 +170,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbt-metal"
+version = "0.0.0"
+dependencies = [
+ "bitcannon",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -8,6 +8,7 @@ members = [
   "tk-convert",
   "tk-train",
   "bbt-bench",
+  "bbt-metal",
 ]
 
 [package]
