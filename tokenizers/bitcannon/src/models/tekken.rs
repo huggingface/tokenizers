@@ -5,6 +5,10 @@
 
 use crate::{AUX_SLASH, Span};
 
+/// Mistral tekken pre-tokenization into `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs for the zero-`tags` fused SIMD path, or a
+/// pre-classified slice (`tags.len() >= text.len()`) on non-ASCII-dominant inputs.
 #[must_use]
 pub fn bitcannon_tekken_starts(
     text: &[u8],

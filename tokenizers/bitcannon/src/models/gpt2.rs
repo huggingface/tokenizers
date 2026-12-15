@@ -11,6 +11,10 @@ use super::family_gpt::{cls, contractions};
 use crate::{CODE_CONT, Out, Span, blocks, emit, to_lead};
 
 /// GPT-2 / byte-level pre-tokenization into the `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs to run the zero-`tags` one-pass SIMD builder
+/// directly from `text`, or a pre-classified slice (`tags.len() >= text.len()`) on
+/// non-ASCII-dominant inputs where one hoisted `classify` pass is faster.
 #[must_use]
 pub fn bitcannon_byte_level_starts(
     text: &[u8],

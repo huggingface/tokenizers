@@ -13,6 +13,9 @@ use crate::{
 };
 
 /// cl100k_base / Llama-3 / GLM-4.6 into `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs for the zero-`tags` fused SIMD path, or a
+/// pre-classified slice (`tags.len() >= text.len()`) on non-ASCII-dominant inputs.
 #[must_use]
 pub fn bitcannon_cl100k_starts(
     text: &[u8],
@@ -24,6 +27,9 @@ pub fn bitcannon_cl100k_starts(
 }
 
 /// Qwen2 / Qwen3 into `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs for the zero-`tags` fused SIMD path, or a
+/// pre-classified slice (`tags.len() >= text.len()`) on non-ASCII-dominant inputs.
 #[must_use]
 pub fn bitcannon_qwen_starts(
     text: &[u8],

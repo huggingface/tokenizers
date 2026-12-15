@@ -195,6 +195,10 @@ impl PreTokenizerScratch {
             flags.resize(words, 0);
             later.resize(2 * words, 0);
         }
+        // Pass an empty `tags` slice on ASCII-dominant chunks so `bitcannon`'s `build_block_direct`
+        // skips `classify` and `tags: Vec<u8>` completely (one fused SIMD pass per 64-byte block).
+        // On non-ASCII-dominant chunks (e.g. Hindi/CJK/Thai), pre-classify once in a single loop
+        // so SIMD table constants stay hoisted instead of reloading on every 64-byte block.
         let tag_slice: &[u8] = if needs_tags || (bytes[0] >= 0x80 && bytes[n / 2] >= 0x80) {
             if tags.len() < n {
                 tags.resize(n, 0);

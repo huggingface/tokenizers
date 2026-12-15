@@ -125,6 +125,10 @@ fn cls(
 /// Pre-tokenize `text` (well-formed UTF-8) with the DeepSeek grammar: writes token spans into `out`
 /// and returns the count. `tags` is `bitcannon::classify`'s output (len ≥ `text.len()`), `starts`
 /// is scratch for the token-start bitmap (len ≥ `text.len().div_ceil(64)`).
+/// DeepSeek-V3/V4 pre-tokenization into `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs for the zero-`tags` fused SIMD path, or a
+/// pre-classified slice (`tags.len() >= text.len()`) on non-ASCII-dominant inputs.
 #[must_use]
 pub fn bitcannon_deepseek_starts(text: &[u8], tags: &[u8], starts: &mut [u64]) -> usize {
     let ntext = text.len();

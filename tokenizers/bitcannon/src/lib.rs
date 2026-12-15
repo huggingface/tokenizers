@@ -344,7 +344,15 @@ pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
     }
 }
 
-/// Build one block directly from `text` (no pre-computed `tags` buffer needed when `tags` is empty).
+/// Build one block, either from pre-classified `tags` or directly from `text` when `tags` is empty.
+///
+/// Callers pass `tags = &[]` on ASCII-dominant inputs (see `bitcannon_*_starts` and
+/// `PreTokenizerScratch::compute_bit_starts`): all-ASCII 64-byte blocks then skip `classify` and
+/// `tags: Vec<u8>` completely via `build64_direct`, while occasional non-ASCII blocks classify
+/// locally into an L1 stack `[u8; 64]`. Callers pass a pre-classified `tags` slice
+/// (`tags.len() >= text.len()`) when running the span-emitting entry points (`bitcannon_*`) or
+/// on non-ASCII-dominant inputs (e.g. Hindi, CJK, Thai), where one hoisted `classify` loop over
+/// the whole buffer avoids per-block constant reloads.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_block_direct<const AUX: u8, const P3: bool>(

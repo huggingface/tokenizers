@@ -7,6 +7,10 @@
 
 use crate::{AUX_SLASH, Span};
 
+/// o200k_base / GPT-4o into `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs for the zero-`tags` fused SIMD path, or a
+/// pre-classified slice (`tags.len() >= text.len()`) on non-ASCII-dominant inputs.
 #[must_use]
 pub fn bitcannon_o200k_starts(
     text: &[u8],
