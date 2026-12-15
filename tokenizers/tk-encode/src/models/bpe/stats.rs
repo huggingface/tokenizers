@@ -20,7 +20,7 @@ pub const NAMES: [&str; 12] = [
     "merge_multipass",   // words sent to the multipass engine
     "merge_queue",       // words sent to the hot/cold queue engine
     "merge_input_bytes", // bytes of words that reached a merge engine
-    "multipass_passes",  // total sweep passes across all multipass words
+    "multipass_passes",  // merge applications across all multipass words (one per merge)
     "pair_lookups",      // BpeTables::get_value calls
     "grid_lookups",      // of those, answered by the 512x512 dense grid
     "mphf_lookups",      // of those, answered by the perfect-hash map

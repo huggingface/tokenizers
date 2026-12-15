@@ -53,17 +53,17 @@ trait SinkMode {
     fn push_symbol(&mut self, symbol: u32);
 }
 
-/// The flat symbol array plus the lowest-ranked adjacent pair, which is the first merge multipass
-/// applies.
+/// The flat symbol array plus every pair's merge value, in word order: the multipass engine
+/// scans the values instead of re-looking-up the pairs on every pass.
 struct MultipassSink<'a> {
     symbols: &'a mut Vec<u32>,
-    lowest_merge: u64,
+    values: &'a mut Vec<u64>,
 }
 
 impl SinkMode for MultipassSink<'_> {
     #[inline(always)]
     fn record_pair(&mut self, merge: u64, _previous: u32, _symbol: u32) {
-        self.lowest_merge = self.lowest_merge.min(merge);
+        self.values.push(merge);
     }
     #[inline(always)]
     fn push_symbol(&mut self, symbol: u32) {
@@ -161,18 +161,24 @@ impl BPE {
         }
     }
 
-    /// Converts one pretoken to internal IDs, returning the lowest-ranked adjacent pair,
-    /// `u64::MAX` when no pair merges.
-    pub(super) fn convert_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) -> u64 {
+    /// Converts one pretoken to internal IDs plus the merge value of every adjacent pair, the
+    /// shape `merge_multipass` starts from. One table lookup per initial pair, no more.
+    pub(super) fn convert_multipass(
+        &self,
+        sequence: &str,
+        symbols: &mut Vec<u32>,
+        pair_values: &mut Vec<u64>,
+    ) {
         symbols.clear();
+        pair_values.clear();
         // a word never has more symbols than bytes, so one reserve covers every push
         symbols.reserve(sequence.len());
+        pair_values.reserve(sequence.len());
         let mut sink = self.make_sink(MultipassSink {
             symbols,
-            lowest_merge: u64::MAX,
+            values: pair_values,
         });
         self.convert(sequence, &mut sink);
-        sink.mode.lowest_merge
     }
 
     /// Converts one pretoken to pair entries and cold queue keys for the hot/cold queue.

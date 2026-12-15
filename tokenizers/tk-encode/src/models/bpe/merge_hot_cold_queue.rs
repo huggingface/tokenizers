@@ -1,8 +1,9 @@
 //! The hot/cold queue: the merge engine for longer words.
 //!
-//! Multipass (see `merge_multipass`) re-sweeps the whole word once per target merge, which gets
-//! expensive as words grow. This engine instead applies pairs in rank order straight away, from a
-//! priority queue split in two tiers:
+//! Multipass (see `merge_multipass`) finds the globally-lowest-ranked pair by scanning the
+//! word's pair-value array at every step. That scan is cheap while words are short; as words
+//! grow, a priority queue finds the next pair in O(1) instead. The queue engine applies pairs in
+//! rank order straight away, from a queue split in two tiers:
 //!
 //! - **cold**: the pairs the word starts with. They are all known before the first merge, so a
 //!   plain vector sorted once and consumed front to back beats a heap.

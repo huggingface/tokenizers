@@ -51,11 +51,16 @@ pub(super) const ID_MASK: u64 = (1 << 30) - 1;
 /// Sentinel value marking the absence of symbol
 pub(super) const NO_SYMBOL: u32 = u32::MAX;
 
-/// Bit 30: batching every occurrence of this pair in one multipass sweep is exact. It is only so
+/// Bit 30: batching every occurrence of this pair in one sweep would be exact. It is only so
 /// when the product cannot reach a merge cheaper than the one being applied,
 /// `rank < min(min_rank_left[product], min_rank_right[product])` -- otherwise that cheaper merge is
-/// due before the pair's remaining occurrences, and the sweep has to stop at the first one.
+/// due before the pair's remaining occurrences.
 /// gpt2 and deepseek have no unsafe merges at all; llama-2 and llama-3 have ~22%.
+///
+/// The engines no longer batch (multipass applies merges one at a time in global-minimum order,
+/// which the SAFE construction proves equivalent), but the bit stays in the value format: it is
+/// computed at load, reported, and pinned by the build test, and its presence documents which
+/// merges *could* have been batched.
 pub(super) const SAFE_MASK: u64 = 1 << 30;
 
 pub(crate) struct BpeTables {
@@ -69,7 +74,10 @@ pub(crate) struct BpeTables {
     pub top_values: Box<[u64]>,
     pub fold: SparseFold, // codepoint in vocab to internal id, sparse: see SparseFold
     pub byte_internal: [u32; 256], // byte -> internal id, for characters that do not fold
-    /// False when every merge is safe, which lets multipass skip the per-pass SAFE test entirely.
+    /// False when every merge is safe. The engines no longer branch on it (multipass applies
+    /// one merge at a time, so batching is gone), but the load-time report and the build test
+    /// still read it: it records whether the SAFE bits in the values carry any real information.
+    #[allow(dead_code)]
     pub any_unsafe: bool,
 }
 

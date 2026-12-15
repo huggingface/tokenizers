@@ -140,6 +140,7 @@ impl BPE {
         let len = self.vocab.id_space();
         let mut proven = vec![false; len];
         let mut symbols = Vec::with_capacity(64);
+        let mut pair_values = Vec::new();
         let mut scratch = QueueScratch::default();
         // With an `end_of_word_suffix`, a single-atom word is looked up as `atom + suffix`, so a
         // bare single-atom entry is not its own encoding.
@@ -166,7 +167,7 @@ impl BPE {
                 // A single atom has no pair to merge and is trivially its own encoding.
                 true
             } else {
-                self.merge_word(text, &mut symbols, &mut scratch);
+                self.merge_word(text, &mut symbols, &mut scratch, &mut pair_values);
                 symbols.len() == 1 && self.tables.unmap.at(symbols[0] as usize) == id
             };
             proven[id as usize] = foldable;
@@ -187,12 +188,14 @@ impl BPE {
     /// which engine gets it: short words go to multipass, longer ones to the hot/cold queue.
     /// `symbols` is the caller's reusable symbol buffer -- it lives in the scratch so that a word
     /// costs no allocation. On return it holds the merged word as internal ids, which the caller
-    /// maps to external ids through `unmap`.
+    /// maps to external ids through `unmap`. `pair_values` is the multipass engine's pair-value
+    /// scratch: conversion fills one value per adjacent pair, the engine keeps it current.
     pub(super) fn merge_word(
         &self,
         sequence: &str,
         symbols: &mut Vec<u32>,
         queue_scratch: &mut QueueScratch,
+        pair_values: &mut Vec<u64>,
     ) {
         let bytes = sequence.as_bytes();
         // Classify on the first content byte, not on the delimiter the pre-tokenizer prepended.
@@ -215,8 +218,8 @@ impl BPE {
             self.convert_queue(sequence, symbols, queue_scratch);
             merge_with_queue(&self.tables, symbols, queue_scratch);
         } else {
-            let first_merge = self.convert_multipass(sequence, symbols);
-            merge_multipass(&self.tables, symbols, first_merge);
+            self.convert_multipass(sequence, symbols, pair_values);
+            merge_multipass(&self.tables, symbols, pair_values);
         }
     }
 }
@@ -228,6 +231,8 @@ impl BPE {
 pub struct BpeScratch {
     /// Symbols of the word being merged.
     pub(crate) symbols: Vec<u32>,
+    /// The multipass engine's merge value per adjacent pair, kept in step with `symbols`.
+    pub(crate) pair_values: Vec<u64>,
     /// Entry arena and the two queue tiers.
     pub(crate) queue: QueueScratch,
     /// Words already seen, so a repeat costs a probe instead of a merge. It lives in the scratch
@@ -253,6 +258,7 @@ impl pipeline::Tokenize for BPE {
 
         let BpeScratch {
             symbols,
+            pair_values,
             queue,
             word_cache,
         } = scratch;
@@ -277,7 +283,7 @@ impl pipeline::Tokenize for BPE {
         };
 
         let start = output.len();
-        self.merge_word(sequence, symbols, queue);
+        self.merge_word(sequence, symbols, queue, pair_values);
         // the merge engines work in internal ids; `unmap` takes them back to the vocab's own ids
         output.extend(
             symbols
@@ -309,6 +315,7 @@ impl pipeline::Tokenize for BPE {
     ) -> Result<()> {
         let BpeScratch {
             symbols,
+            pair_values,
             queue,
             word_cache,
         } = scratch;
@@ -410,7 +417,7 @@ impl pipeline::Tokenize for BPE {
             // SAFETY: `cursor` counts what the fast paths wrote.
             unsafe { output.set_len(cursor) };
             let start = output.len();
-            self.merge_word(sequence, symbols, queue);
+            self.merge_word(sequence, symbols, queue, pair_values);
             // the merge engines work in internal ids; `unmap` takes them back to the vocab's own ids
             output.extend(
                 symbols
@@ -437,6 +444,7 @@ impl pipeline::Tokenize for BPE {
     fn init_scratch(&self) -> Self::Scratch {
         Self::Scratch {
             symbols: Vec::with_capacity(64),
+            pair_values: Vec::with_capacity(64),
             queue: QueueScratch::default(),
             word_cache: self.cache_capacity.map(WordCache::new),
         }
