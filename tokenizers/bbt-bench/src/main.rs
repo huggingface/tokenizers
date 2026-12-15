@@ -32,6 +32,7 @@ struct Args {
     limit_bytes: Option<usize>,
     stage: Stage,
     cursors: usize,
+    interleaved: bool,
 }
 
 fn parse_args() -> Args {
@@ -43,6 +44,7 @@ fn parse_args() -> Args {
     let mut limit_bytes = None;
     let mut stage = Stage::Full;
     let mut cursors = 1usize;
+    let mut interleaved = false;
 
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -60,6 +62,7 @@ fn parse_args() -> Args {
                 limit_bytes = Some(value().parse().expect("--limit-bytes must be a number"))
             }
             "--cursors" => cursors = value().parse().expect("--cursors must be a number"),
+            "--interleaved" => interleaved = true,
             "--stage" => {
                 stage = match value().as_str() {
                     "full" => Stage::Full,
@@ -87,6 +90,7 @@ fn parse_args() -> Args {
         limit_bytes,
         stage,
         cursors,
+        interleaved,
     }
 }
 
@@ -212,7 +216,7 @@ fn run_pretok(args: &Args, text: &str, workers: usize) {
         let t0 = Instant::now();
         let k = if do_split {
             if args.cursors > 1 {
-                bitcannon::bitcannon_qwen4_seg(bytes, &tags[..n], &mut starts[..words], &mut flags[..words], &mut spans[..n + 1], args.cursors)
+                bitcannon::bitcannon_qwen4_seg(bytes, &tags[..n], &mut starts[..words], &mut flags[..words], &mut spans[..n + 1], args.cursors, args.interleaved)
             } else {
                 bitcannon::bitcannon_qwen4(bytes, &tags[..n], &mut starts[..words], &mut flags[..words], &mut spans[..n + 1])
             }
@@ -224,10 +228,11 @@ fn run_pretok(args: &Args, text: &str, workers: usize) {
     }
     let gb = |d: std::time::Duration| total_bytes as f64 / d.as_secs_f64().max(1e-9) / 1e9;
     println!(
-        "serial    : classify {classify_time:.3?} ({:.2} GB/s)   split {split_time:.3?} ({:.2} GB/s)  [cursors: {}]",
+        "serial    : classify {classify_time:.3?} ({:.2} GB/s)   split {split_time:.3?} ({:.2} GB/s)  [cursors: {}{}]",
         gb(classify_time),
         gb(split_time),
-        args.cursors
+        args.cursors,
+        if args.interleaved { ", interleaved" } else { "" }
     );
     println!("span checksum (serial): {}", chk.report());
 

@@ -48,7 +48,7 @@
 //! because none is needed: the only case a halo could not reconstruct (a start deeper than the
 //! halo) is exactly the case the left chain already carries.
 
-use crate::Span;
+use crate::{CONT, Ctx, Out, Streams, Span};
 
 /// Whitespace atom tags: Newline(3), Space(4), WsOther(5) — the classes the `ws` stream covers.
 #[inline]
@@ -174,6 +174,139 @@ pub(crate) unsafe fn emit_segments(
     w + 1
 }
 
+/// One segment of a [`blocks_multi`] run: the block range `[lo, hi)` this cursor processes, the
+/// `pv` streams seeding block `lo-1` (`C::default()` when `lo == 0`), the fill seed for block
+/// `lo`, and whether the first block is a halo (its starts word skipped — nothing reads it).
+pub(crate) struct MultiSeg<C, S> {
+    pub lo: usize,
+    pub hi: usize,
+    pub pv0: C,
+    pub seed0: S,
+    pub skip_head: bool,
+}
+
+/// W independent cursors, interleaved at block granularity: every round, each active cursor
+/// processes one of its blocks. This is the ILP lever of milestone 6 — the single-cursor driver
+/// is one sequential chain (build→seed→build, rule→carry→rule, ~150 cycles/block measured), and
+/// the OoO engine cannot overlap its phases across iterations; here each cursor is an independent
+/// chain (the safe split makes the carry state at every boundary history-independent), so one
+/// cursor's build latency hides under another's rule work. The per-cursor state lives in a Vec
+/// (L1-resident); the writes stay disjoint per cursor (body words only — the safe-split condition
+/// keeps the halo word and the `anl` retraction inside each segment), so the interleave is
+/// race-free by construction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blocks_multi<C, S, CA, B, R>(
+    ntext: usize,
+    tags: &[u8],
+    starts: &mut [u64],
+    mut flag: Option<&mut [u64]>,
+    guess: S,
+    build: &mut B,
+    rule_step: &mut R,
+    segs: &mut [MultiSeg<C, S>],
+) where
+    C: Streams,
+    S: Copy,
+    CA: Default,
+    B: FnMut(usize, usize, S) -> (C, S),
+    R: FnMut(&mut CA, &Ctx<C>, &mut [u64]) -> Out,
+{
+    struct St<C, S, CA> {
+        lo: usize,
+        hi: usize,
+        bi: usize,
+        pv: C,
+        cur: C,
+        nx: C,
+        seed: S,
+        carries: CA,
+        skip_head: bool,
+    }
+    let blen = |bi: usize| (ntext - bi * 64).min(64);
+    let mut sts: Vec<St<C, S, CA>> = Vec::with_capacity(segs.len());
+    for seg in segs.iter() {
+        // Prologue: build the cursor's first block (the halo, for a halo segment).
+        let (cur, s) = build(seg.lo * 64, blen(seg.lo), seg.seed0);
+        sts.push(St {
+            lo: seg.lo,
+            hi: seg.hi,
+            bi: seg.lo,
+            pv: seg.pv0,
+            cur,
+            nx: C::default(),
+            seed: s,
+            carries: CA::default(),
+            skip_head: seg.skip_head,
+        });
+    }
+    loop {
+        let mut any = false;
+        for si in 0..sts.len() {
+            let st = &mut sts[si];
+            if st.bi >= st.hi {
+                continue;
+            }
+            any = true;
+            let bi = st.bi;
+            let base = bi * 64;
+            let len = blen(bi);
+            let last_blk = base + len == ntext;
+            // Speculative lookahead build + straddle repair — identical to `blocks_range`.
+            let nx = if last_blk {
+                C::default()
+            } else {
+                let nb = base + 64;
+                let real = st.seed;
+                let (c, s2) = build(nb, blen(bi + 1), guess);
+                st.seed = s2;
+                if tags[nb] == CONT {
+                    build(nb, blen(bi + 1), real).0
+                } else {
+                    c
+                }
+            };
+            let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+            let eof = if last_blk { 1u64 << (len - 1) } else { 0 };
+            let bk = st.cur.back(&st.pv);
+            let fw = st.cur.fwd(&nx);
+            let ctx = Ctx {
+                pv: st.pv,
+                cur: st.cur,
+                nx,
+                bk,
+                fw,
+                bi,
+                base,
+                len,
+                valid,
+                last_blk,
+                lb: (fw.lead() & valid) | eof,
+                eof,
+            };
+            let o = rule_step(&mut st.carries, &ctx, starts);
+            let mut stt = o.st & st.cur.lead();
+            if bi == 0 {
+                stt |= 1; // position 0 always opens a token
+            }
+            if !(st.skip_head && bi == st.lo) {
+                starts[bi] = stt;
+                if let Some(f) = flag.as_deref_mut() {
+                    f[bi] = stt & o.flag;
+                }
+            }
+            if bi > 0 {
+                starts[bi - 1] |= o.patch;
+            }
+            st.pv = st.cur;
+            st.cur = nx;
+            st.bi += 1;
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,16 +390,25 @@ mod tests {
             let mut out_b = vec![Span::default(); n + 1];
             let k1 = crate::bitcannon_qwen4(text, &tags, &mut starts_a, &mut flags_a, &mut out_a);
             for &cursors in &[1usize, 2, 3, 4, 5, 7, 8, 16] {
-                starts_b.fill(0);
-                let k2 =
-                    crate::bitcannon_qwen4_seg(text, &tags, &mut starts_b, &mut flags_b, &mut out_b, cursors);
-                assert_eq!(k1, k2, "case {ci} ({} bytes) cursors={cursors}: span count", n);
-                assert_eq!(
-                    &out_a[..k1],
-                    &out_b[..k2],
-                    "case {ci} ({} bytes) cursors={cursors}: spans differ",
-                    n
-                );
+                for &interleaved in &[false, true] {
+                    starts_b.fill(0);
+                    let k2 = crate::bitcannon_qwen4_seg(
+                        text,
+                        &tags,
+                        &mut starts_b,
+                        &mut flags_b,
+                        &mut out_b,
+                        cursors,
+                        interleaved,
+                    );
+                    assert_eq!(k1, k2, "case {ci} ({} bytes) cursors={cursors} interleaved={interleaved}: span count", n);
+                    assert_eq!(
+                        &out_a[..k1],
+                        &out_b[..k2],
+                        "case {ci} ({} bytes) cursors={cursors} interleaved={interleaved}: spans differ",
+                        n
+                    );
+                }
             }
         }
     }
@@ -315,10 +457,19 @@ mod tests {
         let k1 = crate::bitcannon_qwen4(&text, &tags, &mut starts, &mut flags, &mut out);
         let single = fold(&out[..k1]);
         for &cursors in &[2usize, 4, 8] {
-            starts.fill(0);
-            let k2 =
-                crate::bitcannon_qwen4_seg(&text, &tags, &mut starts, &mut flags, &mut out, cursors);
-            assert_eq!(single, fold(&out[..k2]), "enwik9 cursors={cursors}");
+            for &interleaved in &[false, true] {
+                starts.fill(0);
+                let k2 = crate::bitcannon_qwen4_seg(
+                    &text,
+                    &tags,
+                    &mut starts,
+                    &mut flags,
+                    &mut out,
+                    cursors,
+                    interleaved,
+                );
+                assert_eq!(single, fold(&out[..k2]), "enwik9 cursors={cursors} interleaved={interleaved}");
+            }
         }
         println!("enwik9 segmented checksums match: {single:?}");
     }

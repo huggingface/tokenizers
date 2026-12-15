@@ -54,7 +54,9 @@ pub fn bitcannon_qwen4(
 /// Qwen4 over `cursors` independent cursors at safe split points — the multi-cursor path of
 /// milestone 6. See [`crate::multi`] for the safe-split argument and the straddling-token emit
 /// chain. `cursors <= 1` is the single-cursor [`bitcannon_qwen4`]; the spans are identical
-/// either way (the parity suite and the bench's span checksum check both pin it).
+/// either way (the parity suite and the bench's span checksum check both pin it). `interleaved`
+/// picks the execution model: sequential cursors, or the W-cursor block-level interleave that is
+/// the ILP lever (one cursor's build latency hides under another's rule work).
 #[must_use]
 pub fn bitcannon_qwen4_seg(
     text: &[u8],
@@ -63,8 +65,20 @@ pub fn bitcannon_qwen4_seg(
     flag: &mut [u64],
     out: &mut [Span],
     cursors: usize,
+    interleaved: bool,
 ) -> usize {
-    cl100k_seg(text, tags, starts, flag, out, 1, cls_qwen4, &LUT_QWEN4, cursors)
+    cl100k_seg(
+        text,
+        tags,
+        starts,
+        flag,
+        out,
+        1,
+        cls_qwen4,
+        &LUT_QWEN4,
+        cursors,
+        interleaved,
+    )
 }
 
 /// The cl100k-family rule + its five cross-block carries (`nl_run`, `dig`, `prev_osf`, `anl`,
@@ -216,10 +230,13 @@ fn cl100k(
     emit(starts, &[], nblk, ntext, out)
 }
 
-/// The segmented twin of [`cl100k`]: one [`blocks_range`] per segment between safe split points
-/// (`crate::multi::safe_splits`), each with a fresh [`cl100k_rule`], and one
+/// The segmented twin of [`cl100k`]: one [`blocks_range`] (sequential) or [`blocks_multi`]
+/// (interleaved, the ILP lever) per segment between safe split points
+/// (`crate::multi::safe_splits`), each with fresh carries — a safe split makes the default carry
+/// values exactly the continuous-run state at the boundary — and one
 /// [`crate::multi::emit_segments`] pass whose open-token chain carries straddling tokens across
 /// the edges. Bit-identical to [`cl100k`] — the parity suite and the bench's span checksum pin it.
+#[allow(clippy::too_many_arguments)]
 fn cl100k_seg(
     text: &[u8],
     tags: &[u8],
@@ -230,6 +247,7 @@ fn cl100k_seg(
     cls_fn: fn(&[u8], &[u8], usize, usize, u8) -> (Cls, u8),
     seed_lut: &[u8; 64],
     cursors: usize,
+    interleaved: bool,
 ) -> usize {
     let ntext = text.len();
     if ntext == 0 {
@@ -241,33 +259,28 @@ fn cl100k_seg(
         return cl100k(text, tags, starts, _flag, out, digit_cap, cls_fn);
     }
     let splits = crate::multi::safe_splits(tags, ntext, cursors);
-    for (si, &e0) in splits.iter().enumerate().take(splits.len() - 1) {
+    let w = splits.len() - 1;
+    if w <= 1 {
+        return cl100k(text, tags, starts, _flag, out, digit_cap, cls_fn);
+    }
+    // Segment descriptors: halo segments carry a `pv`-seed block (built from its reconstructed
+    // seed) and skip their halo starts word; segment 0 starts the text, no halo.
+    let mut segs: Vec<crate::multi::MultiSeg<Cls, u8>> = Vec::with_capacity(w);
+    for (si, &e0) in splits.iter().enumerate().take(w) {
         let e1 = splits[si + 1];
         // The last split is `text_len`, which need not be block-aligned: the final partial block
-        // belongs to the last segment. Internal splits are block-aligned, where div_ceil == /64.
+        // belongs to the last segment. Internal splits are block-aligned.
         let hi = e1.div_ceil(64);
-        let rule = cl100k_rule(text, ntext, digit_cap);
         if si == 0 {
-            // First segment: no halo — block 0 starts the text, position 0 always opens.
-            blocks_range(
-                ntext,
-                tags,
-                &mut *starts,
-                None,
-                CODE_CONT,
-                CODE_CONT,
-                |base, len, seed| cls_fn(text, tags, base, len, seed),
-                rule,
-                0,
+            segs.push(crate::multi::MultiSeg {
+                lo: 0,
                 hi,
-                Cls::default(),
-                false,
-            );
+                pv0: Cls::default(),
+                seed0: CODE_CONT,
+                skip_head: false,
+            });
         } else {
-            // Halo segment: `pv`-seed block `lo-2` built from its reconstructed seed; halo block
-            // `lo-1` ruled for the carries only (its starts word is skipped — nothing reads it;
-            // the straddling token's start comes from the previous segment's open-token chain).
-            let lo = e0 / 64;
+            let lo = e0 / 64; // first body block; the halo is lo-1, its pv-seed block lo-2
             let pv = cls_fn(
                 text,
                 tags,
@@ -276,19 +289,39 @@ fn cl100k_seg(
                 crate::multi::reconstruct_seed(tags, seed_lut, (lo - 2) * 64),
             )
             .0;
-            blocks_range(
+            segs.push(crate::multi::MultiSeg {
+                lo: lo - 1,
+                hi,
+                pv0: pv,
+                seed0: crate::multi::reconstruct_seed(tags, seed_lut, (lo - 1) * 64),
+                skip_head: true,
+            });
+        }
+    }
+    if interleaved {
+        let mut build = |base: usize, len: usize, seed: u8| cls_fn(text, tags, base, len, seed);
+        let mut rule_step = |carries: &mut Cl100kCarries,
+                             x: &crate::Ctx<Cls>,
+                             starts: &mut [u64]| {
+            cl100k_step(carries, text, ntext, digit_cap, x, starts)
+        };
+        crate::multi::blocks_multi(ntext, tags, &mut *starts, None, CODE_CONT, &mut build, &mut rule_step, &mut segs);
+    } else {
+        for seg in segs.iter() {
+            let rule = cl100k_rule(text, ntext, digit_cap);
+            crate::blocks_range(
                 ntext,
                 tags,
                 &mut *starts,
                 None,
-                crate::multi::reconstruct_seed(tags, seed_lut, lo * 64 - 64),
+                seg.seed0,
                 CODE_CONT,
                 |base, len, seed| cls_fn(text, tags, base, len, seed),
                 rule,
-                lo - 1,
-                hi,
-                pv,
-                true,
+                seg.lo,
+                seg.hi,
+                seg.pv0,
+                seg.skip_head,
             );
         }
     }
