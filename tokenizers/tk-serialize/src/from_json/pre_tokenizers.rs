@@ -27,10 +27,11 @@ pub(super) fn read_pre_tokenizer(cfg: Option<&Json<'_>>) -> Result<PreTokenizer>
         .ok_or_else(|| unsupported("a pre-tokenizer with no `type`"))?;
 
     if kind == "Sequence" {
-        let members = cfg
-            .field("pretokenizers")
-            .and_then(Json::as_array)
-            .unwrap_or(&[]);
+        let members = cfg.need(
+            "the `Sequence` pre-tokenizer",
+            "pretokenizers",
+            Json::as_array,
+        )?;
         if members.iter().any(|m| m.type_tag() == Some("Sequence")) {
             return Err("Nesting Sequence pre tokenizers is not supported".into());
         }
