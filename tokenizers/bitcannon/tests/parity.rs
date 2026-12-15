@@ -13,7 +13,7 @@ use bitcannon::Span;
 use bitcannon::classify::classify;
 use bitcannon::regexes::{
     CL100K, DEEPSEEK_BIG as DS_BIG, DEEPSEEK_CJK as DS_CJK, DEEPSEEK_NUM as DS_NUM, GPT2, KIMI_K2,
-    O200K, TEKKEN,
+    O200K, QWEN4, TEKKEN,
 };
 use onig::Regex;
 
@@ -78,6 +78,16 @@ fn bs_qwen(
     o: &mut [Span],
 ) -> usize {
     bitcannon::bitcannon_qwen(t, g, s, f, o)
+}
+fn bs_qwen4(
+    t: &[u8],
+    g: &[u8],
+    s: &mut [u64],
+    f: &mut [u64],
+    _l: &mut [u64],
+    o: &mut [Span],
+) -> usize {
+    bitcannon::bitcannon_qwen4(t, g, s, f, o)
 }
 fn bs_o200k(
     t: &[u8],
@@ -318,6 +328,17 @@ fn qwen_parity() {
     let o = Oracle::Whole(Regex::new(&qwen).unwrap());
     check("qwen", bs_qwen, &o);
     check_fuzz("qwen", bs_qwen, &o);
+}
+
+/// Qwen4: cl100k's rules with `[\p{L}\p{M}]+` letter runs and marks out of "other". The fuzz
+/// alphabet already carries `\u{0301}` (combining acute) and `\u{200D}` (ZWJ): the former is
+/// `\p{M}` and joins the letter run, the latter is `\p{Cf}` and stays "other" — the two must not
+/// be confused, and EDGE's `a\u{0301}b` plus the phase sweep walk them through every block edge.
+#[test]
+fn qwen4_parity() {
+    let o = Oracle::Whole(Regex::new(QWEN4).unwrap());
+    check("qwen4", bs_qwen4, &o);
+    check_fuzz("qwen4", bs_qwen4, &o);
 }
 
 #[test]

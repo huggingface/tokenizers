@@ -33,7 +33,10 @@ fn parse_args() -> Args {
 
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
-        let mut value = || argv.next().unwrap_or_else(|| panic!("--{arg} needs a value"));
+        let mut value = || {
+            argv.next()
+                .unwrap_or_else(|| panic!("--{arg} needs a value"))
+        };
         match arg.as_str() {
             "--tokenizer" => tokenizer = Some(value()),
             "--corpus" => corpus = Some(value()),

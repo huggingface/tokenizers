@@ -31,6 +31,17 @@ pub(crate) const LUT: [u8; 64] = {
     t
 };
 
+/// Qwen4: the GPT-family LUT with `Mark` (and Han marks) folded into the letter code — Qwen4's
+/// rule 2 run is `[\p{L}\p{M}]+`, deepseek-style — so marks leave "other" (code 2) and join the
+/// letter run (code 0). `Zwj` (0x26) and `AlphaSymMark` (0x16) stay at the default code 2:
+/// ZWJ is `\p{Cf}`, not `\p{M}`, so Qwen4's rule 4 puts it in "other", and `\p{S}` likewise.
+pub(crate) const LUT_QWEN4: [u8; 64] = {
+    let mut t = LUT;
+    t[0x06] = 0; // Mark → letter code (rule 2's `[\p{L}\p{M}]+`)
+    t[0x36] = 0; // Han marks are `\p{M}` too
+    t
+};
+
 streams!(
     /// One block's class streams. `other` folds the apostrophe code back in; only `l` needs the
     /// `valid` mask, since past the block end every plane reads 0, i.e. code 0.
@@ -49,9 +60,26 @@ streams!(
 
 /// Build one block's streams; returns the fill seed for the block after.
 pub(crate) fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, code: u8) -> (Cls, u8) {
+    cls_with(text, tags, base, len, code, &LUT)
+}
+
+/// Qwen4's decode: same planes, but `Mark` shares the letter code, so the `l` stream is
+/// `Letter ∪ Mark` and "other" silently loses the marks with it.
+pub(crate) fn cls_qwen4(text: &[u8], tags: &[u8], base: usize, len: usize, code: u8) -> (Cls, u8) {
+    cls_with(text, tags, base, len, code, &LUT_QWEN4)
+}
+
+fn cls_with(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    code: u8,
+    lut: &[u8; 64],
+) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (b, last_code) =
-        build_block::<{ AUX_NONE }, false>(text, tags, base, len, &LUT, code, false);
+        build_block::<{ AUX_NONE }, false>(text, tags, base, len, lut, code, false);
     let (p0, p1, p2) = (b.p0, b.p1, b.p2);
     let a = !p2 & !p1;
     let nl = !p2 & p1 & p0;

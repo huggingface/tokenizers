@@ -56,7 +56,7 @@ thread pool (`pipeline/parallel.rs`), each chunk fused end-to-end with its own s
 | §4.3 L0 pretoken cache | `tk-encode/src/utils/word_cache.rs` — Swiss-table-style tag+slot cache of pretoken→ids inside the BPE model, ids inline, spill buffer for long encodings |
 | §4.4 BPE merge engines | `models/bpe/merge_multipass.rs` (short words) + `merge_hot_cold_queue.rs` (long words), gated by first content byte (`build_byte_to_gate`) |
 | §4.5 contiguous u32 output | `Token` is layout-identical to `u32` (asserted in `models/bpe/model.rs`); cache probes store ids straight into the output `Vec<Token>` |
-| Qwen4 pretokenizer | **not yet on the SIMD path**: its rule-2 `[\p{L}\p{M}]+` variant is unrecognized (§2); the `qwen4` grammar is roadmap milestone 4 |
+| Qwen4 pretokenizer | native since milestone 4: `Grammar::Qwen4` → `bitcannon_qwen4` (§2) |
 
 So BBT is **not** a from-scratch tokenizer: it is a bandwidth-engineering program on
 top of engines that already exist. The work is (a) measure where the current pipeline
@@ -108,6 +108,25 @@ pretokenizer and the per-pretoken merge path dominate; neither streams. Threadin
 scales sub-linearly and *regresses* past 4 threads, so the pool/E-core story is part
 of the problem, not the solution. This is the baseline every milestone must beat
 while holding the checksum.
+
+### After the Qwen4 grammar (milestone 4, measured 2026-12-15)
+
+`bitcannon_qwen4` — the cl100k rule algebra with `LUT_QWEN4` (Mark joins the letter
+code, deepseek-style) — plus `Grammar::Qwen4` recognition. Parity-tested byte-exact
+vs the onig oracle (phase sweep + 4,000 fuzz texts carrying `\u{0301}`/`\u{200D}`),
+and the `bbt-bench` build now compiles **without** `fancy-regex`: Qwen4 can only run
+through the native path. The full-enwik9 checksum is **identical** to the
+regex-backend baseline above — bit-identity proven end-to-end.
+
+| config | regex backend | native qwen4 | scaling (native) |
+|---|---|---|---|
+| 1 thread | 0.045 GB/s | **0.23 GB/s** | 5.1x |
+| 16 threads, 1 GB | 0.06 GB/s | **2.10–2.16 GB/s** | near-linear to 16t |
+
+35x on the full corpus from one grammar change. Still ~1% of the ≥40%-of-peak
+target: the remaining budget is the BPE merge path (248K vocab probes), not
+pretokenization. GPT-2 fixture sanity-checked on the refactored shared code
+(0.75 GB/s @ 16t, checksum stable).
 
 ## 3. Architecture: spec stages mapped onto the crate
 
@@ -194,14 +213,16 @@ Rule for the whole track: every unsafe addition ships with (a) a safety comment,
    numbers for Qwen4 + enwik9 recorded in §2. *(done)*
 4. **Qwen4 grammar** — `bitcannon_qwen4`: cl100k family with `[\p{L}\p{M}]+` letter
    runs, parity-tested vs the regex oracle; recognizer extended. Puts the primary
-   target's pretokenizer on the SIMD path. *(next)*
-5. **Pretoken-span extraction with safe split points** — multi-cursor bitcannon,
+   target's pretokenizer on the SIMD path. *(done — 35x, checksum bit-identical)*
+5. **Profile the merge path** — where the remaining 0.23 GB/s single-core goes
+   (vocab probes, word cache, merge engines); Instruments/powermetrics counters.
+6. **Pretoken-span extraction with safe split points** — multi-cursor bitcannon,
    parity-tested.
-6. **Multi-level pretoken cache** — L1 residue index behind the existing probe
+7. **Multi-level pretoken cache** — L1 residue index behind the existing probe
    interface, bit-identity tests.
-7. **SIMD/NEON tuning + prefetch/NT hints + P-core pinning** — profiled, gated.
-8. **Integration + exact-match suite** vs reference on both fixtures, warm/cold.
-9. **Bandwidth measurement + tuning** toward the ≥40%-of-peak target; roofline
+8. **SIMD/NEON tuning + prefetch/NT hints + P-core pinning** — profiled, gated.
+9. **Integration + exact-match suite** vs reference on both fixtures, warm/cold.
+10. **Bandwidth measurement + tuning** toward the ≥40%-of-peak target; roofline
    evidence that the kernel is memory-bound.
 
 Non-goals for v1 (spec §9): SentencePiece/Unigram BBT path, vocabulary training,

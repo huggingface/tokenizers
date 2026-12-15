@@ -7,10 +7,10 @@ description = "BBT baseline harness: text GB/s, tokens/s and an id checksum for 
 
 [dependencies]
 tk-encode = { path = "../tk-encode", features = ["parallelism"] }
-# The Qwen4 pretokenizer regex is not yet recognized by bitcannon's structural recognizer
-# (its rule 2 is `[\p{L}\p{M}]+`, a Qwen4-only variant), so the reference path needs the
-# system-regex backend until the grammar lands. See BBT-DESIGN.md §2.
-tk-serialize = { path = "../tk-serialize", features = ["deserialize", "fancy-regex"] }
+# Qwen4's pretokenizer regex is recognized by bitcannon natively (Grammar::Qwen4), so the
+# reference path needs no system-regex backend. Keeping `fancy-regex` OFF here is the proof:
+# if recognition ever regresses, the encode fails loudly instead of silently slowing down.
+tk-serialize = { path = "../tk-serialize", features = ["deserialize"] }
 tk-convert = { path = "../tk-convert" }
 
 [lints.rust]

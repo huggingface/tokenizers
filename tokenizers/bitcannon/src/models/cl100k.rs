@@ -6,7 +6,7 @@
 //!
 //! The atom table and the class decode are shared with GPT-2 in [`super::family_gpt`].
 
-use super::family_gpt::{cls, contractions};
+use super::family_gpt::{Cls, cls, cls_qwen4, contractions};
 use crate::{
     Anl, CODE_CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, to_lead,
     trail_run, was, will,
@@ -21,7 +21,7 @@ pub fn bitcannon_cl100k(
     flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    cl100k(text, tags, starts, flag, out, 3)
+    cl100k(text, tags, starts, flag, out, 3, cls)
 }
 
 /// Qwen2 / Qwen3 — cl100k character-for-character except rule 3 is a bare `\p{N}`.
@@ -33,7 +33,21 @@ pub fn bitcannon_qwen(
     flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    cl100k(text, tags, starts, flag, out, 1)
+    cl100k(text, tags, starts, flag, out, 1, cls)
+}
+
+/// Qwen4 — cl100k's rules with rule 3 a bare `\p{N}` *and* rule 2's run `[\p{L}\p{M}]+`:
+/// the class decode folds Mark into the letter code ([`super::family_gpt::LUT_QWEN4`]), so the
+/// rule algebra below is unchanged.
+#[must_use]
+pub fn bitcannon_qwen4(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+    out: &mut [Span],
+) -> usize {
+    cl100k(text, tags, starts, flag, out, 1, cls_qwen4)
 }
 
 fn cl100k(
@@ -43,6 +57,7 @@ fn cl100k(
     _flag: &mut [u64],
     out: &mut [Span],
     digit_cap: usize,
+    cls_fn: fn(&[u8], &[u8], usize, usize, u8) -> (Cls, u8),
 ) -> usize {
     let ntext = text.len();
     if ntext == 0 {
@@ -61,7 +76,7 @@ fn cl100k(
         &mut *starts,
         None,
         CODE_CONT,
-        |base, len, seed| cls(text, tags, base, len, seed),
+        |base, len, seed| cls_fn(text, tags, base, len, seed),
         |x, starts| {
             let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
             let (valid, len, lead) = (x.valid, x.len, x.cur.lead);
