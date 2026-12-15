@@ -1,4 +1,5 @@
 pub(crate) mod cache;
+pub(crate) mod l0_cache;
 pub(crate) mod word_cache;
 
 pub(crate) mod regex;

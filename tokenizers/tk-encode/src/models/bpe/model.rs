@@ -12,6 +12,7 @@ use crate::models::bpe::tables::BpeTables;
 use crate::pipeline::{self, PreTokens, Token};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
+use crate::utils::l0_cache::L0Cache;
 use crate::utils::word_cache::{Lookup, MAX_INLINE_IDS, ProbeEmit, WordCache};
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash, key_and_hash_readable};
 #[cfg(feature = "bbt-stats")]
@@ -238,6 +239,10 @@ pub struct BpeScratch {
     /// Words already seen, so a repeat costs a probe instead of a merge. It lives in the scratch
     /// so it outlives the encode call that fills it -- otherwise it would never see a word twice.
     pub(crate) word_cache: Option<WordCache>,
+    /// L0 pretoken cache (milestone 6): the hottest single-token pretokens, L1-resident, in
+    /// front of the vocab probe. Always on -- it is safe Rust, parity-tested, and an L0 hit is
+    /// by construction exactly a fold hit at lower cost (the id came from the fold probe).
+    pub(crate) l0: L0Cache,
 }
 
 impl pipeline::Tokenize for BPE {
@@ -261,6 +266,7 @@ impl pipeline::Tokenize for BPE {
             pair_values,
             queue,
             word_cache,
+            ..
         } = scratch;
 
         // Fold before cache. Most words of running text are vocabulary entries, so the cache
@@ -318,6 +324,7 @@ impl pipeline::Tokenize for BPE {
             pair_values,
             queue,
             word_cache,
+            l0,
         } = scratch;
         let chunk = pre_tokens.chunk();
         let spans = pre_tokens.spans();
@@ -363,11 +370,28 @@ impl pipeline::Tokenize for BPE {
             crate::models::bpe::stats::COUNTS[idx::PRETOKEN_BYTES]
                 .fetch_add(sequence.len() as u64, Ordering::Relaxed);
 
+            // L0 first: the hottest single-token pretokens, L1-resident -- two loads and a
+            // compare instead of the vocab store's random probe. An L0 hit is by construction
+            // exactly a fold hit at lower cost: the entry came from a fold probe's own answer.
+            if let Some(id) = l0.probe(key, hash) {
+                #[cfg(feature = "bbt-stats")]
+                crate::models::bpe::stats::COUNTS[idx::L0_HITS].fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the capacity check above leaves at least `MAX_INLINE_IDS >= 1` slots
+                // past `cursor`.
+                unsafe { destination.write(Token::from(id)) };
+                cursor += 1;
+                // SAFETY: one id written, and the capacity check reserved MAX_INLINE_IDS >= 1.
+                destination = unsafe { destination.add(1) };
+                continue;
+            }
+
             // Fold before cache. Most words of running text are vocabulary entries, so the cache
             // keeps its slots for the words that need a merge.
             if let Some(id) = self.fold_id_keyed(key, hash) {
                 #[cfg(feature = "bbt-stats")]
                 crate::models::bpe::stats::COUNTS[idx::FOLD_HITS].fetch_add(1, Ordering::Relaxed);
+                // Feed the L0: a fold hit is exactly the population the L0 exists for.
+                l0.insert(key, hash, id);
                 // SAFETY: the check above leaves at least `MAX_INLINE_IDS >= 1` slots past `cursor`.
                 unsafe { destination.write(Token::from(id)) };
                 cursor += 1;
@@ -447,6 +471,7 @@ impl pipeline::Tokenize for BPE {
             pair_values: Vec::with_capacity(64),
             queue: QueueScratch::default(),
             word_cache: self.cache_capacity.map(WordCache::new),
+            l0: L0Cache::new(L0Cache::DEFAULT_SLOTS),
         }
     }
 }
