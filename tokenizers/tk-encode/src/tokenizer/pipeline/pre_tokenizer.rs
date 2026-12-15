@@ -170,6 +170,59 @@ impl PreTokenizerScratch {
         unsafe { out.set_len(base + k) };
     }
 
+    /// Run `bitcannon` directly from `bytes` (zero `tags` pass when `needs_tags == false`)
+    /// without materializing `Vec<Span>`, returning `(&[u64], nblk)`.
+    pub(crate) fn compute_bit_starts(
+        &mut self,
+        bytes: &[u8],
+        needs_tags: bool,
+        run: impl FnOnce(&[u8], &[u8], &mut [u64], &mut [u64], &mut [u64]) -> usize,
+    ) -> (&[u64], usize) {
+        let n = bytes.len();
+        if n == 0 {
+            return (&[], 0);
+        }
+        let Self {
+            tags,
+            starts,
+            flags,
+            later,
+            ..
+        } = self;
+        let words = n.div_ceil(64) + 1;
+        if starts.len() < words {
+            starts.resize(words, 0);
+            flags.resize(words, 0);
+            later.resize(2 * words, 0);
+        }
+        // On `aarch64`, `build64_direct` fuses both ASCII and non-ASCII classification directly
+        // into NEON registers, so `tags` is always `&[]` (zero `tags: Vec<u8>` allocation/pass).
+        // On other targets, use `&[]` on ASCII-dominant chunks and pre-classify non-ASCII chunks
+        // in one hoisted loop.
+        #[cfg(target_arch = "aarch64")]
+        let use_tags = needs_tags;
+        #[cfg(not(target_arch = "aarch64"))]
+        let use_tags = needs_tags || (bytes[0] >= 0x80 && bytes[n / 2] >= 0x80);
+
+        let tag_slice: &[u8] = if use_tags {
+            if tags.len() < n {
+                tags.resize(n, 0);
+            }
+            classify(bytes, &mut tags[..n]);
+            &tags[..n]
+        } else {
+            &[]
+        };
+        let nblk = run(
+            bytes,
+            tag_slice,
+            &mut starts[..words],
+            &mut flags[..words],
+            &mut later[..2 * words],
+        );
+        (&starts[..nblk], nblk)
+    }
+
     /// Take the sequence's two buffers, leaving empty ones behind.
     pub(crate) fn take_pair(&mut self) -> [Vec<Span>; 2] {
         std::mem::take(&mut self.pair)
@@ -203,6 +256,55 @@ pub enum PreTokenizer {
 // SAFETY: every arm but `None` forwards to another `PreTokenize` impl, which upholds the contract itself.
 // `None` emits the single span covering all of `text`, whose ends are `0` and `text.len()`.
 impl PreTokenizer {
+    /// Fast path for native `bitcannon` grammars (including `Sequence([Split, ByteLevel])` and
+    /// `deepseek`'s 3-Split composition): returns `Some((starts_bitmap, nblk))` without
+    /// materializing `Vec<Span>`. Returns `None` for any other pre-tokenizer.
+    #[inline]
+    pub(crate) fn bitcannon_starts<'a>(
+        &self,
+        text: &str,
+        scratch: &'a mut PreTokenizerScratch,
+    ) -> Option<(&'a [u64], usize)> {
+        if text.is_empty() {
+            return Some((&[], 0));
+        }
+        match self {
+            Self::Split(s) => {
+                let g = s.bitcannon_grammar()?;
+                Some(scratch.compute_bit_starts(
+                    text.as_bytes(),
+                    false,
+                    |t, tags, starts, flags, later| g.starts(t, tags, starts, flags, later),
+                ))
+            }
+            Self::Sequence(seq) => {
+                if seq.is_deepseek() {
+                    return Some(scratch.compute_bit_starts(
+                        text.as_bytes(),
+                        false,
+                        |t, tags, starts, _flags, _later| {
+                            bitcannon::bitcannon_deepseek_starts(t, tags, starts)
+                        },
+                    ));
+                }
+                let mut work = seq
+                    .pre_tokenizers()
+                    .iter()
+                    .filter(|c| !matches!(c, PreTokenizer::None));
+                if let (Some(PreTokenizer::Split(s)), None) = (work.next(), work.next()) {
+                    let g = s.bitcannon_grammar()?;
+                    return Some(scratch.compute_bit_starts(
+                        text.as_bytes(),
+                        false,
+                        |t, tags, starts, flags, later| g.starts(t, tags, starts, flags, later),
+                    ));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Splits `text` into pre-tokens.
     pub(crate) fn pre_tokens<'a>(
         &self,

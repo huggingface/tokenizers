@@ -203,12 +203,14 @@ mod models;
 pub mod regexes;
 mod simd;
 
-pub use models::cl100k::{bitcannon_cl100k, bitcannon_qwen};
-pub use models::deepseek::bitcannon_deepseek;
-pub use models::gpt2::bitcannon_byte_level;
-pub use models::kimi::bitcannon_kimi;
-pub use models::o200k::bitcannon_o200k;
-pub use models::tekken::bitcannon_tekken;
+pub use models::cl100k::{
+    bitcannon_cl100k, bitcannon_cl100k_starts, bitcannon_qwen, bitcannon_qwen_starts,
+};
+pub use models::deepseek::{bitcannon_deepseek, bitcannon_deepseek_starts};
+pub use models::gpt2::{bitcannon_byte_level, bitcannon_byte_level_starts};
+pub use models::kimi::{bitcannon_kimi, bitcannon_kimi_starts};
+pub use models::o200k::{bitcannon_o200k, bitcannon_o200k_starts};
+pub use models::tekken::{bitcannon_tekken, bitcannon_tekken_starts};
 
 /// A token span: byte offsets `[start, end)` into the input. `#[repr(C)]` so the output buffer has a
 /// stable `[start, end]` layout — the pipeline reuses it with zero conversion, and it can be
@@ -340,6 +342,97 @@ pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
         AUX_SLASH => text[p] == b'/',
         _ => false,
     }
+}
+
+/// Build one block, either from pre-classified `tags` or directly from `text` when `tags` is empty.
+///
+/// Callers pass `tags = &[]` on ASCII-dominant inputs (see `bitcannon_*_starts` and
+/// `PreTokenizerScratch::compute_bit_starts`): all-ASCII 64-byte blocks then skip `classify` and
+/// `tags: Vec<u8>` completely via `build64_direct`, while occasional non-ASCII blocks classify
+/// locally into an L1 stack `[u8; 64]`. Callers pass a pre-classified `tags` slice
+/// (`tags.len() >= text.len()`) when running the span-emitting entry points (`bitcannon_*`) or
+/// on non-ASCII-dominant inputs (e.g. Hindi, CJK, Thai), where one hoisted `classify` loop over
+/// the whole buffer avoids per-block constant reloads.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_block_direct<const AUX: u8, const P3: bool>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    lut: &[u8; 64],
+    ascii_lo: &[u8; 64],
+    ascii_hi: &[u8; 64],
+    cur_code: u8,
+    cur_aux: bool,
+) -> (Blk, u8) {
+    if !tags.is_empty() {
+        return build_block::<AUX, P3>(text, tags, base, len, lut, cur_code, cur_aux);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len == 64 {
+        // SAFETY: `len == 64` means `base + 64 <= text.len()`.
+        return unsafe {
+            crate::simd::neon::build64_direct::<AUX, P3>(
+                text, base, lut, ascii_lo, ascii_hi, cur_code, cur_aux,
+            )
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len == 64 && has_ssse3() {
+        // SAFETY: `len == 64` bounds `text[base..base + 64]`, and SSSE3 is checked above.
+        return unsafe {
+            crate::simd::x86::build64_direct::<AUX, P3>(
+                text, base, lut, ascii_lo, ascii_hi, cur_code, cur_aux,
+            )
+        };
+    }
+    // Ragged tail (or non-aarch64): classify into stack `[u8; 64]` and build scalar.
+    let _ = (ascii_lo, ascii_hi);
+    let mut local_tags = [0u8; 64];
+    crate::classify::classify_block(text, base, len, &mut local_tags[..len]);
+    build_block_scalar_local::<AUX, P3>(text, &local_tags[..len], base, len, lut, cur_code, cur_aux)
+}
+
+/// Scalar block builder reading `local_tags[0..len]` instead of `tags[base..base+len]`.
+#[allow(clippy::too_many_arguments)]
+fn build_block_scalar_local<const AUX: u8, const P3: bool>(
+    text: &[u8],
+    local_tags: &[u8],
+    base: usize,
+    len: usize,
+    lut: &[u8; 64],
+    mut cur_code: u8,
+    mut cur_aux: bool,
+) -> (Blk, u8) {
+    let mut b = Blk::default();
+    for (j, &t) in local_tags.iter().enumerate().take(len) {
+        let bit = 1u64 << j;
+        if t == CONT {
+            b.cont |= bit;
+        } else {
+            cur_code = lut[t as usize];
+            if AUX != AUX_NONE {
+                cur_aux = aux_at::<AUX>(text, base + j);
+            }
+        }
+        if cur_code & 1 != 0 {
+            b.p0 |= bit;
+        }
+        if cur_code & 2 != 0 {
+            b.p1 |= bit;
+        }
+        if cur_code & 4 != 0 {
+            b.p2 |= bit;
+        }
+        if P3 && cur_code & 8 != 0 {
+            b.p3 |= bit;
+        }
+        if AUX != AUX_NONE && cur_aux {
+            b.aux |= bit;
+        }
+    }
+    (b, cur_code)
 }
 
 /// Build one block. Full blocks go through the NEON kernel; the ragged tail (and every other
@@ -778,5 +871,88 @@ mod op_tests {
             "landing only"
         );
         assert_eq!(fill_to_last(m, c), 0b01110, "span, landing excluded");
+    }
+
+    /// Zero-`tags` direct block building must match pre-classified `tags` bit-for-bit across every
+    /// grammar, including pure ASCII, contractions, CJK, emoji, and UTF-8 chars straddling 64-byte
+    /// block boundaries.
+    #[test]
+    fn direct_starts_match_preclassified_all_grammars() {
+        let mut corpus = String::new();
+        // Pure ASCII block (>64 bytes) with contractions, digits, slashes, newlines
+        corpus.push_str(
+            "Don't stop! Here's 1234567890 words/paths/foo   \r\n\nCamelCase HTTPServer y'all'd've.\n",
+        );
+        // 64-byte boundary straddlers (2-byte, 3-byte CJK, 4-byte emoji at offsets 61..65)
+        for pad in 0..8 {
+            corpus.push_str(&"a".repeat(60 + pad));
+            corpus.push_str("é机器学习模型訓練🚀日本語カタカナ한글!   \n");
+        }
+        // Ragged tail
+        corpus.push_str("tail 123 're 中文");
+
+        let bytes = corpus.as_bytes();
+        let n = bytes.len();
+        let words = n.div_ceil(64) + 1;
+        let mut tags = vec![0u8; n];
+        crate::classify::classify(bytes, &mut tags);
+
+        let mut st_ref = vec![0u64; words];
+        let mut st_dir = vec![0u64; words];
+        let mut fl_ref = vec![0u64; words];
+        let mut fl_dir = vec![0u64; words];
+        let mut lt_ref = vec![0u64; 2 * words];
+        let mut lt_dir = vec![0u64; 2 * words];
+
+        macro_rules! check_pair {
+            ($name:expr, $call_ref:expr, $call_dir:expr) => {{
+                st_ref.fill(0);
+                st_dir.fill(0);
+                fl_ref.fill(0);
+                fl_dir.fill(0);
+                lt_ref.fill(0);
+                lt_dir.fill(0);
+                let n1 = $call_ref;
+                let n2 = $call_dir;
+                assert_eq!(n1, n2, "{}: nblk mismatch", $name);
+                assert_eq!(&st_ref[..n1], &st_dir[..n2], "{}: starts mismatch", $name);
+            }};
+        }
+
+        check_pair!(
+            "gpt2",
+            crate::bitcannon_byte_level_starts(bytes, &tags, &mut st_ref, &mut fl_ref),
+            crate::bitcannon_byte_level_starts(bytes, &[], &mut st_dir, &mut fl_dir)
+        );
+        check_pair!(
+            "cl100k",
+            crate::bitcannon_cl100k_starts(bytes, &tags, &mut st_ref, &mut fl_ref),
+            crate::bitcannon_cl100k_starts(bytes, &[], &mut st_dir, &mut fl_dir)
+        );
+        check_pair!(
+            "qwen",
+            crate::bitcannon_qwen_starts(bytes, &tags, &mut st_ref, &mut fl_ref),
+            crate::bitcannon_qwen_starts(bytes, &[], &mut st_dir, &mut fl_dir)
+        );
+        check_pair!(
+            "deepseek",
+            crate::bitcannon_deepseek_starts(bytes, &tags, &mut st_ref),
+            crate::bitcannon_deepseek_starts(bytes, &[], &mut st_dir)
+        );
+        check_pair!(
+            "o200k",
+            crate::bitcannon_o200k_starts(bytes, &tags, &mut st_ref, &mut fl_ref, &mut lt_ref),
+            crate::bitcannon_o200k_starts(bytes, &[], &mut st_dir, &mut fl_dir, &mut lt_dir)
+        );
+        check_pair!(
+            "kimi",
+            crate::bitcannon_kimi_starts(bytes, &tags, &mut st_ref, &mut fl_ref, &mut lt_ref),
+            crate::bitcannon_kimi_starts(bytes, &[], &mut st_dir, &mut fl_dir, &mut lt_dir)
+        );
+        check_pair!(
+            "tekken",
+            crate::bitcannon_tekken_starts(bytes, &tags, &mut st_ref, &mut fl_ref, &mut lt_ref),
+            crate::bitcannon_tekken_starts(bytes, &[], &mut st_dir, &mut fl_dir, &mut lt_dir)
+        );
     }
 }

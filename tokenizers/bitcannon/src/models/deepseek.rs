@@ -3,9 +3,11 @@
 //! `bitcannon::bitcannon_deepseek`.
 
 use crate::{
-    AUX_CJK, Anl, CODE_CONT, Digits, Out, Span, blocks, build_block, emit, later_in_run, scanthru,
-    to_lead, trail_run, was, will,
+    AUX_CJK, Anl, CODE_CONT, Digits, Out, Span, blocks, build_block_direct, emit, later_in_run,
+    scanthru, to_lead, trail_run, was, will,
 };
+
+const ASCII_LUTS: ([u8; 64], [u8; 64]) = crate::classify::compose_ascii_lut(&LUT);
 
 /// Atom tag → dense 3-bit code. Letter and Mark share a code because deepseek's letter run is
 /// `[\p{L}\p{M}]+`; `AlphaSymMark` (0x16) is categorically `\p{S}` so it takes the punct path, and
@@ -79,8 +81,17 @@ fn cls(
     cjk_in: bool,
 ) -> (Cls, u8, bool) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_code) =
-        build_block::<{ AUX_CJK }, false>(text, tags, base, len, &LUT, code, cjk_in);
+    let (b, last_code) = build_block_direct::<{ AUX_CJK }, false>(
+        text,
+        tags,
+        base,
+        len,
+        &LUT,
+        &ASCII_LUTS.0,
+        &ASCII_LUTS.1,
+        code,
+        cjk_in,
+    );
     // planes → classes: 3 extractions instead of 7 one-hot masks (see `LUT`). Only `lm`
     // needs the `valid` mask — past the block end every plane reads 0, i.e. code 0.
     let (pa, pc, pd) = (!b.p2 & !b.p1, !b.p2 & b.p1, b.p2 & !b.p1);
@@ -114,13 +125,17 @@ fn cls(
 /// Pre-tokenize `text` (well-formed UTF-8) with the DeepSeek grammar: writes token spans into `out`
 /// and returns the count. `tags` is `bitcannon::classify`'s output (len ≥ `text.len()`), `starts`
 /// is scratch for the token-start bitmap (len ≥ `text.len().div_ceil(64)`).
+/// DeepSeek-V3/V4 pre-tokenization into `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs for the zero-`tags` fused SIMD path, or a
+/// pre-classified slice (`tags.len() >= text.len()`) on non-ASCII-dominant inputs.
 #[must_use]
-pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+pub fn bitcannon_deepseek_starts(text: &[u8], tags: &[u8], starts: &mut [u64]) -> usize {
     let ntext = text.len();
     if ntext == 0 {
         return 0;
     }
-    assert!(tags.len() >= ntext && starts.len() >= ntext.div_ceil(64) && out.len() >= ntext);
+    assert!((tags.is_empty() || tags.len() >= ntext) && starts.len() >= ntext.div_ceil(64));
     let nblk = ntext.div_ceil(64);
     let mut cy = Carry::default();
 
@@ -223,5 +238,16 @@ pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mu
         },
     );
 
+    nblk
+}
+
+#[must_use]
+pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    let ntext = text.len();
+    if ntext == 0 {
+        return 0;
+    }
+    assert!(out.len() >= ntext);
+    let nblk = bitcannon_deepseek_starts(text, tags, starts);
     emit(starts, &[], nblk, ntext, out)
 }

@@ -7,6 +7,23 @@
 
 use crate::{AUX_SLASH, Span};
 
+/// o200k_base / GPT-4o into `starts` bitmap only (returns `nblk`).
+///
+/// Pass `tags = &[]` on ASCII-dominant inputs for the zero-`tags` fused SIMD path, or a
+/// pre-classified slice (`tags.len() >= text.len()`) on non-ASCII-dominant inputs.
+#[must_use]
+pub fn bitcannon_o200k_starts(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    flag: &mut [u64],
+    later: &mut [u64],
+) -> usize {
+    super::family_o200k::run_starts::<{ AUX_SLASH }, true, 3, false>(
+        text, tags, starts, flag, later,
+    )
+}
+
 /// o200k_base / GPT-4o — and byte-for-byte the same regex Llama-4, gpt-oss and MiniMax-M2 ship.
 #[must_use]
 pub fn bitcannon_o200k(
