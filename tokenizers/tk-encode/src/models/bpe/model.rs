@@ -14,8 +14,8 @@ use crate::tokenizer::Result;
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::word_cache::{
-    DEFERRED_LONG_KEY, Lookup, MAX_INLINE_IDS, MAX_INLINE_KEY_BYTES, WordCache, WordCacheSeed,
-    hash_key, hash_long_key, is_long_cjk_lead, pack_key_at, prefetch_l1,
+    Lookup, MAX_INLINE_IDS, MAX_INLINE_KEY_BYTES, UNCACHED_LONG_KEY, WordCache, WordCacheSeed,
+    hash_key, pack_key_at, prefetch_l1,
 };
 use crate::vocab::bucket_vocab_store::{BucketVocabStore, key_and_hash};
 
@@ -250,14 +250,9 @@ impl SpanChunk {
             let hash = hash_key(key);
             cache.prefetch_l2_slot(hash);
             (key, hash)
-        } else if is_long_cjk_lead(sb[start]) {
-            // Defer hashing/caching long CJK runs until second sighting in `process_pending_slow`.
-            // `DEFERRED_LONG_KEY` can never match an empty or live slot.
-            (DEFERRED_LONG_KEY, 0)
         } else {
-            let (key, hash) = hash_long_key(&sb[start..end]);
-            cache.prefetch_l2_slot(hash);
-            (key, hash)
+            // Spans >15 bytes are not cached (keeps WordCache inline-exact and spill-free).
+            (UNCACHED_LONG_KEY, 0)
         };
         // SAFETY: caller flushes whenever `n == SPAN_CHUNK`.
         unsafe {
@@ -460,51 +455,44 @@ impl BPE {
         output: &mut Vec<Token>,
     ) {
         let bytes = text.as_bytes();
-        let (key, hash) = if key == DEFERRED_LONG_KEY {
-            // Long CJK run (>15B): gate cache admission on 2nd sighting so unique fresh CJK runs
-            // never churn `spilled_buffer`, while repeated/warm CJK stays cached.
-            let (k, h) = hash_long_key(bytes);
-            if !cache.saw_long(h) {
-                if bytes.len() <= self.max_foldable_len
-                    && let Some(id) = self.fold_id_bytes(bytes)
-                {
-                    output.push(Token::from(id));
-                } else {
-                    self.merge_word(text, symbols, queue);
-                    output.extend(
-                        symbols
-                            .iter()
-                            .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-                    );
-                }
-                return;
+        if key == UNCACHED_LONG_KEY {
+            if bytes.len() <= self.max_foldable_len
+                && let Some(id) = self.fold_id_bytes(bytes)
+            {
+                output.push(Token::from(id));
+            } else {
+                self.merge_word(text, symbols, queue);
+                output.extend(
+                    symbols
+                        .iter()
+                        .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+                );
             }
-            (k, h)
-        } else {
-            (key, hash)
-        };
+            return;
+        }
 
-        match cache.lookup_promote_keyed(key, hash) {
+        let placement = match cache.lookup_keyed(key, hash) {
             Lookup::Hit(ids) => {
                 output.extend(ids.iter().copied().map(Token::from));
+                return;
             }
-            Lookup::Miss(at) => {
-                let start = output.len();
-                let try_fold = (!cache.is_seeded() || bytes.len() > MAX_INLINE_KEY_BYTES)
-                    && bytes.len() <= self.max_foldable_len;
-                if try_fold && let Some(id) = self.fold_id_bytes(bytes) {
-                    output.push(Token::from(id));
-                } else {
-                    self.merge_word(text, symbols, queue);
-                    output.extend(
-                        symbols
-                            .iter()
-                            .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
-                    );
-                }
-                cache.insert(at, output[start..].iter().map(|t| t.id()));
-            }
+            Lookup::Miss(at) => at,
+        };
+        let start = output.len();
+        if !cache.is_seeded()
+            && bytes.len() <= self.max_foldable_len
+            && let Some(id) = self.fold_id_bytes(bytes)
+        {
+            output.push(Token::from(id));
+        } else {
+            self.merge_word(text, symbols, queue);
+            output.extend(
+                symbols
+                    .iter()
+                    .map(|&symbol| Token::from(self.tables.unmap.at(symbol as usize))),
+            );
         }
+        cache.insert(placement, output[start..].iter().map(|t| t.id()));
     }
 }
 
