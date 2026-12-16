@@ -47,7 +47,7 @@ const batch = tokenizer.encodeBatch(['Who is John?', ['Who is John?', 'John is a
 ```
 
 Every encode method takes the same options: `addSpecialTokens`, `encodeSpecialTokens`, `padding` and `truncation`. The
-[Node documentation](https://huggingface.co/docs/tokenizers/node) describes them.
+[JavaScript API reference](https://huggingface.co/docs/tokenizers/api/node#encodeoptions) describes them.
 
 ## Parallelism
 

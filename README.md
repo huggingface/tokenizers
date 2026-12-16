@@ -196,5 +196,5 @@ be; we read that work, and several of the ideas above reached us because another
 they were worth trying.
 
 Docs: [guide](https://huggingface.co/docs/tokenizers/index) ·
-[quicktour](https://huggingface.co/docs/tokenizers/quicktour) ·
+[quicktour](https://huggingface.co/docs/tokenizers/getting-started/python) ·
 [docs.rs](https://docs.rs/tokenizers/)
