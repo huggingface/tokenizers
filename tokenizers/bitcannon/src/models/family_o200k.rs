@@ -16,18 +16,16 @@
 //!
 //! Two things are worth knowing before reading the algebra:
 //!
-//!  1. **The case split is a scalar escape, on purpose.** `[UC]*[LC]+ | [UC]+[LC]*` has no local
-//!     form: `中Qz` is ONE token (a U after a C is not a boundary) but `ʰABC` is two (it is, when no
-//!     L follows) — the difference is whether an L appears LATER in the run, so no `bk` decides it.
-//!     The bit half instead computes a cheap gate: a letter token is escaped only if the block holds
-//!     an interior upper or a trailing apostrophe, so all-lowercase and Capitalised text never pays.
+//!  1. **The case split can depend on a later block.** A trailing uppercase run
+//!     after a caseless letter can start a token (`ʰABC`), unless the run leads
+//!     into another letter or mark (`中Qz`). Defer just that possible split.
 //!  2. **The contraction is a SUFFIX here, not an alternative.** cl100k emits `'t` as its own token;
 //!     o200k glues it onto the letter token before it. So this uses `emit_contr_suffix`, which
 //!     *extends* the open token instead of opening one — the mirror image of `emit_contr`.
 
 use crate::{
-    AUX_SLASH, Anl, CODE_CONT, CONT, Digits, Out, Span, blocks, build_block, contr_len,
-    fill_to_last, later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
+    AUX_SLASH, Anl, CODE_CONT, Digits, Out, Span, blocks, build_block, contr_len, fill_to_last,
+    later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
 };
 
 /// Atom tag → dense 4-bit code. Unlike cl100k, `\p{M}` IS a letter here (both alt classes list
@@ -145,70 +143,14 @@ fn cls<const AUX: u8, const HAN: bool>(
     (cls, last_code)
 }
 
-/// The fill seed for a block, recovered locally: only a block that opens mid-char needs one, and
-/// then the char's lead is at most three bytes back. That is what lets the backward pass below
-/// build each block on its own, with no forward dependency.
-fn seed_at<const HAN: bool>(tags: &[u8], base: usize) -> u8 {
-    if base == 0 {
-        return CODE_CONT;
-    }
-    let mut p = base - 1;
-    while p > 0 && tags[p] == CONT {
-        p -= 1;
-    }
-    lut::<HAN>()[tags[p] as usize]
-}
-
-/// `later_streams`: for every position, does an `l` occur at or after it inside the same letter run
-/// (`later[..nblk]`), and does a `cm` occur at or after it inside the same `uc`-run
-/// (`later[nblk..]`)?
-///
-/// These are the only questions in the family that look forward past one block: a letter run can
-/// span any number of blocks, so the answer cannot be produced by the forward pass's one-block
-/// lookahead. Resolved here once, right to left, as their own streams -- a self-contained kernel
-/// with no scalar walk in it, which is what lets the grammar stay pure bit algebra.
-pub(crate) fn later_streams<const AUX: u8, const HAN: bool>(
-    text: &[u8],
-    tags: &[u8],
-    later: &mut [u64],
-) {
-    let ntext = text.len();
-    let nblk = ntext.div_ceil(64);
-    let (mut l_carry, mut cm_carry) = (false, false);
-    for bi in (0..nblk).rev() {
-        let base = bi * 64;
-        let len = (ntext - base).min(64);
-        let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-        let (c, _) = cls::<AUX, HAN>(text, tags, base, len, seed_at::<HAN>(tags, base));
-        let (letter, l) = (c.letter, c.l);
-        let uc = letter & !l;
-        let cm = (c.c | c.mark) & letter;
-        let mut la = later_in_run(l, letter);
-        let mut ca = later_in_run(cm, uc);
-        // a run leaving this block to the right inherits the answer from the block after it
-        if l_carry && letter >> (len - 1) & 1 != 0 {
-            la |= trail_run(letter, valid, len);
-        }
-        if cm_carry && uc >> (len - 1) & 1 != 0 {
-            ca |= trail_run(uc, valid, len);
-        }
-        later[bi] = la;
-        later[nblk + bi] = ca;
-        l_carry = letter & 1 != 0 && la & 1 != 0;
-        cm_carry = uc & 1 != 0 && ca & 1 != 0;
-    }
-}
-
-/// Run the family grammar. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`), `later` twice
-/// that; `_flag` is unused here — the scalar escape it fed is gone — and kept only so the family
-/// keeps one shape with its siblings.
+/// Run the grammar in one pass. The public splitters still accept the old scratch buffers.
 #[must_use]
 pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
     text: &[u8],
     tags: &[u8],
     starts: &mut [u64],
     _flag: &mut [u64],
-    later: &mut [u64],
+    _later: &mut [u64],
     out: &mut [Span],
 ) -> usize {
     let ntext = text.len();
@@ -216,13 +158,8 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!(
-        tags.len() >= ntext
-            && starts.len() >= nblk
-            && later.len() >= 2 * nblk
-            && out.len() >= ntext
-    );
-    later_streams::<AUX, HAN>(text, tags, later);
+    assert!(tags.len() >= ntext && starts.len() >= nblk && out.len() >= ntext);
+    let mut pending_cut: Option<(usize, u64)> = None;
     let mut cy = Carry::default();
 
     blocks(
@@ -399,19 +336,30 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
             let lt_in = (f as u64) & lalt;
             cy.lc_open = f >> 64 != 0;
 
-            // The one backtrack: alt-1 needs an `lc` AFTER `uc*`, so a `uc`-run that ENDS the letter
-            // run cuts after its last `cm` (`ʰABC` -> `ʰ`,`ABC`). `中Qz` is untouched because an `l`
-            // follows. "is there an X later in this run" is `fill_to_last` on reversed streams.
-            // `later_in_run` answered both "is there an X at or after me in this run?" questions
-            // for the whole text, so the cut is exact even where the run spans blocks.
-            let lt_cut = if case_gate == 0 {
-                0
-            } else {
-                uc & lead
-                    & ((cm << 1) | u64::from(was(pv.c) || was(pv.mark)))
-                    & !later[nblk + x.bi]
-                    & !later[x.bi]
-            };
+            // After a caseless letter or mark, split before an uppercase suffix
+            // only if it reaches the end of the letter run. The first non-upper
+            // byte decides this, even after several all-uppercase blocks.
+            if let Some((bi, cut)) = pending_cut
+                && (cur.u != u64::MAX || x.last_blk)
+            {
+                let first_non_upper = !cur.u & cur.u.wrapping_add(1);
+                if first_non_upper & cur.letter == 0 {
+                    starts[bi] |= cut;
+                }
+                pending_cut = None;
+            }
+            let mut lt_cut = 0;
+            if case_gate != 0 {
+                let after_cm = (cm << 1) | u64::from(was(pv.c) || was(pv.mark));
+                lt_cut = uc & lead & after_cm & !later_in_run(cur.letter & !cur.u, cur.letter);
+                if lt_cut != 0 && !x.last_blk {
+                    let tail = lt_cut & trail_run(cur.u, valid, len);
+                    if tail != 0 {
+                        pending_cut = Some((x.bi, tail));
+                        lt_cut &= !tail;
+                    }
+                }
+            }
 
             // ── kimi's `[\p{Han}]+`, ahead of everything else. Zero for the other two.
             //
@@ -447,9 +395,6 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
             };
             let han_start = han_tok & lead & !((han_tok << 1) | u64::from(cy.han_open));
             let n_eff = cur.n & !han_tok;
-
-            // ── the escape gate (see the header). An interior upper, or an apostrophe closing the
-            // run, means some letter token in this block needs the scalar case/contraction pass.
 
             cy.anl.retract(starts, was(pv.ws), cur.ws, cur.nl, valid);
 

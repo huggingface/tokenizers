@@ -342,6 +342,11 @@ fn o200k_parity() {
     let o = Oracle::Whole(Regex::new(O200K).unwrap());
     check("o200k", bs_o200k, &o);
     check_fuzz("o200k", bs_o200k, &o);
+    for end in ["", "!", "z", "中", "\u{0301}"] {
+        // The split after 中 depends on the first non-uppercase character.
+        let text = format!("中{}{end}", "A".repeat(189));
+        assert_eq!(spans(bs_o200k, &text), o.spans(&text));
+    }
 }
 
 #[test]
