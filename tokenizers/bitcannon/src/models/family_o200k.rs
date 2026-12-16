@@ -9,19 +9,8 @@
 //! | `DIGITS` — rule-3 cap, `\p{N}{1,DIGITS}` | 3 | 1 | 3 |
 //! | `AUX` — rule-4 tail, and kimi's leading `[\p{Han}]+` arm | `[\r\n/]*` | `[\r\n/]*` | `[\r\n]*` |
 //!
-//! These were three files. The bitstream half was 97% identical between o200k and tekken and 91%
-//! against kimi, and the atom table, `decode` and the whole scalar escape (`step`, `emit`) were
-//! byte-identical — so a fix had to be applied three times to be a fix at all. What differs between
-//! the three is named in that table and nowhere else.
-//!
-//! Two things are worth knowing before reading the algebra:
-//!
-//!  1. **The case split can depend on a later block.** A trailing uppercase run
-//!     after a caseless letter can start a token (`ʰABC`), unless the run leads
-//!     into another letter or mark (`中Qz`). Defer just that possible split.
-//!  2. **The contraction is a SUFFIX here, not an alternative.** cl100k emits `'t` as its own token;
-//!     o200k glues it onto the letter token before it. So this uses `emit_contr_suffix`, which
-//!     *extends* the open token instead of opening one — the mirror image of `emit_contr`.
+//! The case split can depend on a later block. `ひABC` splits before `A`, but `ひABCz` stays
+//! together. The forward scan keeps at most one possible split across block boundaries.
 
 use crate::{
     AUX_SLASH, Anl, CODE_CONT, Digits, Out, Span, blocks, build_block, contr_len, fill_to_last,
@@ -100,6 +89,7 @@ struct Carry {
     lc_open: bool,  // an `lc` run was still open at the last block edge
     han_open: bool, // a `[\p{Han}]+` token was still open at the last block edge
     n_edge: bool,   // the previous block's last byte was in a digit group (not a Han token)
+    pending_cut: Option<(usize, u64)>, // block and start bit of a trailing uppercase run
 }
 
 /// Build one block's streams; returns the fill seed and the Han carry for the block after.
@@ -159,7 +149,6 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
     }
     let nblk = ntext.div_ceil(64);
     assert!(tags.len() >= ntext && starts.len() >= nblk && out.len() >= ntext);
-    let mut pending_cut: Option<(usize, u64)> = None;
     let mut cy = Carry::default();
 
     blocks(
@@ -310,44 +299,32 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
             }
 
             // ── the letter alternation `[UC]*[LC]+ | [UC]+[LC]*`, in bits.
-            //
-            // Ordered alternation with greedy quantifiers means every token is ONE maximal `uc`-run
-            // followed by ONE maximal `lc`-run, so a marker at a letter-run start walks the run in
-            // pairs -- the same marker iteration rule 3 uses. `c` and `mark` are in BOTH classes,
-            // which is the only subtlety: `中Qz` is one token while `aB` is two.
             let lalt = letter & !sfx; // the suffix belongs to the token before it
-            // The gate: a letter run splits only where an uppercase sits after a letter. Without one
-            // the run is a single token whatever the classes are, so all-lowercase and Capitalised
-            // text -- most text -- skips the algebra below entirely.
             let case_gate = cur.u & lead & bk_letter;
             let uc = lalt & !cur.l; // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
             let lc = lalt & !cur.u; // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
             let cm = (cur.c | cur.mark) & lalt; // in both classes
-            // A token is one maximal `uc`-run followed by one maximal `lc`-run, so the phase inside
-            // a letter run flips at its first strictly-lowercase char -- a caseless char stays in the
-            // `uc` phase, because `uc*` is greedy. An uppercase after an `l` therefore opens a new
-            // token, and every `l` marker scanned through `lc` lands on exactly that uppercase. So
-            // the whole case split is one `ScanThru`: `中Qz` stays whole (its `l` is last, and lands
-            // past the run) while `aB` and `AbCd` split. The carry is one bit -- an `lc` run still
-            // open at the edge -- and a marker resumed at bit 0 behaves like any other, so there is
-            // no phase to track.
+
+            // After a lowercase letter, scan through `lc` to the next uppercase letter.
+            // It starts a new token even if the scan crossed a block boundary.
             let mm = ((cur.l & lalt) as u128) | u128::from(cy.lc_open);
             let f = scanthru(mm, lc as u128);
             let lt_in = (f as u64) & lalt;
             cy.lc_open = f >> 64 != 0;
 
-            // After a caseless letter or mark, split before an uppercase suffix
-            // only if it reaches the end of the letter run. The first non-upper
-            // byte decides this, even after several all-uppercase blocks.
-            if let Some((bi, cut)) = pending_cut
+            // Keep the pending split only if the uppercase run ends the letter run.
+            if let Some((bi, cut)) = cy.pending_cut
                 && (cur.u != u64::MAX || x.last_blk)
             {
-                let first_non_upper = !cur.u & cur.u.wrapping_add(1);
+                let first_non_upper = scanthru(1, cur.u as u128) as u64;
                 if first_non_upper & cur.letter == 0 {
                     starts[bi] |= cut;
                 }
-                pending_cut = None;
+                cy.pending_cut = None;
             }
+
+            // After a caseless letter or mark, only the final uppercase run can
+            // continue into the next block. Defer its split until the run ends.
             let mut lt_cut = 0;
             if case_gate != 0 {
                 let after_cm = (cm << 1) | u64::from(was(pv.c) || was(pv.mark));
@@ -355,7 +332,7 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
                 if lt_cut != 0 && !x.last_blk {
                     let tail = lt_cut & trail_run(cur.u, valid, len);
                     if tail != 0 {
-                        pending_cut = Some((x.bi, tail));
+                        cy.pending_cut = Some((x.bi, tail));
                         lt_cut &= !tail;
                     }
                 }
