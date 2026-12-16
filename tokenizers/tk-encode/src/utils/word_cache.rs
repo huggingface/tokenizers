@@ -55,11 +55,222 @@ use std::fmt::Debug;
 use std::iter::Iterator;
 use wide::i8x16;
 
-#[cfg(test)]
-use crate::vocab::bucket_vocab_store::INLINE_KEY_BYTES;
+use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::vocab::bucket_vocab_store::key_and_hash;
 
 pub const MAX_INLINE_IDS: usize = 3;
+pub const MAX_INLINE_KEY_BYTES: usize = 15;
+
+const MAX_GROW_SLOTS: usize = 1 << 20; // 1M slots * 32B = 32 MiB cap
+
+/// Masks for the low and high `u64` halves of a `u128` inline key, indexed by length `0..=15`.
+const KEEP_LOW_HALVES: ([u64; 16], [u64; 16]) = {
+    let mut lo = [0u64; 16];
+    let mut hi = [0u64; 16];
+    let mut n = 0usize;
+    while n < 16 {
+        lo[n] = if n >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (n * 8)) - 1
+        };
+        hi[n] = if n <= 8 {
+            0
+        } else {
+            (1u64 << ((n - 8) * 8)) - 1
+        };
+        n += 1;
+    }
+    (lo, hi)
+};
+
+#[inline(always)]
+pub fn prefetch_l1(p: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(p as *const i8, core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = p;
+}
+
+#[inline(always)]
+pub fn prefetch_l2(p: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) p, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(p as *const i8, core::arch::x86_64::_MM_HINT_T1);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = p;
+}
+
+/// Branchless key+hash packer for any `word` (no `memmove`).
+#[inline(always)]
+pub fn key_and_hash_u128(word: &[u8]) -> (u128, u64) {
+    if word.len() <= MAX_INLINE_KEY_BYTES {
+        let key = pack_inline_branchless(word);
+        (key, hash_key(key))
+    } else {
+        hash_long_key(word)
+    }
+}
+
+/// Fast packer for `buf[start..start + len]` when `len <= 15` and `buf` may have >=16 bytes left.
+#[inline(always)]
+pub fn pack_key_at(buf: &[u8], start: usize, len: usize) -> u128 {
+    debug_assert!(len <= MAX_INLINE_KEY_BYTES);
+    if start + 16 <= buf.len() {
+        // SAFETY: `start + 16 <= buf.len()`, so two unaligned `u64` reads are in bounds.
+        let (lo, hi) = unsafe {
+            let p = buf.as_ptr().add(start);
+            (
+                u64::from_le_bytes(p.cast::<[u8; 8]>().read_unaligned()),
+                u64::from_le_bytes(p.add(8).cast::<[u8; 8]>().read_unaligned()),
+            )
+        };
+        let lo = lo & KEEP_LOW_HALVES.0[len & 15];
+        let hi = (hi & KEEP_LOW_HALVES.1[len & 15]) | ((len as u64) << 56);
+        (lo as u128) | ((hi as u128) << 64)
+    } else {
+        pack_inline_branchless(&buf[start..start + len])
+    }
+}
+
+/// Branchless packer for a slice of `0..=15` bytes without `memmove`.
+#[inline(always)]
+fn pack_inline_branchless(b: &[u8]) -> u128 {
+    let n = b.len();
+    let (lo, hi) = if n >= 8 {
+        let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let tail = u64::from_le_bytes(b[n - 8..].try_into().unwrap());
+        let hi = if n == 8 { 0 } else { tail >> (8 * (16 - n)) };
+        (lo, hi)
+    } else if n >= 4 {
+        let head = u32::from_le_bytes(b[..4].try_into().unwrap()) as u64;
+        let tail = u32::from_le_bytes(b[n - 4..].try_into().unwrap()) as u64;
+        (head | (tail << (8 * (n - 4))), 0)
+    } else if n >= 1 {
+        let first = b[0] as u64;
+        let middle = (b[n / 2] as u64) << (8 * (n / 2));
+        let last = (b[n - 1] as u64) << (8 * (n - 1));
+        (first | middle | last, 0)
+    } else {
+        (0, 0)
+    };
+    (lo as u128) | (((hi | ((n as u64) << 56)) as u128) << 64)
+}
+
+/// Single-multiply mixer for a packed `u128` key.
+#[inline(always)]
+pub fn hash_key(key: u128) -> u64 {
+    let lo = key as u64;
+    let hi = (key >> 64) as u64;
+    let mut h = (lo ^ hi.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 29;
+    h
+}
+
+/// 127-bit hashed key (bit 127 = 1) + placement hash for `>15`-byte spans, reusing
+/// `bucket_vocab_store::key_and_hash`.
+#[inline]
+pub fn hash_long_key(b: &[u8]) -> (u128, u64) {
+    let (h0, h1) = key_and_hash(b);
+    let key = (h0 as u128) | (((h1 | (1u64 << 63)) as u128) << 64);
+    (key, hash_key(key))
+}
+
+/// Tiny 4 KB (32K-bit) first-sighting filter for long CJK runs (>15 bytes).
+struct SeenLong {
+    bits: Box<[u64; 512]>,
+}
+
+impl SeenLong {
+    fn new() -> Self {
+        Self {
+            bits: Box::new([0u64; 512]),
+        }
+    }
+
+    #[inline(always)]
+    fn saw(&mut self, hash: u64) -> bool {
+        let bit = (hash as usize) & 32_767;
+        let w = &mut self.bits[bit >> 6];
+        let mask = 1u64 << (bit & 63);
+        let seen = (*w & mask) != 0;
+        *w |= mask;
+        seen
+    }
+}
+
+/// Immutable seed for [`WordCache`], built once per model from proven foldable 1..=15B vocab words.
+pub struct WordCacheSeed {
+    cached_words: Box<[WordCacheSlot]>,
+    quick_lookup: Box<[u8]>,
+    placement_mask: u64,
+    occupied: usize,
+}
+
+impl WordCacheSeed {
+    /// Build a seed table ordered by ascending `id` (most frequent BPE tokens first), so hot
+    /// tokens claim their home slots and hit the 1-load fast path without runtime promotion.
+    pub fn build<'a>(entries: impl Iterator<Item = (&'a [u8], u32)>) -> Option<Self> {
+        let mut sorted: Vec<(&[u8], u32)> = entries
+            .filter(|(b, _)| !b.is_empty() && b.len() <= MAX_INLINE_KEY_BYTES)
+            .collect();
+        if sorted.is_empty() {
+            return None;
+        }
+        sorted.sort_unstable_by_key(|&(_, id)| id);
+        let next_pow2 = (sorted.len() * 3).next_power_of_two().max(1 << 16);
+        if next_pow2 > MAX_GROW_SLOTS {
+            return None;
+        }
+        let n = next_pow2 + WordCache::WINDOW_SIZE;
+        let placement_mask = (next_pow2 as u64) - 1;
+        let mut cached_words = vec![WordCacheSlot::default(); n].into_boxed_slice();
+        let mut quick_lookup = vec![0u8; n].into_boxed_slice();
+        let mut occupied = 0usize;
+        for (bytes, id) in sorted {
+            let key = pack_inline_branchless(bytes);
+            let hash = hash_key(key);
+            let InsertPlacement { home, key, tag, .. } =
+                placement_from(LookupKey(key), hash, placement_mask);
+            let mut dst = None;
+            let mut dup = false;
+            for j in home..home + WordCache::WINDOW_SIZE {
+                if quick_lookup[j] == WordCache::EMPTY {
+                    dst = Some(j);
+                    break;
+                }
+                if quick_lookup[j] == tag && cached_words[j].key == key {
+                    dup = true;
+                    break;
+                }
+            }
+            if dup {
+                continue;
+            }
+            let idx = dst?;
+            cached_words[idx] = WordCacheSlot::new_self_contained(key, std::iter::once(id));
+            quick_lookup[idx] = tag;
+            occupied += 1;
+        }
+        (occupied > 0).then_some(Self {
+            cached_words,
+            quick_lookup,
+            placement_mask,
+            occupied,
+        })
+    }
+}
 
 /// A table mapping words (`[u8]`) to the token ids they encode to (`[u32]`)
 pub struct WordCache {
@@ -69,6 +280,9 @@ pub struct WordCache {
     quick_lookup: Box<[u8]>,
 
     placement_mask: u64,
+    occupied: usize,
+    max_pow2: usize,
+    seeded: bool,
 
     /// Controls eviction mechanism for spilled_buffer
     spilled_generation: u32,
@@ -76,6 +290,8 @@ pub struct WordCache {
     spilled_budget: usize,
     /// An additional buffer to store ids that don't fit in a [`WordCacheSlot`]
     spilled_buffer: Vec<u32>,
+    /// First-sighting filter for long CJK runs (>15 bytes).
+    seen_long: SeenLong,
 }
 
 impl<'a> WordCache {
@@ -98,14 +314,64 @@ impl<'a> WordCache {
         }
         let n: usize = next_pow2 + Self::WINDOW_SIZE;
         let spilled_budget = 16 * n;
+        // Small explicit capacities (e.g. unit tests) stay fixed; default/large caches may grow up
+        // to `MAX_GROW_SLOTS` to avoid thrashing on multi-megabyte working sets.
+        let max_pow2 = if next_pow2 >= DEFAULT_CACHE_CAPACITY {
+            next_pow2.max(MAX_GROW_SLOTS)
+        } else {
+            next_pow2
+        };
         Self {
             cached_words: vec![WordCacheSlot::default(); n].into_boxed_slice(),
             quick_lookup: vec![0; n].into_boxed_slice(),
             placement_mask: (next_pow2 as u64) - 1,
+            occupied: 0,
+            max_pow2,
+            seeded: false,
             spilled_generation: 0,
             spilled_budget,
             spilled_buffer: Vec::new(),
+            seen_long: SeenLong::new(),
         }
+    }
+
+    pub fn from_seed(seed: &WordCacheSeed) -> Self {
+        let next_pow2 = (seed.placement_mask + 1) as usize;
+        let n = seed.cached_words.len();
+        Self {
+            cached_words: seed.cached_words.clone(),
+            quick_lookup: seed.quick_lookup.clone(),
+            placement_mask: seed.placement_mask,
+            occupied: seed.occupied,
+            max_pow2: next_pow2.max(MAX_GROW_SLOTS),
+            seeded: true,
+            spilled_generation: 0,
+            spilled_budget: 16 * n,
+            spilled_buffer: Vec::new(),
+            seen_long: SeenLong::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    #[inline(always)]
+    pub fn slots_ptr_and_mask(&self) -> (*const WordCacheSlot, usize) {
+        (self.cached_words.as_ptr(), self.placement_mask as usize)
+    }
+
+    #[inline(always)]
+    pub fn prefetch_l2_slot(&self, hash: u64) {
+        let idx = (hash & self.placement_mask) as usize;
+        // SAFETY: `idx <= placement_mask < cached_words.len()`.
+        prefetch_l2(unsafe { self.cached_words.as_ptr().add(idx) } as *const u8);
+    }
+
+    #[inline(always)]
+    pub fn saw_long(&mut self, hash: u64) -> bool {
+        self.seen_long.saw(hash)
     }
 
     /// Looks up a word in the cache.
@@ -120,45 +386,49 @@ impl<'a> WordCache {
         self.lookup_placed(make_lookup_key(word, self.placement_mask))
     }
 
+    /// Same as [`Self::lookup_keyed`], promoting a displaced hit into its home slot when swapping
+    /// keeps the previous home occupant inside its own 16-slot window.
     #[inline]
-    pub fn lookup_keyed(&'a self, key: u64, hash: u64) -> Lookup<'a> {
-        self.lookup_placed(placement_from(LookupKey(key), hash, self.placement_mask))
+    pub fn lookup_keyed_promote(&'a mut self, key: u128, hash: u64) -> Lookup<'a> {
+        let InsertPlacement { key, home, tag, .. } =
+            placement_from(LookupKey(key), hash, self.placement_mask);
+        let (candidates, first_empty) = self.tag_window(home).find_matches_and_first_empty(tag);
+        for candidate in candidates {
+            let slot = &self.cached_words[candidate];
+            if slot.key == key {
+                if slot.is_stale(self.spilled_generation) {
+                    return Lookup::Miss(InsertPlacement {
+                        index: candidate,
+                        home,
+                        key,
+                        tag,
+                    });
+                }
+                let mut idx = candidate;
+                if idx != home {
+                    let prev_origin =
+                        (hash_key(self.cached_words[home].key.0) & self.placement_mask) as usize;
+                    if idx >= prev_origin && idx - prev_origin < Self::WINDOW_SIZE {
+                        self.cached_words.swap(home, idx);
+                        self.quick_lookup.swap(home, idx);
+                        idx = home;
+                    }
+                }
+                return Lookup::Hit(self.get_cached_ids(&self.cached_words[idx]));
+            }
+        }
+        Lookup::Miss(InsertPlacement {
+            index: first_empty.unwrap_or(home),
+            home,
+            key,
+            tag,
+        })
     }
 
-    /// [`Self::lookup_keyed`] that emits straight into the caller's buffer.
-    ///
-    /// An inline hit writes its ids through `dst` and reports how many count, so the caller neither
-    /// re-reads the slot nor branches on the payload. A spilled hit or a miss comes back as
-    /// [`ProbeEmit::Hit`] / [`ProbeEmit::Miss`] with nothing written.
-    ///
-    /// # Safety
-    ///
-    /// `destination` must be valid for writes of [`MAX_INLINE_IDS`] `u32`s. The inline path fills every
-    /// lane unconditionally -- lanes past `ids_len` are written with whatever the slot holds -- so
-    /// the room has to be there even when fewer ids end up counting.
     #[inline]
-    pub unsafe fn probe_emit_keyed(
-        &'a self,
-        key: u64,
-        hash: u64,
-        destination: *mut u32,
-    ) -> ProbeEmit<'a> {
-        let placement = placement_from(LookupKey(key), hash, self.placement_mask);
-        // SAFETY: `index` is masked with `placement_mask` (`next_pow2 - 1`), and the table is
-        let slot = unsafe { *self.cached_words.as_ptr().add(placement.index) };
-        if slot.key == placement.key && !slot.is_spilled() {
-            // SAFETY: the caller guarantees room for `MAX_INLINE_IDS`. Lanes past `ids_len` are
-            unsafe {
-                for (lane, &payload) in slot.payload.iter().enumerate().take(MAX_INLINE_IDS) {
-                    destination.add(lane).write(payload);
-                }
-            }
-            return ProbeEmit::Wrote(slot.ids_len as usize);
-        }
-        match self.lookup_placed(placement) {
-            Lookup::Hit(ids) => ProbeEmit::Hit(ids),
-            Lookup::Miss(at) => ProbeEmit::Miss(at),
-        }
+    #[allow(dead_code)]
+    pub fn lookup_keyed(&'a self, key: u128, hash: u64) -> Lookup<'a> {
+        self.lookup_placed(placement_from(LookupKey(key), hash, self.placement_mask))
     }
 
     #[inline]
@@ -231,8 +501,63 @@ impl<'a> WordCache {
             WordCacheSlot::new_spilled(key, (start, start + len), self.spilled_generation)
         };
 
+        let cur_pow2 = (self.placement_mask + 1) as usize;
+        if cur_pow2 < self.max_pow2
+            && self.quick_lookup[index] == Self::EMPTY
+            && (self.occupied + 1) * 2 > cur_pow2
+        {
+            self.grow();
+            let h = hash_key(key.0);
+            let p = placement_from(key, h, self.placement_mask);
+            let mut target = p.home;
+            for j in p.home..p.home + Self::WINDOW_SIZE {
+                if self.quick_lookup[j] == Self::EMPTY {
+                    target = j;
+                    break;
+                }
+            }
+            index = target;
+        }
+
+        if self.quick_lookup[index] == Self::EMPTY {
+            self.occupied += 1;
+        }
         self.cached_words[index] = word;
         self.quick_lookup[index] = tag;
+    }
+
+    fn grow(&mut self) {
+        let old_pow2 = (self.placement_mask + 1) as usize;
+        let new_pow2 = (old_pow2 * 2).min(self.max_pow2);
+        let new_n = new_pow2 + Self::WINDOW_SIZE;
+        let new_mask = (new_pow2 as u64) - 1;
+        let mut new_words = vec![WordCacheSlot::default(); new_n].into_boxed_slice();
+        let mut new_tags = vec![0u8; new_n].into_boxed_slice();
+        let mut new_occ = 0usize;
+        for (slot, &tag) in self.cached_words.iter().zip(self.quick_lookup.iter()) {
+            if tag == Self::EMPTY || slot.is_stale(self.spilled_generation) {
+                continue;
+            }
+            let h = hash_key(slot.key.0);
+            let p = placement_from(slot.key, h, new_mask);
+            let mut dst = p.home;
+            for j in p.home..p.home + Self::WINDOW_SIZE {
+                if new_tags[j] == Self::EMPTY {
+                    dst = j;
+                    break;
+                }
+            }
+            if new_tags[dst] == Self::EMPTY {
+                new_occ += 1;
+            }
+            new_words[dst] = *slot;
+            new_tags[dst] = p.tag;
+        }
+        self.cached_words = new_words;
+        self.quick_lookup = new_tags;
+        self.placement_mask = new_mask;
+        self.occupied = new_occ;
+        self.spilled_budget = 16 * new_n;
     }
 }
 
@@ -256,6 +581,8 @@ impl<'a> WordCache {
             self.cached_words.len()
         );
         self.spilled_buffer.clear();
+        self.occupied = 0;
+        self.seeded = false;
         self.quick_lookup = vec![0; self.quick_lookup.len()].into_boxed_slice();
         self.cached_words =
             vec![WordCacheSlot::default(); self.cached_words.len()].into_boxed_slice();
@@ -294,9 +621,9 @@ impl<'a> WordCache {
 #[repr(C, align(32))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct WordCacheSlot {
-    key: LookupKey,
-    payload: [u32; 3],
-    ids_len: u8,
+    pub(crate) key: LookupKey,
+    pub(crate) payload: [u32; 3],
+    pub(crate) ids_len: u8,
     _pad: [u8; 3],
 }
 
@@ -418,14 +745,13 @@ impl<'a> SelfContained<'a> {
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[repr(transparent)]
-pub struct LookupKey(u64);
+pub struct LookupKey(pub(crate) u128);
 
 /// The key, home slot and tag of a word.
 #[inline]
-// Reached from `lookup` and the tests, so it is dead in exactly the configurations `lookup` is.
 #[allow(dead_code)]
 fn make_lookup_key(word: &[u8], placement_mask: u64) -> InsertPlacement {
-    let (key, hash) = key_and_hash(word);
+    let (key, hash) = key_and_hash_u128(word);
     placement_from(LookupKey(key), hash, placement_mask)
 }
 
@@ -442,14 +768,14 @@ fn placement_from(key: LookupKey, hash: u64, placement_mask: u64) -> InsertPlace
 
 impl std::fmt::Debug for LookupKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let len = (self.0 >> 56) as usize;
-        if len <= 7 {
+        let top = (self.0 >> 120) as u8;
+        if top & 0x80 == 0 && (top as usize) <= MAX_INLINE_KEY_BYTES {
             let bytes = self.0.to_le_bytes();
             f.debug_tuple("LookupKey")
-                .field(&String::from_utf8_lossy(&bytes[..len]).into_owned())
+                .field(&String::from_utf8_lossy(&bytes[..top as usize]).into_owned())
                 .finish()
         } else {
-            write!(f, "LookupKey(hash {:#018x})", self.0)
+            write!(f, "LookupKey(hash {:#034x})", self.0)
         }
     }
 }
@@ -467,13 +793,6 @@ pub struct InsertPlacement {
 }
 
 pub enum Lookup<'a> {
-    Hit(&'a [u32]),
-    Miss(InsertPlacement),
-}
-
-pub enum ProbeEmit<'a> {
-    Wrote(usize),
-    /// full hit for the whole word
     Hit(&'a [u32]),
     Miss(InsertPlacement),
 }
@@ -654,7 +973,7 @@ mod tests {
         assert_ne!(key(b"aaaaaaaaaaaaaa\x7f"), key(b"aaaaaaaaaaaaaa\xff"));
         assert_ne!(key(b"abcd"), key(b"abcd\0"));
         let mut seen = std::collections::HashSet::new();
-        for len in 1..=INLINE_KEY_BYTES {
+        for len in 1..=MAX_INLINE_KEY_BYTES {
             for b in 0..=255u8 {
                 let word: Vec<u8> = (0..len).map(|i| b.wrapping_add(i as u8)).collect();
                 assert!(seen.insert(key(&word).0), "collision at len={len} b={b}");
@@ -741,14 +1060,14 @@ mod tests {
     /// Every inline length, with a different value in every byte position, so a
     #[test]
     fn an_inline_key_is_the_words_bytes_with_the_length_on_top() {
-        for len in 0..=INLINE_KEY_BYTES {
+        for len in 0..=MAX_INLINE_KEY_BYTES {
             let word: Vec<u8> = (1..=len as u8).collect();
-            let mut padded = [0u8; 8];
+            let mut padded = [0u8; 16];
             padded[..len].copy_from_slice(&word);
-            padded[7] = len as u8;
+            padded[15] = len as u8;
             assert_eq!(
-                key_and_hash(&word).0,
-                u64::from_le_bytes(padded),
+                key_and_hash_u128(&word).0,
+                u128::from_le_bytes(padded),
                 "len={len}"
             );
         }
@@ -786,8 +1105,10 @@ mod tests {
         let InsertPlacement { index, tag, .. } = make_lookup_key(b"beta", cache.placement_mask);
         assert_ne!(tag, WordCache::EMPTY, "pick a word with a nonzero tag");
         cache.quick_lookup[index] = tag;
-        cache.cached_words[index] =
-            WordCacheSlot::new_self_contained(LookupKey(key_and_hash(b"decoy").0), [7].into_iter());
+        cache.cached_words[index] = WordCacheSlot::new_self_contained(
+            LookupKey(key_and_hash_u128(b"decoy").0),
+            [7].into_iter(),
+        );
 
         assert_eq!(cache.lookup(b"beta").hit(), None);
         store(&mut cache, b"beta", &[2]);
