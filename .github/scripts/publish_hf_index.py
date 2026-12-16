@@ -2,7 +2,7 @@
 """Publish wheels/sdists to a Hugging Face Static Space as a PEP 503 Simple Index.
 
 Installers consume the index via:
-    pip install tokenizers --extra-index-url https://huggingface-tokenizers-wheels.static.hf.space/simple/
+    pip install tokenizers --extra-index-url https://tokenizers-community-tokenizers-wheels.static.hf.space/simple/
 """
 
 from __future__ import annotations
@@ -322,7 +322,7 @@ def publish(
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dist-dir", type=Path, required=True)
-    ap.add_argument("--repo-id", default="huggingface/tokenizers-wheels")
+    ap.add_argument("--repo-id", default="tokenizers-community/tokenizers-wheels")
     ap.add_argument("--package", default=PACKAGE_NAME)
     ap.add_argument("--message", default="Publish tokenizers wheels")
     ap.add_argument("--dry-run", action="store_true")
