@@ -1,6 +1,8 @@
 use fancy_regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+use thread_local::ThreadLocal;
 
 use super::oniguruma_compat;
 use crate::{RegexPattern, RegexSyntax};
@@ -12,15 +14,35 @@ const BACKTRACK_LIMIT: usize = 100_000_000;
 #[derive(Debug)]
 pub struct SysRegex {
     regex: Regex,
+    workers: Box<Workers>,
+}
+
+#[derive(Debug)]
+struct Workers {
+    builder: RegexBuilder,
+    claimed: AtomicBool,
+    local: ThreadLocal<Option<Box<Regex>>>,
 }
 
 impl SysRegex {
+    #[inline(always)]
     pub(crate) fn find_iter<'r, 't>(
         &'r self,
         inside: &'t str,
     ) -> Matches<fancy_regex::Matches<'r, 't, str>> {
+        // The first caller reuses the regex compiled at load time. A clone
+        // can still share the VM scratch pool, so give each additional thread
+        // its own compiled program. Fall back to the original on a build error.
+        let local = self.workers.local.get_or(|| {
+            if self.workers.claimed.swap(true, Ordering::Relaxed) {
+                self.workers.builder.build().ok().map(Box::new)
+            } else {
+                None
+            }
+        });
+        let regex = local.as_deref().unwrap_or(&self.regex);
         Matches {
-            matches: self.regex.find_iter(inside),
+            matches: regex.find_iter(inside),
             previous_end: 0,
         }
     }
@@ -38,7 +60,14 @@ impl SysRegex {
             builder.oniguruma_mode(true).multi_line(true);
         }
         let regex = builder.build()?;
-        Ok(Self { regex })
+        Ok(Self {
+            regex,
+            workers: Box::new(Workers {
+                builder,
+                claimed: AtomicBool::new(false),
+                local: ThreadLocal::new(),
+            }),
+        })
     }
 }
 
@@ -78,6 +107,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_searches_preserve_lookaround_and_byte_offsets() {
+        let regex = SysRegex::new(&r"\p{L}+(?=!)".into()).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let matches = regex.find_iter("é! 99 no β!");
+                    // Keep all four thread-local entries live at once.
+                    start.wait();
+                    let found = matches.collect::<crate::Result<Vec<_>>>().unwrap();
+                    assert_eq!(found, [(0, 2), (10, 12)]);
+                });
+            }
+        });
+        assert_eq!(regex.workers.local.iter().flatten().count(), 3);
+    }
 
     #[test]
     fn matches_preserve_errors_before_and_after_a_match() {
