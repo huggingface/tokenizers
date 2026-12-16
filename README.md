@@ -7,7 +7,7 @@
     <a href="https://github.com/huggingface/tokenizers/actions"><img alt="Build" src="https://github.com/huggingface/tokenizers/workflows/Rust/badge.svg"></a>
     <a href="https://crates.io/crates/tokenizers"><img alt="Crates.io" src="https://img.shields.io/crates/v/tokenizers.svg"></a>
     <a href="https://docs.rs/tokenizers/"><img alt="Docs" src="https://docs.rs/tokenizers/badge.svg"></a>
-    <a href="#footprint"><img alt="Size" src="https://img.shields.io/badge/gzipped-325%20KB-brightgreen"></a>
+    <a href="#footprint"><img alt="Size" src="https://img.shields.io/badge/gzipped-148%20KB-brightgreen"></a>
     <a href="https://github.com/huggingface/tokenizers/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/github/license/huggingface/tokenizers.svg?color=blue&cachedrop"></a>
 </p>
 
@@ -59,11 +59,11 @@ Encoding(ids=[128000, 9906, 11, 379, 65948, 0, 2650, 527, 499, 27623, 223, 949],
 `Tokenizer` holds the `tokenizer.json` config and can be edited (e.g. `tokenizer.truncation = ...`);
 `compile()` builds the `CompiledTokenizer` that encodes and decodes.
 
-# Performances
+# Performance
 
-
-<img width="1238" height="677" alt="image" src="https://github.com/user-attachments/assets/49c672aa-f7c3-4eb5-a89c-99703f8ee38f" />
-For more details, checkout https://huggingface-tokenizers-v1.static.hf.space/index.html.
+v1 encodes up to 50× faster than 0.23 on a single thread, with lower latency and less memory.
+Throughput, latency, thread scaling, memory and binary size, with how each was measured, are on the
+[Performance](https://huggingface.co/docs/tokenizers/index#performance) section of the docs.
 
 # Bindings
 
@@ -82,7 +82,32 @@ For more details, checkout https://huggingface-tokenizers-v1.static.hf.space/ind
 
 ## Crate size
 
-<img width="784" height="945" alt="image" src="https://github.com/user-attachments/assets/3cd1d537-2a39-4f1c-8863-c79c28c880a7" />
+| Build | Gzipped size |
+|---|--:|
+| `tokenizers` before the crate split | 758.3 kB |
+| `tk-encode`, BPE only, stable `minsize` profile | 296.9 kB |
+| `tk-encode`, BPE only, slimest (nightly, rebuilt std, `panic_immediate_abort`) | **148.3 kB** (5.1× smaller) |
+
+Each `tk-encode` feature adds, on top of BPE only:
+
+| Feature | | slimest | `minsize` |
+|---|---|--:|--:|
+| `unigram` | Unigram model | +13.1 kB | +16.6 kB |
+| `wordpiece` | WordPiece model | +9.6 kB | +11.2 kB |
+| `wordlevel` | WordLevel model | +3.1 kB | +3.5 kB |
+| `normalizers` | Unicode normalization | +91.8 kB | +96.1 kB |
+| `unicode-scripts` | script splitting | +11.9 kB | +12.1 kB |
+| `parallelism` | parallel batches | +26.1 kB | +28.6 kB |
+
+Each optional crate adds, on top of `tk-encode` (`minsize`):
+
+| Crate | | `minsize` |
+|---|---|--:|
+| `tk-serialize` | read `tokenizer.json` | +43.8 kB |
+| `tk-convert` | upgrade legacy JSON | +38.3 kB |
+| `tk-train` | train vocabularies | +37.6 kB |
+
+Stripped executables compressed with `gzip -9`, built for x86_64-unknown-linux-gnu at [`v1.0.0-rc.6`](https://github.com/huggingface/tokenizers/releases/tag/v1.0.0-rc.6).
 
 ## Sub-crates
 
