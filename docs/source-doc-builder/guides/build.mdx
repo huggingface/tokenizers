@@ -46,16 +46,30 @@ print(compiled.decode(encoding.ids))  # "hugs hug"
 
 ## Share or copy components
 
-Components point to a shared specification object. Assigning the same component to two tokenizers links them, so editing one updates both. Use `copy.deepcopy(...)` when you want an independent copy:
+Components point to a shared specification object. If two tokenizers share a component, editing its fields affects both. Replacing the component on one tokenizer leaves the other unchanged. Use `copy.deepcopy(...)` when you want an independent copy:
 
 ```python
 import copy
 
-# Shared: changing a.normalizer also changes b.normalizer
-b.normalizer = a.normalizer
+from tokenizers import Tokenizer, models, normalizers
 
-# Independent: editing one leaves the other untouched
+model = models.WordLevel(vocab={"Hugs": 0, "hugs": 1})
+a = Tokenizer(model)
+b = Tokenizer(model)
+a.normalizer = normalizers.BertNormalizer(lowercase=True)
+b.normalizer = a.normalizer
+before = b.compile()
+
+# Editing the shared normalizer affects both specs, not the compiled snapshot.
+a.normalizer.lowercase = False
+assert b.compile().encode("Hugs").ids == [0]
+assert before.encode("Hugs").ids == [1]
+
+# Copy the normalizer before editing it independently.
 b.normalizer = copy.deepcopy(a.normalizer)
+a.normalizer.lowercase = True
+assert a.compile().encode("Hugs").ids == [1]
+assert b.compile().encode("Hugs").ids == [0]
 ```
 
 Copying a whole `Tokenizer` with `copy.copy(tokenizer)` or `copy.deepcopy(tokenizer)` always returns an independent copy (and is cheap even with a large vocabulary).
