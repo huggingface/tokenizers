@@ -154,9 +154,7 @@ mod tests {
         }
     }
 
-    /// Expectations come from Python's `unicodedata.normalize` -- an implementation independent
-    /// of both this crate and the legacy normalizer this test used to compare against, so it
-    /// pins NFC instead of just agreeing with another of our own code paths.
+    /// Expected values come from Python's unicodedata2 (Unicode 17).
     #[test]
     fn pipeline_nfc() {
         for (input, expected) in [
@@ -164,22 +162,18 @@ mod tests {
             ("abc", "abc"),
             ("", ""),
             ("cafe\u{301}", "caf\u{e9}"),
+            ("q\u{301}", "q\u{301}"),
+            ("\u{1100}\u{1161}", "\u{ac00}"),
+            // U+1AD0 was added in Unicode 17. Older tables miss this reordering.
+            ("q\u{315}\u{1ad0}", "q\u{1ad0}\u{315}"),
         ] {
-            assert_eq!(
-                &*pipeline::Normalize::normalize(&NFC, input).unwrap(),
-                expected,
-                "input={input:?}"
-            );
+            let output = pipeline::Normalize::normalize(&NFC, input).unwrap();
+            assert_eq!(output, expected, "input={input:?}");
+            assert!(input.nfc().eq(output.chars()), "input={input:?}");
+            if input == expected {
+                assert!(matches!(output, Cow::Borrowed(_)), "input={input:?}");
+            }
         }
-    }
-
-    #[test]
-    fn nfc_borrows_already_normalized_text_with_a_combining_mark() {
-        let text = "q\u{301}";
-        assert!(matches!(
-            pipeline::Normalize::normalize(&NFC, text).unwrap(),
-            Cow::Borrowed(s) if s == text
-        ));
     }
 
     /// Expectations come from Python's `unicodedata.normalize` -- an implementation independent

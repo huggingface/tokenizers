@@ -43,6 +43,8 @@ rayon = { version = "1.12", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 spm_precompiled = { version = "0.1.4", optional = true }
 fancy-regex = { version = "0.19", optional = true }
+# ICU decides when to skip .nfc(). Its Unicode data must be at least as new
+# as the data in unicode-normalization (Unicode 17, covered by ICU4X 2.2).
 icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"], optional = true }
 unicode-normalization = { version = "=0.1.25", optional = true }
 yada = { version = "0.7.0", optional = true }
