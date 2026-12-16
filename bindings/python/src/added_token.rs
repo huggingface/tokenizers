@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde::Serialize;
 use serde_json::Value;
-use tk::vocab::bucket_added_vocabulary::AddedToken as CoreAddedToken;
+use tk::vocab::AddedToken as CoreAddedToken;
 
 use crate::repr;
 
@@ -24,6 +24,8 @@ use crate::repr;
 ///         Defaults to `not special`.
 ///     special:
 ///         Skip the token when decoding with `skip_special_tokens`.
+///     control:
+///         Whether the token is a control token
 #[pyclass(frozen, eq, hash, module = "tokenizers")]
 #[derive(PartialEq, Eq)]
 pub struct AddedToken(CoreAddedToken);
@@ -52,6 +54,8 @@ struct State {
     rstrip: bool,
     normalized: bool,
     special: bool,
+    #[pyo3(default = false)]
+    control: bool,
 }
 
 impl From<CoreAddedToken> for State {
@@ -63,20 +67,22 @@ impl From<CoreAddedToken> for State {
             rstrip: token.rstrip,
             normalized: token.normalized,
             special: token.special,
+            control: token.control,
         }
     }
 }
 
 impl From<State> for CoreAddedToken {
     fn from(state: State) -> Self {
-        Self {
-            content: state.content,
-            single_word: state.single_word,
-            lstrip: state.lstrip,
-            rstrip: state.rstrip,
-            normalized: state.normalized,
-            special: state.special,
-        }
+        let mut token = CoreAddedToken::default();
+        token.content = state.content;
+        token.single_word = state.single_word;
+        token.lstrip = state.lstrip;
+        token.rstrip = state.rstrip;
+        token.normalized = state.normalized;
+        token.special = state.special;
+        token.control = state.control;
+        token
     }
 }
 
@@ -102,10 +108,11 @@ impl TokenToAdd<'_> {
     pub fn into_added_token(self, special: bool) -> CoreAddedToken {
         match self {
             Self::Content(content) => CoreAddedToken::from(content, special),
-            Self::Token(token) => CoreAddedToken {
-                special: token.0.special || special,
-                ..token.0.clone()
-            },
+            Self::Token(token) => {
+                let mut added = token.0.clone();
+                added.special |= special;
+                added
+            }
         }
     }
 }
@@ -113,7 +120,7 @@ impl TokenToAdd<'_> {
 #[pymethods]
 impl AddedToken {
     #[new]
-    #[pyo3(signature = (content, *, single_word=false, lstrip=false, rstrip=false, normalized=None, special=false))]
+    #[pyo3(signature = (content, *, single_word=false, lstrip=false, rstrip=false, normalized=None, special=false, control=false))]
     fn new(
         content: String,
         single_word: bool,
@@ -121,16 +128,17 @@ impl AddedToken {
         rstrip: bool,
         normalized: Option<bool>,
         special: bool,
+        control: bool,
     ) -> Self {
-        CoreAddedToken {
-            content,
-            single_word,
-            lstrip,
-            rstrip,
-            normalized: normalized.unwrap_or(!special),
-            special,
-        }
-        .into()
+        let mut token = CoreAddedToken::default();
+        token.content = content;
+        token.single_word = single_word;
+        token.lstrip = lstrip;
+        token.rstrip = rstrip;
+        token.normalized = normalized.unwrap_or(!special);
+        token.special = special;
+        token.control = control;
+        token.into()
     }
 
     /// The text of the token.
@@ -167,6 +175,12 @@ impl AddedToken {
     #[getter]
     fn special(&self) -> bool {
         self.0.special
+    }
+
+    /// Whether the added token is a control token
+    #[getter]
+    fn control(&self) -> bool {
+        self.0.control
     }
 
     /// The token's `added_tokens` entry without its `id`, as a dict.

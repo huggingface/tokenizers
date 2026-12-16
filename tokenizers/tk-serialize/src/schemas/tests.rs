@@ -3,7 +3,7 @@
 //! lists, so a key or a default can drift between them.
 
 use serde_json::{Value, json};
-use tk_encode::tokenizer::Result;
+use tk_encode::Result;
 
 use super::Choice;
 use crate::from_json;
@@ -86,9 +86,14 @@ macro_rules! sample_values {
         }
         values
     }};
-    (Pattern) => {
-        vec![json!({"String": "a"}), json!({"Regex": "b"})]
-    };
+    // A regex in every syntax, so a misspelled `json` string fails to load.
+    (Pattern) => {{
+        let mut values = vec![json!({"String": "a"})];
+        for syntax in crate::schemas::REGEX_SYNTAXES {
+            values.push(json!({"Regex": {"pattern": "b", "syntax": syntax.json}}));
+        }
+        values
+    }};
     // A charsmap with an empty trie and no normalized text.
     (Base64Bytes) => {
         vec![json!("AAAAAA==")]
@@ -148,6 +153,9 @@ fn missing_fields_read_as_their_default() {
 
 fn all_entries() -> Vec<Entry> {
     let mut entries = crate::normalizer_schemas!(entries! { "normalizer" });
+    entries.extend(crate::piece_normalizer_schemas!(
+        entries! { "piece_normalizer" }
+    ));
     entries.extend(crate::pre_tokenizer_schemas!(entries! { "pre_tokenizer" }));
     entries.extend(crate::decoder_schemas!(entries! { "decoder" }));
     entries

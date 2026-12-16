@@ -68,7 +68,8 @@
 //! - `Char`: a string of one character.
 //! - `Choice(choices)`: the `json` of one of `choices`, a list of [`Choice`].
 //!   The default is a `name`.
-//! - `Pattern`: `{"String": "..."}` or `{"Regex": "..."}`.
+//! - `Pattern`: `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}`.
+//!   `syntax` is one of [`REGEX_SYNTAXES`].
 //! - `Base64Bytes`: bytes, written as a base64 string.
 //!
 //! A field with no default is a required argument.
@@ -79,6 +80,7 @@
 //! There is one list per component kind:
 //!
 //! - [`normalizer_schemas!`](crate::normalizer_schemas)
+//! - [`piece_normalizer_schemas!`](crate::piece_normalizer_schemas)
 //! - [`pre_tokenizer_schemas!`](crate::pre_tokenizer_schemas)
 //! - [`decoder_schemas!`](crate::decoder_schemas)
 //!
@@ -121,11 +123,23 @@ pub const SPLIT_BEHAVIORS: &[Choice] = &[
     choice("contiguous", "Contiguous"),
 ];
 
+/// The dialect of a `{"Regex": ...}` pattern.
+pub const REGEX_SYNTAXES: &[Choice] = &[
+    choice("oniguruma", "oniguruma"),
+    choice("fancy_regex", "fancy_regex"),
+];
+
 /// When a Metaspace puts its replacement character in front of the text.
 pub const PREPEND_SCHEMES: &[Choice] = &[
     choice("always", "always"),
     choice("first", "first"),
     choice("never", "never"),
+];
+
+/// Which characters a Metaspace treats as whitespace.
+pub const WHITESPACE_MATCHES: &[Choice] = &[
+    choice("only_space", "only_space"),
+    choice("any_unicode", "any_unicode"),
 ];
 
 /// Calls a macro with the definition of every normalizer.
@@ -144,6 +158,8 @@ pub const PREPEND_SCHEMES: &[Choice] = &[
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! normalizer_schemas {
     ($callback:ident! { $($args:tt)* }) => {
@@ -184,15 +200,45 @@ macro_rules! normalizer_schemas {
             Strip { strip_left: Bool = true, strip_right: Bool = true },
             /// Adds `prepend` at the start of the text, unless the text is empty.
             Prepend { prepend: String },
-            /// SentencePiece's whitespace handling: replaces spaces with `replacement`. `prepend` says
-            /// when `replacement` also goes in front of the text: `"always"`, `"first"` (only at the
-            /// start of the input) or `"never"`. `drop_whitespace` drops runs of whitespace instead
-            /// of replacing them.
-            MetaspaceNormalizer {
+        }
+    };
+}
+
+/// Calls a macro with the definition of every piece normalizer.
+///
+/// `piece_normalizer_schemas!(my_macro! { args })` expands to:
+///
+/// ```rust,ignore
+/// my_macro! {
+///     { args }
+///     /// SentencePiece's whitespace handling: ...
+///     Metaspace { replacement: Char = '▁', ... },
+///     /// Adds a space at the start of each piece that does not start with one.
+///     PrefixSpace,
+/// }
+/// ```
+///
+/// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! piece_normalizer_schemas {
+    ($callback:ident! { $($args:tt)* }) => {
+        $callback! {
+            { $($args)* }
+            /// SentencePiece's whitespace handling: replaces whitespace with `replacement`.
+            /// `prepend` says which pieces also get `replacement` in front: `"always"`, `"first"`
+            /// (only the piece that starts the input) or `"never"`. `whitespace_match` says what
+            /// counts as whitespace: `"only_space"` turns each space into `replacement`,
+            /// `"any_unicode"` turns each run of any whitespace into one `replacement`.
+            Metaspace {
                 replacement: Char = '▁',
                 prepend: Choice($crate::schemas::PREPEND_SCHEMES) = "always",
-                drop_whitespace: Bool = false,
+                whitespace_match: Choice($crate::schemas::WHITESPACE_MATCHES) = "only_space",
             },
+            /// Adds a space at the start of each piece that does not start with one, like the
+            /// `add_prefix_space` of a GPT-2 style byte-level tokenizer.
+            PrefixSpace,
         }
     };
 }
@@ -213,6 +259,8 @@ macro_rules! normalizer_schemas {
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! pre_tokenizer_schemas {
     ($callback:ident! { $($args:tt)* }) => {
@@ -266,6 +314,8 @@ macro_rules! pre_tokenizer_schemas {
 /// ```
 ///
 /// The [module doc](crate::schemas) explains definitions and their fields.
+// Public for the Python bindings, which generate their component classes from it.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! decoder_schemas {
     ($callback:ident! { $($args:tt)* }) => {

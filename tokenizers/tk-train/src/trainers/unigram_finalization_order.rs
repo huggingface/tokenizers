@@ -80,7 +80,7 @@ fn special_token_order_and_unknown_id_are_preserved() {
             )
             .unwrap();
         assert_eq!(model.unk_id(), Some(1));
-        let tokens: Vec<_> = model.iter().map(|(token, _)| token.as_str()).collect();
+        let tokens: Vec<_> = model.vocab().iter().map(|(token, _)| token.as_str()).collect();
         assert_eq!(tokens, ["[SEP]", "[UNK]", "[CLS]", "a", "b", "c"]);
     }
 }

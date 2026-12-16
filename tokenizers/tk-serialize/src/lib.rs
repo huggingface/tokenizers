@@ -6,12 +6,16 @@
 #![doc = include_str!("../SPEC.md")]
 
 pub mod json;
+// Public for the Python bindings, which generate their component classes from these lists.
+#[doc(hidden)]
 pub mod schemas;
 mod vendored;
 
 /// Standard alphabet, padded on the way out and padding-*indifferent* on the way in, as `base64`
 /// 0.13 was under `spm_precompiled`'s serde.
-#[cfg(any(feature = "normalizers", all(test, feature = "deserialize")))]
+// Public for the Python bindings, which encode `precompiled_charsmap` with it.
+#[cfg(feature = "normalizers")]
+#[doc(hidden)]
 pub const BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
     &base64::alphabet::STANDARD,
     base64::engine::GeneralPurposeConfig::new()
@@ -31,5 +35,9 @@ mod to_json;
 
 #[cfg(feature = "serialize")]
 pub use to_json::{
-    padding_to_json, post_processor_to_json, str_to_json, to_json, truncation_to_json,
+    padding_to_json, piece_normalizer_to_json, post_processor_to_json, to_json, truncation_to_json,
 };
+// Public for the Python bindings, which write JSON strings in their reprs.
+#[cfg(feature = "serialize")]
+#[doc(hidden)]
+pub use to_json::str_to_json;

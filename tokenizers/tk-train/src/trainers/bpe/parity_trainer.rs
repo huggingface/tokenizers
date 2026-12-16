@@ -4,13 +4,13 @@ use ahash::{AHashMap, AHashSet};
 use compact_str::CompactString;
 use dary_heap::OctonaryHeap;
 use log::{info, warn};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use tk_encode::Result;
 use tk_encode::models::bpe::{Merges, Vocab};
-use tk_encode::parallelism::*;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 #[derive(Debug, Eq)]
 struct PairMerge {
@@ -42,6 +42,7 @@ impl Ord for PairMerge {
 
 /// Parity selection variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ParityVariant {
     /// At each step, pick the language with the longest total dev-set token length.
     Base,
@@ -311,7 +312,7 @@ impl ParityBpeTrainerBuilder {
 /// [`feed_dev_language_from_iter`](Self::feed_dev_language_from_iter),
 /// which mirror [`Trainer::feed`](crate::Trainer::feed)'s
 /// `<I, S, F>` shape (including the `Send` / `Sync` bounds for parallel
-/// iteration via `maybe_par_bridge`) but take an explicit `lang_idx`
+/// iteration via `par_bridge`) but take an explicit `lang_idx`
 /// parameter. The Python binding wraps these in a single
 /// `ParityBpeTrainer.train_from_iterator(tokenizer, train_iterators,
 /// dev_iterators=, ratio=)` method, the multi-corpus analogue of
@@ -417,7 +418,7 @@ impl ParityBpeTrainer {
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
         let words: Result<AHashMap<CompactString, u64>> = iterator
-            .maybe_par_bridge()
+            .par_bridge()
             .map(|sequence| {
                 let words = process(sequence.as_ref())?;
                 let mut map = AHashMap::new();
@@ -458,7 +459,7 @@ impl ParityBpeTrainer {
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
         let words: Result<AHashMap<CompactString, u64>> = iterator
-            .maybe_par_bridge()
+            .par_bridge()
             .map(|sequence| {
                 let words = process(sequence.as_ref())?;
                 let mut map = AHashMap::new();
@@ -484,11 +485,6 @@ impl ParityBpeTrainer {
         }
         self.dev_language_words[lang_idx] = words?;
         Ok(())
-    }
-
-    /// Return the number of languages currently fed
-    pub fn num_languages(&self) -> usize {
-        self.language_words.len()
     }
 
     fn setup_progress(&self) -> Option<ProgressBar> {
@@ -626,7 +622,7 @@ impl ParityBpeTrainer {
         counts: &[u64],
     ) -> (AHashMap<Pair, i64>, AHashMap<Pair, AHashSet<usize>>) {
         words
-            .maybe_par_iter()
+            .par_iter()
             .enumerate()
             .map(|(i, word)| {
                 let mut pair_counts: AHashMap<Pair, i64> = AHashMap::new();
@@ -1497,7 +1493,7 @@ impl ParityBpeTrainer {
 
         #[allow(clippy::type_complexity)]
         let changes: Vec<(Vec<(Pair, i32)>, usize, i64)> = positions
-            .maybe_par_iter()
+            .par_iter()
             .map(|&i| unsafe {
                 // Edition ≥2021 closures capture the `.0` field (a non-Sync raw
                 // pointer) unless we force whole-struct capture of the Sync wrapper.
@@ -1536,7 +1532,7 @@ impl ParityBpeTrainer {
 mod tests {
     use super::*;
     use std::assert_matches;
-    use tk_encode::models::bpe::{BpeConfig, PipelineBPE};
+    use tk_encode::models::bpe::{BPE, BpeConfig};
 
     /// The trained vocabulary, and each merge written as `"a b"`.
     fn train(trainer: &ParityBpeTrainer) -> (Vocab, Vec<String>) {
@@ -2179,12 +2175,10 @@ mod tests {
         trainer.feed_language(1, lang1);
 
         let (vocab, merges, _) = trainer.do_train().unwrap();
-        let config = BpeConfig {
-            vocab: vocab.clone(),
-            merges: merges.clone(),
-            ..Default::default()
-        };
-        let model = PipelineBPE::from_config(config).unwrap();
+        let mut config = BpeConfig::default();
+        config.vocab = vocab.clone();
+        config.merges = merges.clone();
+        let model = BPE::from_config(config).unwrap();
 
         let config = model.to_config().unwrap();
         assert_eq!(config.vocab, vocab);

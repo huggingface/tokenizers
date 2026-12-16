@@ -1,0 +1,82 @@
+# Use Hugging Face Tokenizers in the browser with WebAssembly
+
+The `tokenizers-wasm` npm package runs Hugging Face Tokenizers directly in the browser using
+WebAssembly SIMD128, supporting BPE, WordPiece, Unigram, and WordLevel `tokenizer.json` files for
+client-side token counting, prompt validation, and in-browser LLM apps. For installation and basic
+encoding/decoding, see [Getting started with JavaScript](../getting-started/javascript).
+
+## Minimum browser versions
+
+`tokenizers-wasm` requires WebAssembly SIMD support. Importing the package in an older browser throws a `WebAssembly.CompileError`.
+
+| Browser | Minimum version |
+| --- | --- |
+| Chrome | 96 |
+| Edge | 96 |
+| Firefox | 89 |
+| Safari (macOS & iOS) | 16.4 |
+
+## Module initialization and bundlers
+
+`tokenizers-wasm` ships as an ES module (`"type": "module"`) and initializes `tokenizers_wasm_bg.wasm` automatically on import using top-level `await`. In browsers it fetches the `.wasm` binary relative to the module URL; when imported under Node.js, its `"node"` export reads the `.wasm` file from disk synchronously.
+
+If you use a bundler such as Vite, Webpack, Rollup, or esbuild, make sure your target supports top-level `await` (ES2022+) and bundles or serves `.wasm` assets alongside the JavaScript output.
+
+## Load and cache `tokenizer.json` in the browser
+
+`Tokenizer.fromPretrained` fetches `tokenizer.json` from the Hugging Face Hub on every call and doesn't keep a cache of its own. To avoid re-downloading a multi-megabyte vocabulary on every page load:
+
+- **Reuse one `Tokenizer` instance** across calls instead of recreating it per request.
+- **Serve `tokenizer.json` from your own origin or CDN** and load it with `Tokenizer.fromJson`:
+
+```ts
+import { Tokenizer } from "tokenizers-wasm";
+
+const json = await fetch("/assets/tokenizer.json").then((res) => res.text());
+const tokenizer = Tokenizer.fromJson(json);
+```
+
+- **Cache Hub downloads with a custom `fetch`** (for example, backed by the browser `Cache` API):
+
+```ts
+import { Tokenizer } from "tokenizers-wasm";
+
+const tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B", {
+  fetch: async (url, init) => {
+    const cache = await caches.open("tokenizers-v1");
+    const cached = await cache.match(url);
+    if (cached) return cached;
+    const response = await fetch(url, init);
+    if (response.ok) await cache.put(url, response.clone());
+    return response;
+  },
+});
+```
+
+Don't use Hugging Face access tokens in client-side browser code; see [Load a private or gated repo](hub#load-a-private-or-gated-repo).
+
+## Keep the UI responsive with Web Workers
+
+`encode` and `encodeBatch` run synchronously on the calling JavaScript thread. Short inputs (such as [counting tokens](encoding#count-tokens) for a prompt) finish in microseconds, but if your app encodes large documents or runs on every keystroke, move `tokenizers-wasm` into a **Web Worker** so tokenization never blocks rendering or user input.
+
+## Manage WebAssembly memory
+
+Each `Tokenizer` and `Encoding` instance allocates its vocabulary or token buffers inside linear WebAssembly memory. JavaScript's garbage collector eventually frees unreachable objects, or you can reclaim memory immediately with `using` (`Symbol.dispose`) or `.free()`:
+
+```ts
+import { Tokenizer } from "tokenizers-wasm";
+
+{
+  using tokenizer = await Tokenizer.fromPretrained("Qwen/Qwen3-0.6B");
+  using encoding = tokenizer.encode("Hello, browser!");
+  console.log(encoding.ids);
+} // Both tokenizer and encoding are freed immediately here
+```
+
+`using` needs a browser or bundler that supports explicit resource management. Otherwise, call `tokenizer.free()` and `encoding.free()` when you're done.
+
+## Next steps
+
+- Configure padding and truncation in [Encoding, padding, and truncation](encoding).
+- Load pinned revisions or mirrors in [Load a tokenizer from the Hugging Face Hub](hub).
+- Read the full [WebAssembly API reference](../api/wasm).

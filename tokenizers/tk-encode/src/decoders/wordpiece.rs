@@ -1,4 +1,5 @@
-use crate::tokenizer::{Decoder, Result};
+use crate::decoders::Decode;
+use crate::tokenizer::Result;
 
 #[derive(Clone, Debug)]
 /// The WordPiece decoder takes care of decoding a list of wordpiece tokens
@@ -25,7 +26,7 @@ impl Default for WordPiece {
         }
     }
 }
-pub fn cleanup(dirty_input: &str) -> String {
+pub(crate) fn cleanup(dirty_input: &str) -> String {
     dirty_input
         .replace(" .", ".")
         .replace(" ?", "?")
@@ -40,7 +41,7 @@ pub fn cleanup(dirty_input: &str) -> String {
         .replace(" 're", "'re")
 }
 
-impl Decoder for WordPiece {
+impl Decode for WordPiece {
     fn decode_chain(&self, mut tokens: Vec<String>) -> Result<Vec<String>> {
         for (i, token) in tokens.iter_mut().enumerate() {
             if i != 0 {
