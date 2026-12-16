@@ -1,9 +1,11 @@
 //! **cl100k_base** (tiktoken) / Llama-3 -- and byte-for-byte the regex **GLM-4.6** ships:
 //! `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 //!
-//! Rule 3 uses a digit cap. 3 = cl100k / Llama-3 / GLM, 1 = **Qwen** (`\p{N}`), 0 or >= 64 = an unbounded `\p{N}+`.
+//! Rule 3 caps digit runs at 3 for cl100k / Llama-3 / GLM and 1 for Qwen.
+//! A cap of 0 or >= 64 gives an unbounded `\p{N}+`.
+//! Qwen3.5 and Qwen3.8 use `[\p{L}\p{M}]+` for letter runs and exclude marks from rule 4.
 //!
-//! The atom table and the class decode are shared with GPT-2 in [`super::family_gpt`].
+//! GPT-2 shares the base atom table and class decoder in [`super::family_gpt`].
 
 use super::family_gpt::{LUT, cls, contractions};
 use crate::classify::Atom;

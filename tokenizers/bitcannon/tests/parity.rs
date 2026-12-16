@@ -25,6 +25,7 @@ const EDGE: &str = "IT'S O'Brien can't 'quoted' l'été rock'n'roll\r\n\
      0 42 999 1000 1234567 v1.2.3 3.14159 1,000,000 \
      https://host/a/b?c=1&d=2 path/to//file /\r\n/ ///x \
      CamelCase XMLHttpRequest ĲSSELMEER ǅAMBO ŀl a\u{0301}b \
+     \u{0301}1 字\u{16FF0}字 a\u{200d}b a\u{200c}b \
      日本語1234テスト ½3¼ \u{2168}42\u{2169} #tag @user $9.99 100% \
      end\n\n\nlines\r\n\r\n  \t  trailing   ";
 
@@ -324,8 +325,6 @@ fn qwen_parity() {
 fn qwen35_parity() {
     let split: Split = |t, g, s, _, _, o| bitcannon::bitcannon_qwen35(t, g, s, o);
     let oracle = Oracle::Whole(Regex::new(QWEN35).unwrap());
-    let marks = "a\u{0301}b \u{0301}1 \u{302a}字 a\u{200d}b a\u{200c}b";
-    assert_eq!(spans(split, marks), oracle.spans(marks));
     check("qwen35", split, &oracle);
     check_fuzz("qwen35", split, &oracle);
 }
