@@ -280,7 +280,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: release
-      url: https://huggingface-tokenizers-wheels.static.hf.space/simple/tokenizers/
+      url: https://tokenizers-community-tokenizers-wheels.static.hf.space/simple/tokenizers/
     permissions:
       contents: read
     steps:
@@ -297,5 +297,5 @@ jobs:
         run: |
           uv run --with "huggingface_hub>=0.24,<3" .github/scripts/publish_hf_index.py \
             --dist-dir dist \
-            --repo-id huggingface/tokenizers-wheels \
+            --repo-id tokenizers-community/tokenizers-wheels \
             --message "Publish tokenizers ${GITHUB_REF_NAME}"
