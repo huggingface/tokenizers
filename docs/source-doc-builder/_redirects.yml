@@ -1,21 +1,10 @@
-quicktour: getting-started/python
-installation: getting-started/python
-pipeline: guides/pipeline
-components: guides/pipeline
-training_from_memory: roadmap
+# The Hub applies these redirects to every published version of the docs,
+# not only to the version that ships this file. A key must therefore never be
+# a page path that exists in an older version (`quicktour`, `pipeline`,
+# `components`, `training_from_memory`, `api/tokenizer`, ...): the 0.x pages at
+# that path would redirect to a v1-only page that doesn't exist in 0.x, and
+# the 0.x docs, which the roadmap points to, would become unreachable.
 node: getting-started/javascript
-api/tokenizer: api/python/tokenizer
-api/encoding: api/python/tokenizer
-api/added-tokens: api/python/tokenizer
-api/encode-inputs: api/python/tokenizer
-api/input-sequences: api/python/tokenizer
-api/models: api/python/models
-api/normalizers: api/python/normalizers
-api/pre-tokenizers: api/python/pre-tokenizers
-api/post-processors: api/python/post-processors
-api/decoders: api/python/decoders
-api/trainers: roadmap
-api/visualizer: guides/encoding
 guides/training: roadmap
 guides/deployment: guides/rust-binary
 api/c: index
