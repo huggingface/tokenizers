@@ -1,20 +1,30 @@
-use serde_json::json;
-use tk_encode::pipeline::{
-    EncodeOptions, PipelinePreTokenizer, PreTokenizer, PreTokenizerScratch, Span,
-};
-use tk_encode::pre_tokenizers::delimiter::CharDelimiterSplit;
-use tk_encode::pre_tokenizers::digits::Digits;
-use tk_encode::pre_tokenizers::fixed_length::FixedLength;
-use tk_encode::pre_tokenizers::sequence::PipelineSequence;
-use tk_encode::pre_tokenizers::split::{Split, SplitPattern};
-use tk_encode::tokenizer::SplitDelimiterBehavior;
-use tk_encode::utils::DEEPSEEK_PATTERNS;
+#![cfg(all(feature = "deserialize", feature = "wordlevel"))]
 
-fn sequence(tail: Vec<PipelinePreTokenizer>) -> PipelineSequence {
+use serde_json::json;
+use tk_encode::SplitDelimiterBehavior;
+use tk_encode::pipeline::{EncodeOptions, PreTokenize, PreTokenizer, PreTokenizerScratch, Span};
+use tk_encode::pre_tokenizers::{
+    CharDelimiterSplit, Digits, FixedLength, Sequence, Split, SplitPattern,
+};
+
+const DS_NUM: &str = r"\p{N}{1,3}";
+const DS_CJK: &str = "[\u{4E00}-\u{9FA5}\u{3040}-\u{309F}\u{30A0}-\u{30FF}]+";
+const DS_BIG: &str = concat!(
+    r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^"##,
+    "\r\n",
+    r##"\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+["##,
+    "\r\n",
+    r##"]*|\s*["##,
+    "\r\n",
+    r##"]+|\s+(?!\S)|\s+"##,
+);
+const DEEPSEEK_PATTERNS: [&str; 3] = [DS_NUM, DS_CJK, DS_BIG];
+
+fn sequence(tail: Vec<PreTokenizer>) -> Sequence {
     let mut members: Vec<_> = DEEPSEEK_PATTERNS
         .into_iter()
         .map(|pattern| {
-            PipelinePreTokenizer::Split(
+            PreTokenizer::Split(
                 Split::native(
                     SplitPattern::Regex(pattern.into()),
                     SplitDelimiterBehavior::Isolated,
@@ -25,10 +35,10 @@ fn sequence(tail: Vec<PipelinePreTokenizer>) -> PipelineSequence {
         })
         .collect();
     members.extend(tail);
-    PipelineSequence::new(members)
+    Sequence::new(members)
 }
 
-fn spans(sequence: &PipelineSequence, text: &str) -> Vec<Span> {
+fn spans(sequence: &Sequence, text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     sequence
         .pre_tokenize(text, &mut PreTokenizerScratch::default(), &mut spans)
@@ -36,7 +46,7 @@ fn spans(sequence: &PipelineSequence, text: &str) -> Vec<Span> {
     spans
 }
 
-fn pieces(sequence: &PipelineSequence, text: &str) -> Vec<String> {
+fn pieces(sequence: &Sequence, text: &str) -> Vec<String> {
     spans(sequence, text)
         .iter()
         .map(|span| text[span.range()].into())
@@ -45,7 +55,7 @@ fn pieces(sequence: &PipelineSequence, text: &str) -> Vec<String> {
 
 #[test]
 fn trailing_digits_split_native_numeric_groups() {
-    let seq = sequence(vec![PipelinePreTokenizer::Digits(Digits::new(true))]);
+    let seq = sequence(vec![PreTokenizer::Digits(Digits::new(true))]);
     assert_eq!(
         pieces(&seq, "hello123456"),
         ["hello", "1", "2", "3", "4", "5", "6"]
@@ -54,7 +64,7 @@ fn trailing_digits_split_native_numeric_groups() {
 
 #[test]
 fn trailing_delimiters_are_removed() {
-    let seq = sequence(vec![PipelinePreTokenizer::Delimiter(
+    let seq = sequence(vec![PreTokenizer::Delimiter(
         CharDelimiterSplit::new('l'),
     )]);
     assert_eq!(pieces(&seq, "hello123"), ["he", "o", "123"]);
@@ -62,7 +72,7 @@ fn trailing_delimiters_are_removed() {
 
 #[test]
 fn trailing_fixed_length_preserves_unicode_boundaries() {
-    let seq = sequence(vec![PipelinePreTokenizer::FixedLength(FixedLength::new(1))]);
+    let seq = sequence(vec![PreTokenizer::FixedLength(FixedLength::new(1))]);
     let text = "éab東🙂1234";
     let actual = spans(&seq, text);
     let expected: Vec<_> = text
@@ -78,9 +88,9 @@ fn trailing_fixed_length_preserves_unicode_boundaries() {
 #[test]
 fn multiple_trailing_children_run_in_order() {
     let seq = sequence(vec![
-        PipelinePreTokenizer::None,
-        PipelinePreTokenizer::Delimiter(CharDelimiterSplit::new('l')),
-        PipelinePreTokenizer::FixedLength(FixedLength::new(1)),
+        PreTokenizer::None,
+        PreTokenizer::Delimiter(CharDelimiterSplit::new('l')),
+        PreTokenizer::FixedLength(FixedLength::new(1)),
     ]);
     assert_eq!(pieces(&seq, "hello123"), ["h", "e", "o", "1", "2", "3"]);
 }
@@ -89,7 +99,7 @@ fn multiple_trailing_children_run_in_order() {
 fn native_prefix_with_only_identity_children_is_unchanged() {
     for tail in [
         vec![],
-        vec![PipelinePreTokenizer::None, PipelinePreTokenizer::None],
+        vec![PreTokenizer::None, PreTokenizer::None],
     ] {
         assert_eq!(
             pieces(&sequence(tail), "hello123456"),
@@ -100,7 +110,7 @@ fn native_prefix_with_only_identity_children_is_unchanged() {
 
 #[test]
 fn output_appends_and_scratch_can_be_reused() {
-    let seq = sequence(vec![PipelinePreTokenizer::FixedLength(FixedLength::new(1))]);
+    let seq = sequence(vec![PreTokenizer::FixedLength(FixedLength::new(1))]);
     let mut scratch = PreTokenizerScratch::default();
     for text in ["éab123", "xy", "", "東🙂", "hello123456"] {
         let sentinel = Span { start: 0, end: 0 };
@@ -124,7 +134,7 @@ fn errors_from_trailing_children_are_not_suppressed() {
         false,
     )
     .unwrap();
-    let seq = sequence(vec![PipelinePreTokenizer::Split(unsupported)]);
+    let seq = sequence(vec![PreTokenizer::Split(unsupported)]);
     let error = seq
         .pre_tokenize("123", &mut PreTokenizerScratch::default(), &mut Vec::new())
         .unwrap_err();
@@ -155,14 +165,13 @@ fn canonical_json_pipeline_applies_the_configured_tail() {
         .encode("abc123", &EncodeOptions::no_specials())
         .wait()
         .unwrap();
-    let ids: Vec<_> = encoded[0].ids().iter().map(|token| token.id()).collect();
-    assert_eq!(ids, [1, 2, 3, 4]);
+    assert_eq!(encoded[0].ids(), [1, 2, 3, 4]);
 }
 #[test]
 fn ordinary_sequences_keep_their_existing_behavior() {
-    let seq = PipelineSequence::new(vec![
-        PipelinePreTokenizer::Delimiter(CharDelimiterSplit::new('|')),
-        PipelinePreTokenizer::Digits(Digits::new(true)),
+    let seq = Sequence::new(vec![
+        PreTokenizer::Delimiter(CharDelimiterSplit::new('|')),
+        PreTokenizer::Digits(Digits::new(true)),
     ]);
     assert_eq!(pieces(&seq, "ab12|cd3"), ["ab", "1", "2", "cd", "3"]);
 }

@@ -1,0 +1,65 @@
+# Tokenizer and CompiledTokenizer
+
+In Python, Tokenizers v1 splits a tokenizer into two objects. A [`Tokenizer`] is the editable
+configuration from a `tokenizer.json`. A [`CompiledTokenizer`] is the read-only object that encodes
+and decodes. You get the second from the first with
+[`compile`](../api/python/tokenizer#tokenizers.Tokenizer.compile).
+
+```python
+from tokenizers import Tokenizer, Truncation
+
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")  # editable
+tokenizer.truncation = Truncation(max_length=512)
+
+compiled = tokenizer.compile()                            # read-only
+compiled.encode("Hello, world!").ids
+```
+
+In `0.x`, one `Tokenizer` object did both jobs. This page explains why v1 separates them and what that means for your code.
+
+## What each object holds
+
+A `Tokenizer` holds the tokenizer's settings and nothing else. You can read and replace its components (`model`, `normalizer`, `piece_normalizer`, `pre_tokenizer`, `post_processor`, `decoder`), set default `padding` and `truncation`, add tokens with [`add_tokens`](../api/python/tokenizer#tokenizers.Tokenizer.add_tokens) and [`add_special_tokens`](../api/python/tokenizer#tokenizers.Tokenizer.add_special_tokens), and write it back out with [`save`](../api/python/tokenizer#tokenizers.Tokenizer.save) or [`to_str`](../api/python/tokenizer#tokenizers.Tokenizer.to_str). It has no `encode` or `decode` method.
+
+A `CompiledTokenizer` holds the pipeline built from those settings. It has the methods that run text through the pipeline ([`encode`](../api/python/tokenizer#tokenizers.CompiledTokenizer.encode), [`encode_batch`](../api/python/tokenizer#tokenizers.CompiledTokenizer.encode_batch), [`tokenize`](../api/python/tokenizer#tokenizers.CompiledTokenizer.tokenize), [`decode`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode), [`decode_tokens`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode_tokens), [`decode_stream`](../api/python/tokenizer#tokenizers.CompiledTokenizer.decode_stream)) and the vocabulary lookups ([`get_vocab`](../api/python/tokenizer#tokenizers.CompiledTokenizer.get_vocab), [`get_vocab_size`](../api/python/tokenizer#tokenizers.CompiledTokenizer.get_vocab_size), [`token_to_id`](../api/python/tokenizer#tokenizers.CompiledTokenizer.token_to_id), [`id_to_token`](../api/python/tokenizer#tokenizers.CompiledTokenizer.id_to_token), [`added_tokens`](../api/python/tokenizer#tokenizers.CompiledTokenizer.added_tokens)). It has no setters.
+
+## Why compile is a separate step
+
+Building the pipeline is the expensive part of loading a tokenizer. `compile()` does it once, so every later `encode` call runs against a pipeline that's already built.
+
+Because a `CompiledTokenizer` can't change, you can share one across as many threads as you want without locks. `compile()` and `encode()` both release the GIL while they run in Rust, so other Python threads keep working. See [Parallelism and multiprocessing](parallelism) for what each call does with the GIL.
+
+The split also moves validation to one place. `Tokenizer.from_file` and `Tokenizer.from_pretrained` parse the JSON and upgrade legacy files, but don't check each component. `compile()` raises `ValueError` if a component has an unknown type or an invalid setting.
+
+## A compiled tokenizer is a snapshot
+
+`compile()` copies the settings the `Tokenizer` has at the moment you call it. Edits you make to the `Tokenizer` afterwards don't reach the `CompiledTokenizer`. Call `compile()` again to pick them up:
+
+```python
+compiled = tokenizer.compile()
+
+tokenizer.truncation = Truncation(max_length=16)
+compiled.encode("Hello, world!")          # still truncates at 512
+
+compiled = tokenizer.compile()
+compiled.encode("Hello, world!")          # truncates at 16
+```
+
+Copying behaves differently for the two objects. `copy.copy(tokenizer)` and `copy.deepcopy(tokenizer)` return an independent `Tokenizer`, and copying is cheap even with a large vocabulary. Copying a `CompiledTokenizer` returns the same object, because a copy of something that can't change would be identical.
+
+## Components are shared, not copied
+
+Assigning a component to a `Tokenizer` shares it. If you assign the same normalizer to two tokenizers, editing it through one tokenizer changes it in both. `Tokenizer(model)` shares `model` the same way. Use `copy.deepcopy` when you want an independent component. [Build and edit a tokenizer](build#share-or-copy-components) shows an example.
+
+## Pickling recompiles
+
+Pickling a `CompiledTokenizer` stores its `tokenizer.json`, and unpickling it runs `compile()` again. Unpickle a compiled tokenizer once per process, not once per task. [Avoid repeated compilation when pickling](parallelism#avoid-repeated-compilation-when-pickling) shows how to set up a worker pool so each worker compiles once.
+
+## Rust and JavaScript use a single object
+
+Only the Python package has the two-object split. In Rust, `tokenizers::Tokenizer` is already read-only once loaded. In JavaScript (`tokenizers` for Node.js, Bun, and Deno) and WebAssembly (`tokenizers-wasm`), the `Tokenizer` returned by `fromPretrained` or `fromJson` (or `fromFile` in native JavaScript) encodes and decodes directly.
+
+## Next steps
+
+- Edit components, add tokens, and save in [Build and edit a tokenizer](build).
+- See the full list of methods in the [Tokenizer API reference](../api/python/tokenizer).

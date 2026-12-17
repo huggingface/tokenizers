@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::iter::Enumerate;
 use std::sync::Arc;
 use std::vec::IntoIter;
@@ -8,44 +8,54 @@ use crate::models::unigram::{Unigram, UnigramScratch};
 #[cfg(feature = "wordlevel")]
 use crate::models::wordlevel::WordLevel;
 #[cfg(feature = "wordpiece")]
-use crate::models::wordpiece::{PipelineWordPiece, WordPieceScratch};
+use crate::models::wordpiece::{WordPiece, WordPieceScratch};
+pub use crate::pipeline::decode_options::DecodeOptions;
 pub use crate::pipeline::encode_options::EncodeOptions;
 pub use crate::pipeline::encode_options::Override;
+use crate::utils::padding::pad_encodings;
 use crate::utils::truncation::truncate_pair;
 use crate::{
-    DecoderRuntime, PaddingParams, TruncationParams,
-    models::bpe::{BpeScratch, PipelineBPE},
-    pad_encodings,
+    PaddingParams, TruncationParams,
+    decoders::{Decode as _, Decoder},
+    models::bpe::{BPE, BpeScratch},
     pipeline::scratch_pool::{EncodeScratch, ScratchPool},
-    tokenizer::Decoder as _,
     vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary,
 };
+// Public for tk-convert's oracle test, which sizes its input to cross it.
 #[cfg(feature = "parallelism")]
+#[doc(hidden)]
 pub use parallel::PARALLEL_MIN_BYTES;
 #[cfg(feature = "parallelism")]
 use parallel::StreamingIter;
 
 use super::Result;
 
-pub mod encode_options;
+pub(crate) mod decode_options;
+pub(crate) mod encode_options;
 #[cfg(feature = "parallelism")]
 mod parallel;
 mod scratch_pool;
 
-pub use scratch_pool::ModelScratch;
-
+// Public for tk-serialize's encode bench, which runs the pre-tokenizer on its own.
+#[doc(hidden)]
 pub use bitcannon::Span;
 
 mod normalizer;
+mod piece_normalizer;
 mod post_processor;
 mod pre_tokenizer;
 
-pub use normalizer::{Normalizer, NormalizerChain, PipelineNormalizer, normalize_all};
-pub use post_processor::{PipelinePostProcessor, Template};
-pub use pre_tokenizer::{
-    PipelinePreTokenizer, PreTokenizer, PreTokenizerScratch, SplitPolicy, split, split_delimiter,
-    split_matches,
-};
+pub use normalizer::{Normalize, Normalizer};
+// Public for tk-serialize: its reader uses `NormalizerChain`, its encode bench `normalize_all`.
+#[doc(hidden)]
+pub use normalizer::{NormalizerChain, normalize_all};
+pub use piece_normalizer::PieceNormalizer;
+pub use post_processor::{PostProcessor, Template};
+pub use pre_tokenizer::PreTokenizer;
+// Public for tk-serialize's encode bench. `PreTokens` is also in the `Tokenize` signature.
+#[doc(hidden)]
+pub use pre_tokenizer::{PreTokenize, PreTokenizerScratch, PreTokens};
+pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
 
 /// An output token. Carries only the vocabulary `id`, since offsets and the token
 /// string are dropped, which is all an encode-only caller needs.
@@ -54,49 +64,51 @@ pub use pre_tokenizer::{
 /// both be outputed by the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct PipelineToken(u32);
+pub struct Token(u32);
 
-impl PipelineToken {
+impl Token {
     /// The vocabulary id this token stands for.
     pub const fn id(self) -> u32 {
         self.0
     }
 
-    pub const fn cast_slice(slice: &[Self]) -> &[u32] {
-        // SAFETY: `PipelineToken` is `repr(transparent)` over u32
+    pub(crate) const fn cast_slice(slice: &[Self]) -> &[u32] {
+        // SAFETY: `Token` is `repr(transparent)` over u32
         unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u32>(), slice.len()) }
     }
 }
 
-impl From<u32> for PipelineToken {
+impl From<u32> for Token {
     fn from(value: u32) -> Self {
         Self(value)
     }
 }
 
-impl From<PipelineToken> for u32 {
-    fn from(value: PipelineToken) -> Self {
+impl From<Token> for u32 {
+    fn from(value: Token) -> Self {
         value.0
     }
 }
 
 /// Compares a token against a bare id, so a caller can assert against `[u32]`
 /// without mapping the ids out first.
-impl PartialEq<u32> for PipelineToken {
+impl PartialEq<u32> for Token {
     fn eq(&self, id: &u32) -> bool {
         self.0 == *id
     }
 }
 
-impl PartialEq<PipelineToken> for u32 {
-    fn eq(&self, token: &PipelineToken) -> bool {
+impl PartialEq<Token> for u32 {
+    fn eq(&self, token: &Token) -> bool {
         *self == token.0
     }
 }
 
 /// Finds special/added tokens in a text segment so the pipeline can carve them
 /// out before running the model.
-pub trait PipelinePatternMatcher {
+// The bound of `SpecialSegmentIterator`, public with it.
+#[doc(hidden)]
+pub trait PatternMatcher {
     /// Return the first special or added token in `input` as `Some(((start, end), id))`, where
     /// `start..end` is its byte range.
     ///
@@ -107,7 +119,7 @@ pub trait PipelinePatternMatcher {
     /// Returns `None` if there are no added tokens left in `input`.
     fn extract_next(
         &self,
-        full_input: &[u8],
+        full_input: &str,
         search_offset: usize,
         normalized: bool,
         encode_special_tokens: bool,
@@ -115,6 +127,8 @@ pub trait PipelinePatternMatcher {
 }
 
 /// A piece of the input produced by [`SpecialSegmentIterator`].
+// The item of `SpecialSegmentIterator`, public with it.
+#[doc(hidden)]
 pub enum Segment<'a> {
     /// Ordinary text still to be (optonally normalized), pre-tokenized and run through the model.
     /// input_offset is the start position of `text` in the input
@@ -125,7 +139,7 @@ pub enum Segment<'a> {
 
 /// Splits `input` into [`Segment`]s, in order: runs of ordinary text
 /// ([`Segment::Text`]) interleaved with the special tokens
-/// ([`Segment::SpecialToken`]) matched by the [`PipelinePatternMatcher`].
+/// ([`Segment::SpecialToken`]) matched by the [`PatternMatcher`].
 ///
 /// ```ignore
 /// for segment in SpecialSegmentIterator::new(input, pattern_matcher, false, false) {
@@ -135,11 +149,13 @@ pub enum Segment<'a> {
 ///     }
 /// }
 /// ```
-pub struct SpecialSegmentIterator<'a, 'b, PatternMatcher: PipelinePatternMatcher> {
+// Public for tk-serialize's encode bench, which splits out special tokens on its own.
+#[doc(hidden)]
+pub struct SpecialSegmentIterator<'a, 'b, M: PatternMatcher> {
     /// The chunk of text from which we want to extract special tokens
     input: &'a str,
-    /// Implementor of [`PipelinePatternMatcher`] - the engine to match special tokens
-    pattern_matcher: &'b PatternMatcher,
+    /// Implementor of [`PatternMatcher`] - the engine to match special tokens
+    pattern_matcher: &'b M,
     /// Whether the input is normalized
     normalized: bool,
     /// [`EncodeOptions::encode_special_tokens`], forwarded to `extract_next` on every match
@@ -148,14 +164,12 @@ pub struct SpecialSegmentIterator<'a, 'b, PatternMatcher: PipelinePatternMatcher
     pending: Option<u32>,
 }
 
-impl<'a, 'b, PatternMatcher: PipelinePatternMatcher>
-    SpecialSegmentIterator<'a, 'b, PatternMatcher>
-{
+impl<'a, 'b, M: PatternMatcher> SpecialSegmentIterator<'a, 'b, M> {
     /// Create a new iterator over [`Segment`] of the [`input`].
     /// This iterator will yield [`Segment`] in order.
     pub fn new(
         input: &'a str,
-        pattern_matcher: &'b PatternMatcher,
+        pattern_matcher: &'b M,
         normalized: bool,
         encode_special_tokens: bool,
     ) -> Self {
@@ -170,9 +184,7 @@ impl<'a, 'b, PatternMatcher: PipelinePatternMatcher>
     }
 }
 
-impl<'a, 'b, PatternMatcher: PipelinePatternMatcher> Iterator
-    for SpecialSegmentIterator<'a, 'b, PatternMatcher>
-{
+impl<'a, 'b, M: PatternMatcher> Iterator for SpecialSegmentIterator<'a, 'b, M> {
     type Item = Segment<'a>;
 
     /// Get the next segment of the input.
@@ -188,7 +200,7 @@ impl<'a, 'b, PatternMatcher: PipelinePatternMatcher> Iterator
             return None;
         }
         if let Some(((start, end), token)) = self.pattern_matcher.extract_next(
-            self.input.as_bytes(),
+            self.input,
             self.offset,
             self.normalized,
             self.encode_special_tokens,
@@ -220,11 +232,12 @@ impl<'a, 'b, PatternMatcher: PipelinePatternMatcher> Iterator
 
 struct TokenizerInner {
     added_vocabulary: BucketAddedVocabulary,
-    normalizers: Vec<PipelineNormalizer>,
-    pre_tokenizer: PipelinePreTokenizer,
-    model: PipelineModel,
-    post_processor: PipelinePostProcessor,
-    decoder: Option<DecoderRuntime>,
+    normalizers: Vec<Normalizer>,
+    piece_normalizer: Option<PieceNormalizer>,
+    pre_tokenizer: PreTokenizer,
+    model: Model,
+    post_processor: PostProcessor,
+    decoder: Option<Decoder>,
     /// Lowest id owned by the added vocabulary, or `u32::MAX` when there is none.
     /// Allows to skip the added vocabulary lookup if the token id is lower than this value.
     added_id_min: u32,
@@ -245,50 +258,50 @@ struct TokenizerInner {
 /// Experimental encode-only pipeline built from a [`Tokenizer`]. Runs the same
 /// stages over borrowed ranges to avoid the reference path's allocations.
 #[derive(Clone)]
-pub struct PipelineTokenizer {
+pub struct Tokenizer {
     inner: Arc<TokenizerInner>,
 }
 
-// comptime verification that PipelineTokenizer is Send + Sync
+// comptime verification that Tokenizer is Send + Sync
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<PipelineTokenizer>();
+    assert_send_sync::<Tokenizer>();
 };
 
-impl PipelineTokenizer {
+impl Tokenizer {
     /// This is the new "constructor" we expose.
     ///
     /// `added_vocabulary` must already have had its tokens replayed *against the concrete model and
-    /// in id order*, because `add_tokens` reuses a model id when the token is already in the
-    /// vocabulary; doing it later, or out of order, moves ids silently.
+    /// in the order of the config*, because `add_tokens` reuses a model id when the token is
+    /// already in the vocabulary; doing it later, or out of order, moves ids silently.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         added_vocabulary: BucketAddedVocabulary,
-        normalizers: Vec<PipelineNormalizer>,
-        pre_tokenizer: PipelinePreTokenizer,
-        model: PipelineModel,
-        post_processor: PipelinePostProcessor,
-        decoder: Option<DecoderRuntime>,
+        normalizers: Vec<Normalizer>,
+        piece_normalizer: Option<PieceNormalizer>,
+        pre_tokenizer: PreTokenizer,
+        model: Model,
+        post_processor: PostProcessor,
+        decoder: Option<Decoder>,
         role_to_token: BTreeMap<String, String>,
         padding: Option<PaddingParams>,
         truncation: Option<TruncationParams>,
     ) -> Self {
         let added_id_min = added_vocabulary
             .get_added_tokens_decoder()
-            .keys()
-            .copied()
+            .map(|(id, _)| id)
             .min()
             .unwrap_or(u32::MAX);
         let added_outside_model = added_vocabulary
-            .get_vocab()
-            .keys()
-            .filter(|token| model.token_to_id(token).is_none())
+            .vocab_iter()
+            .filter(|(token, _)| model.token_to_id(token).is_none())
             .count();
         let total_vocab_size = model.get_vocab_size() + added_outside_model;
         Self {
             inner: Arc::new(TokenizerInner {
                 added_vocabulary,
                 normalizers,
+                piece_normalizer,
                 pre_tokenizer,
                 model,
                 post_processor,
@@ -303,7 +316,7 @@ impl PipelineTokenizer {
         }
     }
 
-    pub fn resolve_padding<'a>(
+    pub(crate) fn resolve_padding<'a>(
         &'a self,
         padding_override: &'a Override<PaddingParams>,
     ) -> Option<&'a PaddingParams> {
@@ -314,7 +327,7 @@ impl PipelineTokenizer {
         }
     }
 
-    pub fn resolve_truncation<'a>(
+    pub(crate) fn resolve_truncation<'a>(
         &'a self,
         truncation_override: &'a Override<TruncationParams>,
     ) -> Option<&'a TruncationParams> {
@@ -326,12 +339,14 @@ impl PipelineTokenizer {
     }
 }
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Input {
     Single(String),
     Pair(String, String),
 }
 
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Inputs {
     Single(Input),
     Batch(Vec<Input>),
@@ -487,7 +502,7 @@ impl EncodeHandle {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Encoding {
-    pub(crate) ids: Vec<PipelineToken>,
+    pub(crate) ids: Vec<Token>,
     /// `None` if every token has type id 0
     pub(crate) type_ids: Option<Vec<u8>>,
     /// `None` if the encoding is not padded (mask is all ones)
@@ -504,7 +519,7 @@ impl Encoding {
     }
 
     pub fn new(
-        ids: Vec<PipelineToken>,
+        ids: Vec<Token>,
         type_ids: Option<Vec<u8>>,
         attention_mask: Option<Vec<u8>>,
     ) -> Self {
@@ -526,8 +541,8 @@ impl Encoding {
         self.ids.len()
     }
 
-    pub fn ids(&self) -> &[PipelineToken] {
-        &self.ids
+    pub fn ids(&self) -> &[u32] {
+        Token::cast_slice(&self.ids)
     }
 
     pub fn type_ids(&self) -> Option<&[u8]> {
@@ -564,16 +579,16 @@ impl IntoIterator for EncodeHandle {
     }
 }
 
-impl PipelineTokenizer {
-    pub fn get_model(&self) -> &PipelineModel {
+impl Tokenizer {
+    pub fn get_model(&self) -> &Model {
         &self.inner.model
     }
 
-    pub fn get_pre_tokenizer(&self) -> &PipelinePreTokenizer {
+    pub fn get_pre_tokenizer(&self) -> &PreTokenizer {
         &self.inner.pre_tokenizer
     }
 
-    pub fn get_post_processor(&self) -> &PipelinePostProcessor {
+    pub fn get_post_processor(&self) -> &PostProcessor {
         &self.inner.post_processor
     }
 
@@ -581,12 +596,17 @@ impl PipelineTokenizer {
     ///
     /// This is for a writer, which needs the members themselves. A config `Sequence` was
     /// flattened on the way in, so what comes back is the concatenation, not the nesting.
-    pub fn get_normalizers(&self) -> &[PipelineNormalizer] {
+    pub fn get_normalizers(&self) -> &[Normalizer] {
         &self.inner.normalizers
     }
 
+    /// The step that rewrites each piece of text between added tokens, if the config declared one.
+    pub fn get_piece_normalizer(&self) -> Option<&PieceNormalizer> {
+        self.inner.piece_normalizer.as_ref()
+    }
+
     /// The decoder, if the config declared one.
-    pub fn get_decoder(&self) -> Option<&DecoderRuntime> {
+    pub fn get_decoder(&self) -> Option<&Decoder> {
         self.inner.decoder.as_ref()
     }
 
@@ -595,9 +615,12 @@ impl PipelineTokenizer {
         &self.inner.added_vocabulary
     }
 
-    /// Which token plays which role, as the config declared it. Empty when it declared none.
-    pub fn get_role_to_token(&self) -> &BTreeMap<String, String> {
-        &self.inner.role_to_token
+    /// Iterate over `(role, token)` pairs as the config declared them. Empty when it declared none.
+    pub fn get_role_to_token(&self) -> impl ExactSizeIterator<Item = (&str, &str)> + '_ {
+        self.inner
+            .role_to_token
+            .iter()
+            .map(|(role, token)| (role.as_str(), token.as_str()))
     }
 
     /// The token a role points at, e.g. `get_token_for_role("eos_token")`.
@@ -633,15 +656,21 @@ impl PipelineTokenizer {
         }
     }
 
-    /// Each token of the model with its id, plus the added vocabulary when `with_added_tokens`.
+    /// Iterate over each `(token, id)` of the model, plus the added vocabulary when
+    /// `with_added_tokens` is `true`.
     ///
-    /// A token in both the added vocabulary and the model gets the added vocabulary's id.
-    pub fn get_vocab(&self, with_added_tokens: bool) -> HashMap<String, u32> {
-        let mut vocab = self.inner.model.get_vocab();
-        if with_added_tokens {
-            vocab.extend(self.inner.added_vocabulary.get_vocab());
-        }
-        vocab
+    /// A token in both the added vocabulary and the model is yielded once with the added
+    /// vocabulary's id.
+    pub fn get_vocab(&self, with_added_tokens: bool) -> impl Iterator<Item = (String, u32)> + '_ {
+        let include_added = with_added_tokens && !self.inner.added_vocabulary.is_empty();
+        let model_vocab = self.inner.model.vocab_iter().filter(move |(token, _)| {
+            !include_added || !self.inner.added_vocabulary.contains_declared_token(token)
+        });
+        let added_vocab = include_added
+            .then(|| self.inner.added_vocabulary.vocab_iter())
+            .into_iter()
+            .flatten();
+        model_vocab.chain(added_vocab)
     }
 
     /// The length of [`Self::get_vocab`], without building the model's vocabulary.
@@ -660,7 +689,8 @@ impl PipelineTokenizer {
     ///  2. then on each segment after normalization
     ///
     /// This way, special / added tokens declared on raw or normalized text are both caught.
-    /// The remaining text is pre-tokenized and run through the model span by span.
+    /// Each piece of text left between them goes through the piece normalizer, then is
+    /// pre-tokenized and run through the model span by span.
     pub fn encode(&self, inputs: impl Into<Inputs>, options: &EncodeOptions) -> EncodeHandle {
         let inputs = inputs.into();
         assert!(
@@ -713,8 +743,11 @@ impl PipelineTokenizer {
         }
     }
 
-    /// Decode a slice of token ids to a Vec of the tokens' string representation
-    pub fn decode_tokens(&self, ids: &[u32], skip_special_tokens: bool) -> Vec<String> {
+    /// Converts token ids to their vocabulary strings, without running the decoder.
+    ///
+    /// Ids not in the vocabulary are dropped. See [`DecodeOptions`] for special tokens.
+    pub fn decode_tokens(&self, ids: &[u32], options: &DecodeOptions) -> Vec<String> {
+        let skip_special_tokens = options.skip_special_tokens;
         ids.iter()
             .filter_map(|&id| {
                 if id >= self.inner.added_id_min
@@ -733,12 +766,12 @@ impl PipelineTokenizer {
     /// Two instantiations, chosen here, so `add_special_tokens` is a constant inside.
     fn post_process(
         &self,
-        s1: Vec<PipelineToken>,
-        s2: Option<Vec<PipelineToken>>,
+        s1: Vec<Token>,
+        s2: Option<Vec<Token>>,
         options: &EncodeOptions,
     ) -> Result<Encoding> {
         let pp = &self.inner.post_processor;
-        let template = if s2.is_some() { &pp.pair } else { &pp.single };
+        let template = if s2.is_some() { pp.pair() } else { pp.single() };
         let num_added_specials = if options.add_special_tokens {
             template.n_special()
         } else {
@@ -759,14 +792,14 @@ impl PipelineTokenizer {
     /// the ids -- [`Self::encode_into`] -- pays neither an allocation nor a copy for them.
     ///
     /// `offset` is where `input` starts in its sequence: the parallel encoder hands over slices of
-    /// a longer sequence, and `PrependBehavior::First` needs to know which slice opens it.
+    /// a longer sequence, and `PrependScheme::First` needs to know which slice opens it.
     fn encode_sequence_into(
         &self,
         input: &str,
         offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
-        output: &mut Vec<PipelineToken>,
+        output: &mut Vec<Token>,
     ) -> Result<()> {
         // First, we extract all special tokens from the non-normalized input
         for segment in SpecialSegmentIterator::new(
@@ -777,14 +810,13 @@ impl PipelineTokenizer {
         ) {
             match segment {
                 Segment::SpecialToken(token) => {
-                    output.push(PipelineToken::from(token));
+                    output.push(Token::from(token));
                 }
                 Segment::Text {
                     text: chunk,
                     input_offset,
                 } => {
-                    let normalized =
-                        normalize_all(&self.inner.normalizers, chunk, offset + input_offset)?;
+                    let normalized = normalize_all(&self.inner.normalizers, chunk)?;
 
                     // Extract special tokens from the normalized input
                     for segment in SpecialSegmentIterator::new(
@@ -795,53 +827,44 @@ impl PipelineTokenizer {
                     ) {
                         match segment {
                             Segment::SpecialToken(token) => {
-                                output.push(PipelineToken::from(token));
+                                output.push(Token::from(token));
                             }
                             Segment::Text {
-                                text: normalized_chunk,
-                                ..
+                                text: piece,
+                                input_offset: piece_offset,
                             } => {
-                                // A [`Span`] holds `u32` offsets, which breaks the `PreTokenizer` contract the
-                                // `str::get_unchecked` below relies on.
-                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
-                                // which is why this is checked here and not on `input`.
-                                if normalized_chunk.len() > u32::MAX as usize {
-                                    return Err(format!(
-                                        "sequence too long to pre-tokenize: {} bytes after normalization, the limit is {}",
-                                        normalized_chunk.len(),
-                                        u32::MAX
-                                    )
-                                    .into());
-                                }
-                                // Pre-tokenize the chunk of normalized text
                                 let EncodeScratch {
                                     model: model_scratch,
                                     pre_tokens,
                                     split: pre_tokenizer_scratch,
+                                    normalized_piece,
                                 } = &mut *scratch;
-                                pre_tokens.clear();
-                                self.inner.pre_tokenizer.pre_tokenize(
-                                    normalized_chunk,
+                                let piece = match &self.inner.piece_normalizer {
+                                    None => piece,
+                                    Some(piece_normalizer) => {
+                                        let opens_sequence =
+                                            offset == 0 && input_offset == 0 && piece_offset == 0;
+                                        normalized_piece.clear();
+                                        // The pre-tokenizer's buffers are free until it runs on the result.
+                                        piece_normalizer.normalize_into(
+                                            piece,
+                                            opens_sequence,
+                                            pre_tokenizer_scratch,
+                                            pre_tokens,
+                                            normalized_piece,
+                                        );
+                                        normalized_piece.as_str()
+                                    }
+                                };
+                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
+                                // so the length limit of `pre_tokens` applies to the normalized chunk.
+                                let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
+                                    piece,
                                     pre_tokenizer_scratch,
                                     pre_tokens,
                                 )?;
-                                output.reserve(pre_tokens.len());
-                                #[cfg(debug_assertions)]
-                                for pre_token in pre_tokens.iter() {
-                                    let range = pre_token.range();
-                                    debug_assert!(
-                                        range.start <= range.end
-                                            && normalized_chunk.is_char_boundary(range.start)
-                                            && normalized_chunk.is_char_boundary(range.end),
-                                        "{:?} broke the PreTokenizer contract: emitted {pre_token:?} for {normalized_chunk:?}",
-                                        self.inner.pre_tokenizer,
-                                    );
-                                }
-                                // The whole span list at once; see Model::tokenize_spans.
-                                // SAFETY: `PreTokenizer` guarantees every span is a valid range of
-                                // `normalized_chunk`, which is what lets the model slice it unchecked.
+                                output.reserve(pre_tokens.spans().len());
                                 self.inner.model.tokenize_spans(
-                                    normalized_chunk,
                                     pre_tokens,
                                     model_scratch,
                                     output,
@@ -862,7 +885,7 @@ impl PipelineTokenizer {
         offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
-    ) -> Result<Vec<PipelineToken>> {
+    ) -> Result<Vec<Token>> {
         let mut output = Vec::with_capacity(input.len() / 4);
         self.encode_sequence_into(input, offset, options, scratch, &mut output)?;
         Ok(output)
@@ -880,10 +903,10 @@ impl PipelineTokenizer {
         &self,
         input: &str,
         options: &EncodeOptions,
-        out: &mut Vec<PipelineToken>,
+        out: &mut Vec<Token>,
     ) -> Result<()> {
         let mut scratch = self.inner.scratch_pool.get(&self.inner.model);
-        let template = &self.inner.post_processor.single;
+        let template = self.inner.post_processor.single();
         let reproduces_sequence = self.resolve_truncation(&options.truncation).is_none()
             && !template.has_type_ids()
             && (!options.add_special_tokens || template.n_special() == 0);
@@ -891,7 +914,7 @@ impl PipelineTokenizer {
             return self.encode_sequence_into(input, 0, options, &mut scratch, out);
         }
         let encoding = self.encode_one(Input::Single(input.to_owned()), options, &mut scratch)?;
-        out.extend_from_slice(encoding.ids());
+        out.extend_from_slice(&encoding.ids);
         Ok(())
     }
 
@@ -899,25 +922,22 @@ impl PipelineTokenizer {
     ///
     /// Two routes, picked by what the model's vocab store actually holds:
     ///
-    /// * **byte-level BPE** -- [`byte_level::transform_vocab`] already replaced every entry with
-    ///   its decoded raw bytes when the model was built, so decoding is a concatenation of
-    ///   borrowed slices. See [`Self::decode_byte_level`].
+    /// * **byte-level BPE** -- the vocab already holds decoded raw bytes from when the model was
+    ///   built, so decoding is a concatenation of borrowed slices.
     /// * **everything else** -- the store holds the token strings as written, so the configured
-    ///   [`DecoderWrapper`] still has to invert whatever the pre-tokenizer did. Same shape as the
+    ///   [`Decoder`] still has to invert whatever the pre-tokenizer did. Same shape as the
     ///   released `Tokenizer::decode`.
-    ///
-    /// [`byte_level::transform_vocab`]: crate::utils::byte_level::transform_vocab
-    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
-        // Irrefutable in a `bpe`-only build, where `PipelineModel` has exactly one variant, and
+    pub fn decode(&self, ids: &[u32], options: &DecodeOptions) -> Result<String> {
+        // Irrefutable in a `bpe`-only build, where `Model` has exactly one variant, and
         // nightly lints a leading irrefutable pattern in a let chain. Nesting the `if` instead
         // would trade this for `collapsible_if` on every build that has more than one model.
         #[allow(irrefutable_let_patterns)]
-        if let PipelineModel::BPE(bpe) = &self.inner.model
+        if let Model::BPE(bpe) = &self.inner.model
             && bpe.is_byte_level()
         {
-            return Ok(self.decode_byte_level(bpe, ids, skip_special_tokens));
+            return Ok(self.decode_byte_level(bpe, ids, options));
         }
-        let tokens = self.decode_tokens(ids, skip_special_tokens);
+        let tokens = self.decode_tokens(ids, options);
         match &self.inner.decoder {
             Some(decoder) => decoder.decode(tokens),
             None => Ok(tokens.join(" ")),
@@ -925,24 +945,23 @@ impl PipelineTokenizer {
     }
 
     /// Decode for a byte-level BPE, whose vocab entries are already decoded raw bytes.
-    fn decode_byte_level(
-        &self,
-        bpe: &PipelineBPE,
-        ids: &[u32],
-        skip_special_tokens: bool,
-    ) -> String {
+    fn decode_byte_level(&self, bpe: &BPE, ids: &[u32], options: &DecodeOptions) -> String {
+        let skip_special_tokens = options.skip_special_tokens;
         // Byte-level tokens average ~4 bytes
         let mut out: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
-            if id >= self.inner.added_id_min
-                && let Some((bytes, flags)) = self.inner.added_vocabulary.id_to_token_bytes(id)
-            {
-                if !skip_special_tokens || !flags.special {
-                    out.extend_from_slice(bytes);
-                }
+            // Fetch added token metadata
+            let added = if id >= self.inner.added_id_min {
+                self.inner.added_vocabulary.id_to_token_bytes(id)
+            } else {
+                None
+            };
+            if skip_special_tokens && added.is_some_and(|(_, flags)| flags.special) {
                 continue;
             }
-            if let Some(bytes) = bpe.id_to_token_bytes(id) {
+            // Prefer the model vocab's bytes over the added token bytes
+            let bytes = bpe.id_to_token_bytes(id).or(added.map(|(bytes, _)| bytes));
+            if let Some(bytes) = bytes {
                 out.extend_from_slice(bytes);
             }
         }
@@ -952,18 +971,26 @@ impl PipelineTokenizer {
         }
     }
 
-    /// Decode several id sequences at once, one `String` per input. Mirrors the
-    /// released `decode_batch`; sequential (KISS), behavior-identical to a
+    /// Decode several id sequences at once, one `String` per input, using the same `options`.
+    ///
+    /// Mirrors the released `decode_batch`; sequential (KISS), behavior-identical to a
     /// parallel map, since each [`decode`](Self::decode) is independent.
     pub fn decode_batch(
         &self,
         sentences: &[&[u32]],
-        skip_special_tokens: bool,
+        options: &DecodeOptions,
     ) -> Result<Vec<String>> {
         sentences
             .iter()
-            .map(|ids| self.decode(ids, skip_special_tokens))
+            .map(|ids| self.decode(ids, options))
             .collect()
+    }
+
+    /// Creates a [`DecodeStream`] bound to this tokenizer.
+    ///
+    /// The first steps decode `prompt` as context, without returning its text.
+    pub fn decode_stream(&self, prompt: Vec<u32>, options: DecodeOptions) -> DecodeStream {
+        DecodeStream::new(self.clone(), prompt, options)
     }
 }
 
@@ -977,8 +1004,9 @@ impl PipelineTokenizer {
 /// An incomplete character decodes to U+FFFD (`�`), so a step returns `None` while the text
 /// ends with one.
 #[derive(Clone)]
-pub struct PipelineDecodeStream {
-    skip_special_tokens: bool,
+pub struct DecodeStream {
+    tokenizer: Tokenizer,
+    options: DecodeOptions,
     ids: Vec<u32>,
     /// The text of `ids[..prefix_index]`. Each decode of `ids` must start with it, and the
     /// text after it is new.
@@ -987,13 +1015,14 @@ pub struct PipelineDecodeStream {
     prefix_index: usize,
 }
 
-impl PipelineDecodeStream {
-    /// Creates a stream that continues `prompt`.
+impl DecodeStream {
+    /// Creates a stream bound to `tokenizer` that continues `prompt`.
     ///
     /// The first steps decode the prompt ids as context, but never return their text.
-    pub fn new(prompt: Vec<u32>, skip_special_tokens: bool) -> Self {
+    pub fn new(tokenizer: Tokenizer, prompt: Vec<u32>, options: DecodeOptions) -> Self {
         Self {
-            skip_special_tokens,
+            tokenizer,
+            options,
             ids: prompt,
             prefix: String::new(),
             prefix_index: 0,
@@ -1004,10 +1033,10 @@ impl PipelineDecodeStream {
     ///
     /// Returns `None` while the text ends with an incomplete character. Fails when the decode
     /// changes text that an earlier step already returned.
-    pub fn step(&mut self, tokenizer: &PipelineTokenizer, ids: &[u32]) -> Result<Option<String>> {
-        // `new` has no tokenizer, so the first step decodes the prompt.
+    pub fn step(&mut self, ids: &[u32]) -> Result<Option<String>> {
+        // Decode the prompt lazily on the first step so construction stays infallible.
         if self.prefix.is_empty() && !self.ids.is_empty() {
-            let new_prefix = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            let new_prefix = self.tokenizer.decode(&self.ids, &self.options)?;
             if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
                 self.prefix = new_prefix;
                 self.prefix_index = self.ids.len();
@@ -1015,7 +1044,7 @@ impl PipelineDecodeStream {
         }
 
         self.ids.extend_from_slice(ids);
-        let decoded = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+        let decoded = self.tokenizer.decode(&self.ids, &self.options)?;
         if decoded.len() <= self.prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
             Ok(None)
         } else {
@@ -1030,21 +1059,24 @@ impl PipelineDecodeStream {
             };
             let new_text = new_text.to_owned();
             self.ids.drain(..self.prefix_index);
-            self.prefix = tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            self.prefix = self.tokenizer.decode(&self.ids, &self.options)?;
             self.prefix_index = self.ids.len();
             Ok(Some(new_text))
         }
     }
 }
 
-pub trait Model {
-    type Scratch: ModelScratch;
+/// Turns pre-tokens into tokens. Every model (BPE, Unigram, WordPiece, WordLevel) implements it.
+// Public for tk-serialize's encode bench and tokbench's binsize, which run a model on its own.
+#[doc(hidden)]
+pub trait Tokenize {
+    type Scratch;
 
-    fn tokenize_pipeline(
+    fn tokenize(
         &self,
         sequence: &str,
         scratch: &mut Self::Scratch,
-        output: &mut Vec<PipelineToken>,
+        output: &mut Vec<Token>,
     ) -> Result<()>;
 
     /// Every pre-token of a chunk in one call.
@@ -1057,13 +1089,12 @@ pub trait Model {
     /// work to hoist out of the loop.
     fn tokenize_spans(
         &self,
-        chunk: &str,
-        spans: &[Span],
+        pre_tokens: PreTokens<'_>,
         scratch: &mut Self::Scratch,
-        output: &mut Vec<PipelineToken>,
+        output: &mut Vec<Token>,
     ) -> Result<()> {
-        for span in spans {
-            self.tokenize_pipeline(&chunk[span.range()], scratch, output)?;
+        for (_, sequence) in pre_tokens.iter() {
+            self.tokenize(sequence, scratch, output)?;
         }
         Ok(())
     }
@@ -1073,21 +1104,22 @@ pub trait Model {
 
 #[allow(
     clippy::large_enum_variant,
-    reason = "PipelineBPE holds a 1kB byte -> id lookup table"
+    reason = "BPE holds a 1kB byte -> id lookup table"
 )]
-pub enum PipelineModel {
-    BPE(PipelineBPE),
+#[non_exhaustive]
+pub enum Model {
+    BPE(BPE),
     #[cfg(feature = "unigram")]
     Unigram(Unigram),
     #[cfg(feature = "wordlevel")]
     WordLevel(WordLevel),
     #[cfg(feature = "wordpiece")]
-    WordPiece(PipelineWordPiece),
+    WordPiece(WordPiece),
 }
 
-impl PipelineModel {
-    /// `id -> token` used by [`PipelineTokenizer::decode`]
-    pub fn id_to_token(&self, id: u32) -> Option<String> {
+impl Model {
+    /// `id -> token` used by [`Tokenizer::decode`]
+    pub(crate) fn id_to_token(&self, id: u32) -> Option<String> {
         match self {
             Self::BPE(model) => model.id_to_token(id),
             #[cfg(feature = "unigram")]
@@ -1099,7 +1131,7 @@ impl PipelineModel {
         }
     }
 
-    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+    pub(crate) fn token_to_id(&self, token: &str) -> Option<u32> {
         match self {
             Self::BPE(model) => model.token_to_id(token),
             #[cfg(feature = "unigram")]
@@ -1111,19 +1143,19 @@ impl PipelineModel {
         }
     }
 
-    pub fn get_vocab(&self) -> HashMap<String, u32> {
+    pub(crate) fn vocab_iter(&self) -> Box<dyn Iterator<Item = (String, u32)> + '_> {
         match self {
-            Self::BPE(model) => model.get_vocab(),
+            Self::BPE(model) => Box::new(model.vocab_iter()),
             #[cfg(feature = "unigram")]
-            Self::Unigram(model) => model.get_vocab(),
+            Self::Unigram(model) => Box::new(model.vocab_iter()),
             #[cfg(feature = "wordlevel")]
-            Self::WordLevel(model) => model.get_vocab(),
+            Self::WordLevel(model) => Box::new(model.vocab_iter()),
             #[cfg(feature = "wordpiece")]
-            Self::WordPiece(model) => model.get_vocab(),
+            Self::WordPiece(model) => Box::new(model.vocab_iter()),
         }
     }
 
-    pub fn get_vocab_size(&self) -> usize {
+    pub(crate) fn get_vocab_size(&self) -> usize {
         match self {
             Self::BPE(model) => model.get_vocab_size(),
             #[cfg(feature = "unigram")]
@@ -1137,60 +1169,61 @@ impl PipelineModel {
 }
 
 /// A set of buffers and other state the model needs to encode efficiently,
-/// reused among calls to [`PipelineTokenizer::encode`].
+/// reused among calls to [`Tokenizer::encode`].
 ///
 /// Each model gets its own variant.
-impl Model for PipelineModel {
-    type Scratch = PipelineModelScratch;
+impl Tokenize for Model {
+    type Scratch = ModelScratch;
 
-    fn tokenize_pipeline(
+    fn tokenize(
         &self,
         sequence: &str,
         scratch: &mut Self::Scratch,
-        output: &mut Vec<PipelineToken>,
+        output: &mut Vec<Token>,
     ) -> Result<()> {
         match (self, scratch) {
-            (Self::BPE(model), PipelineModelScratch::BPE(scratch)) => {
-                model.tokenize_pipeline(sequence, scratch, output)
+            (Self::BPE(model), ModelScratch::BPE(scratch)) => {
+                model.tokenize(sequence, scratch, output)
             }
             #[cfg(feature = "unigram")]
-            (Self::Unigram(model), PipelineModelScratch::Unigram(scratch)) => {
-                model.tokenize_pipeline(sequence, scratch, output)
+            (Self::Unigram(model), ModelScratch::Unigram(scratch)) => {
+                model.tokenize(sequence, scratch, output)
             }
             #[cfg(feature = "wordlevel")]
-            (Self::WordLevel(model), PipelineModelScratch::WordLevel(scratch)) => {
-                model.tokenize_pipeline(sequence, scratch, output)
+            (Self::WordLevel(model), ModelScratch::WordLevel(scratch)) => {
+                model.tokenize(sequence, scratch, output)
             }
             #[cfg(feature = "wordpiece")]
-            (Self::WordPiece(model), PipelineModelScratch::WordPiece(scratch)) => {
-                model.tokenize_pipeline(sequence, scratch, output)
+            (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => {
+                model.tokenize(sequence, scratch, output)
             }
             _ => unreachable!(),
         }
     }
 
+    // inlining was measured faster (4% e2e) on x86
+    #[inline(always)]
     fn tokenize_spans(
         &self,
-        chunk: &str,
-        spans: &[Span],
+        pre_tokens: PreTokens<'_>,
         scratch: &mut Self::Scratch,
-        output: &mut Vec<PipelineToken>,
+        output: &mut Vec<Token>,
     ) -> Result<()> {
         match (self, scratch) {
-            (Self::BPE(model), PipelineModelScratch::BPE(scratch)) => {
-                model.tokenize_spans(chunk, spans, scratch, output)
+            (Self::BPE(model), ModelScratch::BPE(scratch)) => {
+                model.tokenize_spans(pre_tokens, scratch, output)
             }
             #[cfg(feature = "unigram")]
-            (Self::Unigram(model), PipelineModelScratch::Unigram(scratch)) => {
-                model.tokenize_spans(chunk, spans, scratch, output)
+            (Self::Unigram(model), ModelScratch::Unigram(scratch)) => {
+                model.tokenize_spans(pre_tokens, scratch, output)
             }
             #[cfg(feature = "wordlevel")]
-            (Self::WordLevel(model), PipelineModelScratch::WordLevel(scratch)) => {
-                model.tokenize_spans(chunk, spans, scratch, output)
+            (Self::WordLevel(model), ModelScratch::WordLevel(scratch)) => {
+                model.tokenize_spans(pre_tokens, scratch, output)
             }
             #[cfg(feature = "wordpiece")]
-            (Self::WordPiece(model), PipelineModelScratch::WordPiece(scratch)) => {
-                model.tokenize_spans(chunk, spans, scratch, output)
+            (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => {
+                model.tokenize_spans(pre_tokens, scratch, output)
             }
             _ => unreachable!(),
         }
@@ -1198,7 +1231,7 @@ impl Model for PipelineModel {
 
     fn init_scratch(&self) -> Self::Scratch {
         match self {
-            Self::BPE(bpe) => PipelineModelScratch::BPE(bpe.init_scratch()),
+            Self::BPE(bpe) => ModelScratch::BPE(bpe.init_scratch()),
             #[cfg(feature = "wordlevel")]
             Self::WordLevel(_) => Self::Scratch::WordLevel(()),
             #[cfg(feature = "wordpiece")]
@@ -1210,7 +1243,10 @@ impl Model for PipelineModel {
 }
 
 #[derive(Default)]
-pub enum PipelineModelScratch {
+#[non_exhaustive]
+// The `Tokenize::Scratch` of `Model`, public with `Tokenize`.
+#[doc(hidden)]
+pub enum ModelScratch {
     BPE(BpeScratch),
     #[cfg(feature = "wordlevel")]
     WordLevel(()),
@@ -1223,8 +1259,6 @@ pub enum PipelineModelScratch {
     None,
 }
 
-impl ModelScratch for PipelineModelScratch {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,10 +1268,10 @@ mod tests {
     use crate::vocab::bucket_added_vocabulary::AddedToken;
 
     struct FixedMatcher(Vec<((usize, usize), u32)>);
-    impl PipelinePatternMatcher for FixedMatcher {
+    impl PatternMatcher for FixedMatcher {
         fn extract_next(
             &self,
-            _bytes: &[u8],
+            _input: &str,
             search_offset: usize,
             _normalized: bool,
             _encode_special_tokens: bool,
@@ -1357,7 +1391,7 @@ mod tests {
 
         let ids = |options: &EncodeOptions| -> Vec<u32> {
             let encodings = pipeline.encode("lolhello", options).wait().unwrap();
-            encodings[0].ids().iter().map(|t| t.id()).collect()
+            encodings[0].ids().to_vec()
         };
 
         assert_eq!(ids(&carved), vec![8, 7]);
@@ -1404,7 +1438,7 @@ mod tests {
         }
     }
 
-    fn encode_six_tokens(pipeline: &PipelineTokenizer, options: &EncodeOptions) -> Encoding {
+    fn encode_six_tokens(pipeline: &Tokenizer, options: &EncodeOptions) -> Encoding {
         pipeline
             .encode(SIX_TOKENS, options)
             .wait()
@@ -1420,7 +1454,7 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
@@ -1432,7 +1466,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7]
         );
     }
@@ -1444,14 +1478,14 @@ mod tests {
     #[test]
     fn configured_truncation_runs_before_configured_padding() {
         let pipeline = hello_pipeline_with(
-            PipelinePostProcessor::default(),
+            PostProcessor::default(),
             Some(pad_to(8)),
             Some(truncate_to(2)),
         );
 
         let encoding = encode_six_tokens(&pipeline, &EncodeOptions::default());
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1469,7 +1503,7 @@ mod tests {
 
         let encoding = encode_six_tokens(&pipeline, &options);
 
-        assert_eq!(ids(&encoding), TRUNCATED_THEN_PADDED);
+        assert_eq!(encoding.ids(), TRUNCATED_THEN_PADDED);
         assert_eq!(
             encoding.attention_mask().unwrap(),
             [1u8, 1, 0, 0, 0, 0, 0, 0]
@@ -1485,7 +1519,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1499,7 +1533,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             TRUNCATED_THEN_PADDED
         );
     }
@@ -1507,7 +1541,7 @@ mod tests {
     #[test]
     fn padding_off_keeps_the_configured_truncation() {
         let pipeline = hello_pipeline_with(
-            PipelinePostProcessor::default(),
+            PostProcessor::default(),
             Some(pad_to(8)),
             Some(truncate_to(2)),
         );
@@ -1516,13 +1550,13 @@ mod tests {
             ..EncodeOptions::default()
         };
 
-        assert_eq!(ids(&encode_six_tokens(&pipeline, &options)), [0, 0]);
+        assert_eq!(encode_six_tokens(&pipeline, &options).ids(), [0, 0]);
     }
 
     #[test]
     fn truncation_off_keeps_the_configured_padding() {
         let pipeline = hello_pipeline_with(
-            PipelinePostProcessor::default(),
+            PostProcessor::default(),
             Some(pad_to(8)),
             Some(truncate_to(2)),
         );
@@ -1532,7 +1566,7 @@ mod tests {
         };
 
         assert_eq!(
-            ids(&encode_six_tokens(&pipeline, &options)),
+            encode_six_tokens(&pipeline, &options).ids(),
             [0, 0, 0, 0, 0, 7, PAD, PAD]
         );
     }
@@ -1548,7 +1582,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     // Released 0.23.1 subtracts the specials from `max_length` only when it is about to add them
@@ -1565,7 +1599,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::no_specials())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3, 4, 5]);
+        assert_eq!(encoding.ids(), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -1579,7 +1613,7 @@ mod tests {
             .post_process(tokens(1..=3), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, SEP]);
     }
 
     #[test]
@@ -1590,7 +1624,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, 5, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -1608,7 +1642,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 6, 7, 8, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 6, 7, 8, SEP]);
     }
 
     #[test]
@@ -1626,7 +1660,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, SEP, 11, 12, 13, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 1, 1, 1, 1]);
     }
 
@@ -1645,7 +1679,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
+        assert_eq!(encoding.ids(), [CLS, 1, 2, 3, 4, SEP, 11, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 0, 0, 1, 1]);
     }
 
@@ -1683,7 +1717,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP]);
     }
 
     // Same case for a pair: the pair template places sequence B, so an emptied B still has to be
@@ -1703,7 +1737,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(ids(&encoding), [CLS, SEP, SEP]);
+        assert_eq!(encoding.ids(), [CLS, SEP, SEP]);
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 1]);
     }
 
@@ -1712,7 +1746,7 @@ mod tests {
     #[test]
     fn test_empty_template() {
         let pipeline = pipeline_with(
-            PipelinePostProcessor::default(),
+            PostProcessor::default(),
             truncation(3, TruncationStrategy::LongestFirst),
         );
 
@@ -1720,7 +1754,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
     }
 
     // A single template that retags its sequence carries type ids, which rules out the fast path.
@@ -1728,16 +1762,17 @@ mod tests {
     #[test]
     fn test_template_type_ids() {
         let pipeline = pipeline_with(
-            PipelinePostProcessor {
-                single: Template {
+            PostProcessor::new(
+                Template {
                     a_type_id: 1,
                     ..Template::default()
                 },
-                pair: Template {
+                Template {
                     b_type_id: Some(1),
                     ..Template::default()
                 },
-            },
+            )
+            .expect("a single template over A and a pair template over A and B"),
             truncation(3, TruncationStrategy::LongestFirst),
         );
 
@@ -1745,7 +1780,7 @@ mod tests {
             .post_process(tokens(1..=8), None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(ids(&encoding), [1, 2, 3]);
+        assert_eq!(encoding.ids(), [1, 2, 3]);
         assert_eq!(encoding.type_ids().unwrap(), [1, 1, 1]);
     }
 
@@ -1753,7 +1788,7 @@ mod tests {
     // no assertion on the ids can catch.
     #[test]
     fn test_fast_path_buffer() {
-        let pipeline = pipeline_with(PipelinePostProcessor::default(), None);
+        let pipeline = pipeline_with(PostProcessor::default(), None);
         let sequence = tokens(1..=8);
         let address = sequence.as_ptr();
 
@@ -1761,7 +1796,7 @@ mod tests {
             .post_process(sequence, None, &EncodeOptions::default())
             .unwrap();
 
-        assert_eq!(encoding.ids().as_ptr(), address);
+        assert_eq!(encoding.ids().as_ptr(), address.cast());
     }
 
     // `encode_into` has a shortcut of its own for a template that adds nothing, and it skips
@@ -1770,7 +1805,7 @@ mod tests {
     #[test]
     fn test_encode_into() {
         let pipeline = pipeline_with(
-            PipelinePostProcessor::default(),
+            PostProcessor::default(),
             truncation(2, TruncationStrategy::LongestFirst),
         );
         let mut out = Vec::new();
@@ -1790,30 +1825,27 @@ mod tests {
     const CLS: u32 = 101;
     const SEP: u32 = 102;
 
-    fn tokens(sequence_ids: impl IntoIterator<Item = u32>) -> Vec<PipelineToken> {
-        sequence_ids.into_iter().map(PipelineToken::from).collect()
-    }
-
-    fn ids(encoding: &Encoding) -> Vec<u32> {
-        encoding.ids().iter().copied().map(u32::from).collect()
+    fn tokens(sequence_ids: impl IntoIterator<Item = u32>) -> Vec<Token> {
+        sequence_ids.into_iter().map(Token::from).collect()
     }
 
     /// `[CLS] $A [SEP]` and `[CLS] $A [SEP] $B:1 [SEP]:1`, the arrangement BERT's config declares.
-    fn bert_post_processor() -> PipelinePostProcessor {
-        PipelinePostProcessor {
-            single: Template {
+    fn bert_post_processor() -> PostProcessor {
+        PostProcessor::new(
+            Template {
                 prefix: Box::new([(CLS.into(), 0)]),
                 suffix: Box::new([(SEP.into(), 0)]),
                 ..Template::default()
             },
-            pair: Template {
+            Template {
                 prefix: Box::new([(CLS.into(), 0)]),
                 infix: Box::new([(SEP.into(), 0)]),
                 suffix: Box::new([(SEP.into(), 1)]),
                 b_type_id: Some(1),
                 ..Template::default()
             },
-        }
+        )
+        .expect("BERT's single and pair templates follow the template rules")
     }
 
     fn truncation(max_length: usize, strategy: TruncationStrategy) -> Option<TruncationParams> {
@@ -1825,22 +1857,23 @@ mod tests {
     }
 
     fn pipeline_with(
-        post_processor: PipelinePostProcessor,
+        post_processor: PostProcessor,
         truncation: Option<TruncationParams>,
-    ) -> PipelineTokenizer {
+    ) -> Tokenizer {
         hello_pipeline_with(post_processor, None, truncation)
     }
 
     fn hello_pipeline_with(
-        post_processor: PipelinePostProcessor,
+        post_processor: PostProcessor,
         padding: Option<PaddingParams>,
         truncation: Option<TruncationParams>,
-    ) -> PipelineTokenizer {
-        PipelineTokenizer::from_parts(
+    ) -> Tokenizer {
+        Tokenizer::from_parts(
             BucketAddedVocabulary::new(),
             Vec::new(),
-            PipelinePreTokenizer::None,
-            PipelineModel::BPE(hello_bpe()),
+            None,
+            PreTokenizer::None,
+            Model::BPE(hello_bpe()),
             post_processor,
             None,
             Default::default(),
@@ -1853,7 +1886,10 @@ mod tests {
     fn decode_tokens_drops_ids_outside_the_vocabulary() {
         let pipeline = hello_pipeline();
 
-        assert_eq!(pipeline.decode_tokens(&[7, 99, 4], false), ["hello", "he"]);
+        assert_eq!(
+            pipeline.decode_tokens(&[7, 99, 4], &DecodeOptions::keep_specials()),
+            ["hello", "he"]
+        );
     }
 
     #[test]
@@ -1862,27 +1898,34 @@ mod tests {
 
         let mut added = BucketAddedVocabulary::new();
         added
-            .add_special_tokens(
+            .add_tokens(
                 [AddedToken::from("<s>", true)],
                 8,
                 |_| None,
-                None::<&PipelineNormalizer>,
+                None::<&Normalizer>,
             )
             .unwrap();
-        let pipeline = PipelineTokenizer::from_parts(
+        let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
-            PipelinePreTokenizer::None,
-            PipelineModel::BPE(hello_bpe()),
-            PipelinePostProcessor::default(),
+            None,
+            PreTokenizer::None,
+            Model::BPE(hello_bpe()),
+            PostProcessor::default(),
             None,
             Default::default(),
             None,
             None,
         );
 
-        assert_eq!(pipeline.decode_tokens(&[8, 7], false), ["<s>", "hello"]);
-        assert_eq!(pipeline.decode_tokens(&[8, 7], true), ["hello"]);
+        assert_eq!(
+            pipeline.decode_tokens(&[8, 7], &DecodeOptions::keep_specials()),
+            ["<s>", "hello"]
+        );
+        assert_eq!(
+            pipeline.decode_tokens(&[8, 7], &DecodeOptions::default()),
+            ["hello"]
+        );
     }
 
     // 0.23 looks a token up in the added vocabulary first.
@@ -1896,8 +1939,13 @@ mod tests {
         assert_eq!(pipeline.id_to_token(8).as_deref(), Some("hello"));
         assert_eq!(pipeline.id_to_token(7).as_deref(), Some("hello"));
         assert_eq!(pipeline.id_to_token(9), None);
-        assert_eq!(pipeline.get_vocab(true)["hello"], 8);
-        assert_eq!(pipeline.get_vocab(false)["hello"], 7);
+        let vocab_with_added: std::collections::HashMap<_, _> = pipeline.get_vocab(true).collect();
+        let vocab_without_added: std::collections::HashMap<_, _> =
+            pipeline.get_vocab(false).collect();
+        assert_eq!(vocab_with_added["hello"], 8);
+        assert_eq!(vocab_without_added["hello"], 7);
+        // Overlapping token must be yielded once, not duplicated.
+        assert_eq!(pipeline.get_vocab(true).count(), 8);
     }
 
     // 0.23 counts a token found in both vocabularies once.
@@ -1910,8 +1958,58 @@ mod tests {
         assert_eq!(overlapping.get_vocab_size(true), 8);
         assert_eq!(distinct.get_vocab_size(false), 8);
         assert_eq!(distinct.get_vocab_size(true), 9);
-        assert_eq!(distinct.get_vocab(true).len(), 9);
-        assert!(!distinct.get_vocab(false).contains_key("lol"));
+        assert_eq!(distinct.get_vocab(true).count(), 9);
+        assert!(!distinct.get_vocab(false).any(|(tok, _)| tok == "lol"));
+    }
+
+    #[test]
+    fn vocab_iter_dedups_normalized_added_token_by_declared_content() {
+        use crate::models::bpe::{BPE, BpeConfig};
+        use crate::normalizers::Lowercase;
+
+        let bpe = BPE::from_config(BpeConfig {
+            vocab: [
+                ("hello".to_string(), 0u32),
+                ("Hello".to_string(), 1u32),
+                ("world".to_string(), 2u32),
+            ]
+            .into_iter()
+            .collect(),
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        added
+            .add_tokens(
+                [AddedToken::from("Hello", false)],
+                3,
+                |_| None,
+                Some(&Lowercase),
+            )
+            .unwrap();
+        let tokenizer = Tokenizer::from_parts(
+            added,
+            vec![Normalizer::Lowercase(Lowercase)],
+            None,
+            PreTokenizer::None,
+            Model::BPE(bpe),
+            PostProcessor::default(),
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+        );
+
+        let entries: Vec<_> = tokenizer.get_vocab(true).collect();
+        let map: std::collections::HashMap<_, _> = entries.iter().cloned().collect();
+        assert_eq!(
+            entries.len(),
+            3,
+            "each token yielded exactly once: {entries:?}"
+        );
+        assert_eq!(map["hello"], 0);
+        assert_eq!(map["Hello"], 3);
+        assert_eq!(map["world"], 2);
     }
 
     #[test]
@@ -1922,7 +2020,7 @@ mod tests {
         let byte_atoms: Vocab = (0..=255u8)
             .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
             .collect();
-        let bpe = PipelineBPE::from_config(BpeConfig {
+        let bpe = BPE::from_config(BpeConfig {
             vocab: byte_atoms,
             byte_level: true,
             ..BpeConfig::default()
@@ -1937,15 +2035,16 @@ mod tests {
                 ],
                 256,
                 |_| None,
-                None::<&PipelineNormalizer>,
+                None::<&Normalizer>,
             )
             .unwrap();
-        let pipeline = PipelineTokenizer::from_parts(
+        let pipeline = Tokenizer::from_parts(
             added,
             Vec::new(),
-            PipelinePreTokenizer::None,
-            PipelineModel::BPE(bpe),
-            PipelinePostProcessor::default(),
+            None,
+            PreTokenizer::None,
+            Model::BPE(bpe),
+            PostProcessor::default(),
             None,
             Default::default(),
             None,
@@ -1953,18 +2052,47 @@ mod tests {
         );
 
         let ids = [256, u32::from(b'h'), u32::from(b'i'), 257];
-        assert_eq!(pipeline.decode(&ids, false).unwrap(), "<s>hi<x>");
-        assert_eq!(pipeline.decode(&ids, true).unwrap(), "hi<x>");
+        assert_eq!(
+            pipeline
+                .decode(&ids, &DecodeOptions::keep_specials())
+                .unwrap(),
+            "<s>hi<x>"
+        );
+        assert_eq!(
+            pipeline.decode(&ids, &DecodeOptions::default()).unwrap(),
+            "hi<x>"
+        );
     }
 
     #[test]
     fn decode_without_a_decoder_joins_tokens_with_a_space() {
         let pipeline = hello_pipeline();
 
-        assert_eq!(pipeline.decode(&[7, 4], false).unwrap(), "hello he");
+        assert_eq!(
+            pipeline
+                .decode(&[7, 4], &DecodeOptions::keep_specials())
+                .unwrap(),
+            "hello he"
+        );
     }
 
-    fn hello_bpe() -> PipelineBPE {
+    #[test]
+    fn fluent_options_reach_truncation_and_padding() {
+        let pipeline = hello_pipeline();
+
+        let encodings = pipeline
+            .encode(
+                SIX_TOKENS,
+                &EncodeOptions::no_specials()
+                    .with_truncation(TruncationParams::new(2))
+                    .with_padding(PaddingParams::fixed(5).with_pad_id(PAD)),
+            )
+            .wait()
+            .unwrap();
+        assert_eq!(encodings[0].ids(), [0, 0, PAD, PAD, PAD]);
+    }
+
+    fn hello_bpe() -> BPE {
         use crate::models::bpe::{BpeConfig, Merges, Vocab};
 
         let vocab: Vocab = [
@@ -1986,7 +2114,7 @@ mod tests {
             ("hel".to_string(), "l".to_string()),
             ("hell".to_string(), "o".to_string()),
         ];
-        PipelineBPE::from_config(BpeConfig {
+        BPE::from_config(BpeConfig {
             vocab,
             merges,
             ..BpeConfig::default()
@@ -1994,26 +2122,27 @@ mod tests {
         .unwrap()
     }
 
-    fn hello_pipeline() -> PipelineTokenizer {
-        hello_pipeline_with(PipelinePostProcessor::default(), None, None)
+    fn hello_pipeline() -> Tokenizer {
+        hello_pipeline_with(PostProcessor::default(), None, None)
     }
 
-    fn hello_pipeline_with_special(content: &str) -> PipelineTokenizer {
+    fn hello_pipeline_with_special(content: &str) -> Tokenizer {
         let mut added_vocabulary = BucketAddedVocabulary::new();
         added_vocabulary
-            .add_special_tokens(
+            .add_tokens(
                 [AddedToken::from(content, true)],
                 8,
                 |_| None,
-                None::<&PipelineNormalizer>,
+                None::<&Normalizer>,
             )
             .unwrap();
-        PipelineTokenizer::from_parts(
+        Tokenizer::from_parts(
             added_vocabulary,
             Vec::new(),
-            PipelinePreTokenizer::None,
-            PipelineModel::BPE(hello_bpe()),
-            PipelinePostProcessor::default(),
+            None,
+            PreTokenizer::None,
+            Model::BPE(hello_bpe()),
+            PostProcessor::default(),
             None,
             Default::default(),
             None,
@@ -2021,11 +2150,11 @@ mod tests {
         )
     }
 
-    fn hello_pipeline_with_padding(padding: PaddingParams) -> PipelineTokenizer {
-        hello_pipeline_with(PipelinePostProcessor::default(), Some(padding), None)
+    fn hello_pipeline_with_padding(padding: PaddingParams) -> Tokenizer {
+        hello_pipeline_with(PostProcessor::default(), Some(padding), None)
     }
 
-    fn hello_pipeline_with_truncation(truncation: TruncationParams) -> PipelineTokenizer {
-        hello_pipeline_with(PipelinePostProcessor::default(), None, Some(truncation))
+    fn hello_pipeline_with_truncation(truncation: TruncationParams) -> Tokenizer {
+        hello_pipeline_with(PostProcessor::default(), None, Some(truncation))
     }
 }
