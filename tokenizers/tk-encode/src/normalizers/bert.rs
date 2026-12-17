@@ -114,7 +114,11 @@ impl BertNormalizer {
     }
 
     fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
-        if strip_accents && !DecomposingNormalizerBorrowed::new_nfd().is_normalized(input) {
+        // ASCII is already in NFD; `is_ascii` checks it far faster than ICU's byte loop.
+        if strip_accents
+            && !input.is_ascii()
+            && !DecomposingNormalizerBorrowed::new_nfd().is_normalized(input)
+        {
             return false;
         }
         let changes = |c: char| {
