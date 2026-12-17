@@ -11,13 +11,12 @@
   },
   "homepage": "https://github.com/huggingface/tokenizers/tree/main/bindings/node",
   "contributors": [
-    "Anthony Moi <anthony@huggingface.co>",
     "Arthur Zucker <arthur@huggingface.co>",
     "Luc Georges <luc@huggingface.co>",
     "Simon Brandeis <simon@huggingface.co>"
   ],
   "license": "Apache-2.0",
-  "description": "Provides an implementation of today's most used tokenizers, with a focus on performances and versatility.",
+  "description": "Fast State-of-the-Art Tokenizers optimized for Production",
   "keywords": [
     "tokenizer",
     "tokenizers",

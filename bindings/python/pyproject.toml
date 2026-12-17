@@ -3,11 +3,10 @@ name = "tokenizers"
 dynamic = ["version"]
 requires-python = ">=3.11"
 readme = "README.md"
-description = "Fastest implementation of the most used tokenizers in AI."
+description = "Fast State-of-the-Art Tokenizers optimized for Research and Production"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [
-  { name = "Anthony Moi", email = "anthony@huggingface.co" },
   { name = "Arthur Zucker", email = "arthur@huggingface.co" },
   { name = "Luc Georges", email = "luc@huggingface.co" },
   { name = "Simon Brandeis", email = "simon@huggingface.co" },
