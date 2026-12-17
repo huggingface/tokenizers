@@ -67,6 +67,26 @@ fn encodes_a_vocab_holding_every_utf8_byte() {
 }
 
 #[test]
+fn newly_created_pair_preempts_the_next_occurrence() {
+    let model = BPE::from_config(BpeConfig {
+        vocab: v(&[("a", 0), ("b", 1), ("ab", 2), ("aba", 3), ("x", 4)]),
+        merges: m(&[("ab", "a"), ("a", "b")]),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // The leftmost a+b creates a higher-priority ab+a, invalidating the second a+b.
+    // Merging both occurrences in one sweep would give [ab, ab] instead of [aba, b].
+    assert_eq!(pipeline_ids(&model, "abab"), [3, 1]);
+
+    // Inert padding sends the same merges through the hot/cold queue.
+    let padded = format!("abab{}", "x".repeat(24));
+    let mut expected = vec![3, 1];
+    expected.extend([4; 24]);
+    assert_eq!(pipeline_ids(&model, &padded), expected);
+}
+
+#[test]
 fn applies_merges() {
     let pipeline = hello(BpeConfig::default()).unwrap();
     for (input, want) in [
