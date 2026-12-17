@@ -3265,7 +3265,6 @@ dependencies = [
  "serde_json",
  "spm_precompiled",
  "thiserror",
- "thread_local",
  "unicode-normalization",
  "unicode-segmentation",
  "unicode_categories",
