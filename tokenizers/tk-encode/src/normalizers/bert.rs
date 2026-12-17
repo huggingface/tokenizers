@@ -127,8 +127,8 @@ impl BertNormalizer {
     }
 }
 
-impl pipeline::Normalizer for BertNormalizer {
-    fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
+impl pipeline::Normalize for BertNormalizer {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
 
         if self.is_noop(input, strip_accents) {
@@ -221,7 +221,7 @@ mod tests {
                             lowercase,
                         );
                         for input in INPUTS {
-                            let out = pipeline::Normalizer::normalize(&n, input, 0).unwrap();
+                            let out = pipeline::Normalize::normalize(&n, input).unwrap();
                             feed(format!("{n:?}").as_bytes());
                             feed(&[0x01]);
                             feed(out.as_bytes());

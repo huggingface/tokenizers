@@ -5,7 +5,17 @@ import weakref
 
 import pytest
 
-from tokenizers import Padding, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
+from conftest import ALBERT
+from tokenizers import (
+    Padding,
+    Tokenizer,
+    decoders,
+    models,
+    normalizers,
+    piece_normalizers,
+    pre_tokenizers,
+    processors,
+)
 
 TEXT = "Hello world, how are you?"
 
@@ -65,6 +75,12 @@ def test_getters_class(gpt2_spec, bert_spec):
     assert isinstance(gpt2_spec.decoder, decoders.Decoder)
     assert isinstance(bert_spec.normalizer, normalizers.Normalizer)
     assert gpt2_spec.normalizer is None
+
+
+def test_metaspace_survives_as_the_piece_normalizer():
+    albert = Tokenizer.from_file(ALBERT)
+    for spec in (albert, Tokenizer.from_str(albert.to_str())):
+        assert isinstance(spec.piece_normalizer, piece_normalizers.Metaspace)
 
 
 def test_bpe_repr(gpt2_spec):
@@ -204,7 +220,9 @@ def test_wordpiece_from_a_vocab_txt(bert_spec, tmp_path):
     declared = json.loads(bert_spec.to_str())["model"]
     vocab = tmp_path / "vocab.txt"
     vocab.write_text("".join(f"{token}\n" for token in sorted(declared["vocab"], key=declared["vocab"].get)))
-    assert json.loads(models.WordPiece(str(vocab)).__getstate__())["vocab"] == declared["vocab"]
+    state = json.loads(models.WordPiece(str(vocab)).__getstate__())
+    assert state["vocab"] == declared["vocab"]
+    assert state["max_input_chars_per_word"] is None
 
 
 # --------------------------------------------------------------------------------------------------
@@ -272,7 +290,7 @@ def test_editing_a_component_writes_through(gpt2_spec):
 def test_sequence_setitem(gpt2_spec):
     gpt2_spec.normalizer = normalizers.Sequence([normalizers.Prepend("a")])
     gpt2_spec.normalizer[0] = normalizers.Prepend("b")
-    assert gpt2_spec.normalizer[0].prepend == "b"  # ty: ignore[unresolved-attribute]
+    assert gpt2_spec.normalizer[0].prepend == "b"  # ty: ignore[missing-attribute]
 
 
 # Each kind lists a Sequence's items under its own key, and "pretokenizers" has no underscore.
@@ -303,21 +321,21 @@ def test_sequence_item_is_shared():
     item = sequence[0]
     assert isinstance(item, normalizers.Prepend)
     item.prepend = "b"
-    assert sequence[0].prepend == "b"  # ty: ignore[unresolved-attribute]
+    assert sequence[0].prepend == "b"  # ty: ignore[missing-attribute]
 
 
 def test_sequence_shares_its_arguments():
     prepend = normalizers.Prepend("a")
     sequence = normalizers.Sequence([prepend])
     prepend.prepend = "b"
-    assert sequence[0].prepend == "b"  # ty: ignore[unresolved-attribute]
+    assert sequence[0].prepend == "b"  # ty: ignore[missing-attribute]
 
 
 def test_sequence_negative_index():
     sequence = normalizers.Sequence([normalizers.Prepend("a"), normalizers.Prepend("b")])
     assert sequence[-1].__getstate__() == sequence[1].__getstate__()
     sequence[-2] = normalizers.Prepend("c")
-    assert [item.prepend for item in sequence] == ["c", "b"]  # ty: ignore[unresolved-attribute]
+    assert [item.prepend for item in sequence] == ["c", "b"]  # ty: ignore[missing-attribute]
 
 
 def test_sequence_index_out_of_range():
@@ -345,7 +363,7 @@ def test_sequence_flattens_a_sequence_argument():
     item = inner[0]
     assert isinstance(item, normalizers.Prepend)
     item.prepend = "x"
-    assert outer[0].prepend == "x"  # ty: ignore[unresolved-attribute]
+    assert outer[0].prepend == "x"  # ty: ignore[missing-attribute]
 
 
 # A file can nest a Sequence in a Sequence.

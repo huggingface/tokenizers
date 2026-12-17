@@ -5,15 +5,15 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict};
 use tk::PaddingParams;
 use tk::TruncationParams;
+use tk::pipeline;
+use tk::pipeline::DecodeOptions;
 use tk::pipeline::EncodeOptions;
-use tk::pipeline::Encoding as PipelineEncoding;
 use tk::pipeline::Input;
 use tk::pipeline::Inputs;
-use tk::pipeline::PipelineToken;
-use tk::pipeline::PipelineTokenizer;
-use tk::{from_json, to_json};
+use tk::pipeline::Tokenizer;
 
 use crate::added_token::AddedToken;
+use crate::decode_stream::DecodeStream;
 use crate::encoding::Encoding;
 use crate::error::err;
 use crate::input::PyInput;
@@ -26,30 +26,38 @@ use crate::type_hints::TokenIds;
 /// ids back into text.
 ///
 /// A compiled tokenizer is immutable and can be shared across threads.
-/// Pickling serializes to the JSON config, and unpickling compiles the CompiledTokenizer
-/// again from that JSON config.
+///
+/// Unpickling a CompiledTokenizer runs the compilation logic again.
+/// It is recommended to unpickle once per process.
 #[pyclass(frozen, dict, module = "tokenizers")]
 pub struct CompiledTokenizer {
-    pipeline: PipelineTokenizer,
+    pipeline: Tokenizer,
+    /// The config `pipeline` was compiled from. Used for pickling.
+    spec: TokenizerSpec,
     /// The `added_tokens` dict, built on first read.
     added_tokens: PyOnceLock<Py<PyDict>>,
 }
 
 impl CompiledTokenizer {
-    pub(crate) fn pipeline(&self) -> &PipelineTokenizer {
+    pub(crate) fn pipeline(&self) -> &Tokenizer {
         &self.pipeline
     }
 
-    pub(crate) fn new(py: Python<'_>, spec: &TokenizerSpec) -> PyResult<Self> {
+    pub(crate) fn new(py: Python<'_>, spec: TokenizerSpec) -> PyResult<Self> {
         // py.detach releases the GIL while the Rust code runs.
         let pipeline = py.detach(|| spec.compile()).map_err(err)?;
         Ok(Self {
             pipeline,
+            spec,
             added_tokens: PyOnceLock::new(),
         })
     }
 
-    fn encode_one(&self, input: PyInput, options: &EncodeOptions) -> tk::Result<PipelineEncoding> {
+    fn encode_one(
+        &self,
+        input: PyInput,
+        options: &EncodeOptions,
+    ) -> tk::Result<pipeline::Encoding> {
         let mut encodings = self.pipeline.encode(input, options).wait()?;
         Ok(encodings
             .pop()
@@ -63,12 +71,12 @@ fn encode_options(
     padding: OverrideSentinel<PaddingParams>,
     truncation: OverrideSentinel<TruncationParams>,
 ) -> EncodeOptions {
-    EncodeOptions {
-        add_special_tokens,
-        encode_special_tokens,
-        padding: padding.into(),
-        truncation: truncation.into(),
-    }
+    let mut options = EncodeOptions::default();
+    options.add_special_tokens = add_special_tokens;
+    options.encode_special_tokens = encode_special_tokens;
+    options.padding = padding.into();
+    options.truncation = truncation.into();
+    options
 }
 
 #[pymethods]
@@ -160,7 +168,7 @@ impl CompiledTokenizer {
             let encoding = self.encode_one(input, &options)?;
             Ok(self
                 .pipeline
-                .decode_tokens(PipelineToken::cast_slice(encoding.ids()), false))
+                .decode_tokens(encoding.ids(), &DecodeOptions::keep_specials()))
         })
         .map_err(err)
     }
@@ -228,8 +236,9 @@ impl CompiledTokenizer {
         skip_special_tokens: bool,
     ) -> PyResult<String> {
         let ids = ids.as_slice();
+        let options = DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
         // py.detach releases the GIL while the Rust code runs.
-        py.detach(|| self.pipeline.decode(ids, skip_special_tokens))
+        py.detach(|| self.pipeline.decode(ids, &options))
             .map_err(err)
     }
 
@@ -251,8 +260,25 @@ impl CompiledTokenizer {
         skip_special_tokens: bool,
     ) -> PyResult<Vec<String>> {
         let ids = ids.as_slice();
+        let options = DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
         // py.detach releases the GIL while the Rust code runs.
-        Ok(py.detach(|| self.pipeline.decode_tokens(ids, skip_special_tokens)))
+        Ok(py.detach(|| self.pipeline.decode_tokens(ids, &options)))
+    }
+
+    /// Creates a `DecodeStream` bound to this tokenizer.
+    ///
+    /// Args:
+    ///     ids:
+    ///         The prompt ids that come before the stream. `step` decodes them as context, but
+    ///         never returns their text.
+    ///     skip_special_tokens: bool
+    ///         Whether to leave special tokens out of the text.
+    ///
+    /// Returns:
+    ///     DecodeStream
+    #[pyo3(signature = (ids=None, skip_special_tokens=false))]
+    fn decode_stream(&self, ids: Option<TokenIds<'_>>, skip_special_tokens: bool) -> DecodeStream {
+        DecodeStream::from_parts(self.pipeline.clone(), ids, skip_special_tokens)
     }
 
     /// The added tokens, indexed by their token id, in ascending id order.
@@ -265,11 +291,9 @@ impl CompiledTokenizer {
                 .pipeline
                 .get_added_vocabulary()
                 .get_added_tokens_decoder();
-            // The core returns a HashMap, which has no order. A BTreeMap sorts it by id.
-            let by_id: BTreeMap<u32, AddedToken> = decoder
-                .into_iter()
-                .map(|(id, token)| (id, token.into()))
-                .collect();
+            // Collect into a BTreeMap so the dict is sorted by id.
+            let by_id: BTreeMap<u32, AddedToken> =
+                decoder.map(|(id, token)| (id, token.into())).collect();
             PyResult::Ok(by_id.into_pyobject(py)?.unbind())
         })?;
         Ok(AddedTokens(added_tokens.bind(py).copy()?))
@@ -295,7 +319,7 @@ impl CompiledTokenizer {
     #[pyo3(signature = (with_added_tokens=true))]
     fn get_vocab(&self, py: Python<'_>, with_added_tokens: bool) -> HashMap<String, u32> {
         // py.detach releases the GIL while the Rust code runs.
-        py.detach(|| self.pipeline.get_vocab(with_added_tokens))
+        py.detach(|| self.pipeline.get_vocab(with_added_tokens).collect())
     }
 
     /// Returns the size of the vocabulary.
@@ -348,16 +372,12 @@ impl CompiledTokenizer {
         slf
     }
 
-    /// Pickle rebuilds a `CompiledTokenizer` by calling `_unpickle` with these arguments.
-    ///
-    /// The pickle holds the whole `tokenizer.json`, written from the built tokenizer, and unpickling
-    /// compiles it again.
     fn __reduce__<'py>(
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
         // py.detach releases the GIL while the Rust code runs.
-        let json = py.detach(|| to_json(&self.pipeline)).map_err(err)?;
+        let json = py.detach(|| self.spec.to_json()).map_err(err)?;
         // Bytes, not str, for the same reason as `Tokenizer.__reduce__`.
         let json = PyBytes::new(py, json.as_bytes());
         Ok((py.get_type::<Self>().getattr("_unpickle")?, (json,)))
@@ -365,19 +385,23 @@ impl CompiledTokenizer {
 
     #[staticmethod]
     fn _unpickle(py: Python<'_>, json: &[u8]) -> PyResult<Self> {
-        let json = std::str::from_utf8(json).map_err(err)?;
         // py.detach releases the GIL while the Rust code runs.
-        let pipeline = py.detach(|| from_json(json)).map_err(err)?;
+        let (spec, pipeline) = py
+            .detach(|| -> tk::Result<_> {
+                let json = std::str::from_utf8(json)?;
+                let spec = TokenizerSpec::from_json(json)?;
+                let pipeline = spec.compile()?;
+                Ok((spec, pipeline))
+            })
+            .map_err(err)?;
         Ok(Self {
             pipeline,
+            spec,
             added_tokens: PyOnceLock::new(),
         })
     }
 
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        // py.detach releases the GIL while the Rust code runs.
-        let json = py.detach(|| to_json(&self.pipeline)).map_err(err)?;
-        let spec = TokenizerSpec::from_json(&json).map_err(err)?;
-        Ok(spec.repr("CompiledTokenizer"))
+    fn __repr__(&self) -> PyResult<String> {
+        self.spec.repr("CompiledTokenizer")
     }
 }
