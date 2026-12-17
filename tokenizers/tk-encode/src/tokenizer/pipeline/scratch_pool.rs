@@ -16,10 +16,8 @@ pub(crate) struct EncodeScratch {
 /// How many independent sub-pools the scratch pool keeps.
 const SCRATCH_SHARDS: usize = 64;
 
-/// A stable per-thread sub-pool index, assigned once on first use.
 fn scratch_shard() -> usize {
-    crate::utils::thread_shard!(SHARD, SCRATCH_SHARDS);
-    SHARD.with(|shard| *shard)
+    crate::utils::thread_index() % SCRATCH_SHARDS
 }
 
 /// A pool of [`ModelScratch`], split into [`SCRATCH_SHARDS`] independent sub-pools.

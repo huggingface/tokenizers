@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::oniguruma_compat;
+use crate::utils::thread_index;
 use crate::{RegexPattern, RegexSyntax};
 
 // A search that finds no match counts about two backtracks per byte it scans, and the default
@@ -14,7 +15,6 @@ const BACKTRACK_LIMIT: usize = 100_000_000;
 // Bound the number of compiled programs. A later thread can reuse a slot, but
 // only the first thread to search it gets the regex engine's faster scratch path.
 const SLOTS: usize = u32::BITS as usize;
-crate::utils::thread_shard!(SLOT, SLOTS);
 
 #[derive(Debug)]
 pub struct SysRegex {
@@ -50,7 +50,7 @@ impl SysRegex {
         &'r self,
         inside: &'t str,
     ) -> Matches<fancy_regex::Matches<'r, 't, str>> {
-        let regex = SLOT.with(|&slot| self.for_slot(slot));
+        let regex = self.for_slot(thread_index() % SLOTS);
         Matches {
             matches: regex.find_iter(inside),
             previous_end: 0,
@@ -128,7 +128,7 @@ mod tests {
             assert_eq!(original, expected);
 
             // Make both workers use the same new slot, regardless of thread order.
-            let next = SLOT.with(|&slot| (slot + 1) % SLOTS);
+            let next = (thread_index() + 1) % SLOTS;
             let check = || {
                 let matches = regex.for_slot(next).find_iter(text);
                 let spans: Vec<_> = matches.map(|m| m.unwrap().range()).collect();
@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn forked_child_does_not_wait_for_a_regex_copy() {
         let regex = SysRegex::new(&"abc".into()).unwrap();
-        let slot = SLOT.with(|&slot| slot);
+        let slot = thread_index() % SLOTS;
         regex.claimed.store(1 << slot, Ordering::Relaxed);
         regex.copies[slot].get_or_init(|| {
             assert!(crate::test_utils::in_forked_child(|| {
