@@ -1,4 +1,5 @@
 #![cfg(all(
+    feature = "deserialize",
     feature = "wordlevel",
     feature = "wordpiece",
     feature = "unigram",
@@ -7,7 +8,7 @@
 
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use tk_encode::pipeline::{EncodeOptions, PipelineTokenizer};
+use tk_encode::pipeline::{DecodeOptions, EncodeOptions, Tokenizer};
 
 fn model(kind: &str, id: u32) -> Value {
     match kind {
@@ -42,27 +43,25 @@ fn config(model: Value, tokens: &[&str]) -> String {
     json!({"version": "2.0", "model": model, "added_tokens": added}).to_string()
 }
 
-fn encode(tokenizer: &PipelineTokenizer, text: &str) -> Vec<u32> {
+fn encode(tokenizer: &Tokenizer, text: &str) -> Vec<u32> {
     tokenizer
         .encode(text, &EncodeOptions::no_specials())
         .wait()
         .unwrap()[0]
         .ids()
-        .iter()
-        .map(|token| token.id())
-        .collect()
+        .to_vec()
 }
 
-fn assert_distinct_ids(tokenizer: &PipelineTokenizer, model_id: u32, new_id: u32) {
+fn assert_distinct_ids(tokenizer: &Tokenizer, model_id: u32, new_id: u32) {
     assert_eq!(tokenizer.token_to_id("a"), Some(model_id));
     assert_eq!(tokenizer.token_to_id("<new>"), Some(new_id));
     assert_eq!(tokenizer.id_to_token(model_id).as_deref(), Some("a"));
-    assert_eq!(tokenizer.decode(&[model_id], false).unwrap(), "a");
-    assert_eq!(tokenizer.decode(&[new_id], false).unwrap(), "<new>");
+    assert_eq!(tokenizer.decode(&[model_id], &DecodeOptions::keep_specials()).unwrap(), "a");
+    assert_eq!(tokenizer.decode(&[new_id], &DecodeOptions::keep_specials()).unwrap(), "<new>");
     assert_eq!(encode(tokenizer, "a"), [model_id]);
     assert_eq!(encode(tokenizer, "<new>"), [new_id]);
-    let vocab = tokenizer.get_vocab(true);
-    assert_eq!(vocab.values().collect::<HashSet<_>>().len(), vocab.len());
+    let vocab: Vec<_> = tokenizer.get_vocab(true).map(|(_, id)| id).collect();
+    assert_eq!(vocab.iter().collect::<HashSet<_>>().len(), vocab.len());
     assert_eq!(tokenizer.get_vocab_size(false), 2);
     assert_eq!(tokenizer.get_vocab_size(true), 3);
 }
@@ -106,7 +105,7 @@ fn registering_model_tokens_reuses_their_ids_in_either_order() {
         for tokens in [["a", "<new>"], ["<new>", "a"]] {
             let tokenizer = tk_serialize::from_json(&config(model(kind, 2), &tokens)).unwrap();
             assert_distinct_ids(&tokenizer, 2, 3);
-            assert_eq!(tokenizer.decode(&[2, 3], true).unwrap(), "");
+            assert_eq!(tokenizer.decode(&[2, 3], &DecodeOptions::default()).unwrap(), "");
         }
     }
 }
@@ -126,7 +125,7 @@ fn an_empty_model_starts_added_ids_at_zero() {
     let empty = json!({"type": "WordLevel", "unk_token": "<unk>", "vocab": {}});
     let tokenizer = tk_serialize::from_json(&config(empty, &["<new>"])).unwrap();
     assert_eq!(encode(&tokenizer, "<new>"), [0]);
-    assert_eq!(tokenizer.decode(&[0], false).unwrap(), "<new>");
+    assert_eq!(tokenizer.decode(&[0], &DecodeOptions::keep_specials()).unwrap(), "<new>");
     assert_eq!(tokenizer.get_vocab_size(true), 1);
 }
 
@@ -145,7 +144,7 @@ fn exhausted_model_ids_still_allow_existing_tokens_but_reject_new_ones() {
         let tokenizer =
             tk_serialize::from_json(&config(model("WordLevel", u32::MAX), &tokens)).unwrap();
         assert_eq!(encode(&tokenizer, "a"), [u32::MAX]);
-        assert_eq!(tokenizer.decode(&[u32::MAX], false).unwrap(), "a");
+        assert_eq!(tokenizer.decode(&[u32::MAX], &DecodeOptions::keep_specials()).unwrap(), "a");
     }
     for (id, tokens) in [
         (u32::MAX, vec!["<new>"]),

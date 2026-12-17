@@ -33,7 +33,7 @@
 //! | `String` | `&str` | `String` | a string |
 //! | `Char` | `char` | `char` | a string of one character |
 //! | `Choice(choices)` | `&str` | `&'static str` | the `json` of one of `choices`, a list of [`Choice`] |
-//! | `Pattern` | `Pattern` | `Pattern` | `{"String": "..."}` or `{"Regex": "..."}` |
+//! | `Pattern` | `Pattern` | `Pattern` | `{"String": "..."}` or `{"Regex": {"pattern": "...", "syntax": "..."}}` |
 //! | `Base64Bytes` | [`Base64Bytes`] | [`Base64Bytes`] | bytes, written as a base64 string |
 //!
 //! # Choices
