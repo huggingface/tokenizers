@@ -57,6 +57,7 @@ jobs:
           working-directory: bindings/python
           command: sdist
           rust-toolchain: stable
+          maturin-version: v1.16.0
           args: --out dist
       - name: upload sdist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -143,6 +144,7 @@ jobs:
           target: ${{ matrix.config.target }}
           manylinux: ${{ matrix.config.manylinux || 'auto' }}
           rust-toolchain: stable
+          maturin-version: v1.16.0
           # Never cache the build on a tag
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           args: >-
