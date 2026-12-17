@@ -3,19 +3,16 @@ use std::borrow::Cow;
 use crate::pipeline;
 use crate::tokenizer::Result;
 
-use unicode_normalization::{
-    IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick, is_nfkc_quick, is_nfkd_quick,
-};
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+
+// `normalize` borrows the input when it is already normalized, so the common case of
+// text that needs no change allocates nothing.
 
 #[derive(Default, Copy, Clone, Debug)]
 pub struct NFD;
 impl pipeline::Normalize for NFD {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfd_quick(input.chars()) {
-            Ok(input.into())
-        } else {
-            Ok(Cow::Owned(input.nfd().collect()))
-        }
+        Ok(DecomposingNormalizerBorrowed::new_nfd().normalize(input))
     }
 }
 
@@ -23,11 +20,7 @@ impl pipeline::Normalize for NFD {
 pub struct NFKD;
 impl pipeline::Normalize for NFKD {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfkd_quick(input.chars()) {
-            Ok(input.into())
-        } else {
-            Ok(Cow::Owned(input.nfkd().collect()))
-        }
+        Ok(DecomposingNormalizerBorrowed::new_nfkd().normalize(input))
     }
 }
 
@@ -35,11 +28,7 @@ impl pipeline::Normalize for NFKD {
 pub struct NFC;
 impl pipeline::Normalize for NFC {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfc_quick(input.chars()) {
-            Ok(input.into())
-        } else {
-            Ok(Cow::Owned(input.nfc().collect()))
-        }
+        Ok(ComposingNormalizerBorrowed::new_nfc().normalize(input))
     }
 }
 
@@ -47,11 +36,7 @@ impl pipeline::Normalize for NFC {
 pub struct NFKC;
 impl pipeline::Normalize for NFKC {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfkc_quick(input.chars()) {
-            Ok(input.into())
-        } else {
-            Ok(Cow::Owned(input.nfkc().collect()))
-        }
+        Ok(ComposingNormalizerBorrowed::new_nfkc().normalize(input))
     }
 }
 
