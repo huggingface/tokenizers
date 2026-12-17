@@ -2,7 +2,7 @@ use fancy_regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::error::Error;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::oniguruma_compat;
 use crate::{RegexPattern, RegexSyntax};
@@ -14,12 +14,7 @@ const BACKTRACK_LIMIT: usize = 100_000_000;
 // Bound the number of compiled programs. A later thread can reuse a slot, but
 // only the first thread to search it gets the regex engine's faster scratch path.
 const SLOTS: usize = u32::BITS as usize;
-thread_local! {
-    static SLOT: usize = {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        NEXT.fetch_add(1, Ordering::Relaxed) % SLOTS
-    };
-}
+crate::utils::thread_shard!(SLOT, SLOTS);
 
 #[derive(Debug)]
 pub struct SysRegex {
