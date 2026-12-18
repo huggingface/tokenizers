@@ -39,7 +39,7 @@ fn clean_text_removes(c: char) -> bool {
 /// lies in the ranges here. `may_be_other_covers_is_other` checks every code point.
 fn may_be_other(c: char) -> bool {
     matches!(c,
-        '\0'..='\u{1F}' | '\u{7F}'..='\u{AD}' | '\u{600}'..='\u{70F}' | '\u{180E}'
+        '\0'..='\u{1F}' | '\u{7F}'..='\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{180E}'
         | '\u{200B}'..='\u{206F}' | '\u{E000}'..='\u{F8FF}' | '\u{FEFF}'..='\u{FFFB}'
         | '\u{110BD}'..)
 }
@@ -152,6 +152,51 @@ impl BertNormalizer {
             || (self.lowercase && lowercase_changes(c))
     }
 
+    /// Whether normalizing leaves `s` as it is
+    fn is_noop(&self, s: &str, strip_accents: bool) -> bool {
+        !s.chars().any(|c| self.changes(c, strip_accents))
+            && (!strip_accents
+                || s.is_ascii()
+                || DecomposingNormalizerBorrowed::new_nfd().is_normalized(s))
+    }
+
+    /// Whether [`Self::map_ascii`] normalizes `b`: ASCII, minus the controls clean-text removes
+    /// (all but `\t\n\r`). Branch-free (`&`, `|`), so a fold over it vectorizes.
+    fn is_plain(&self, b: u8) -> bool {
+        let kept_control = (b == b'\t') | (b == b'\n') | (b == b'\r');
+        (b < 0x80) & (!self.clean_text | (b >= b' ') & (b != 0x7F) | kept_control)
+    }
+
+    /// What BERT does to a plain byte: lowercasing sets bit `0x20` of `A-Z`, and clean-text maps
+    /// `\t\n\r` to a space. Branch-free, so a loop over a slice of them vectorizes.
+    fn map_ascii(&self, b: u8) -> u8 {
+        let b = b | (u8::from(self.lowercase & b.is_ascii_uppercase()) << 5);
+        if self.clean_text & (b < 0x20) {
+            b' '
+        } else {
+            b
+        }
+    }
+
+    /// The length of the plain prefix of `bytes`: whole 16-byte chunks first, each folded with no
+    /// early exit, which compiles to a few vector compares; then the bytes of the last chunk.
+    fn plain_len(&self, bytes: &[u8]) -> usize {
+        let plain = |chunk: &[u8; 16]| chunk.iter().fold(true, |acc, &b| acc & self.is_plain(b));
+        let whole = bytes
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .take_while(|c| plain(c))
+            .count()
+            * 16;
+        let rest = &bytes[whole..];
+        whole
+            + rest
+                .iter()
+                .position(|&b| !self.is_plain(b))
+                .unwrap_or(rest.len())
+    }
+
     /// Appends the normalized `run` to `out`, char by char
     fn push_run(&self, run: &str, strip_accents: bool, out: &mut String) {
         let cleaned = run
@@ -194,48 +239,31 @@ impl BertNormalizer {
 impl pipeline::Normalize for BertNormalizer {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
-        if !input.chars().any(|c| self.changes(c, strip_accents))
-            && (!strip_accents
-                || input.is_ascii()
-                || DecomposingNormalizerBorrowed::new_nfd().is_normalized(input))
-        {
+        if self.is_noop(input, strip_accents) {
             return Ok(Cow::Borrowed(input));
         }
 
         // ASCII has a fixed answer for every stage -- no NFD, no marks, no CJK, lowercasing is
-        // `A-Z` only -- and clean-text keeps printable ASCII, maps `\t\n\r` to a space and removes
-        // the other controls. So stretches of it are copied and lowercased in bulk, and only the
-        // rest goes char by char through `push_run`.
-        let plain = |b: u8| {
-            if self.clean_text {
-                matches!(b, b' '..=b'~')
-            } else {
-                b.is_ascii()
-            }
-        };
-        let kept = |b: u8| plain(b) || matches!(b, b'\t' | b'\n' | b'\r');
+        // `A-Z` only, clean-text maps `\t\n\r` to a space -- so stretches of plain bytes are
+        // copied and mapped in bulk. The rest goes char by char through `push_run`, in runs that
+        // end at a plain byte: an NFD starter that decomposes to itself, so NFD of each run in
+        // turn is NFD of the whole input. A control clean-text removes stays inside its run, where
+        // it cannot keep apart two marks NFD would reorder.
         let bytes = input.as_bytes();
         let mut out = String::with_capacity(input.len());
         let mut i = 0;
         while i < bytes.len() {
-            let n = bytes[i..].iter().position(|&b| !plain(b));
-            let end = n.map_or(bytes.len(), |n| i + n);
-            if end > i {
+            let n = self.plain_len(&bytes[i..]);
+            if n > 0 {
                 let start = out.len();
-                out.push_str(&input[i..end]);
-                if self.lowercase {
-                    out[start..].make_ascii_lowercase();
+                out.push_str(&input[i..i + n]);
+                // SAFETY: `map_ascii` maps the ASCII bytes just pushed to ASCII bytes.
+                for b in unsafe { &mut out.as_mut_vec()[start..] } {
+                    *b = self.map_ascii(*b);
                 }
-                i = end;
-            } else if kept(bytes[i]) {
-                out.push(' ');
-                i += 1;
+                i += n;
             } else {
-                // A run of non-ASCII, and of the controls clean-text removes, up to the next ASCII
-                // byte it keeps. Those are NFD starters that decompose to themselves, so NFD of
-                // each run in turn is NFD of the whole input; a removed control stays inside the
-                // run, where it cannot keep apart two marks NFD would reorder.
-                let n = bytes[i..].iter().position(|&b| kept(b));
+                let n = bytes[i..].iter().position(|&b| self.is_plain(b));
                 let end = n.map_or(bytes.len(), |n| i + n);
                 self.push_run(&input[i..end], strip_accents, &mut out);
                 i = end;
