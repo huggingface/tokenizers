@@ -592,6 +592,82 @@ impl Tokenizer {
         &self.inner.post_processor
     }
 
+    /// Whether every normalizer works char by char, so a text can be cut and its parts normalized on their own.
+    fn char_wise_normalizers(&self) -> bool {
+        self.inner.normalizers.iter().all(|n| {
+            !matches!(
+                n,
+                Normalizer::Replace(_) | Normalizer::Prepend(_) | Normalizer::Strip(_)
+            ) && !Self::is_precompiled(n)
+        })
+    }
+
+    /// Whether a long text can be cut before a `\n` that has an ASCII letter or digit on both sides, and the
+    /// parts encoded on their own, with the same ids: every normalizer works char by char, there is no piece
+    /// normalizer, and the pre-tokenizer always ends a word there. Lets one long input use every thread.
+    pub fn can_split_text(&self) -> bool {
+        fn pretok(p: &PreTokenizer) -> bool {
+            match p {
+                PreTokenizer::Split(split) => split.is_gpt_regex(),
+                PreTokenizer::Sequence(seq) => seq.pre_tokenizers().iter().all(pretok),
+                // these end a word at every whitespace; Punctuation, Digits and Delimiter alone do not
+                PreTokenizer::Bert(_) | PreTokenizer::Whitespace(_) | PreTokenizer::WhitespaceSplit(_) => {
+                    true
+                }
+                _ => false,
+            }
+        }
+        self.inner.piece_normalizer.is_none()
+            && pretok(&self.inner.pre_tokenizer)
+            && self.char_wise_normalizers()
+    }
+
+    /// The byte a whole text (a file) can be cut before, with every piece encoded on its own to the same ids:
+    /// `\n` (with an ASCII letter or digit on both sides) when [`Self::can_split_text`], or `' '` for a
+    /// `Metaspace` piece normalizer that rewrites only spaces, followed by a pre-tokenizer `Split` on its
+    /// delimiter (`MergedWithNext`): a space becomes the delimiter that starts a word, and a piece starting
+    /// with a space gets no extra delimiter. `None` when neither holds, or when an added token contains the
+    /// byte or strips whitespace, since its match could cross the cut.
+    pub fn stream_cut(&self) -> Option<u8> {
+        use crate::piece_normalizers::WhitespaceMatch;
+        let cut = if self.can_split_text() {
+            b'\n'
+        } else {
+            let Some(PieceNormalizer::Metaspace(m)) = &self.inner.piece_normalizer else {
+                return None;
+            };
+            let splits = match &self.inner.pre_tokenizer {
+                PreTokenizer::Split(split) => {
+                    matches!(&split.pattern, crate::pre_tokenizers::split::SplitPattern::String(d) if d.chars().eq(std::iter::once(m.delimiter())))
+                        && matches!(split.behavior, crate::SplitDelimiterBehavior::MergedWithNext)
+                        && !split.invert
+                }
+                _ => false,
+            };
+            if !(m.whitespace_match() == WhitespaceMatch::OnlySpace
+                && self.char_wise_normalizers()
+                && splits)
+            {
+                return None;
+            }
+            b' '
+        };
+        let mut added = self.inner.added_vocabulary.get_added_tokens_decoder();
+        let crosses = added
+            .any(|(_, t)| t.lstrip || t.rstrip || t.content.as_bytes().contains(&cut));
+        (!crosses).then_some(cut)
+    }
+
+    #[allow(unreachable_patterns)]
+    #[cfg_attr(not(feature = "normalizers"), allow(unused_variables))]
+    fn is_precompiled(n: &Normalizer) -> bool {
+        #[cfg(feature = "normalizers")]
+        if let Normalizer::Precompiled(_) = n {
+            return true;
+        }
+        false
+    }
+
     /// The whole flattened normalizer chain, in the order it runs.
     ///
     /// This is for a writer, which needs the members themselves. A config `Sequence` was
@@ -2156,5 +2232,115 @@ mod tests {
 
     fn hello_pipeline_with_truncation(truncation: TruncationParams) -> Tokenizer {
         hello_pipeline_with(PostProcessor::default(), None, Some(truncation))
+    }
+
+    /// A long multi-line text of `hello` pieces (~3 MiB): past twice the split size, so a splittable tokenizer
+    /// cuts it, with `\n` between letters to cut at.
+    fn long_text() -> String {
+        let pieces = ["hello", "hell", "he", "h", "lo", "hhello"];
+        let mut s = String::new();
+        let mut i = 0usize;
+        while s.len() < 3 << 20 {
+            s.push_str(pieces[i % pieces.len()]);
+            s.push(if i % 7 == 6 { '\n' } else { ' ' });
+            i += 1;
+        }
+        s
+    }
+
+    fn pipeline_with_pre_tokenizer(pre_tokenizer: PreTokenizer) -> Tokenizer {
+        Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            None,
+            pre_tokenizer,
+            Model::BPE(hello_bpe()),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        )
+    }
+
+    fn gpt2_split() -> PreTokenizer {
+        use crate::pre_tokenizers::split::{Split, SplitPattern};
+        use bitcannon::regexes::GPT2 as GPT2_REGEX_STR;
+        PreTokenizer::Split(
+            Split::new(
+                SplitPattern::Regex(GPT2_REGEX_STR.into()),
+                crate::tokenizer::SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn long_text_is_split_only_where_encoding_restarts_identically() {
+        use crate::pre_tokenizers::bert::BertPreTokenizer;
+        use crate::pre_tokenizers::delimiter::CharDelimiterSplit;
+        use crate::pre_tokenizers::digits::Digits;
+        use crate::pre_tokenizers::punctuation::Punctuation;
+        use crate::pre_tokenizers::sequence::Sequence;
+        use crate::pre_tokenizers::whitespace::{Whitespace, WhitespaceSplit};
+        use crate::tokenizer::SplitDelimiterBehavior::Isolated;
+
+        for (pre_tokenizer, splittable) in [
+            (gpt2_split(), true),
+            (PreTokenizer::Whitespace(Whitespace), true),
+            (PreTokenizer::WhitespaceSplit(WhitespaceSplit), true),
+            (PreTokenizer::Bert(BertPreTokenizer), true),
+            (
+                PreTokenizer::Sequence(Sequence::new(vec![
+                    PreTokenizer::WhitespaceSplit(WhitespaceSplit),
+                    gpt2_split(),
+                ])),
+                true,
+            ),
+            (
+                PreTokenizer::Punctuation(Punctuation::new(Isolated)),
+                false,
+            ),
+            (PreTokenizer::Digits(Digits::new(true)), false),
+            (
+                PreTokenizer::Delimiter(CharDelimiterSplit::new(' ')),
+                false,
+            ),
+            (PreTokenizer::None, false),
+        ] {
+            assert_eq!(
+                pipeline_with_pre_tokenizer(pre_tokenizer).can_split_text(),
+                splittable
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_text_encodes_to_the_same_ids_when_split() {
+        use crate::pre_tokenizers::bert::BertPreTokenizer;
+        use crate::pre_tokenizers::whitespace::{Whitespace, WhitespaceSplit};
+
+        let text = long_text();
+        for pre_tokenizer in [
+            gpt2_split(),
+            PreTokenizer::Whitespace(Whitespace),
+            PreTokenizer::WhitespaceSplit(WhitespaceSplit),
+            PreTokenizer::Bert(BertPreTokenizer),
+        ] {
+            let pipeline = pipeline_with_pre_tokenizer(pre_tokenizer);
+            assert!(pipeline.can_split_text());
+            // `encode_into` encodes the text whole, on this thread: the reference
+            let mut whole = Vec::new();
+            pipeline
+                .encode_into(&text, &EncodeOptions::no_specials(), &mut whole)
+                .unwrap();
+            let whole: Vec<u32> = whole.iter().map(|t| t.id()).collect();
+            let split = pipeline
+                .encode(vec![text.as_str()], &EncodeOptions::no_specials())
+                .wait()
+                .unwrap();
+            assert_eq!(split[0].ids(), &whole[..]);
+        }
     }
 }

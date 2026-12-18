@@ -47,20 +47,39 @@ impl Field {
     }
 }
 
-/// One field of an `Encoding`, for array libraries to read through DLPack.
+/// What a `DLPackExporter` exports.
+enum Source {
+    /// One field of an `Encoding`.
+    Encoding(Py<Encoding>, Field),
+    /// Token ids it owns, such as a piece of `CompiledTokenizer.encode_file`.
+    Ids(Vec<u32>),
+}
+
+/// One field of an `Encoding`, or the token ids of a piece of a file, for array libraries to read through DLPack.
 ///
-/// `torch.tensor` and `numpy.from_dlpack` each get their own `int64` copy of the field.
+/// `torch.tensor` and `numpy.from_dlpack` each get their own `int64` copy of the values.
 #[pyclass(frozen, module = "tokenizers")]
 pub struct DLPackExporter {
-    encoding: Py<Encoding>,
-    field: Field,
+    source: Source,
 }
 
 impl DLPackExporter {
     pub(crate) fn new(encoding: Bound<'_, Encoding>, field: Field) -> Self {
         Self {
-            encoding: encoding.unbind(),
-            field,
+            source: Source::Encoding(encoding.unbind(), field),
+        }
+    }
+
+    pub(crate) fn from_ids(ids: Vec<u32>) -> Self {
+        Self {
+            source: Source::Ids(ids),
+        }
+    }
+
+    fn values(&self) -> &[u32] {
+        match &self.source {
+            Source::Encoding(encoding, field) => field.values(encoding.get()),
+            Source::Ids(ids) => ids,
         }
     }
 }
@@ -90,7 +109,7 @@ impl DLPackExporter {
                  Move the array to another device after reading it.",
             ));
         }
-        let values = self.field.values(self.encoding.get());
+        let values = self.values();
         // `max_version=(1, 0)` or later asks for a versioned capsule.
         let capsule = match request.abi() {
             dlpark::python::ExportAbi::Versioned => {
