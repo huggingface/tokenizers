@@ -5,7 +5,7 @@ use crate::trainers::bpe::{BpeTrainer, BpeTrainerBuilder};
 use serde::{Deserialize, Serialize};
 use tk_encode::Result;
 use tk_encode::models::wordpiece::WordPieceConfig;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 /// A `WordPieceTrainerBuilder` can be used to create a `WordPieceTrainer` with a custom
 /// configuration.

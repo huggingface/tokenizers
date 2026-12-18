@@ -3,26 +3,24 @@
 
 #[cfg(not(feature = "normalizers"))]
 use super::needs_feature;
+use super::pre_tokenizers::read_regex;
 use super::unsupported;
 use crate::json::Json;
 #[cfg(feature = "normalizers")]
 use base64::Engine as _;
-use tk_encode::normalizers::byte_level::ByteLevel as ByteLevelNormalizer;
-use tk_encode::normalizers::prepend::Prepend;
-use tk_encode::normalizers::replace::{Replace, ReplacePattern};
-use tk_encode::normalizers::strip::Strip;
-use tk_encode::normalizers::utils::Lowercase;
-use tk_encode::piece_normalizers::metaspace::{Metaspace, PrependScheme, WhitespaceMatch};
-use tk_encode::piece_normalizers::prefix_space::PrefixSpace;
+use tk_encode::Result;
+use tk_encode::normalizers::ByteLevel as ByteLevelNormalizer;
+use tk_encode::normalizers::Lowercase;
+use tk_encode::normalizers::Prepend;
+use tk_encode::normalizers::Strip;
+use tk_encode::normalizers::{Replace, ReplacePattern};
+use tk_encode::piece_normalizers::PrefixSpace;
+use tk_encode::piece_normalizers::{Metaspace, PrependScheme, WhitespaceMatch};
 use tk_encode::pipeline::{Normalizer, PieceNormalizer};
-use tk_encode::tokenizer::Result;
 
 #[cfg(feature = "normalizers")]
 use tk_encode::normalizers::{
-    bert::BertNormalizer,
-    precompiled::PrecompiledNormalizer,
-    strip_accents::StripAccents,
-    unicode::{NFC, NFD, NFKC, NFKD, Nmt},
+    BertNormalizer, NFC, NFD, NFKC, NFKD, Nmt, PrecompiledNormalizer, StripAccents,
 };
 
 pub(super) fn read_normalizers(cfg: Option<&Json<'_>>) -> Result<Vec<Normalizer>> {
@@ -169,8 +167,8 @@ pub(super) fn read_replace_fields<'a>(cfg: &'a Json<'a>) -> Result<(ReplacePatte
         .ok_or_else(|| -> tk_encode::Error { "Replace has no `content`".into() })?;
     let pattern = if let Some(s) = pattern.field("String").and_then(Json::as_str) {
         ReplacePattern::String(s.to_string())
-    } else if let Some(r) = pattern.field("Regex").and_then(Json::as_str) {
-        ReplacePattern::Regex(r.to_string())
+    } else if let Some(regex) = pattern.field("Regex") {
+        ReplacePattern::Regex(read_regex(regex)?)
     } else {
         return Err("Replace `pattern` is neither `String` nor `Regex`".into());
     };

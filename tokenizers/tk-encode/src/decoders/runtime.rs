@@ -1,4 +1,6 @@
 //! The decoder a [`Tokenizer`](crate::pipeline::Tokenizer) actually holds.
+use crate::Result;
+use crate::decoders::Decode;
 use crate::decoders::bpe::BPEDecoder;
 use crate::decoders::byte_fallback::ByteFallback;
 use crate::decoders::byte_level::ByteLevelDecoder;
@@ -8,7 +10,6 @@ use crate::decoders::metaspace::MetaspaceDecoder;
 use crate::decoders::replace::ReplaceDecoder;
 use crate::decoders::strip::Strip;
 use crate::decoders::wordpiece::WordPiece;
-use crate::{Decode, Result};
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]

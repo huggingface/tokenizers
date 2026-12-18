@@ -8,8 +8,8 @@ use std::cmp::Reverse;
 use std::convert::Infallible;
 use std::convert::TryInto;
 use tk_encode::Result;
-use tk_encode::models::unigram::{lattice::Lattice, model::Unigram};
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::models::unigram::{Lattice, Unigram};
+use tk_encode::vocab::AddedToken;
 
 // A token and a score
 type SentencePiece = (String, f64);
@@ -194,13 +194,13 @@ impl UnigramTrainer {
         // We don't want to include the <UNK> that was used to train
         inserted.insert("<UNK>".into());
 
-        let existing_pieces: AHashMap<String, f64> = model.iter().cloned().collect();
+        let existing_pieces: AHashMap<String, f64> = model.vocab().iter().cloned().collect();
         for c in required_chars {
             if let Some(t) = existing_pieces.get(&c) {
                 inserted.insert(c.clone());
                 pieces.push((c, *t));
             } else {
-                let score = model.min_score + min_score_penalty;
+                let score = model.min_score() + min_score_penalty;
 
                 inserted.insert(c.clone());
                 pieces.push((c, score));
@@ -229,7 +229,7 @@ impl UnigramTrainer {
         } else {
             self.vocab_size as usize - self.special_tokens.len()
         };
-        for (token, score) in model.iter() {
+        for (token, score) in model.vocab().iter() {
             if inserted.contains::<str>(token) {
                 continue;
             }
@@ -534,7 +534,7 @@ impl UnigramTrainer {
                 let mut ntokens: u32 = 0;
 
                 for (string, freq) in sentences_chunk {
-                    let mut lattice = Lattice::from(string, model.bos_id, model.eos_id);
+                    let mut lattice = Lattice::from(string, model.bos_id(), model.eos_id());
                     model.populate_nodes(&mut lattice);
 
                     let z: f64 = lattice.populate_marginal(*freq as f64, &mut expected);
@@ -825,7 +825,7 @@ mod tests {
             .do_train(vec![("The".into(), 12), ("are".into(), 11)], &mut unigram)
             .unwrap();
 
-        let mut pieces = unigram.iter();
+        let mut pieces = unigram.vocab().iter();
         assert_eq!(pieces.next(), Some(&("[UNK]".into(), 0.0)));
         assert_eq!(pieces.next(), Some(&("[SEP]".into(), 0.0)));
         assert_eq!(pieces.next(), Some(&("[CLS]".into(), 0.0)));
@@ -847,7 +847,7 @@ mod tests {
             .do_train(vec![("The".into(), 12), ("are".into(), 11)], &mut unigram)
             .unwrap();
 
-        let mut pieces = unigram.iter();
+        let mut pieces = unigram.vocab().iter();
         assert_eq!(pieces.next(), Some(&("[SEP]".into(), 0.0)));
         assert_eq!(pieces.next(), Some(&("[CLS]".into(), 0.0)));
         assert_eq!(pieces.next(), Some(&("[UNK]".into(), 0.0)));
@@ -863,7 +863,7 @@ mod tests {
             .do_train(vec![("The".into(), 12), ("are".into(), 11)], &mut unigram)
             .unwrap();
 
-        let mut pieces = unigram.iter();
+        let mut pieces = unigram.vocab().iter();
         assert_eq!(pieces.next().unwrap().0, "e".to_string());
     }
 
@@ -883,7 +883,7 @@ mod tests {
             .do_train(vec![("The".into(), 12), ("are".into(), 11)], &mut unigram)
             .unwrap();
 
-        let mut pieces = unigram.iter();
+        let mut pieces = unigram.vocab().iter();
         assert_eq!(pieces.next(), Some(&("[SEP]".into(), 0.0)));
         assert_eq!(pieces.next(), Some(&("[CLS]".into(), 0.0)));
     }

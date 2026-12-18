@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::pipeline;
 use crate::tokenizer::Result;
-pub use spm_precompiled::Precompiled;
+use spm_precompiled::Precompiled;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A [`Precompiled`] together with the `precompiled_charsmap` bytes it was parsed from.

@@ -25,7 +25,7 @@ fn test_populate_nodes_unk() {
     let pieces = vec![("<unk>".to_string(), 0.0)];
     let model = Unigram::from(pieces, Some(0), false).unwrap();
 
-    let mut lattice = Lattice::from("abc", model.bos_id, model.eos_id);
+    let mut lattice = Lattice::from("abc", model.bos_id(), model.eos_id());
     model.populate_nodes(&mut lattice);
 
     assert_eq!(lattice.begin_nodes[0].len(), 1);
@@ -50,7 +50,7 @@ fn test_populate_nodes() {
     ];
     let model = Unigram::from(pieces, Some(0), false).unwrap();
 
-    let mut lattice = Lattice::from("abc", model.bos_id, model.eos_id);
+    let mut lattice = Lattice::from("abc", model.bos_id(), model.eos_id());
     model.populate_nodes(&mut lattice);
 
     assert_eq!(lattice.begin_nodes[0].len(), 2); // a, ab

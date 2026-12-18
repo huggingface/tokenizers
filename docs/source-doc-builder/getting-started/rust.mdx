@@ -78,7 +78,7 @@ fn main() -> tokenizers::Result<()> {
 }
 ```
 
-`encode` returns an `EncodeHandle`. Calling `.wait()?` collects all encodings in input order; you can also iterate over the handle directly to stream completed encodings as worker threads finish them.
+`encode` returns an `EncodeHandle`. Calling `.wait()?` collects all encodings in input order; you can also iterate over the handle directly to stream encodings as worker threads finish them. Each item is an `(input_index, Result<Encoding>)`, in completion order.
 
 ## Decode tokens to text
 

@@ -1,4 +1,5 @@
-use crate::tokenizer::{Decode, Result};
+use crate::decoders::Decode;
+use crate::tokenizer::Result;
 
 #[derive(Clone, Debug, Default)]
 /// ByteFallback is a simple trick which converts tokens looking like `<0x61>`

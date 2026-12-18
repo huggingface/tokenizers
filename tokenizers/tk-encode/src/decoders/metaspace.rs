@@ -3,8 +3,9 @@
 //!
 //! [`Metaspace`]: crate::piece_normalizers::Metaspace
 
+use crate::decoders::Decode;
 use crate::piece_normalizers::metaspace::PrependScheme;
-use crate::tokenizer::{Decode, Result};
+use crate::tokenizer::Result;
 
 /// Turns the metaspace replacement character back into a space.
 #[derive(Clone, Debug, PartialEq, Eq)]

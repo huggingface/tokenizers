@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::convert::Infallible;
 use tk_encode::Result;
 use tk_encode::models::wordlevel::WordLevel;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]

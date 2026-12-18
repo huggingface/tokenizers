@@ -82,7 +82,7 @@
 pub(crate) mod component_sequence;
 pub(crate) mod component_spec;
 pub(crate) mod decoders;
-mod macros;
+pub(crate) mod macros;
 pub(crate) mod models;
 pub(crate) mod normalizers;
 pub(crate) mod piece_normalizers;

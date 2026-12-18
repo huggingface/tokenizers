@@ -4,7 +4,7 @@
 use super::decoders::read_one_decoder;
 use super::*;
 use tk_encode::pipeline::{DecodeOptions, EncodeOptions};
-use tk_encode::tokenizer::{PaddingDirection, PaddingStrategy};
+use tk_encode::{PaddingDirection, PaddingStrategy};
 
 /// A minimal BPE that needs no data files: two merges over a four-token vocab.
 const TINY_BPE: &str = r#"{"type": "BPE", "byte_level": false, "vocab": {"a": 0, "b": 1, "ab": 2, "abab": 3},
@@ -59,7 +59,7 @@ fn ids(text: &str, input: &str) -> Vec<u32> {
 fn kimi_han_categories_preserve_encoded_ids() {
     let pre = serde_json::json!({
         "type": "Split",
-        "pattern": {"Regex": bitcannon::regexes::KIMI_K2},
+        "pattern": {"Regex": {"pattern": bitcannon::regexes::KIMI_K2, "syntax": "fancy_regex"}},
         "behavior": "Isolated",
         "invert": false
     })
@@ -97,10 +97,24 @@ fn generic_regex_split_encodes_from_json() {
         ),
         (
             "pre_tokenizer",
-            r#"{"type": "Split", "pattern": {"Regex": " +"}, "behavior": "Removed", "invert": false}"#,
+            r#"{"type": "Split", "pattern": {"Regex": {"pattern": " +", "syntax": "fancy_regex"}}, "behavior": "Removed", "invert": false}"#,
         ),
     ]);
     assert_eq!(ids(&json, "a    b"), [0, 1]);
+}
+
+/// The reader does not guess a syntax. A `"1.0"` file gets one from tk-convert.
+#[test]
+fn refuses_a_regex_that_does_not_state_its_syntax() {
+    for pattern in [
+        r#"{"Regex": " +"}"#,
+        r#"{"Regex": {"pattern": " +"}}"#,
+        r#"{"Regex": {"pattern": " +", "syntax": "Oniguruma"}}"#,
+    ] {
+        let split = format!(r#"{{"type": "Split", "pattern": {pattern}, "behavior": "Removed"}}"#);
+        let error = read_err(&config(&[("pre_tokenizer", &split)]));
+        assert!(error.contains("syntax"), "{pattern}: {error}");
+    }
 }
 
 /// `(slot, json, text, ids)`: what a component does to an encode, which is the only thing a caller
@@ -128,6 +142,10 @@ const UNIGRAM: &[(&str, &str, &str, &[u32])] = &[];
 const WORDPIECE: &[(&str, &str, &str, &[u32])] = &[
     ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
         "max_input_chars_per_word": 100, "vocab": {"[UNK]": 0, "ab": 1, "@@c": 2}}"#, "abc", &[1, 2]),
+    ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
+        "max_input_chars_per_word": 2, "vocab": {"[UNK]": 0, "ab": 1, "@@c": 2}}"#, "abc", &[0]),
+    ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
+        "max_input_chars_per_word": null, "vocab": {"[UNK]": 0, "ab": 1, "@@c": 2}}"#, "abc", &[1, 2]),
 ];
 #[cfg(not(feature = "wordpiece"))]
 const WORDPIECE: &[(&str, &str, &str, &[u32])] = &[];
@@ -194,6 +212,8 @@ const REFUSED_UNIGRAM: &[(&str, &str, &str)] = &[];
 const REFUSED_WORDPIECE: &[(&str, &str, &str)] = &[
     ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
         "vocab": {"[UNK]": 0, "ab": 1}}"#, "max_input_chars_per_word"),
+    ("model", r#"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "@@",
+        "max_input_chars_per_word": "100", "vocab": {"[UNK]": 0, "ab": 1}}"#, "max_input_chars_per_word"),
 ];
 #[cfg(not(feature = "wordpiece"))]
 const REFUSED_WORDPIECE: &[(&str, &str, &str)] = &[];
@@ -366,7 +386,7 @@ fn a_unigram_score_is_serdes_f64_one_ulp_off_the_correctly_rounded_one() {
     )]);
     let doc = Json::parse(&json).unwrap();
     let unigram = read_unigram(doc.field("model").unwrap()).unwrap();
-    let (_, score) = unigram.iter().nth(1).expect("the second entry is `▁`");
+    let (_, score) = &unigram.vocab()[1];
     assert_eq!(score.to_bits(), 0xc000_192d_0000_0001, "serde's f64");
     let correctly_rounded = f64::from(*score as f32);
     assert_eq!(

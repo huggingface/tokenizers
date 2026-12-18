@@ -467,6 +467,9 @@ impl AddedVocabulary {
             token_metadata.push(entry.flags);
         }
         let vocab = Buckets::from_tokens(raw_tokens)?;
+        // `BucketVocabStore::build` keeps the last occurrence on duplicate byte strings; reverse
+        // `norm_tokens` so the lower vocab id wins when two added tokens share a normalized form.
+        norm_tokens.reverse();
         let normalized_vocab = Buckets::from_tokens(norm_tokens)?;
         self.ids = InternalIds::new(vocab_ids.into());
         self.token_metadata = token_metadata.into();
@@ -1055,5 +1058,29 @@ mod tests {
             segments(&vocab, "a mask", true, false),
             vec![(Some("a ".to_string()), None), (None, Some(0))]
         );
+    }
+
+    #[test]
+    fn normalized_collision_prefers_lower_vocab_id() {
+        let model = ModelMock::new(&[("mask", 0), ("MASK", 1)]);
+        let mut vocab = AddedVocabulary::new();
+        vocab
+            .add_tokens(
+                [
+                    AddedToken::from("mask", false),
+                    AddedToken::from("MASK", false),
+                ],
+                model.get_vocab_size(),
+                |t| model.token_to_id(t),
+                Some(&Lowercase),
+            )
+            .unwrap();
+
+        assert_eq!(
+            vocab.extract_next("a mask", 0, true, false),
+            Some(((2, 6), 0))
+        );
+        assert_eq!(vocab.id_to_token_bytes(0).unwrap().0, b"mask");
+        assert_eq!(vocab.id_to_token_bytes(1).unwrap().0, b"mask");
     }
 }

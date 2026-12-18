@@ -3,8 +3,8 @@
 
 use super::normalizers::{prepend_scheme_name, write_replace_pattern};
 use super::writer::Out;
+use tk_encode::Result;
 use tk_encode::decoders::Decoder;
-use tk_encode::tokenizer::Result;
 
 pub(super) fn write_decoder(out: &mut Out, decoder: Option<&Decoder>) -> Result<()> {
     match decoder {

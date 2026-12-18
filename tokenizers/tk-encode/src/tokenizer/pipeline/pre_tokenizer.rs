@@ -21,7 +21,7 @@ use bitcannon::classify::classify;
 ///
 /// # Safety
 ///
-/// [`PreTokenize::pre_tokenize`] produces [`Span`] objects that [`PreTokenizer::pre_tokens`] wraps in a [`PreTokens`].
+/// [`PreTokenize::pre_tokenize`] produces [`Span`] objects that `PreTokenizer::pre_tokens` wraps in a [`PreTokens`].
 /// For performance reasons, [`PreTokens::iter`] turns every span into a `&str` with [`str::get_unchecked`].
 /// As a consequence, every implementation of this trait *MUST* ensure the following invariants for each [`Span`],
 /// for every `text` of at most [`u32::MAX`] bytes:
@@ -181,7 +181,7 @@ impl PreTokenizerScratch {
     }
 }
 
-/// The pre-tokenizers a [`Tokenizer`] can run.
+/// The pre-tokenizers a [`Tokenizer`](super::Tokenizer) can run.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -204,7 +204,7 @@ pub enum PreTokenizer {
 // `None` emits the single span covering all of `text`, whose ends are `0` and `text.len()`.
 impl PreTokenizer {
     /// Splits `text` into pre-tokens.
-    pub fn pre_tokens<'a>(
+    pub(crate) fn pre_tokens<'a>(
         &self,
         text: &'a str,
         scratch: &mut PreTokenizerScratch,
@@ -482,7 +482,7 @@ pub(crate) fn split_matches(
 mod tests {
     use super::*;
     use crate::pre_tokenizers::split::SplitPattern;
-    use crate::utils::byte_level::GPT2_REGEX_STR;
+    use bitcannon::regexes::GPT2 as GPT2_REGEX_STR;
 
     fn variant_name(pre_tokenizer: &PreTokenizer) -> &'static str {
         match pre_tokenizer {
@@ -533,12 +533,8 @@ mod tests {
             SplitPretok::new(SplitPattern::String(pattern.to_owned()), behavior, false).unwrap()
         };
         // The gpt2 regex is recognized, so this routes to `fsm_byte_level` with no regex backend.
-        let gpt2_split = SplitPretok::new(
-            SplitPattern::Regex(GPT2_REGEX_STR.to_owned()),
-            Isolated,
-            false,
-        )
-        .unwrap();
+        let gpt2_split =
+            SplitPretok::new(SplitPattern::Regex(GPT2_REGEX_STR.into()), Isolated, false).unwrap();
 
         // `mut` + a cfg'd push rather than a `#[cfg]` on a `vec!` element: attributes on
         // expression position are not stable.
