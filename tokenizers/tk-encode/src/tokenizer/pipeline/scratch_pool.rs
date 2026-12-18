@@ -1,10 +1,4 @@
-use std::{
-    mem,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{mem, sync::Mutex};
 
 use bitcannon::Span;
 
@@ -22,13 +16,8 @@ pub(crate) struct EncodeScratch {
 /// How many independent sub-pools the scratch pool keeps.
 const SCRATCH_SHARDS: usize = 64;
 
-/// A stable per-thread sub-pool index, assigned once on first use.
 fn scratch_shard() -> usize {
-    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SCRATCH_SHARDS;
-    }
-    SHARD.with(|shard| *shard)
+    crate::utils::thread_index() % SCRATCH_SHARDS
 }
 
 /// A pool of [`ModelScratch`], split into [`SCRATCH_SHARDS`] independent sub-pools.
