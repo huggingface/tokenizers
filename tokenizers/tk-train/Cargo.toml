@@ -24,6 +24,7 @@ path = "src/lib.rs"
 tk-encode = { path = "../tk-encode", version = "0.1.1-dev.0", default-features = false }
 # The parallel word counts and merges of every trainer, each feature-gated.
 rayon = { version = "1.12", optional = true }
+smallvec = { version = "1", features = ["union"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 ahash = { version = "0.8.11", features = ["serde"] }
 # The word type and merge queue of the BPE trainers, which are `bpe`-gated.
@@ -36,7 +37,7 @@ indicatif = { version = "0.18", optional = true }
 
 [features]
 default = ["progressbar", "bpe", "unigram", "wordpiece", "wordlevel"]
-bpe = ["tk-encode/bpe", "dep:compact_str", "dep:dary_heap", "dep:rayon"]
+bpe = ["tk-encode/bpe", "dep:compact_str", "dep:dary_heap", "dep:rayon", "dep:smallvec"]
 unigram = ["tk-encode/unigram", "dep:esaxx-rs", "dep:rayon"]
 # The WordPiece trainer runs the BPE one and keeps only its vocabulary.
 wordpiece = ["bpe", "tk-encode/wordpiece"]
