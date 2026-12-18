@@ -72,6 +72,7 @@ impl pipeline::Normalize for BertNormalizer {
                 rest = &rest[latin_len..];
                 continue;
             }
+            rest = self.push_cleaned(rest, &mut out);
             let other_len = leading_other_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
             let (other, after_other) = rest.split_at(other_len);
             if !other.is_empty() {
@@ -158,6 +159,31 @@ impl BertNormalizer {
         for b in pushed {
             *b = self.normalize_ascii_byte(*b);
         }
+    }
+
+    /// With clean-text on, pushes the leading chars of `text` that it removes or turns into `' '`
+    /// (stray controls, soft hyphens, format chars, NBSPs...), and returns the rest.
+    ///
+    /// Only call it where the pushed text ends in a starter: removing a char there cannot make two
+    /// non-starters adjacent that NFD would then reorder, and `' '` is a starter.
+    fn push_cleaned<'t>(&self, text: &'t str, out: &mut String) -> &'t str {
+        if !self.clean_text {
+            return text;
+        }
+        let mut rest = text;
+        // The lead byte test spares decoding letters, the common case.
+        while let Some(&lead) = rest.as_bytes().first()
+            && predicates::may_start_cleaned(lead)
+        {
+            let c = rest.chars().next().unwrap();
+            match self.clean(c) {
+                None => {}
+                Some(' ') => out.push(' '),
+                Some(_) => break,
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+        rest
     }
 
     fn push_char_by_char(&self, text: &str, out: &mut String) {
