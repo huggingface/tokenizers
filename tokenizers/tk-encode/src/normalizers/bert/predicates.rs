@@ -25,19 +25,58 @@ pub(super) fn is_control(c: char) -> bool {
     }
 }
 
-/// Whether BERT text cleaning removes `c` entirely
+/// Whether BERT text cleaning removes `c` entirely: `\0`, U+FFFD and the `is_control` chars.
+/// Below U+110BD the arms list those chars exactly, which spares most chars `is_other`'s binary
+/// search.
+#[inline]
 pub(super) fn clean_text_removes(c: char) -> bool {
-    c == '\0' || c == '\u{fffd}' || (may_be_other(c) && is_control(c))
+    // A few wide ranges first, which the letters of most scripts fail at once: the exact arms
+    // compile to a deeper compare tree, which every char of Hindi, Thai or Korean text walked.
+    if !matches!(
+        c,
+        '\0'..='\u{AD}'
+            | '\u{600}'..='\u{61C}'
+            | '\u{6DD}'..='\u{70F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{206F}'
+            | '\u{E000}'..
+    ) {
+        return false;
+    }
+    match c {
+        '\t' | '\n' | '\r' => false,
+        '\0'..='\u{1F}'
+        | '\u{7F}'..='\u{9F}'
+        | '\u{AD}'
+        | '\u{600}'..='\u{605}'
+        | '\u{61C}'
+        | '\u{6DD}'
+        | '\u{70F}'
+        | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{E000}'..='\u{F8FF}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{FFFD}' => true,
+        '\u{110BD}'.. => is_control(c),
+        _ => false,
+    }
 }
 
-/// A cheap superset of `is_other` (`Cc`, `Cf` or `Co`), which binary-searches two tables. The
-/// non-ASCII `Cc` are `U+0080..=U+009F`, the `Co` are three ranges, and every `Cf` below `U+110BD`
-/// lies in the ranges here.
-pub(super) fn may_be_other(c: char) -> bool {
-    matches!(c,
-        '\0'..='\u{1F}' | '\u{7F}'..='\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{180E}'
-        | '\u{200B}'..='\u{206F}' | '\u{E000}'..='\u{F8FF}' | '\u{FEFF}'..='\u{FFFB}'
-        | '\u{110BD}'..)
+/// A superset of the lead bytes of the chars that clean-text removes or turns into a space
+pub(super) fn may_start_cleaned(b: u8) -> bool {
+    // ASCII, U+0080..=U+00BF, U+0600..=U+063F, U+06C0..=U+073F, U+1000..=U+3FFF and
+    // U+E000.. (private use, BOM, specials and everything past the BMP)
+    (b < 0x80)
+        | (b == 0xC2)
+        | (b == 0xD8)
+        | (b == 0xDB)
+        | (b == 0xDC)
+        | (b.wrapping_sub(0xE1) <= 2)
+        | (b >= 0xEE)
 }
 
 /// `Mn`, as `unicode_categories` has it: its binary search sits behind ICU's trie lookup for
