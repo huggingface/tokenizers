@@ -29,7 +29,13 @@ fn read_template(cfg: &Json<'_>) -> Result<PostProcessor> {
         for piece in pieces {
             // `type_id` is the sequence a piece belongs to, and `0` for all but the second half of
             // a pair, so it is written only when it is not that.
-            let type_id = piece.field("type_id").and_then(Json::as_u32).unwrap_or(0) as u8;
+            let type_id = match piece.field("type_id") {
+                None => 0,
+                Some(id) => id
+                    .as_u32()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or("TemplateProcessing `type_id` must be an integer in 0..=255")?,
+            };
             if let Some(seq) = piece.field("seq").and_then(Json::as_str) {
                 match seq {
                     "A" if !seen_a => {
