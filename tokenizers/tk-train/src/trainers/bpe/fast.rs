@@ -27,7 +27,7 @@ const SEP: u32 = u32::MAX; // between words
 const DEAD: u32 = u32::MAX - 1; // inner slot of a merged token
 const SHARDS: usize = 64;
 /// Batches with at least this many occurrences are merged in parallel.
-const PARALLEL: usize = 4096;
+const PARALLEL: usize = 1024;
 /// At most this many rules per batch.
 const BATCH: usize = 256;
 
@@ -285,10 +285,11 @@ pub(super) fn train(
         p += w.chars().count() + 1;
     }
 
-    // chunks for parallel work: cut at word boundaries, one per thread
+    // chunks for parallel work: cut at word boundaries, 4 per thread so no thread waits long on the slowest
     let mut cuts = vec![0];
-    for k in 1..threads {
-        let mut x = (tok.len() * k / threads).max(cuts[cuts.len() - 1] + 1);
+    let pieces = threads * 4;
+    for k in 1..pieces {
+        let mut x = (tok.len() * k / pieces).max(cuts[cuts.len() - 1] + 1);
         while x < tok.len() && tok[x] != SEP {
             x += 1;
         }
