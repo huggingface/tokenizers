@@ -12,6 +12,7 @@ use scan::leading_other_len;
 mod caps;
 mod cjk;
 mod latin;
+mod other;
 mod predicates;
 mod scan;
 #[cfg(test)]
@@ -56,10 +57,14 @@ impl Default for BertNormalizer {
 
 impl pipeline::Normalize for BertNormalizer {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        let unchanged_len = self.leading_unchanged_len(input.as_bytes());
-        let (unchanged, mut rest) = input.split_at(unchanged_len);
+        let kept_len = self.leading_unchanged_len(input.as_bytes());
+        if kept_len == input.len() {
+            return Ok(Cow::Borrowed(input));
+        }
         // The kept chars are NFD starters, so what follows them can be normalized on its own.
-        if rest.is_empty() || self.is_unchanged(rest) {
+        let unchanged_len = kept_len + self.unchanged_len(&input[kept_len..]);
+        let (unchanged, mut rest) = input.split_at(unchanged_len);
+        if rest.is_empty() {
             return Ok(Cow::Borrowed(input));
         }
 
@@ -85,7 +90,7 @@ impl pipeline::Normalize for BertNormalizer {
             let other_len = leading_other_len::<true>(rest.as_bytes(), |b| self.is_bulk_ascii(b));
             let (other, after_other) = rest.split_at(other_len);
             if !other.is_empty() {
-                self.push_char_by_char(other, &mut out);
+                self.push_other(other, &mut out);
             }
             rest = after_other;
         }
@@ -110,13 +115,6 @@ impl BertNormalizer {
 
     fn strips_accents(&self) -> bool {
         self.strip_accents.unwrap_or(self.lowercase)
-    }
-
-    fn is_unchanged(&self, text: &str) -> bool {
-        if text.chars().any(|c| self.changes(c)) {
-            return false;
-        }
-        !self.strips_accents() || DecomposingNormalizerBorrowed::new_nfd().is_normalized(text)
     }
 
     /// Whether normalizing changes `c` when it stands alone
