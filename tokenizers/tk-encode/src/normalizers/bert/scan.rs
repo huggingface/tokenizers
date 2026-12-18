@@ -1,5 +1,7 @@
 //! The vector scans that split the input into runs
 
+use icu_normalizer::DecomposingNormalizerBorrowed;
+
 use super::{BertNormalizer, predicates};
 
 impl BertNormalizer {
@@ -34,7 +36,58 @@ impl BertNormalizer {
             scan::<false>(bytes)
         }
     }
+
+    /// The length of the longest prefix of `text` that normalization keeps as it is and after which
+    /// the rest can be normalized on its own. It tests a walk of chars one by one, skips the kept
+    /// run after it with the vector scan, and so on. `walk` doubles while the scans find little:
+    /// text where the scan would stop at every word (Hangul, Vietnamese, accented Greek) is then
+    /// walked as a whole.
+    pub(super) fn unchanged_len(&self, text: &str) -> usize {
+        let ascii_kept = |b| self.is_unchanged_ascii(b);
+        let mut len = 0;
+        let mut walk = MIN_UNCHANGED_WALK;
+        loop {
+            // Tested before the scan for the end of the walk, which would otherwise cross all of
+            // a CJK text that changes at its first char.
+            let rest = &text[len..];
+            let head = rest.ceil_char_boundary(walk);
+            if !self.keeps_chars(&rest[..head]) {
+                return len;
+            }
+            // The walk ends before a kept char, an NFD starter, so it can be normalized on its own.
+            let walked = head + leading_other_len::<false>(&rest.as_bytes()[head..], ascii_kept);
+            if !self.keeps_chars(&rest[head..walked])
+                || (self.strips_accents()
+                    && !DecomposingNormalizerBorrowed::new_nfd().is_normalized(&rest[..walked]))
+            {
+                return len;
+            }
+            len += walked;
+
+            let kept_len = self.leading_unchanged_len(&text.as_bytes()[len..]);
+            len += kept_len;
+            if len == text.len() {
+                return len;
+            }
+            walk = if kept_len >= MIN_UNCHANGED_WALK {
+                MIN_UNCHANGED_WALK
+            } else {
+                (2 * walk).min(MAX_UNCHANGED_WALK)
+            };
+        }
+    }
+
+    /// Out of line: inlined into [`Self::unchanged_len`], the char loop retired ~15% more
+    /// instructions on Greek and Hangul.
+    #[inline(never)]
+    fn keeps_chars(&self, text: &str) -> bool {
+        !text.chars().any(|c| self.changes(c))
+    }
 }
+
+/// The bounds of the walks of [`BertNormalizer::unchanged_len`]
+const MIN_UNCHANGED_WALK: usize = 16;
+const MAX_UNCHANGED_WALK: usize = 1024;
 
 /// The number of leading bytes in ASCII that satisfies `ascii_kept` and in the chars of
 /// [`predicates::KEPT_2BYTE`] (with `CAPS`, also [`predicates::CAPS_2BYTE`]), and with `CAPS`,
@@ -103,60 +156,65 @@ pub(super) fn leading_other_len<const CAPS: bool>(
         return 0;
     }
     let mut len = 0;
+    // The loop only asks whether a byte may start a run, a few byte ranges with no config in
+    // them: a chunk with none, such as Hindi, Thai or Korean, is skipped on this alone.
     while len + 18 <= bytes.len() {
         let window: &[u8; 18] = bytes[len..len + 18].try_into().unwrap();
-        let (cur, next, next2) = (&window[..16], &window[1..17], &window[2..]);
-        // A chunk with no byte that may start a run, such as Korean, is skipped on this alone.
-        let may_start = |b: u8| {
-            starts_run_outright(b, &ascii_kept)
-                | predicates::may_start_kept_2byte(b)
-                | predicates::may_start_cjk_3byte(b)
-        };
-        if cur.iter().fold(false, |any, &b| any | may_start(b)) {
-            let candidates = cur
-                .iter()
-                .enumerate()
-                .fold(0u16, |m, (i, &b)| m | (u16::from(may_start(b)) << i));
-            // One scalar byte: keeping these lanes as a mask of their own splits the fold above.
-            let first = candidates.trailing_zeros() as usize;
-            if starts_run_outright(cur[first], &ascii_kept) {
-                return len + first;
-            }
-            let starts: [bool; 16] = std::array::from_fn(|i| {
-                starts_run_outright(cur[i], &ascii_kept)
-                    | predicates::starts_kept_2byte::<CAPS>(cur[i], next[i])
-            });
-            let mut starts = mask(&starts);
-            // The 3-byte test decodes code points in 16-bit lanes: only for chunks that have a
-            // lead byte it may pass.
-            if cur
-                .iter()
-                .fold(false, |any, &b| any | predicates::may_start_cjk_3byte(b))
-            {
-                let cjk: [bool; 16] = std::array::from_fn(|i| {
-                    predicates::starts_cjk_3byte([cur[i], next[i], next2[i]])
-                });
-                starts |= mask(&cjk);
-            }
-            if starts != 0 {
-                return len + starts.trailing_zeros() as usize;
-            }
+        if window[..16]
+            .iter()
+            .fold(false, |any, &b| any | predicates::may_start_run(b))
+            && let Some(first) = first_run_start::<CAPS>(window, &ascii_kept)
+        {
+            return len + first;
         }
         len += 16;
     }
     let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
     while len < bytes.len()
-        && !starts_run::<CAPS>([bytes[len], at(len + 1), at(len + 2)], &ascii_kept)
+        && !(predicates::may_start_run(bytes[len])
+            && starts_run::<CAPS>([bytes[len], at(len + 1), at(len + 2)], &ascii_kept))
     {
         len += 1;
     }
     len
 }
 
-fn starts_run<const CAPS: bool>(bytes: [u8; 3], ascii_kept: &impl Fn(u8) -> bool) -> bool {
+/// The first lane of `window[..16]` where a run starts
+fn first_run_start<const CAPS: bool>(
+    window: &[u8; 18],
+    ascii_kept: &impl Fn(u8) -> bool,
+) -> Option<usize> {
+    let (cur, next, next2) = (&window[..16], &window[1..17], &window[2..]);
+    let candidates: [bool; 16] = std::array::from_fn(|i| predicates::may_start_run(cur[i]));
+    let first = mask(&candidates).trailing_zeros() as usize;
+    if starts_run_outright(cur[first], ascii_kept) {
+        return Some(first);
+    }
+    let starts: [bool; 16] = std::array::from_fn(|i| {
+        starts_run_outright(cur[i], ascii_kept)
+            | predicates::starts_kept_2byte::<CAPS>(cur[i], next[i])
+    });
+    let mut starts = mask(&starts);
+    // The 3-byte test decodes code points in 16-bit lanes: only for chunks that have a lead byte
+    // it may pass, which Latin, Greek, Cyrillic or Arabic text does not.
+    if cur
+        .iter()
+        .fold(false, |any, &b| any | predicates::may_start_cjk_3byte(b))
+    {
+        let cjk: [bool; 16] =
+            std::array::from_fn(|i| predicates::starts_cjk_3byte([cur[i], next[i], next2[i]]));
+        starts |= mask(&cjk);
+    }
+    (starts != 0).then(|| starts.trailing_zeros() as usize)
+}
+
+pub(super) fn starts_run<const CAPS: bool>(
+    bytes: [u8; 3],
+    ascii_kept: &impl Fn(u8) -> bool,
+) -> bool {
     starts_run_outright(bytes[0], ascii_kept)
         | predicates::starts_kept_2byte::<CAPS>(bytes[0], bytes[1])
-        | predicates::starts_cjk_3byte(bytes)
+        | (predicates::may_start_cjk_3byte(bytes[0]) && predicates::starts_cjk_3byte(bytes))
 }
 
 fn starts_run_outright(b: u8, ascii_kept: &impl Fn(u8) -> bool) -> bool {

@@ -82,7 +82,19 @@ pub(super) fn may_start_cleaned(b: u8) -> bool {
 /// `Mn`, as `unicode_categories` has it: its binary search sits behind ICU's trie lookup for
 /// combining marks, a superset.
 pub(super) fn is_mark_nonspacing(c: char) -> bool {
-    (is_combining_mark(c) || MARKS_ONLY_IN_UNICODE_9.contains(&c)) && c.is_mark_nonspacing()
+    may_be_mark(c) && c.is_mark_nonspacing()
+}
+
+/// A superset of [`is_mark_nonspacing`] and of the chars with a nonzero canonical combining class
+pub(super) fn may_be_mark(c: char) -> bool {
+    is_combining_mark(c) || MARKS_ONLY_IN_UNICODE_9.contains(&c)
+}
+
+/// Common `Mn` with no decomposition: combining diacritics, Hebrew points, Arabic harakat
+pub(super) fn is_dropped_mark(c: char) -> bool {
+    // One compare for the chars past them, such as CJK and Hangul.
+    (c as u32) < 0x660
+        && matches!(c, '\u{300}'..='\u{33F}' | '\u{591}'..='\u{5BD}' | '\u{5C1}'..='\u{5C2}' | '\u{64B}'..='\u{65F}')
 }
 
 /// Whether lowercasing changes `c`. Only uppercase chars and the titlecase digraphs have a
@@ -247,6 +259,36 @@ pub(super) fn is_cap_in_bulk(lead: u8, cont: u8) -> bool {
 /// A superset of the capitals' lead bytes in one compare
 pub(super) fn may_be_cap_lead(b: u8) -> bool {
     b.wrapping_sub(0xCE) <= 0xD0 - 0xCE
+}
+
+/// A superset of the lead bytes of the chars that start a run with a fast path:
+///   - `00..=7F`: ASCII;
+///   - `C2..=C5`: Latin-1 punctuation and Latin letters;
+///   - `C9..=CB`, `CE..=D1`: IPA and spacing modifiers; Greek and Cyrillic;
+///   - `D7..=DA`: Hebrew and Arabic letters;
+///   - `E2..=E9`, `EF`: punctuation, kana, CJK ideographs, fullwidth forms.
+///
+/// The gaps matter: a first candidate that starts no run, such as a combining mark (`CC`, `CD`),
+/// sends the chunk through every exact test. Merging them, to `C2..=D1`, costs decomposed
+/// Vietnamese 13% more instructions.
+const RUN_LEADS: [(u8, u8); 7] = [
+    (0x00, 0x7F),
+    (0xC2, 0xC5),
+    (0xC9, 0xCB),
+    (0xCE, 0xD1),
+    (0xD7, 0xDA),
+    (0xE2, 0xE9),
+    (0xEF, 0xEF),
+];
+
+pub(super) fn may_start_run(b: u8) -> bool {
+    // A count rather than an `|` of compares: given those, the SLP vectorizer reduces each
+    // compare's 16 lanes on its own (42 instead of 23 instructions per chunk on aarch64).
+    let count: u8 = RUN_LEADS
+        .iter()
+        .map(|&(lo, hi)| u8::from(b.wrapping_sub(lo) <= hi - lo))
+        .sum();
+    count != 0
 }
 
 /// Whether `b` is the lead byte of a char of U+00C0..=U+017F
