@@ -237,21 +237,33 @@ impl BpeTables {
     /// what the rebuilt tables do.
     pub(crate) fn merge_list(&self) -> Vec<(u32, u32, u32)> {
         let mut out = Vec::with_capacity(self.top_values.len() + self.pair_table.iter().count());
-        for (slot, &index) in self.top_index.iter().enumerate() {
-            if index != u16::MAX {
-                let value = self.top_values[index as usize];
-                out.push((
-                    (value >> 32) as u32,
-                    (slot >> 9) as u32,
-                    (slot & 511) as u32,
-                ));
-            }
-        }
-        for (key, value) in self.pair_table.iter() {
-            out.push(((value >> 32) as u32, (key >> 32) as u32, key as u32));
-        }
+        out.extend(
+            self.packed_merges()
+                .map(|(left, right, value)| ((value >> 32) as u32, left, right)),
+        );
         out.sort_unstable();
         out
+    }
+
+    /// Walk the dense grid and hash slots without sorting or re-probing them.
+    pub(super) fn packed_merges(&self) -> impl Iterator<Item = (u32, u32, u64)> + '_ {
+        let dense = self
+            .top_index
+            .iter()
+            .enumerate()
+            .filter(|(_, index)| **index != u16::MAX)
+            .map(|(slot, &index)| {
+                (
+                    (slot >> 9) as u32,
+                    (slot & 511) as u32,
+                    self.top_values[index as usize],
+                )
+            });
+        dense.chain(
+            self.pair_table
+                .iter()
+                .map(|(key, value)| ((key >> 32) as u32, key as u32, value)),
+        )
     }
 
     /// `internal id -> external vocabulary id`.

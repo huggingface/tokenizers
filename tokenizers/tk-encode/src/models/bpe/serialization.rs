@@ -324,6 +324,8 @@ impl BPE {
             to_internal: external_to_internal.into_boxed_slice(),
         });
         let mut built = Self {
+            #[cfg(feature = "speculative-bpe")]
+            trie: None,
             unk,
             atoms,
             tables,
@@ -348,6 +350,10 @@ impl BPE {
             if *foldable {
                 built.vocab.set_foldable(id as u32);
             }
+        }
+        #[cfg(feature = "speculative-bpe")]
+        {
+            built.trie = super::speculative::Trie::build(&built);
         }
         Ok(built)
     }

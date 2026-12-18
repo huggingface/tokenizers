@@ -50,6 +50,8 @@ const _: () = assert!(size_of::<Token>() == size_of::<u32>());
 const _: () = assert!(align_of::<Token>() == align_of::<u32>());
 
 pub struct BPE {
+    #[cfg(feature = "speculative-bpe")]
+    pub(super) trie: Option<Box<super::speculative::Trie>>,
     pub(super) atoms: Atoms,
     pub(super) unk: Option<Unk>,
     pub(super) tables: BpeTables,
@@ -192,8 +194,20 @@ impl BPE {
     ) {
         let bytes = sequence.as_bytes();
         // Classify on the first content byte, not on the delimiter the pre-tokenizer prepended.
-        let gate: u16 = self.byte_to_gate[bytes[content_start(bytes)] as usize];
+        let lead = bytes[content_start(bytes)] as usize;
+        let gate = self.byte_to_gate[lead];
 
+        // After whole-word lookup, try the trie even below the queue
+        // threshold. Keep single UTF-8 scalars on the short BPE path.
+        #[cfg(feature = "speculative-bpe")]
+        if bytes.len() > 4
+            && !(bytes[0] | bytes[1]).is_ascii()
+            && let Some(trie) = &self.trie
+            && !trie.dense[lead]
+            && trie.try_merge(&self.tables, bytes, symbols)
+        {
+            return;
+        }
         if sequence.len() > gate as usize {
             // conversion writes the entries and cold keys directly: no intermediate symbol array
             self.convert_queue(sequence, symbols, queue_scratch);

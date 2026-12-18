@@ -50,6 +50,21 @@ pub struct SparseFold {
 }
 
 impl SparseFold {
+    /// Each 3-byte UTF-8 lead covers 64 consecutive bitmap rows. The
+    /// first 32 rows under E0 actually belong to shorter encodings.
+    /// Where hundreds of characters already enter BPE as single atoms,
+    /// avoid paying for a second index and its byte-by-byte traversal.
+    /// This is a cost heuristic only. Both engines use the same ranks.
+    #[cfg(feature = "speculative-bpe")]
+    pub(super) fn dense_leads(&self) -> [bool; 256] {
+        let mut dense = [false; 256];
+        for (lead, rows) in (0xe0..=0xef).zip(self.rows.as_chunks::<64>().0) {
+            let rows = if lead == 0xe0 { &rows[32..] } else { rows };
+            dense[lead] = rows.iter().map(|r| r.count_ones()).sum::<u32>() >= 256;
+        }
+        dense
+    }
+
     fn compact(
         codepoint_to_symbol: &[u32],
         byte_symbols: &[u32; 256],

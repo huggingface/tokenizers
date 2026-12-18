@@ -9,6 +9,8 @@ mod merge_multipass;
 mod model;
 mod pair_map;
 mod serialization;
+#[cfg(feature = "speculative-bpe")]
+mod speculative;
 mod tables;
 
 #[cfg(test)]

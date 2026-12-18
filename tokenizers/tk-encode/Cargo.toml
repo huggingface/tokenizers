@@ -51,6 +51,7 @@ dary_heap = { version = "0.3.9", optional = true }
 [features]
 default = ["bpe"]
 bpe = []
+speculative-bpe = ["bpe"]
 unigram = ["dep:dary_heap"]
 wordpiece = ["dep:yada"]
 wordlevel = []
