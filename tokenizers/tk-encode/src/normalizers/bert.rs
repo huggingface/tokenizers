@@ -152,12 +152,20 @@ impl BertNormalizer {
             || (self.lowercase && lowercase_changes(c))
     }
 
-    /// Whether normalizing leaves `s` as it is
-    fn is_noop(&self, s: &str, strip_accents: bool) -> bool {
-        !s.chars().any(|c| self.changes(c, strip_accents))
-            && (!strip_accents
-                || s.is_ascii()
-                || DecomposingNormalizerBorrowed::new_nfd().is_normalized(s))
+    /// The length of the longest prefix of `s` that normalizing leaves as it is
+    fn unchanged_len(&self, s: &str, strip_accents: bool) -> usize {
+        let len = s
+            .char_indices()
+            .find(|&(_, c)| self.changes(c, strip_accents))
+            .map_or(s.len(), |(i, _)| i);
+        let s = &s[..len];
+        if !strip_accents || s.is_ascii() {
+            return len;
+        }
+        DecomposingNormalizerBorrowed::new_nfd()
+            .split_normalized(s)
+            .0
+            .len()
     }
 
     /// Whether [`Self::map_ascii`] normalizes `b`: ASCII, minus the controls clean-text removes
@@ -239,7 +247,8 @@ impl BertNormalizer {
 impl pipeline::Normalize for BertNormalizer {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
-        if self.is_noop(input, strip_accents) {
+        let unchanged = self.unchanged_len(input, strip_accents);
+        if unchanged == input.len() {
             return Ok(Cow::Borrowed(input));
         }
 
@@ -251,7 +260,12 @@ impl pipeline::Normalize for BertNormalizer {
         // it cannot keep apart two marks NFD would reorder.
         let bytes = input.as_bytes();
         let mut out = String::with_capacity(input.len());
-        let mut i = 0;
+        // The unchanged prefix is copied as is, up to a plain byte, where a run can start.
+        let mut i = bytes[..unchanged]
+            .iter()
+            .rposition(|&b| self.is_plain(b))
+            .unwrap_or(0);
+        out.push_str(&input[..i]);
         while i < bytes.len() {
             let n = self.plain_len(&bytes[i..]);
             if n > 0 {
