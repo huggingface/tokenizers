@@ -7,6 +7,7 @@ use crate::utils::unicode::{MARKS_ONLY_IN_UNICODE_9, is_combining_mark};
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use unicode_categories::UnicodeCategories;
+use wide::u8x16;
 
 /// Checks whether a character is whitespace
 fn is_whitespace(c: char) -> bool {
@@ -64,19 +65,40 @@ fn clean_text_map(c: char) -> char {
     if is_whitespace(c) { ' ' } else { c }
 }
 
-/// The index of the first byte of `bytes` that `pred` holds for, or `bytes.len()`. It tests 16
-/// bytes per step, with a `fold` that has no early exit: LLVM compiles that to a few vector
-/// compares and one `pmovmskb`, where a plain `position` stays a byte-at-a-time loop.
-fn find_byte(bytes: &[u8], pred: impl Fn(u8) -> bool) -> usize {
-    let skip = bytes
-        .chunks_exact(16)
-        .take_while(|chunk| !chunk.iter().fold(false, |acc, &b| acc | pred(b)))
-        .count()
-        * 16;
-    skip + bytes[skip..]
-        .iter()
-        .position(|&b| pred(b))
-        .unwrap_or(bytes.len() - skip)
+/// The index of the first byte of `bytes` whose lane `pred` sets, or `bytes.len()`: 16 bytes per
+/// step, each a few vector compares and one `pmovmskb`, and `trailing_zeros` for the index.
+fn find_byte(bytes: &[u8], pred: impl Fn(u8x16) -> u8x16) -> usize {
+    let mask = |block: [u8; 16]| pred(u8x16::new(block)).to_bitmask();
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    for (k, &block) in blocks.iter().enumerate() {
+        let m = mask(block);
+        if m != 0 {
+            return k * 16 + m.trailing_zeros() as usize;
+        }
+    }
+    let tail_mask = match bytes.last_chunk::<16>() {
+        // The last 16 bytes, overlapping the blocks already checked: keep the tail's lanes.
+        Some(&last) => mask(last) >> (16 - tail.len()),
+        None => {
+            let mut last = [0; 16];
+            last[..tail.len()].copy_from_slice(tail);
+            mask(last) & ((1 << tail.len()) - 1)
+        }
+    };
+    match tail_mask {
+        0 => bytes.len(),
+        m => blocks.len() * 16 + m.trailing_zeros() as usize,
+    }
+}
+
+/// The lanes of `v` in `lo..lo + len`, unsigned and wrapping: one subtract, one compare.
+fn in_range(v: u8x16, lo: u8, len: u8) -> u8x16 {
+    (v - u8x16::splat(lo)).simd_lt(u8x16::splat(len))
+}
+
+/// All lanes set if `flag`, none otherwise
+fn lanes(flag: bool) -> u8x16 {
+    u8x16::splat(if flag { 0xFF } else { 0 })
 }
 
 /// Checks whether a character is chinese
@@ -154,17 +176,32 @@ impl BertNormalizer {
         }
     }
 
-    /// The length of the span at the start of `bytes` that a copy plus `make_ascii_lowercase`
-    /// normalizes: it ends at the first non-ASCII byte and, with clean-text on, at the first
-    /// control byte (removed, or mapped to a space). Either way the bytes that may stay in the span
-    /// are one contiguous range, so the test is a single unsigned compare.
-    fn ascii_span_len(&self, bytes: &[u8]) -> usize {
-        let (lo, len) = if self.clean_text {
-            (0x20, 0x7F - 0x20)
+    /// What BERT does to an ASCII byte it keeps: lowercasing sets bit 5 of `A-Z`, and clean-text
+    /// maps the kept controls (`\t\n\r`) to a space. Bytes from `0x80` up come back unchanged.
+    /// Branch-free, so a loop over it compiles to vector compares and blends.
+    fn map_ascii(&self, b: u8) -> u8 {
+        let b = b | (u8::from(self.lowercase & b.is_ascii_uppercase()) << 5);
+        if self.clean_text & (b < 0x20) {
+            b' '
         } else {
-            (0, 0x80)
-        };
-        find_byte(bytes, |b| b.wrapping_sub(lo) >= len)
+            b
+        }
+    }
+
+    /// The length of the span at the start of `bytes` that [`Self::map_ascii`] normalizes: it
+    /// ends at the first non-ASCII byte and, with clean-text on, at the first byte clean-text
+    /// removes (a control other than `\t\n\r`, or `DEL`).
+    fn ascii_span_len(&self, bytes: &[u8]) -> usize {
+        if self.clean_text {
+            // Printable ASCII, `\t\n` and `\r`.
+            find_byte(bytes, |v| {
+                !(in_range(v, 0x20, 0x7F - 0x20)
+                    | in_range(v, b'\t', 2)
+                    | v.simd_eq(u8x16::splat(b'\r')))
+            })
+        } else {
+            find_byte(bytes, |v| !in_range(v, 0, 0x80))
+        }
     }
 
     /// Where the non-ASCII run starting at `start` ends: at the next ASCII byte that is kept, so
@@ -174,7 +211,7 @@ impl BertNormalizer {
     fn non_ascii_run_end(&self, bytes: &[u8], start: usize) -> usize {
         let mut end = start;
         loop {
-            end += find_byte(&bytes[end..], |b| b.is_ascii());
+            end += find_byte(&bytes[end..], |v| in_range(v, 0, 0x80));
             if end == bytes.len()
                 || !(self.clean_text && clean_text_removes(char::from(bytes[end])))
             {
@@ -240,7 +277,7 @@ impl BertNormalizer {
 impl pipeline::Normalize for BertNormalizer {
     /// One pass over `input`, in spans. ASCII has a fixed answer for every stage -- no NFD, no
     /// marks, no CJK, lowercasing is `A-Z` only, and clean-text maps `\t\n\r` to a space and
-    /// removes the other controls -- so ASCII spans are copied and lowercased in bulk, and only
+    /// removes the other controls -- so ASCII spans are copied and mapped in bulk, and only
     /// non-ASCII runs go through ICU and the Unicode tables. Spans that come out unchanged are not
     /// copied until something changes, and an input that never changes is returned borrowed.
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
@@ -264,20 +301,25 @@ impl pipeline::Normalize for BertNormalizer {
             if span > 0 {
                 let end = i + span;
                 let span = &bytes[i..end];
-                if self.lowercase && find_byte(span, |b| b.is_ascii_uppercase()) < span.len() {
+                // In a span, the only bytes `map_ascii` changes are `A-Z` and `\t\n\r`.
+                let (upper, controls) = (lanes(self.lowercase), lanes(self.clean_text));
+                let first_change = i + find_byte(span, |v| {
+                    (in_range(v, b'A', 26) & upper) | (in_range(v, 0, 0x20) & controls)
+                });
+                if first_change < end {
                     flush(&mut out, done, end);
-                    let start = out.len() - (end - done);
-                    out[start..].make_ascii_lowercase();
+                    let start = out.len() - (end - first_change);
+                    // SAFETY: `map_ascii` only rewrites ASCII bytes, and only to ASCII bytes, so
+                    // `out` stays UTF-8.
+                    for b in unsafe { &mut out.as_mut_vec()[start..] } {
+                        *b = self.map_ascii(*b);
+                    }
                     done = end;
                 }
                 i = end;
             } else if bytes[i].is_ascii() {
-                // A control byte, with clean-text on: `\t\n\r` map to a space, the rest go.
+                // A byte clean-text removes.
                 flush(&mut out, done, i);
-                let c = char::from(bytes[i]);
-                if !clean_text_removes(c) {
-                    out.push(clean_text_map(c));
-                }
                 i += 1;
                 done = i;
             } else {
