@@ -445,3 +445,69 @@ fn a_conditional_fold_never_steals_from_ascii() {
         }
     }
 }
+
+#[test]
+fn dense_and_indexed_runs_obey_the_same_crossing_ranks() {
+    // The additional characters in the second vocabulary change routing
+    // without changing the relative order of any rule used by the inputs.
+    for (end, dense) in [(0x5010, false), (0x5200, true)] {
+        let (mut vocab, mut merges) = dense_alphabet(end);
+        let token = |s: &str| {
+            s.bytes()
+                .map(|b| BYTES_CHAR_LOOKUP[b as usize])
+                .collect::<String>()
+        };
+        // Greedy 倀倁 | 倂倃 loses to 倀 | 倁倂倃. Also force an overlap
+        // where forming a pair enables a higher-priority rule.
+        for (x, y) in [
+            ("倂", "倃"),
+            ("倁", "倂倃"),
+            ("倀", "倁"),
+            ("倀倀", "倀"),
+            ("倀", "倀"),
+        ] {
+            let (a, b) = (token(x), token(y));
+            vocab.insert(format!("{a}{b}"), vocab.len() as u32);
+            merges.push((a, b));
+        }
+        let model = BPE::from_config(BpeConfig {
+            vocab,
+            merges,
+            byte_level: true,
+            cache_capacity: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let trie = model.trie.as_ref().unwrap();
+        assert_eq!(trie.dense[0xe5], dense);
+        assert!(model.tables.any_unsafe);
+        let mut ids = Vec::new();
+        let mut expected = Vec::new();
+        let mut queue = Default::default();
+        let word = "倀倁倂倃";
+        let accepted = trie.try_merge(&model.tables, word.as_bytes(), &mut ids);
+        assert_eq!(accepted, !dense);
+        merge(&model.tables, word.as_bytes(), &mut expected);
+        if accepted {
+            assert_eq!(ids, expected);
+        }
+        let mut check = |text: &str| {
+            model.merge_word(text, &mut ids, &mut queue);
+            merge(&model.tables, text.as_bytes(), &mut expected);
+            assert_eq!(ids, expected, "{text}");
+        };
+        for mut bits in 0..4096 {
+            let text: String = (0..6)
+                .map(|_| {
+                    let c = ['倀', '倁', '倂', '倃'][bits & 3];
+                    bits >>= 2;
+                    c
+                })
+                .collect();
+            check(&text);
+        }
+        check(&word.repeat(64));
+        check(&"倀".repeat(129));
+        check(&format!("é🙂{}ab倀", word.repeat(20)));
+    }
+}
