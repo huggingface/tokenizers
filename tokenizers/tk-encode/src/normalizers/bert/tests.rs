@@ -179,10 +179,21 @@ fn tables_match_definitions() {
         );
         if c.len_utf8() == 2 {
             let kept = in_ranges(&predicates::KEPT_2BYTE, c);
-            let kept_len = scan::leading_kept_len(bytes, |_| false);
-            assert!((kept_len == 2) == kept, "{c:?}");
-            if kept {
+            let cap = in_ranges(&predicates::CAPS_2BYTE, c);
+            let kept_len = scan::leading_kept_len::<false>(bytes, |_| false).0;
+            let bulk_len = scan::leading_kept_len::<true>(bytes, |_| false).0;
+            assert!(
+                (kept_len == 2) == kept && (bulk_len == 2) == kept | cap,
+                "{c:?}"
+            );
+            if kept | cap {
                 assert!(ccc.get_u8(c) == 0 && unchanged, "{c:?}");
+                assert!(predicates::is_cap_in_bulk(at(0), at(1)) == cap, "{c:?}");
+                let lower = char::from_u32(c as u32 + 0x20 * u32::from(cap)).unwrap();
+                let mut pushed = bytes.to_vec();
+                caps::lowercase_caps(bytes, &mut pushed);
+                assert!(pushed == lower.to_string().as_bytes(), "{c:?}");
+                assert!(c.to_lowercase().eq([lower]), "{c:?}");
             }
         }
         let cjk = c.len_utf8() == 3 && in_ranges(&predicates::CJK_3BYTE, c);
