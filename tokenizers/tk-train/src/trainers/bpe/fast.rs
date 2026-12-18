@@ -21,7 +21,7 @@ type Occ = SmallVec<[u32; 4]>;
 use compact_str::CompactString;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use tk_encode::parallelism::*;
+use rayon::prelude::*;
 
 const SEP: u32 = u32::MAX; // between words
 const DEAD: u32 = u32::MAX - 1; // inner slot of a merged token
@@ -196,11 +196,11 @@ pub(super) fn train(
     vocab_size: usize,
     min_frequency: u64,
 ) -> Vec<(Pair, u32)> {
-    let threads = current_num_threads().max(1);
+    let threads = rayon::current_num_threads().max(1);
     let group = words.len().div_ceil(threads * 4).max(1);
     // the alphabet
     let mut alphabet: Vec<char> = words
-        .maybe_par_chunks(group)
+        .par_chunks(group)
         .map(|ws| {
             ws.iter()
                 .flat_map(|(w, _)| w.chars())
@@ -251,7 +251,7 @@ pub(super) fn train(
     words.sort_unstable_by_key(|(_, n)| Reverse(*n));
     let groups: Vec<&[(&str, u64)]> = words.chunks(group).collect();
     let sizes: Vec<usize> = groups
-        .maybe_par_iter()
+        .par_iter()
         .map(|g| g.iter().map(|(w, _)| w.chars().count() + 1).sum())
         .collect();
     let mut tok = vec![SEP; 1 + sizes.iter().sum::<usize>()];
@@ -262,7 +262,7 @@ pub(super) fn train(
         parts.push((*g, head));
         rest = tail;
     }
-    parts.into_maybe_par_iter().for_each(|(g, out)| {
+    parts.into_par_iter().for_each(|(g, out)| {
         let mut j = 0;
         for (w, _) in g {
             for c in w.chars() {
@@ -327,7 +327,7 @@ pub(super) fn train(
             .into_iter()
             .zip(pool.iter_mut())
             .collect::<Vec<_>>()
-            .into_maybe_par_iter()
+            .into_par_iter()
             .for_each(|((base, tok), c)| {
                 for p in 1..tok.len().saturating_sub(1) {
                     let (l, r) = (tok[p], tok[p + 1]);
@@ -433,7 +433,7 @@ pub(super) fn train(
                 .into_iter()
                 .zip(pool.iter_mut())
                 .collect::<Vec<_>>()
-                .into_maybe_par_iter()
+                .into_par_iter()
                 .for_each(task);
             &pool[..]
         } else {
@@ -463,7 +463,7 @@ fn commit(pairs: &mut [Shard], parts: &[Collect], rule: u32, queue: &mut Queue) 
         .iter_mut()
         .enumerate()
         .collect::<Vec<_>>()
-        .into_maybe_par_iter()
+        .into_par_iter()
         .map(|(s, sh)| {
             let mut grown = Vec::new();
             sh.take(s, parts, rule, &mut grown);
