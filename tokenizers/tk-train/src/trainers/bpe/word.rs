@@ -151,6 +151,15 @@ impl Word {
         changes
     }
 
+    pub(super) fn remap_ids(&mut self, start: usize, remap: &[u32]) {
+        for symbol in &mut self.symbols {
+            let id = symbol.c as usize;
+            if id >= start {
+                symbol.c = remap[id - start];
+            }
+        }
+    }
+
     pub fn get_chars(&self) -> Vec<u32> {
         self.get_chars_iter().collect()
     }
