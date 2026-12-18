@@ -1,0 +1,194 @@
+use std::borrow::Cow;
+
+use crate::{pipeline, tokenizer::Result};
+
+use icu_normalizer::DecomposingNormalizerBorrowed;
+
+use scan::leading_len;
+
+mod predicates;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+/// All four fields are required -- including `strip_accents`, which is an `Option<bool>` but has no
+/// `#[serde(default)]`, so a config has to spell it, if only as `null`. That is not an oversight to
+/// tidy: `null` and *absent* would mean the same thing to the type (`None`, meaning "follow
+/// `lowercase`"), but they do not mean the same thing to serde, and `tk-serialize`'s slim reader
+/// rejects the absent case with a message of its own.
+///
+/// `#[serde(tag = "type")]` on a struct of this name writes `"type":"BertNormalizer"`, which is what
+/// every real config on disk says -- while `NormalizerWrapper`'s `EnumType` spells the variant
+/// `Bert`. Both spellings load, and only because a bare `tag` attribute *ignores* the tag's value on
+/// the way in. `bert_loads_under_both_tag_spellings` is the test that stops a tidy-up from giving
+/// this a required tag and quietly breaking one of them.
+#[derive(Copy, Clone, Debug)]
+#[non_exhaustive]
+pub struct BertNormalizer {
+    /// Whether to do the bert basic cleaning:
+    ///   1. Remove any control characters
+    ///   2. Replace all sorts of whitespace by the classic one ` `
+    pub clean_text: bool,
+    /// Whether to put spaces around chinese characters so they get split
+    pub handle_chinese_chars: bool,
+    /// Whether to strip accents
+    pub strip_accents: Option<bool>,
+    /// Whether to lowercase the input
+    pub lowercase: bool,
+}
+
+impl Default for BertNormalizer {
+    fn default() -> Self {
+        Self {
+            clean_text: true,
+            handle_chinese_chars: true,
+            strip_accents: None,
+            lowercase: true,
+        }
+    }
+}
+
+impl pipeline::Normalize for BertNormalizer {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
+        let unchanged_len = leading_len(input.as_bytes(), |b| self.is_unchanged_ascii(b));
+        let (unchanged, mut rest) = input.split_at(unchanged_len);
+        // ASCII chars are NFD starters, so what follows them can be normalized on its own.
+        if rest.is_empty() || self.is_unchanged(rest) {
+            return Ok(Cow::Borrowed(input));
+        }
+
+        let mut out = String::with_capacity(input.len());
+        out.push_str(unchanged);
+        while !rest.is_empty() {
+            let ascii_len = leading_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
+            let (ascii, after_ascii) = rest.split_at(ascii_len);
+            self.push_bulk_ascii(ascii, &mut out);
+
+            let other_len = leading_len(after_ascii.as_bytes(), |b| !self.is_bulk_ascii(b));
+            let (other, after_other) = after_ascii.split_at(other_len);
+            if !other.is_empty() {
+                self.push_char_by_char(other, &mut out);
+            }
+            rest = after_other;
+        }
+        Ok(Cow::Owned(out))
+    }
+}
+
+impl BertNormalizer {
+    pub fn new(
+        clean_text: bool,
+        handle_chinese_chars: bool,
+        strip_accents: Option<bool>,
+        lowercase: bool,
+    ) -> Self {
+        Self {
+            clean_text,
+            handle_chinese_chars,
+            strip_accents,
+            lowercase,
+        }
+    }
+
+    fn strips_accents(&self) -> bool {
+        self.strip_accents.unwrap_or(self.lowercase)
+    }
+
+    fn is_unchanged(&self, text: &str) -> bool {
+        if text.chars().any(|c| self.changes(c)) {
+            return false;
+        }
+        !self.strips_accents() || DecomposingNormalizerBorrowed::new_nfd().is_normalized(text)
+    }
+
+    /// Whether normalizing changes `c` when it stands alone
+    fn changes(&self, c: char) -> bool {
+        if c.is_ascii() {
+            return !self.is_unchanged_ascii(c as u8);
+        }
+        (self.clean_text && (predicates::clean_text_removes(c) || clean_text_map(c) != c))
+            || (self.handle_chinese_chars && predicates::is_chinese_char(c))
+            || (self.strips_accents() && predicates::is_mark_nonspacing(c))
+            || (self.lowercase && predicates::lowercase_changes(c))
+    }
+
+    // The byte tests use `&`, not `&&`: without branches, the loops over them vectorize.
+
+    fn is_unchanged_ascii(&self, b: u8) -> bool {
+        let lowercased = self.lowercase & b.is_ascii_uppercase();
+        let cleaned = self.clean_text & b.is_ascii_control();
+        b.is_ascii() & !lowercased & !cleaned
+    }
+
+    /// ASCII that [`Self::normalize_ascii_byte`] handles: all of it but the controls clean-text
+    /// removes. These are NFD starters, so the text between them can be normalized piece by piece.
+    fn is_bulk_ascii(&self, b: u8) -> bool {
+        let kept_control = (b == b'\t') | (b == b'\n') | (b == b'\r');
+        let removed_control = self.clean_text & b.is_ascii_control() & !kept_control;
+        b.is_ascii() & !removed_control
+    }
+
+    fn normalize_ascii_byte(&self, b: u8) -> u8 {
+        let b = if self.lowercase {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        };
+        if self.clean_text && b < b' ' { b' ' } else { b }
+    }
+
+    fn push_bulk_ascii(&self, ascii: &str, out: &mut String) {
+        let start = out.len();
+        out.push_str(ascii);
+        // SAFETY: ASCII bytes are mapped to ASCII bytes, so `out` stays valid UTF-8.
+        let pushed = unsafe { &mut out.as_mut_vec()[start..] };
+        for b in pushed {
+            *b = self.normalize_ascii_byte(*b);
+        }
+    }
+
+    fn push_char_by_char(&self, text: &str, out: &mut String) {
+        let cleaned = text.chars().filter_map(|c| self.clean(c));
+        let padded = cleaned.flat_map(|c| self.pad_chinese(c));
+        if self.strips_accents() {
+            let nfd = DecomposingNormalizerBorrowed::new_nfd();
+            for c in nfd.normalize_iter(padded) {
+                if !predicates::is_mark_nonspacing(c) {
+                    self.push_lowercased(c, out);
+                }
+            }
+        } else {
+            for c in padded {
+                self.push_lowercased(c, out);
+            }
+        }
+    }
+
+    fn clean(&self, c: char) -> Option<char> {
+        if !self.clean_text {
+            Some(c)
+        } else if predicates::clean_text_removes(c) {
+            None
+        } else {
+            Some(clean_text_map(c))
+        }
+    }
+
+    fn pad_chinese(&self, c: char) -> impl Iterator<Item = char> {
+        let space = (self.handle_chinese_chars && predicates::is_chinese_char(c)).then_some(' ');
+        space.into_iter().chain([c]).chain(space)
+    }
+
+    fn push_lowercased(&self, c: char, out: &mut String) {
+        if self.lowercase && predicates::lowercase_changes(c) {
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// The whitespace folding BERT text cleaning applies to kept characters
+fn clean_text_map(c: char) -> char {
+    if predicates::is_whitespace(c) { ' ' } else { c }
+}
