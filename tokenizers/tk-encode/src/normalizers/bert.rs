@@ -59,24 +59,24 @@ fn lowercase_changes(c: char) -> bool {
         && !lowercases_to_self(c)
 }
 
-/// The index of the first byte matching `pred`, or `bytes.len()`. Each 16-byte chunk is tested
-/// whole, with no early exit, so that a branch-free `pred` compiles to vector compares.
-fn first_byte_matching(bytes: &[u8], pred: impl Fn(u8) -> bool) -> usize {
-    let (chunks, _) = bytes.as_chunks::<16>();
-    let mut start = 0;
-    for chunk in chunks {
-        let chunk_matches = chunk.iter().fold(false, |found, &b| found | pred(b));
-        if chunk_matches {
+/// The number of leading bytes that satisfy `pred`
+fn leading_len(bytes: &[u8], pred: impl Fn(u8) -> bool) -> usize {
+    let mut len = 0;
+    // A whole chunk is tested without stopping early, so this compiles to vector compares.
+    for chunk in bytes.as_chunks::<16>().0 {
+        let all_match = chunk.iter().fold(true, |all, &b| all & pred(b));
+        if !all_match {
             break;
         }
-        start += 16;
+        len += 16;
     }
-    for (i, &b) in bytes[start..].iter().enumerate() {
-        if pred(b) {
-            return start + i;
+    for &b in &bytes[len..] {
+        if !pred(b) {
+            break;
         }
+        len += 1;
     }
-    bytes.len()
+    len
 }
 
 /// The whitespace folding BERT text cleaning applies to kept characters
@@ -163,6 +163,13 @@ impl BertNormalizer {
         self.strip_accents.unwrap_or(self.lowercase)
     }
 
+    fn is_unchanged(&self, text: &str) -> bool {
+        if text.chars().any(|c| self.changes(c)) {
+            return false;
+        }
+        !self.strips_accents() || DecomposingNormalizerBorrowed::new_nfd().is_normalized(text)
+    }
+
     /// Whether normalizing changes `c` when it stands alone
     fn changes(&self, c: char) -> bool {
         if c.is_ascii() {
@@ -174,27 +181,7 @@ impl BertNormalizer {
             || (self.lowercase && lowercase_changes(c))
     }
 
-    /// The length of the longest prefix of `s` that normalizing leaves as it is
-    fn unchanged_prefix_len(&self, s: &str) -> usize {
-        let ascii_len = first_byte_matching(s.as_bytes(), |b| !self.is_unchanged_ascii(b));
-        let mut len = s.len();
-        for (i, c) in s[ascii_len..].char_indices() {
-            if self.changes(c) {
-                len = ascii_len + i;
-                break;
-            }
-        }
-        if !self.strips_accents() || len == ascii_len {
-            return len;
-        }
-        // Chars that are unchanged one by one can still be out of NFD order. ASCII chars are NFD
-        // starters, so the check can begin after the leading ASCII.
-        let nfd = DecomposingNormalizerBorrowed::new_nfd();
-        ascii_len + nfd.split_normalized(&s[ascii_len..len]).0.len()
-    }
-
-    // The three byte tests below use `&` and `|`, not `&&` and `||`: without branches, the loops
-    // over them compile to vector instructions.
+    // The byte tests use `&`, not `&&`: without branches, the loops over them vectorize.
 
     fn is_unchanged_ascii(&self, b: u8) -> bool {
         let lowercased = self.lowercase & b.is_ascii_uppercase();
@@ -203,8 +190,7 @@ impl BertNormalizer {
     }
 
     /// ASCII that [`Self::normalize_ascii_byte`] handles: all of it but the controls clean-text
-    /// removes. These bytes are NFD starters, so the char-by-char runs between them can be
-    /// normalized one at a time.
+    /// removes. These are NFD starters, so the text between them can be normalized piece by piece.
     fn is_bulk_ascii(&self, b: u8) -> bool {
         let kept_control = (b == b'\t') | (b == b'\n') | (b == b'\r');
         let removed_control = self.clean_text & b.is_ascii_control() & !kept_control;
@@ -212,10 +198,12 @@ impl BertNormalizer {
     }
 
     fn normalize_ascii_byte(&self, b: u8) -> u8 {
-        let lowercase_bit = u8::from(self.lowercase & b.is_ascii_uppercase()) << 5;
-        let b = b | lowercase_bit;
-        let whitespace = self.clean_text & (b < b' ');
-        if whitespace { b' ' } else { b }
+        let b = if self.lowercase {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        };
+        if self.clean_text && b < b' ' { b' ' } else { b }
     }
 
     fn push_bulk_ascii(&self, ascii: &str, out: &mut String) {
@@ -228,25 +216,20 @@ impl BertNormalizer {
         }
     }
 
-    fn push_char_by_char(&self, run: &str, out: &mut String) {
-        let cleaned = run.chars().filter_map(|c| self.clean(c));
-        let padded = cleaned.flat_map(|c| self.pad_chinese(c)).flatten();
-        let strip_accents = self.strips_accents();
-        let push = |c: char| {
-            if strip_accents && is_mark_nonspacing(c) {
-                return;
-            }
-            if self.lowercase && lowercase_changes(c) {
-                out.extend(c.to_lowercase());
-            } else {
-                out.push(c);
-            }
-        };
-        if strip_accents {
+    fn push_char_by_char(&self, text: &str, out: &mut String) {
+        let cleaned = text.chars().filter_map(|c| self.clean(c));
+        let padded = cleaned.flat_map(|c| self.pad_chinese(c));
+        if self.strips_accents() {
             let nfd = DecomposingNormalizerBorrowed::new_nfd();
-            nfd.normalize_iter(padded).for_each(push);
+            for c in nfd.normalize_iter(padded) {
+                if !is_mark_nonspacing(c) {
+                    self.push_lowercased(c, out);
+                }
+            }
         } else {
-            padded.for_each(push);
+            for c in padded {
+                self.push_lowercased(c, out);
+            }
         }
     }
 
@@ -260,42 +243,42 @@ impl BertNormalizer {
         }
     }
 
-    fn pad_chinese(&self, c: char) -> [Option<char>; 3] {
-        if self.handle_chinese_chars && is_chinese_char(c) {
-            [Some(' '), Some(c), Some(' ')]
+    fn pad_chinese(&self, c: char) -> impl Iterator<Item = char> {
+        let space = (self.handle_chinese_chars && is_chinese_char(c)).then_some(' ');
+        space.into_iter().chain([c]).chain(space)
+    }
+
+    fn push_lowercased(&self, c: char, out: &mut String) {
+        if self.lowercase && lowercase_changes(c) {
+            out.extend(c.to_lowercase());
         } else {
-            [Some(c), None, None]
+            out.push(c);
         }
     }
 }
 
 impl pipeline::Normalize for BertNormalizer {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        let unchanged_len = self.unchanged_prefix_len(input);
-        if unchanged_len == input.len() {
+        let unchanged_len = leading_len(input.as_bytes(), |b| self.is_unchanged_ascii(b));
+        let (unchanged, mut rest) = input.split_at(unchanged_len);
+        // ASCII chars are NFD starters, so what follows them can be normalized on its own.
+        if rest.is_empty() || self.is_unchanged(rest) {
             return Ok(Cow::Borrowed(input));
         }
 
-        let bytes = input.as_bytes();
         let mut out = String::with_capacity(input.len());
-        // Char-by-char runs must start at a bulk ASCII byte, so the copied prefix stops at one.
-        let mut start = bytes[..unchanged_len]
-            .iter()
-            .rposition(|&b| self.is_bulk_ascii(b))
-            .unwrap_or(0);
-        out.push_str(&input[..start]);
+        out.push_str(unchanged);
+        while !rest.is_empty() {
+            let ascii_len = leading_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
+            let (ascii, after_ascii) = rest.split_at(ascii_len);
+            self.push_bulk_ascii(ascii, &mut out);
 
-        while start < input.len() {
-            let rest = &bytes[start..];
-            let ascii_len = first_byte_matching(rest, |b| !self.is_bulk_ascii(b));
-            if ascii_len > 0 {
-                self.push_bulk_ascii(&input[start..start + ascii_len], &mut out);
-                start += ascii_len;
-            } else {
-                let run_len = first_byte_matching(rest, |b| self.is_bulk_ascii(b));
-                self.push_char_by_char(&input[start..start + run_len], &mut out);
-                start += run_len;
+            let other_len = leading_len(after_ascii.as_bytes(), |b| !self.is_bulk_ascii(b));
+            let (other, after_other) = after_ascii.split_at(other_len);
+            if !other.is_empty() {
+                self.push_char_by_char(other, &mut out);
             }
+            rest = after_other;
         }
         Ok(Cow::Owned(out))
     }
@@ -387,24 +370,12 @@ mod tests {
         }
     }
 
-    /// `unchanged_prefix_len` against a plain char-by-char scan, on random strings with long
-    /// ASCII stretches, controls, marks, decomposable chars and CJK
+    /// The fast paths of `normalize` against the char-by-char chain over the whole input, on
+    /// random strings with long ASCII stretches, controls, marks, decomposable chars and CJK
     #[test]
-    fn unchanged_prefix_len_matches_char_scan() {
-        fn char_scan(n: &BertNormalizer, s: &str) -> usize {
-            let len = s
-                .char_indices()
-                .find(|&(_, c)| n.changes(c))
-                .map_or(s.len(), |(i, _)| i);
-            let s = &s[..len];
-            if !n.strips_accents() || s.is_ascii() {
-                return len;
-            }
-            DecomposingNormalizerBorrowed::new_nfd()
-                .split_normalized(s)
-                .0
-                .len()
-        }
+    fn normalize_matches_char_by_char() {
+        use crate::pipeline::Normalize as _;
+
         let pool: Vec<char> = "abcxyz019 .,!ABZ\t\n\r\x07\x7f\u{0}\u{e9}\u{301}\u{308}\u{327}\u{3b1}\u{3b2}\u{1D165}\u{1D16D}\u{4e2d}\u{fffd}\u{200b}\u{c5}\u{212b}\u{3072}"
             .chars()
             .collect();
@@ -427,7 +398,15 @@ mod tests {
                 }
             }
             for n in &normalizers {
-                assert_eq!(n.unchanged_prefix_len(&s), char_scan(n, &s), "{s:?} {n:?}");
+                let mut expected = String::new();
+                n.push_char_by_char(&s, &mut expected);
+                let normalized = n.normalize(&s).unwrap();
+                assert_eq!(normalized, expected, "{s:?} {n:?}");
+                assert_eq!(
+                    matches!(normalized, Cow::Borrowed(_)),
+                    expected == s,
+                    "{s:?} {n:?}"
+                );
             }
         }
     }
