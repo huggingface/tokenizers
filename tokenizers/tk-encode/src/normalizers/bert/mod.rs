@@ -4,7 +4,7 @@ use crate::{pipeline, tokenizer::Result};
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
-use scan::leading_len;
+use scan::{leading_kept_len, leading_other_len};
 
 mod predicates;
 mod scan;
@@ -50,9 +50,9 @@ impl Default for BertNormalizer {
 
 impl pipeline::Normalize for BertNormalizer {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        let unchanged_len = leading_len(input.as_bytes(), |b| self.is_unchanged_ascii(b));
+        let unchanged_len = leading_kept_len(input.as_bytes(), |b| self.is_unchanged_ascii(b));
         let (unchanged, mut rest) = input.split_at(unchanged_len);
-        // ASCII chars are NFD starters, so what follows them can be normalized on its own.
+        // The kept chars are NFD starters, so what follows them can be normalized on its own.
         if rest.is_empty() || self.is_unchanged(rest) {
             return Ok(Cow::Borrowed(input));
         }
@@ -60,12 +60,12 @@ impl pipeline::Normalize for BertNormalizer {
         let mut out = String::with_capacity(input.len());
         out.push_str(unchanged);
         while !rest.is_empty() {
-            let ascii_len = leading_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
-            let (ascii, after_ascii) = rest.split_at(ascii_len);
-            self.push_bulk_ascii(ascii, &mut out);
-
-            let other_len = leading_len(after_ascii.as_bytes(), |b| !self.is_bulk_ascii(b));
-            let (other, after_other) = after_ascii.split_at(other_len);
+            let bulk_len = leading_kept_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
+            let (bulk, after_bulk) = rest.split_at(bulk_len);
+            self.push_bulk(bulk, &mut out);
+            rest = after_bulk;
+            let other_len = leading_other_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
+            let (other, after_other) = rest.split_at(other_len);
             if !other.is_empty() {
                 self.push_char_by_char(other, &mut out);
             }
@@ -112,7 +112,9 @@ impl BertNormalizer {
             || (self.lowercase && predicates::lowercase_changes(c))
     }
 
-    // The byte tests use `&`, not `&&`: without branches, the loops over them vectorize.
+    // The byte tests use `&`, not `&&`. LLVM removes the branches of either, but `&&` leaves a
+    // `select` per test that later passes reshape lane by lane, and the SLP vectorizer then
+    // splits `leading_kept_len`'s 16-byte chunk into scalar, 8- and 4-wide pieces: about 3x slower.
 
     fn is_unchanged_ascii(&self, b: u8) -> bool {
         let lowercased = self.lowercase & b.is_ascii_uppercase();
@@ -120,14 +122,15 @@ impl BertNormalizer {
         b.is_ascii() & !lowercased & !cleaned
     }
 
-    /// ASCII that [`Self::normalize_ascii_byte`] handles: all of it but the controls clean-text
-    /// removes. These are NFD starters, so the text between them can be normalized piece by piece.
+    /// ASCII but the controls clean-text removes: NFD starters, so the text between them can be
+    /// normalized piece by piece.
     fn is_bulk_ascii(&self, b: u8) -> bool {
         let kept_control = (b == b'\t') | (b == b'\n') | (b == b'\r');
         let removed_control = self.clean_text & b.is_ascii_control() & !kept_control;
         b.is_ascii() & !removed_control
     }
 
+    /// Maps ASCII and leaves every byte from `0x80` as it is.
     fn normalize_ascii_byte(&self, b: u8) -> u8 {
         let b = if self.lowercase {
             b.to_ascii_lowercase()
@@ -137,10 +140,12 @@ impl BertNormalizer {
         if self.clean_text && b < b' ' { b' ' } else { b }
     }
 
-    fn push_bulk_ascii(&self, ascii: &str, out: &mut String) {
+    /// Pushes bulk ASCII mapped byte by byte, and kept 2-byte chars as they are
+    fn push_bulk(&self, bulk: &str, out: &mut String) {
         let start = out.len();
-        out.push_str(ascii);
-        // SAFETY: ASCII bytes are mapped to ASCII bytes, so `out` stays valid UTF-8.
+        out.push_str(bulk);
+        // SAFETY: ASCII bytes are mapped to ASCII bytes and the others are left as they are, so
+        // `out` stays valid UTF-8.
         let pushed = unsafe { &mut out.as_mut_vec()[start..] };
         for b in pushed {
             *b = self.normalize_ascii_byte(*b);
