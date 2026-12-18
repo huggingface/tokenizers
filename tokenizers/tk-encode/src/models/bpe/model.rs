@@ -213,6 +213,16 @@ impl BPE {
         {
             return;
         }
+        // Building a trie already established a complete undecorated
+        // byte alphabet. Short ASCII cache misses can reuse pair costs.
+        #[cfg(feature = "speculative-bpe")]
+        if bytes.len() <= super::speculative::ascii::LIMIT
+            && self.trie.is_some()
+            && bytes.is_ascii()
+        {
+            super::speculative::ascii::merge(&self.tables, bytes, symbols);
+            return;
+        }
         if sequence.len() > gate as usize {
             // conversion writes the entries and cold keys directly: no intermediate symbol array
             self.convert_queue(sequence, symbols, queue_scratch);

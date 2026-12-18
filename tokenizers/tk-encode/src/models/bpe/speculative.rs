@@ -2,6 +2,7 @@
 //! (microsoft/onnxruntime-extensions bdf31e3, MIT). Certify greedy boundaries
 //! from precomputed merge schedules. Try one local repair per conflict,
 //! falling back to the ordinary BPE engine if either new boundary fails.
+pub(super) mod ascii;
 mod boundary;
 use super::BPE;
 use super::tables::{BpeTables, NO_SYMBOL};

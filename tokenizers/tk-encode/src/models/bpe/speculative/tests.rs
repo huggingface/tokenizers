@@ -511,3 +511,58 @@ fn dense_and_indexed_runs_obey_the_same_crossing_ranks() {
         check(&format!("é🙂{}ab倀", word.repeat(20)));
     }
 }
+
+#[test]
+fn ascii_misses_match_ranked_bpe_across_the_short_word_limit() {
+    let model = adversarial();
+    // Reorder a producer after a consumer. Creating "aa" now enables
+    // "aa" + "a" at a better rank than another instance of "a" + "a".
+    let mut config = model.to_config().unwrap();
+    let pair = config
+        .merges
+        .iter()
+        .position(|(a, b)| a == "a" && b == "a")
+        .unwrap();
+    let triple = config
+        .merges
+        .iter()
+        .position(|(a, b)| a == "aa" && b == "a")
+        .unwrap();
+    config.merges.swap(pair, triple);
+    let model = BPE::from_config(config).unwrap();
+    assert!(model.trie.is_some());
+    assert!(model.tables.any_unsafe);
+    let (mut actual, mut expected, mut queue) = (Vec::new(), Vec::new(), Default::default());
+    let mut check = |text: &str| {
+        model.merge_word(text, &mut actual, &mut queue);
+        merge(&model.tables, text.as_bytes(), &mut expected);
+        assert_eq!(actual, expected, "{text:?}");
+    };
+    for n in 1..=34 {
+        check(&"a".repeat(n));
+        check(&format!("{}ab", "z".repeat(n)));
+        check(&format!("{}a", "x".repeat(n)));
+        check(&format!("{}bc", "a".repeat(n)));
+    }
+    for mut value in 0..5usize.pow(6) {
+        let text: String = (0..6)
+            .map(|_| {
+                let c = b"abcdx"[value % 5] as char;
+                value /= 5;
+                c
+            })
+            .collect();
+        check(&text);
+    }
+    for word in [
+        "\0",
+        "\t \r\n",
+        "  aa+a^2",
+        "aé",
+        "中文abcd",
+        "0123{}",
+        "x\\frac{a}{b}",
+    ] {
+        check(word);
+    }
+}
