@@ -59,6 +59,22 @@ fn lowercase_changes(c: char) -> bool {
         && !lowercases_to_self(c)
 }
 
+/// The index of the first byte of `bytes` that satisfies `pred`, or `bytes.len()`. Whole 16-byte
+/// chunks are tested first, each folded with no early exit, which compiles to vector compares
+/// and a movemask when `pred` is branch-free.
+fn find(bytes: &[u8], pred: impl Fn(u8) -> bool) -> usize {
+    let hit = |chunk: &[u8; 16]| chunk.iter().fold(false, |acc, &b| acc | pred(b));
+    let skip = bytes
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .take_while(|c| !hit(c))
+        .count()
+        * 16;
+    let rest = &bytes[skip..];
+    skip + rest.iter().position(|&b| pred(b)).unwrap_or(rest.len())
+}
+
 /// The whitespace folding BERT text cleaning applies to kept characters
 fn clean_text_map(c: char) -> char {
     if is_whitespace(c) { ' ' } else { c }
@@ -186,25 +202,6 @@ impl BertNormalizer {
         }
     }
 
-    /// The length of the plain prefix of `bytes`: whole 16-byte chunks first, each folded with no
-    /// early exit, which compiles to a few vector compares; then the bytes of the last chunk.
-    fn plain_len(&self, bytes: &[u8]) -> usize {
-        let plain = |chunk: &[u8; 16]| chunk.iter().fold(true, |acc, &b| acc & self.is_plain(b));
-        let whole = bytes
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .take_while(|c| plain(c))
-            .count()
-            * 16;
-        let rest = &bytes[whole..];
-        whole
-            + rest
-                .iter()
-                .position(|&b| !self.is_plain(b))
-                .unwrap_or(rest.len())
-    }
-
     /// Appends the normalized `run` to `out`, char by char
     fn push_run(&self, run: &str, strip_accents: bool, out: &mut String) {
         let cleaned = run
@@ -267,7 +264,7 @@ impl pipeline::Normalize for BertNormalizer {
             .unwrap_or(0);
         out.push_str(&input[..i]);
         while i < bytes.len() {
-            let n = self.plain_len(&bytes[i..]);
+            let n = find(&bytes[i..], |b| !self.is_plain(b));
             if n > 0 {
                 let start = out.len();
                 out.push_str(&input[i..i + n]);
@@ -277,8 +274,7 @@ impl pipeline::Normalize for BertNormalizer {
                 }
                 i += n;
             } else {
-                let n = bytes[i..].iter().position(|&b| self.is_plain(b));
-                let end = n.map_or(bytes.len(), |n| i + n);
+                let end = i + find(&bytes[i..], |b| self.is_plain(b));
                 self.push_run(&input[i..end], strip_accents, &mut out);
                 i = end;
             }
