@@ -208,6 +208,45 @@ fn truncate_tokens(tokens: &mut Vec<Token>, keep: usize, direction: TruncationDi
     }
 }
 
+/// Truncates `tokens[seq_start..]` in place, matching [`truncate_pair`] with `maybe_s2 = None`
+/// while leaving `tokens[..seq_start]` intact.
+pub(crate) fn truncate_single_in_place(
+    tokens: &mut Vec<Token>,
+    seq_start: usize,
+    truncation: Option<&TruncationParams>,
+    num_added_special_tokens: usize,
+) -> Result<()> {
+    let Some(truncation) = truncation else {
+        return Ok(());
+    };
+    let seq_len = tokens.len() - seq_start;
+    let truncate_to_length = truncation
+        .max_length
+        .saturating_sub(num_added_special_tokens);
+
+    if truncate_to_length == 0 {
+        warn!(
+            "Truncation max_length is too short to include the tokens: `max_length` is {}, the post-processor adds {num_added_special_tokens} special tokens. Returning an empty sequence",
+            truncation.max_length
+        );
+        tokens.truncate(seq_start);
+    } else if seq_len > truncate_to_length {
+        match truncation.strategy {
+            TruncationStrategy::LongestFirst | TruncationStrategy::OnlyFirst => {
+                if truncation.direction == TruncationDirection::Left {
+                    tokens.drain(seq_start..tokens.len() - truncate_to_length);
+                } else {
+                    tokens.truncate(seq_start + truncate_to_length);
+                }
+            }
+            TruncationStrategy::OnlySecond => {
+                return Err(Box::new(TruncationError::SecondSequenceNotProvided));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
