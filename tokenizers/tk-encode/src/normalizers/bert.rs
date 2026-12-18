@@ -170,18 +170,32 @@ impl BertNormalizer {
 
     /// The length of the longest prefix of `s` that normalizing leaves as it is
     fn unchanged_len(&self, s: &str, strip_accents: bool) -> usize {
-        let len = s
-            .char_indices()
-            .find(|&(_, c)| self.changes(c, strip_accents))
-            .map_or(s.len(), |(i, _)| i);
-        let s = &s[..len];
-        if !strip_accents || s.is_ascii() {
+        // Leading ASCII that no stage changes is skipped 16 bytes at a time. It ends at a char
+        // boundary, since every byte before it is ASCII.
+        let ascii = find(s.as_bytes(), |b| !self.ascii_unchanged(b));
+        let len = ascii
+            + s[ascii..]
+                .char_indices()
+                .find(|&(_, c)| self.changes(c, strip_accents))
+                .map_or(s.len() - ascii, |(i, _)| i);
+        if !strip_accents || len == ascii {
             return len;
         }
-        DecomposingNormalizerBorrowed::new_nfd()
-            .split_normalized(s)
-            .0
-            .len()
+        // ASCII is in NFD and every ASCII char is a starter (ccc 0), so NFD never looks across
+        // the boundary at `ascii`: only the rest of the prefix needs checking.
+        ascii
+            + DecomposingNormalizerBorrowed::new_nfd()
+                .split_normalized(&s[ascii..len])
+                .0
+                .len()
+    }
+
+    /// Whether `b` is ASCII that normalizing leaves as it is: what [`Self::changes`] says for
+    /// ASCII, negated. Branch-free, so [`find`] vectorizes over it.
+    fn ascii_unchanged(&self, b: u8) -> bool {
+        let upper = b.wrapping_sub(b'A') < 26;
+        let control = (b < 0x20) | (b == 0x7F);
+        (b < 0x80) & !(self.lowercase & upper) & !(self.clean_text & control)
     }
 
     /// Whether [`Self::map_ascii`] normalizes `b`: ASCII, minus the controls clean-text removes
@@ -333,6 +347,79 @@ mod tests {
         ] {
             let out = pipeline::Normalize::normalize(&n, input).unwrap();
             assert!(matches!(out, Cow::Borrowed(_)), "{input:?}");
+        }
+    }
+
+    fn all_normalizers() -> Vec<(BertNormalizer, bool)> {
+        let mut v = vec![];
+        for bits in 0..16u8 {
+            for strip in [None, Some(false), Some(true)] {
+                let n = BertNormalizer::new(bits & 1 != 0, bits & 2 != 0, strip, bits & 4 != 0);
+                let strip_accents = n.strip_accents.unwrap_or(n.lowercase);
+                v.push((n, strip_accents));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn ascii_unchanged_matches_changes() {
+        for (n, strip) in all_normalizers() {
+            for b in 0..=0xFFu8 {
+                let expect = b < 0x80 && !n.changes(char::from(b), strip);
+                assert_eq!(n.ascii_unchanged(b), expect, "{b:#x}");
+            }
+        }
+    }
+
+    /// `unchanged_len` against the plain char-by-char scan it replaces, on random strings
+    /// with long ASCII stretches, controls, marks, decomposable chars and CJK.
+    #[test]
+    fn unchanged_len_matches_char_scan() {
+        fn reference(n: &BertNormalizer, s: &str, strip: bool) -> usize {
+            let len = s
+                .char_indices()
+                .find(|&(_, c)| n.changes(c, strip))
+                .map_or(s.len(), |(i, _)| i);
+            let s = &s[..len];
+            if !strip || s.is_ascii() {
+                return len;
+            }
+            DecomposingNormalizerBorrowed::new_nfd()
+                .split_normalized(s)
+                .0
+                .len()
+        }
+        let pool: Vec<char> = "abcxyz019 .,!ABZ\t\n\r\x07\x7f\u{0}\u{e9}\u{301}\u{308}\u{327}\u{3b1}\u{3b2}\u{1D165}\u{1D16D}\u{4e2d}\u{fffd}\u{200b}\u{c5}\u{212b}\u{3072}"
+            .chars()
+            .collect();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let normalizers = all_normalizers();
+        for _ in 0..20_000 {
+            let mut s = String::new();
+            let parts = next() % 4;
+            for _ in 0..=parts {
+                // A run of lowercase ASCII, long enough to cross 16-byte chunks
+                for _ in 0..next() % 40 {
+                    s.push(char::from(b'a' + (next() % 26) as u8));
+                }
+                for _ in 0..next() % 4 {
+                    s.push(pool[(next() % pool.len() as u64) as usize]);
+                }
+            }
+            for (n, strip) in &normalizers {
+                assert_eq!(
+                    n.unchanged_len(&s, *strip),
+                    reference(n, &s, *strip),
+                    "{s:?} {n:?}"
+                );
+            }
         }
     }
 
