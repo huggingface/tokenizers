@@ -1,8 +1,12 @@
 [package]
-authors = ["Nicolas Patry <nicolas@huggingface.co>"]
+authors = [
+  "Arthur Zucker <arthur@huggingface.co>",
+  "Luc Georges <luc@huggingface.co>",
+  "Simon Brandeis <simon@huggingface.co>",
+]
 edition = "2024"
-name    = "node"
-version = "1.0.0-dev.2"
+name = "node"
+version = "1.0.1-dev.0"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -14,6 +18,7 @@ napi        = "3"
 napi-derive = "3"
 # No `serialize`: nothing here writes a config back out.
 tokenizers = { path = "../../tokenizers", default-features = false, features = [
+  "convert",
   "parallelism",
   "normalizers",
   "bpe",

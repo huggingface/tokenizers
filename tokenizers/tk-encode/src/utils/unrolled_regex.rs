@@ -4,7 +4,7 @@
 
 // The canonical regexes are the recognition keys; the single source of truth is `bitcannon::regexes`.
 use bitcannon::Span;
-use bitcannon::regexes::{GPT2, KIMI_K2, O200K, TEKKEN};
+use bitcannon::regexes::{GPT2, KIMI_K2, O200K, QWEN35, TEKKEN};
 // cl100k is recognized structurally (see `cl100k_digit_cap`), so the exact pattern is only a test key.
 #[cfg(test)]
 use bitcannon::regexes::CL100K;
@@ -13,12 +13,14 @@ use bitcannon::regexes::CL100K;
 /// `Isolated` split byte-for-byte. One variant per distinct regex; models sharing a regex share a
 /// variant (o200k covers Llama-4, gpt-oss and MiniMax-M2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Grammar {
+pub(crate) enum Grammar {
     /// GPT-2 / ByteLevel.
     Gpt2,
     /// cl100k family. `digit_cap` is rule 3's `\p{N}{1,cap}` bound: 3 = cl100k / Llama-3 / GLM-4.6,
     /// 1 = Qwen (`\p{N}`), `usize::MAX` = an unbounded `\p{N}+`.
     Cl100k { digit_cap: usize },
+    /// Qwen3.5 and Qwen3.8 include marks in letter runs.
+    Qwen35,
     /// o200k / GPT-4o — and byte-for-byte the regex Llama-4, gpt-oss and MiniMax-M2 ship.
     O200k,
     /// Mistral tekken: o200k with no contraction suffix and one token per digit.
@@ -46,6 +48,7 @@ impl Grammar {
                 bitcannon::bitcannon_qwen(text, tags, starts, flag, out)
             }
             Grammar::Cl100k { .. } => bitcannon::bitcannon_cl100k(text, tags, starts, flag, out),
+            Grammar::Qwen35 => bitcannon::bitcannon_qwen35(text, tags, starts, out),
             Grammar::O200k => bitcannon::bitcannon_o200k(text, tags, starts, flag, later, out),
             Grammar::Tekken => bitcannon::bitcannon_tekken(text, tags, starts, flag, later, out),
             Grammar::Kimi => bitcannon::bitcannon_kimi(text, tags, starts, flag, later, out),
@@ -73,41 +76,11 @@ fn cl100k_digit_cap(pattern: &str) -> Option<usize> {
 pub fn recognize(pattern: &str) -> Option<Grammar> {
     match pattern {
         GPT2 => Some(Grammar::Gpt2),
+        QWEN35 => Some(Grammar::Qwen35),
         O200K => Some(Grammar::O200k),
         TEKKEN => Some(Grammar::Tekken),
         KIMI_K2 => Some(Grammar::Kimi),
         _ => cl100k_digit_cap(pattern).map(|digit_cap| Grammar::Cl100k { digit_cap }),
-    }
-}
-
-/// `Pattern` that runs the native grammar on the legacy (`NormalizedString`) split path, so GPT
-/// pre-tokenizers need no system-regex backend. `Isolated` keeps every span and these grammars
-/// cover the input contiguously, so this is byte-for-byte the original regex `Isolated` split.
-pub struct GrammarPattern(pub Grammar);
-
-impl crate::tokenizer::pattern::Pattern for GrammarPattern {
-    fn find_matches(
-        &self,
-        inside: &str,
-    ) -> crate::tokenizer::Result<Vec<(crate::tokenizer::Offsets, bool)>> {
-        if inside.is_empty() {
-            return Ok(vec![((0, 0), false)]);
-        }
-        let bytes = inside.as_bytes();
-        let n = bytes.len();
-        let mut tags = vec![0u8; n];
-        bitcannon::classify::classify(bytes, &mut tags);
-        let words = n.div_ceil(64) + 1;
-        let (mut starts, mut flag) = (vec![0u64; words], vec![0u64; words]);
-        let mut later = vec![0u64; 2 * words];
-        let mut spans = vec![Span::default(); n + 1];
-        let k = self
-            .0
-            .split(bytes, &tags, &mut starts, &mut flag, &mut later, &mut spans);
-        Ok(spans[..k]
-            .iter()
-            .map(|sp| ((sp.start as usize, sp.end as usize), true))
-            .collect())
     }
 }
 
@@ -130,7 +103,8 @@ const DS_BIG: &str = concat!(
 /// `bitcannon::regexes` escape CR/LF instead of embedding it, so the two are **not**
 /// interchangeable and [`is_deepseek`] rejects the escaped form -- anything rebuilding these
 /// patterns must use this constant or it silently falls off the native FSM onto the regex fallback.
-pub const DEEPSEEK_PATTERNS: [&str; 3] = [DS_NUM, DS_CJK, DS_BIG];
+#[cfg(test)]
+pub(crate) const DEEPSEEK_PATTERNS: [&str; 3] = [DS_NUM, DS_CJK, DS_BIG];
 
 /// True iff three `Split` patterns are exactly deepseek's `[\p{N}{1,3}, CJK-range, big-regex]` prefix →
 /// `bitcannon::bitcannon_deepseek` reproduces the whole composed Isolated split in one pass.
@@ -166,6 +140,7 @@ mod tests {
     fn gpt_fsm_recognizes_family_and_extracts_digit_cap() {
         // Exact matches for gpt2 / o200k, structural (any digit cap) for the cl100k family.
         assert_eq!(recognize(GPT2), Some(Grammar::Gpt2));
+        assert_eq!(recognize(QWEN35), Some(Grammar::Qwen35));
         assert_eq!(recognize(O200K), Some(Grammar::O200k));
         assert_eq!(recognize(TEKKEN), Some(Grammar::Tekken));
         assert_eq!(recognize(CL100K), Some(Grammar::Cl100k { digit_cap: 3 }));

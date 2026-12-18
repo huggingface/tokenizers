@@ -7,8 +7,9 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use tk_encode::pipeline::DecodeOptions;
 use tk_encode::pipeline::EncodeOptions;
-use tk_encode::pipeline::PipelineTokenizer;
+use tk_encode::pipeline::Tokenizer;
 
 const BATCH_SIZE: usize = 1_000;
 // How many tokens to run through streaming decode pipeline
@@ -16,7 +17,7 @@ const STREAM_TOKEN_BUDGET: usize = 300_000;
 
 /// Read a real config from `../data`. They are all still version `1.0`, so run the upgrade pass
 /// first -- the reader only accepts canonical `2.0`.
-fn load(path: &str) -> PipelineTokenizer {
+fn load(path: &str) -> Tokenizer {
     let canonical = tk_convert::canonicalize_file(path).unwrap();
     tk_serialize::from_json(&canonical).unwrap()
 }
@@ -34,14 +35,14 @@ fn take_token_budget(token_sequences: &[Vec<u32>], budget: usize) -> &[Vec<u32>]
 }
 
 /// Encode `data` line by line, so the decode benches have real id sequences to chew on.
-fn encode_lines(tokenizer: &PipelineTokenizer, data: &str) -> Vec<Vec<u32>> {
+fn encode_lines(tokenizer: &Tokenizer, data: &str) -> Vec<Vec<u32>> {
     let lines: Vec<&str> = data.lines().collect();
     tokenizer
         .encode(lines.as_slice(), &EncodeOptions::no_specials())
         .wait()
         .unwrap()
         .iter()
-        .map(|encoding| encoding.ids().iter().copied().map(u32::from).collect())
+        .map(|encoding| encoding.ids().to_vec())
         .collect()
 }
 
@@ -66,9 +67,10 @@ pub fn decode(c: &mut Criterion) {
             .map(|chunk| chunk.iter().map(Vec::as_slice).collect())
             .collect();
 
+        let decode_options = DecodeOptions::keep_specials();
         let total_decoded_bytes: usize = lines
             .iter()
-            .map(|line| tokenizer.decode(line, false).unwrap().len())
+            .map(|line| tokenizer.decode(line, &decode_options).unwrap().len())
             .sum();
 
         let mut group = c.benchmark_group(name);
@@ -79,14 +81,14 @@ pub fn decode(c: &mut Criterion) {
         group.bench_function("decode", |bencher| {
             bencher.iter(|| {
                 for line in &lines {
-                    black_box(tokenizer.decode(line, false).unwrap());
+                    black_box(tokenizer.decode(line, &decode_options).unwrap());
                 }
             })
         });
         group.bench_function("decode_batch", |bencher| {
             bencher.iter(|| {
                 for batch in &batches {
-                    black_box(tokenizer.decode_batch(batch, false).unwrap());
+                    black_box(tokenizer.decode_batch(batch, &decode_options).unwrap());
                 }
             })
         });
@@ -101,9 +103,9 @@ pub fn decode(c: &mut Criterion) {
         group.bench_function("decode_stream, short lines", |bencher| {
             bencher.iter(|| {
                 for line in stream_lines {
-                    let mut stream = tokenizer.decode_stream(false);
+                    let mut stream = tokenizer.decode_stream(Vec::new(), decode_options.clone());
                     for &id in line {
-                        black_box(stream.step(id).unwrap());
+                        black_box(stream.step(&[id]).unwrap());
                     }
                 }
             })
@@ -115,9 +117,9 @@ pub fn decode(c: &mut Criterion) {
         group.bench_function("decode_stream, long lines", |bencher| {
             bencher.iter(|| {
                 for line in stream_fused {
-                    let mut stream = tokenizer.decode_stream(false);
+                    let mut stream = tokenizer.decode_stream(Vec::new(), decode_options.clone());
                     for &id in line {
-                        black_box(stream.step(id).unwrap());
+                        black_box(stream.step(&[id]).unwrap());
                     }
                 }
             })

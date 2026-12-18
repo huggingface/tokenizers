@@ -32,7 +32,7 @@ pub fn bitcannon_byte_level(
         &mut *starts,
         None,
         CODE_CONT,
-        |base, len, seed| cls(text, tags, base, len, seed),
+        |base, len, seed| cls(text, tags, base, len, seed, &super::family_gpt::LUT),
         |x, _| {
             let (cur, bk) = (&x.cur, &x.bk);
             // `\s+(?!\S)` hands the run's LAST whitespace char to whatever follows: as a ` ?`

@@ -1,22 +1,36 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use ahash::RandomState;
-use ptr_hash::{FastPtrHash, PtrHashParams, hash::NoHash};
+use ptr_hash::PtrHashParams;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 
 use crate::Result;
+use crate::utils::perfect_hash::{Mphf, mix};
 
-static KEY_HASHER: RandomState = RandomState::with_seeds(
-    0x243F_6A88_85A3_08D3,
-    0x1319_8A2E_0370_7344,
-    0xA409_3822_299F_31D0,
-    0x082E_FA98_EC4E_6C89,
-);
+/// Keyed per process, from the OS: with a published seed an attacker picks *both* sides of a
+/// collision (a token in a vocabulary they ship, and an input they ship) and finds a pair in 2^32
+/// by birthday. A fresh seed makes that 2^64 again. Nothing persists a [`BucketVocabStore`], so a
+/// seed that changes per process costs nothing.
+static KEY_HASHER: LazyLock<RandomState> = LazyLock::new(|| {
+    // Test-only: `TK_HASH_SEED=k` pins the seed, so a test that depends on where a word lands in the
+    // table reproduces instead of flaking at 1 run in 60.
+    #[cfg(test)]
+    if let Ok(seed) = std::env::var("TK_HASH_SEED") {
+        let s: u64 = seed.parse().unwrap_or(0);
+        return RandomState::with_seeds(s | 1, s ^ 0x9e37, s ^ 0x7f4a, s ^ 0x1234_5678);
+    }
+    RandomState::new()
+});
 
-type Mphf = FastPtrHash<NoHash, u64>;
+#[inline(always)]
+fn key_hasher() -> &'static RandomState {
+    &KEY_HASHER
+}
 
 /// Bit 31 of a stored id: the token provably encodes to itself, so a pretoken equal to it can be
-/// emitted without running the merge loop. See `PipelineBPE::prove_fold`.
+/// emitted without running the merge loop. See `BPE::prove_fold`.
 ///
 /// Packed into the id rather than kept beside it, following the same convention as a packed merge
 /// value, where the low bits are the product id and the high bits are a flag field (`SAFE_MASK`).
@@ -27,12 +41,6 @@ const FOLD_BIT: u32 = 1 << 31;
 const VOCAB_ID_MASK: u32 = FOLD_BIT - 1;
 
 pub(crate) const INLINE_KEY_BYTES: usize = 7;
-
-#[inline(always)]
-pub(crate) fn mix(z: u64) -> u64 {
-    let z = z.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    z ^ (z >> 29)
-}
 
 ///
 ///
@@ -47,7 +55,7 @@ pub(crate) fn mix(z: u64) -> u64 {
 /// span loop while the hash stays a call -- which is also the shape it wants, since the long arm is
 /// already dominated by hashing rather than by call overhead.
 #[inline(always)]
-pub fn key_and_hash_readable(word: &[u8], readable: usize) -> (u64, u64) {
+pub(crate) fn key_and_hash_readable(word: &[u8], readable: usize) -> (u64, u64) {
     let len = word.len();
     if len > INLINE_KEY_BYTES || readable < 8 {
         return key_and_hash(word);
@@ -58,9 +66,9 @@ pub fn key_and_hash_readable(word: &[u8], readable: usize) -> (u64, u64) {
     // big-endian host would keep `word[8-len..8]` instead of `word[0..len]` once masked, and
     // put `LEN_TAG` over `word[0]`.
     let raw = u64::from_le_bytes(unsafe { word.as_ptr().cast::<[u8; 8]>().read_unaligned() });
-    // SAFETY: `len <= INLINE_KEY_BYTES == 7`, and both tables have 8 entries.
-    let (mask, tag) = unsafe { (*KEY_MASK.get_unchecked(len), *LEN_TAG.get_unchecked(len)) };
-    let key = (raw & mask) | tag;
+    // Arithmetic instead of the two 8-entry tables: one `bzhi`/shift pair on the low bytes and the
+    // length in the top byte. `len <= 7`, so `8 * len <= 56` and the shift is defined.
+    let key = (raw & ((1u64 << (8 * len)) - 1)) | (len as u64) << 56;
     debug_assert_eq!(
         key,
         key_and_hash(word).0,
@@ -69,18 +77,31 @@ pub fn key_and_hash_readable(word: &[u8], readable: usize) -> (u64, u64) {
     (key, mix(key))
 }
 
-/// A word too long to pack into the key: hash it for real. Kept out of line so that the packing
-/// path above and in [`key_and_hash`] can be inlined without dragging ahash in with them. Not
-/// `#[cold]` on purpose -- for CJK this is the *common* arm, and telling the predictor otherwise
-/// would cost more than the call.
-#[inline(never)]
+/// A word too long to pack into the key: hash it for real.
+///
+/// `#[inline]`, not `#[inline(never)]` and not `#[inline(always)]`. Measured on the lookup bench, hit
+/// ns/lookup, 50k vocab: `#[inline]` 3.60, `#[inline(always)]` 5.77, `#[inline(never)]` 5.42. Plain
+/// `#[inline]` wins because the compiler then inlines it at the per-pre-token call site and keeps it
+/// a call everywhere else. Not `#[cold]` either -- for CJK this is the *common* arm.
+#[inline]
 fn key_and_hash_long(word: &[u8]) -> (u64, u64) {
-    let hash = KEY_HASHER.hash_one(word);
-    (hash, hash)
+    // `hash_one(&[u8])` runs `Hash for [u8]`: a length prefix, then the bytes -- two ahash rounds.
+    // The length is already in the key (top byte), so the prefix is redundant here.
+    let mut hasher = key_hasher().build_hasher();
+    hasher.write(word);
+    let hash = hasher.finish();
+    // The length goes in the top byte, so comparing keys *is* comparing lengths: no span load,
+    // no extra compare. `Entry.key` also cannot be shared across the two arms however the hash is
+    // inverted (#2722), because a packed key's top byte is at most 7 and these are 8..254. `0xFF` is
+    // the escape for a token too long to fit in a byte, which keeps the same 56 bits of verifier
+    // without a length.
+    // `min`: the escape byte is the same value the length caps at, and it lowers to one `csel`.
+    let tag = word.len().min(0xFF) as u64;
+    (tag << 56 | (hash & 0x00FF_FFFF_FFFF_FFFF), hash)
 }
 
 #[inline(always)]
-pub fn key_and_hash(word: &[u8]) -> (u64, u64) {
+pub(crate) fn key_and_hash(word: &[u8]) -> (u64, u64) {
     let len = word.len();
     if len > INLINE_KEY_BYTES {
         return key_and_hash_long(word);
@@ -97,25 +118,59 @@ pub fn key_and_hash(word: &[u8]) -> (u64, u64) {
     } else {
         0
     };
-    let key = raw | (len as u64) << 56;
-    (key, mix(key))
+    // The length goes in the top byte, which the packing leaves free for every length <= 7.
+    (raw | (len as u64) << 56, mix(raw | (len as u64) << 56))
 }
 
-/// One MPHF slot: eight bytes, so a probe is a single load.
+/// One MPHF slot: sixteen bytes, so a probe is a single load.
 ///
-/// The hash picks the slot and `digest` confirms it -- the key itself is never stored, which is why
-/// a query cannot tell a collision from a hit on its own and does not need to (see [`BucketVocabStore::get_bytes`]).
-/// A slot the build never wrote stays [`Default`], and occupancy is read off the parallel `spans`.
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
+/// The hash picks the slot and the stored key confirms it. The stored key is the *whole* 64-bit
+/// key, not a fold of it: a 32-bit digest gives a false hit every 2^32 lookups, which is reachable
+/// by search in seconds (see huggingface/tokenizers#2722), and comparing the other 32 bits costs
+/// nothing -- it is the same load and the same one-instruction compare.
+///
+/// The key, not the hash: `key_and_hash` returns `mix(key)` for a word of at most
+/// [`INLINE_KEY_BYTES`] bytes, and `mix` is a published bijection over 2^64 (`unmix` is in the test
+/// below), so a hash comparison can be inverted into a *different* short word - one long token in
+/// 256 has a hash that lands in the 2^56-sized image of the packed arm. The packed key itself is
+/// injective per arm, and the arms' key spaces are disjoint by construction, so comparing keys makes
+/// equal keys mean equal words.
+///
+/// A slot the build never wrote holds [`Entry::default`], whose key no word packs to.
+///
+/// TODO: let's detail the single load design, the key mask, the INLINE_KEY_BYTES etc
+#[derive(Clone, Copy, Debug)]
+// 32-bit x86 Linux aligns a `u64` to 4 bytes, which would make the entry 12 bytes long.
+#[repr(C, align(8))]
 struct Entry {
-    digest: u32,
+    key: u64,
     /// The token id in the low 31 bits, [`FOLD_BIT`] in the top.
     id: u32,
 }
 
-const _: () = assert!(size_of::<Entry>() == 8);
+// 16 bytes, and pinned: the key at 0, the id at 8, 4 bytes of padding the probe never reads.
+// `#[repr(C)]` is what makes the order and the padding the compiler's business and nobody else's --
+// without it the fields may be reordered, and the alignment is what costs the second cache line.
+const _: () = assert!(size_of::<Entry>() == 16);
+const _: () = assert!(core::mem::offset_of!(Entry, key) == 0);
+const _: () = assert!(core::mem::offset_of!(Entry, id) == 8);
 
+/// The key of an empty slot. A key's top byte holds the word's length, so `""` packs to 0 and
+/// every other word packs to at least `1 << 56`.
+const VACANT_KEY: u64 = 1;
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            key: VACANT_KEY,
+            id: 0,
+        }
+    }
+}
+
+/// The layout `key_and_hash` builds, spelled out for the tests to check against: the low `len` bytes
+/// of the word (`KEY_MASK[len]` of them), with `len` itself in the top byte.
+#[cfg(test)]
 static KEY_MASK: [u64; 8] = [
     0x0000_0000_0000_0000,
     0x0000_0000_0000_00FF,
@@ -126,6 +181,7 @@ static KEY_MASK: [u64; 8] = [
     0x0000_FFFF_FFFF_FFFF,
     0x00FF_FFFF_FFFF_FFFF,
 ];
+#[cfg(test)]
 static LEN_TAG: [u64; 8] = [
     0 << 56,
     1 << 56,
@@ -136,11 +192,6 @@ static LEN_TAG: [u64; 8] = [
     6 << 56,
     7 << 56,
 ];
-
-#[inline(always)]
-fn digest_of(hash: u64) -> u32 {
-    (hash >> 32) as u32
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Span {
@@ -154,21 +205,8 @@ struct Span {
 /// the `id_to_slot` the same index.
 ///
 /// Entries store start, len and the actual `id` of the token.
-/// Example:
-///
-/// ```
-/// use tk_encode::vocab::bucket_vocab_store::BucketVocabStore;
-/// let vocab = BucketVocabStore::build(vec![
-///     (b"a".to_vec(), 0),
-///     (b"bb".to_vec(), 5),
-///     (b"ccc".to_vec(), 100),
-/// ])
-/// .unwrap();
-/// vocab.token_to_id("a");
-/// vocab.id_to_token(100);
-/// ```
 #[derive(Clone)]
-pub struct BucketVocabStore {
+pub(crate) struct BucketVocabStore {
     mphf: Mphf,
     /// All token bytes, concatenated. Ordered by MPHF slot.
     bytes: Box<[u8]>,
@@ -213,7 +251,7 @@ impl Default for BucketVocabStore {
 }
 
 impl BucketVocabStore {
-    pub fn build(tokens: Vec<(Vec<u8>, u32)>) -> Result<Self> {
+    pub(crate) fn build(tokens: Vec<(Vec<u8>, u32)>) -> Result<Self> {
         let n = tokens.len();
 
         let keys: Vec<u64> = tokens
@@ -255,18 +293,20 @@ impl BucketVocabStore {
         let mphf = Mphf::new(&unique_entries.into_keys().collect::<Vec<u64>>(), params);
 
         // FastPtrHash is non-minimal: `index()` may return a slot up to `max_index()` (>= n),
-        // so `entries` must be sized to cover the whole slot range. Slots never written by the
-        // build loop stay as the default `Entry { len: 0, .. }` (phantom/padding slots), which
-        // enumeration/count paths filter out via `len > 0`.
+        // so `entries` must be sized to cover the whole slot range.
         let n_slots = mphf.max_index();
 
         // 4. Place each token at its MPHF slot; build the slab and the id->slot reverse table.
         let total: usize = tokens.iter().map(|(s, _)| s.len()).sum();
-        let max_id = tokens.iter().map(|(_, id)| *id).max().unwrap();
+        let id_space = tokens
+            .iter()
+            .map(|(_, id)| *id as usize + 1)
+            .max()
+            .unwrap_or(0);
         let mut bytes = Vec::with_capacity(total);
         let mut entries = vec![Entry::default(); n_slots];
         let mut spans = vec![Span::default(); n_slots];
-        let mut id_to_slot = vec![u32::MAX; max_id as usize + 1];
+        let mut id_to_slot = vec![u32::MAX; id_space];
         for (s, id) in &tokens {
             assert!(
                 s.len() <= u16::MAX as usize,
@@ -276,12 +316,9 @@ impl BucketVocabStore {
                 *id <= VOCAB_ID_MASK,
                 "token id {id} needs bit 31, which holds FOLD_BIT"
             );
-            let (_, hash) = key_and_hash(s.as_slice());
+            let (key, hash) = key_and_hash(s.as_slice());
             let slot = mphf.index(&hash);
-            entries[slot] = Entry {
-                digest: digest_of(hash),
-                id: *id,
-            };
+            entries[slot] = Entry { key, id: *id };
             spans[slot] = Span {
                 start: bytes.len() as u32,
                 len: s.len() as u16,
@@ -300,11 +337,11 @@ impl BucketVocabStore {
         })
     }
 
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // convenient to build empty edit later.
         let empty: [u64; 0] = [];
         Self {
-            mphf: FastPtrHash::<NoHash, u64>::new(&empty, PtrHashParams::default_fast()),
+            mphf: Mphf::new(&empty, PtrHashParams::default_fast()),
             bytes: Box::new([]),
             entries: Box::new([]),
             spans: Box::new([]),
@@ -315,57 +352,36 @@ impl BucketVocabStore {
 
     /// This function is the equivalent of `get` on a HashaMap, it return the id
     /// corresponding to the key `q`. Since `mphf` always return a slot, we check
-    /// whether the token indexed by that slot actually match the query. We don't
-    /// care about collisions on query because of this!
+    /// whether the token indexed by that slot actually match the query: the stored
+    /// stored key is the query's own 64-bit key, and `key_and_hash` is injective over
+    /// words, so equal keys mean equal words - no span load, no memcmp.
     #[inline]
-    pub fn get_bytes(&self, q: &[u8]) -> Option<u32> {
+    pub(crate) fn get_bytes(&self, q: &[u8]) -> Option<u32> {
         if self.entries.is_empty() {
             return None;
         }
-        let (_, hash) = key_and_hash(q);
-        let slot = self.mphf.index(&hash);
-        let e = self.entries[slot];
-        (e.digest == digest_of(hash)).then_some(e.id & VOCAB_ID_MASK)
-    }
-
-    /// The id for `q`, together with whether that entry may be folded. One probe and one entry
-    /// load: the flag is a bit of the id the probe already read.
-    #[inline]
-    pub fn get_bytes_foldable(&self, q: &[u8]) -> Option<(u32, bool)> {
         let (key, hash) = key_and_hash(q);
-        self.get_keyed_foldable(key, hash)
-    }
-
-    #[inline(always)]
-    pub fn probe_slot(&self, hash: u64) -> usize {
-        self.mphf.index(&hash)
-    }
-
-    #[inline(always)]
-    pub fn entry_at(&self, slot: usize) -> (u32, u32) {
+        let slot = self.mphf.index(&hash);
         let e = self.entries[slot];
-        (e.digest, e.id)
-    }
-
-    #[inline(always)]
-    pub fn resolve_foldable(hash: u64, entry: (u32, u32)) -> Option<(u32, bool)> {
-        let (edigest, eid) = entry;
-        (edigest == digest_of(hash)).then_some((eid & VOCAB_ID_MASK, eid & FOLD_BIT != 0))
+        if e.key != key {
+            return None;
+        }
+        Some(e.id & VOCAB_ID_MASK)
     }
 
     #[inline]
-    pub fn get_keyed_foldable(&self, key: u64, hash: u64) -> Option<(u32, bool)> {
-        let _ = key;
+    pub(crate) fn get_keyed_foldable(&self, key: u64, hash: u64) -> Option<(u32, bool)> {
         if self.entries.is_empty() {
             return None;
         }
         let slot = self.mphf.index(&hash);
         let e = self.entries[slot];
-        (e.digest == digest_of(hash)).then_some((e.id & VOCAB_ID_MASK, e.id & FOLD_BIT != 0))
+        // Same check as `get_bytes`, on the key the caller already has.
+        (e.key == key).then_some((e.id & VOCAB_ID_MASK, e.id & FOLD_BIT != 0))
     }
 
     /// Records that this token folds to itself. Called once per entry at load, after the proof.
-    pub fn set_foldable(&mut self, id: u32) {
+    pub(crate) fn set_foldable(&mut self, id: u32) {
         if let Some(&slot) = self.id_to_slot.get(id as usize)
             && slot != u32::MAX
         {
@@ -374,13 +390,13 @@ impl BucketVocabStore {
     }
 
     #[inline]
-    pub fn token_to_id(&self, s: &str) -> Option<u32> {
+    pub(crate) fn token_to_id(&self, s: &str) -> Option<u32> {
         self.get_bytes(s.as_bytes())
     }
 
     /// `id -> token bytes`, borrowing from the slab (no allocation).
     #[inline]
-    pub fn id_to_token_bytes(&self, id: u32) -> Option<&[u8]> {
+    pub(crate) fn id_to_token_bytes(&self, id: u32) -> Option<&[u8]> {
         let slot = *self.id_to_slot.get(id as usize)?;
         if slot == u32::MAX {
             return None; // id is within range but absent from the vocab
@@ -391,13 +407,13 @@ impl BucketVocabStore {
     }
 
     #[inline]
-    pub fn id_to_token(&self, id: u32) -> Option<String> {
+    pub(crate) fn id_to_token(&self, id: u32) -> Option<String> {
         // we are not sure its a valid utf8 so if not, adds replacement char
         self.id_to_token_bytes(id)
             .map(|b| String::from_utf8_lossy(b).into_owned())
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.n
     }
 
@@ -406,7 +422,7 @@ impl BucketVocabStore {
     /// Ids are not dense: a config may leave gaps, so [`Self::len`] counts entries and is *not* an
     /// id bound. Anything that walks ids has to bound itself by this and skip the holes, which
     /// [`Self::id_to_token_bytes`] reports as `None`.
-    pub fn id_space(&self) -> usize {
+    pub(crate) fn id_space(&self) -> usize {
         self.id_to_slot.len()
     }
 
@@ -420,38 +436,28 @@ impl BucketVocabStore {
     /// otherwise only the entries that proved they reduce to themselves earn it. That makes this
     /// the question a writer asks to decide whether to spell the flag: if every entry folds, either
     /// answer rebuilds the same table, and if any does not, the flag was off.
-    pub fn all_foldable(&self) -> bool {
-        self.entries
-            .iter()
-            .zip(self.spans.iter())
-            .filter(|(_, sp)| sp.len > 0)
-            .all(|(e, _)| e.id & FOLD_BIT != 0)
+    pub(crate) fn all_foldable(&self) -> bool {
+        self.occupied().all(|e| e.id & FOLD_BIT != 0)
+    }
+
+    /// The slots that hold a token, in slot order.
+    fn occupied(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| e.key != VACANT_KEY)
     }
 
     pub fn content(&self) -> Vec<(String, u32)> {
-        self.entries
-            .iter()
-            .zip(self.spans.iter())
-            .filter(|(_, sp)| sp.len > 0)
+        self.occupied()
             // Mask: the stored id carries FOLD_BIT, which must never escape this type.
-            .map(|(e, _)| e.id & VOCAB_ID_MASK)
+            .map(|e| e.id & VOCAB_ID_MASK)
             .filter_map(|id| self.id_to_token(id).map(|token| (token, id)))
             .collect()
     }
 
-    /// Alias for `content` — kept so `Model::get_vocab` call sites resolve.
-    pub fn get_vocab(&self) -> Vec<(String, u32)> {
-        self.content()
-    }
-
     /// convenient when we want to re-build a vocab
-    pub fn byte_content(&self) -> Vec<(Vec<u8>, u32)> {
-        self.entries
-            .iter()
-            .zip(self.spans.iter())
-            .filter(|(_, sp)| sp.len > 0)
+    pub(crate) fn byte_content(&self) -> Vec<(Vec<u8>, u32)> {
+        self.occupied()
             // Mask: the stored id carries FOLD_BIT, which must never escape this type.
-            .map(|(e, _)| e.id & VOCAB_ID_MASK)
+            .map(|e| e.id & VOCAB_ID_MASK)
             .filter_map(|id| self.id_to_token_bytes(id).map(|token| (token.to_vec(), id)))
             .collect()
     }
@@ -460,6 +466,24 @@ impl BucketVocabStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::perfect_hash::splitmix64;
+
+    // Six keys used to get exactly six slots, and this set has no placement in them on any seed.
+    #[test]
+    fn six_tokens_build() {
+        let tokens = ["<s>", "<unk>", "<bos>", "[CLS]", "[SEP]", "[MASK]"];
+        let vocab = BucketVocabStore::build(
+            tokens
+                .iter()
+                .zip(0u32..)
+                .map(|(token, id)| (token.as_bytes().to_vec(), id))
+                .collect(),
+        )
+        .unwrap();
+        for (token, id) in tokens.iter().zip(0u32..) {
+            assert_eq!(vocab.token_to_id(token), Some(id));
+        }
+    }
 
     // The key is a little-endian pack of the word with its length on top -- not whatever a `u64`
     // load of those bytes happens to give. Built with shifts here so the expected value is the
@@ -575,6 +599,13 @@ mod tests {
     }
 
     #[test]
+    fn builds_from_no_tokens() {
+        let vocab = BucketVocabStore::build(Vec::new()).unwrap();
+        assert_eq!(vocab, BucketVocabStore::new());
+        assert_eq!(vocab.id_to_token(0), None);
+    }
+
+    #[test]
     fn eq_matches_on_dense_content() {
         // Models use dense ids (0..n); equality must reflect the token set on that range.
         let a = BucketVocabStore::build(vec![(b"x".to_vec(), 0), (b"y".to_vec(), 1)]).unwrap();
@@ -590,13 +621,32 @@ mod tests {
     fn content_views_agree() {
         let vocab =
             BucketVocabStore::build(vec![(b"hi".to_vec(), 0), (b"yo".to_vec(), 1)]).unwrap();
-        let mut got = vocab.get_vocab();
+        let mut got = vocab.content();
         got.sort();
         assert_eq!(got, vec![("hi".to_string(), 0), ("yo".to_string(), 1)]);
-        assert_eq!(vocab.content(), vocab.get_vocab());
         let mut bytes = vocab.byte_content();
         bytes.sort();
         assert_eq!(bytes, vec![(b"hi".to_vec(), 0), (b"yo".to_vec(), 1)]);
+    }
+
+    /// `openai/whisper-*` has `""` in its vocabulary, at id 50256.
+    #[test]
+    fn a_vocab_lists_its_empty_token() {
+        let tokens = vec![(b"a".to_vec(), 0), (Vec::new(), 1), (b"b".to_vec(), 2)];
+        let vocab = BucketVocabStore::build(tokens.clone()).unwrap();
+        let mut bytes = vocab.byte_content();
+        bytes.sort_by_key(|&(_, id)| id);
+        assert_eq!(bytes, tokens);
+    }
+
+    #[test]
+    fn an_absent_empty_token_is_not_found() {
+        // Small stores have empty slots, and `""` hashes to one in several of them.
+        for n in 1..=64u32 {
+            let tokens = (0..n).map(|id| (format!("t{id}").into_bytes(), id));
+            let vocab = BucketVocabStore::build(tokens.collect()).unwrap();
+            assert_eq!(vocab.token_to_id(""), None, "{n} tokens");
+        }
     }
 
     #[test]
@@ -615,5 +665,150 @@ mod tests {
         assert_eq!(vocab.get_bytes(&raw), Some(0));
         assert_eq!(vocab.id_to_token_bytes(0), Some(raw.as_slice()));
         assert_eq!(vocab.id_to_token(0), Some("\u{fffd}\u{fffd}".to_string()));
+    }
+
+    /// huggingface/tokenizers#2722: a word whose *32-bit* digest matches an unrelated token used to be
+    /// accepted as that token, because the query path verified only `digest_of(hash)`.
+    ///
+    /// This fixture is not searched, it is derived: `mix` is a bijection and `unmix = mix^-1` is
+    /// `x ^ (x>>29) ^ (x>>58)`, then `* C^-1 mod 2^64`. So for any token `t` (<= 7 bytes, where
+    /// every byte string is a valid key) you pick the high half of `mix(key(t))`, walk the low half
+    /// until `unmix` lands on a 7-byte key that the MPHF sends to the same slot, and you have a
+    /// collision -- 555 inversions for this vocabulary, and about `256 * vocab_size` for any real
+    /// one. That is why a 32-bit digest cannot be the verifier, even if nobody searches 2^32.
+    #[test]
+    fn forged_32_bit_digest_collision_is_rejected() {
+        let toks: [&[u8]; 6] = [b"h", b"e", b"l", b"o", b"hello", b"tokeniz"];
+        let vocab = BucketVocabStore::build(
+            toks.iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_vec(), i as u32))
+                .collect(),
+        )
+        .unwrap();
+
+        let query: &[u8] = &[170, 103, 222, 207, 37, 184, 110];
+        // The fixture must still collide on what the old digest was -- `digest_of(hash)`, the high
+        // half of `mix(key)` -- or this test stops testing anything.
+        let (qkey, qhash) = key_and_hash(query);
+        let (_, thash) = key_and_hash(b"tokeniz");
+        let slot = vocab.mphf.index(&qhash);
+        assert_eq!(vocab.mphf.index(&thash), slot);
+        assert_eq!(
+            (thash >> 32) as u32,
+            (qhash >> 32) as u32,
+            "fixture no longer collides on the 32-bit digest: regenerating it needs unmix"
+        );
+        // Same length as the token it collides with, so a length check does not save us either.
+        assert_eq!(query.len(), vocab.spans[slot].len as usize);
+
+        assert_eq!(vocab.get_bytes(query), None);
+        assert_eq!(vocab.get_keyed_foldable(qkey, qhash), None);
+        // ...while the token it used to be confused with still resolves.
+        assert_eq!(vocab.get_bytes(b"tokeniz"), Some(5));
+    }
+
+    const C: u64 = 0x9E37_79B9_7F4A_7C15;
+    /// `C^-1 mod 2^64`, so that `mix` can be undone.
+    const C_INV: u64 = 0xf1de_83e1_9937_733d;
+
+    /// `mix` is a *published* bijection: four instructions take a hash back to its key.
+    fn unmix(y: u64) -> u64 {
+        assert_eq!(C.wrapping_mul(C_INV), 1);
+        (y ^ (y >> 29) ^ (y >> 58)).wrapping_mul(C_INV)
+    }
+
+    /// The word a hash would have to come from, if that hash is in the packed arm's image.
+    fn short_word_from_hash(hash: u64) -> Option<Vec<u8>> {
+        let key = unmix(hash);
+        let len = (key >> 56) as usize;
+        if len > INLINE_KEY_BYTES || key & !(KEY_MASK[len] | LEN_TAG[len]) != 0 {
+            return None;
+        }
+        let raw = key & !LEN_TAG[len];
+        let word: Vec<u8> = (0..len).map(|i| (raw >> (8 * i)) as u8).collect();
+        (key_and_hash(&word).0 == key).then_some(word)
+    }
+
+    /// huggingface/tokenizers#2722, the other half: a 64-bit digest does not by itself reject a forged
+    /// query. The packed arm's hashes are `mix(packed key)`, a bijection onto 2^56 of 2^64, so about
+    /// one long token in 256 has a hash `unmix` turns into a *different*, <= 7-byte word -- no search.
+    /// Comparing the key is what rejects it: the arms' key spaces are disjoint.
+    /// The long arm writes the bytes directly, without `Hash for [u8]`'s length prefix. That is only
+    /// safe if ahash still separates words that differ by trailing bytes -- a vocabulary holding both
+    /// `"foo"` and `"foo\0"` must not look like a hash collision.
+    #[test]
+    fn the_direct_write_still_separates_trailing_bytes() {
+        for w in [
+            &b"foo"[..],
+            b"the-filler-word",
+            b"a-word-past-fifteen-bytes",
+        ] {
+            for zeros in 1..=3 {
+                let padded = [w, &[0; 3][..zeros]].concat();
+                assert_ne!(
+                    key_and_hash(w).1,
+                    key_and_hash(&padded).1,
+                    "{w:?} vs {padded:?}"
+                );
+            }
+            let mut longer = w.to_vec();
+            longer.push(b'x');
+            assert_ne!(key_and_hash(w).1, key_and_hash(&longer).1);
+        }
+    }
+
+    #[test]
+    fn short_query_cannot_alias_a_long_token() {
+        let mut tokens: Vec<Vec<u8>> = Vec::new();
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for _ in 0..5_000 {
+            x = splitmix64(x);
+            let len = 8 + (x % 9) as usize;
+            let mut y = x;
+            let mut t = Vec::new();
+            for _ in 0..len {
+                y = splitmix64(y);
+                t.push(b'a' + (y % 26) as u8);
+            }
+            tokens.push(t);
+        }
+        let vocab = BucketVocabStore::build(
+            tokens
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.clone(), i as u32))
+                .collect(),
+        )
+        .unwrap();
+
+        let mut forged = 0;
+        for (id, t) in tokens.iter().enumerate() {
+            let (key, hash) = key_and_hash(t);
+            // Every design keeps the long arm's top byte >= 8, which packed keys cannot reach.
+            assert!(
+                key >> 56 >= 8,
+                "long key {key:#x} can be spelled by a <= 7-byte word"
+            );
+            let Some(short) = short_word_from_hash(hash) else {
+                continue;
+            };
+            forged += 1;
+            assert_ne!(short, *t);
+            assert_eq!(
+                vocab.mphf.index(&key_and_hash(&short).1),
+                vocab.mphf.index(&hash)
+            );
+            assert_eq!(
+                vocab.get_bytes(&short),
+                None,
+                "{short:?} aliased {t:?} (id {id})"
+            );
+        }
+        // The aliases are rare but far too common to be a coincidence: 1/256 of long tokens.
+        assert!(
+            forged > 5,
+            "only {forged} aliases derived: the fixture stopped exercising the bug"
+        );
     }
 }

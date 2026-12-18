@@ -18,6 +18,26 @@
 //! `WhitespaceSplit`, and the two shapes convert differently. mistral-7b-v0.1 sets
 //! `prepend_scheme: first` with `split: false`.
 //!
+//! inclusively-reformulation-it5 follows its `Metaspace` with `Digits` and `Punctuation`.
+//! falcon-h1-0.5b-base puts a `Split` on `[0-9]` after its `ByteLevel`, falcon-7b and
+//! falcon3-1b-base a `Digits`.
+//!
+//! smollm2-135m and bloomz-560m are byte-level BPE with no token for some bytes that valid UTF-8
+//! can contain.
+//!
+//! siglip2-base-patch16-224 and parakeet-tdt-0.6b-v3 set `byte_fallback` but lack some `<0xNN>` tokens.
+//! SigLIP 2 has a `"\t"` token in place of `<0x09>`. Parakeet has no `<0xNN>` token at all.
+//!
+//! glm-5.2 has merges that take a whole multi-byte character as an operand at a lower rank than
+//! the merges that assemble the character from its bytes.
+//!
+//! hyperclovax-seed-text-instruct-0.5b is byte-level BPE with single-character multi-byte vocab
+//! entries (`무`, `초`, `중`) that no merge sequence can reach (`ignore_merges = false`).
+//!
+//! ernie-5.5-flash-base, wemm-embedding-2b, tiny-cohere2, laguna-xs-2 and llm-jp-3-150m ship
+//! regexes written for Oniguruma: a stacked quantifier, `$`, `\b`, and lookarounds that hit
+//! fancy-regex's backtrack limit on long documents.
+//!
 //! Decode is fed the release's *own* ids, so it is judged on decode alone even where encode
 //! legitimately diverges.
 //!
@@ -26,7 +46,7 @@
 #![cfg(feature = "bench-baseline")]
 
 use tk_convert::ConvertError;
-use tk_encode::pipeline::{EncodeOptions, Override};
+use tk_encode::pipeline::{DecodeOptions, EncodeOptions, Override};
 use tk_encode::{
     PaddingDirection, PaddingParams, PaddingStrategy, TruncationDirection, TruncationParams,
     TruncationStrategy,
@@ -84,6 +104,13 @@ const TEXTS: &[&str] = &[
     "a </s>b",
     "<unk>x",
     "</s> ▁mixed </s>",
+    "a</s>'s b", // GPT-2's regex cuts a contraction differently after a space
+    // Added tokens that bge-reranker-base, robertuito and maira-2 match after normalization.
+    "a <mask>b",
+    "<mask> a",
+    "@usuariohola",
+    "hola@usuariohola",
+    "<obj>a",
     // Codepoints that normalization moves.
     "café",
     "cafe\u{301}",
@@ -91,9 +118,36 @@ const TEXTS: &[&str] = &[
     "\u{feff}bom",
     "\u{301}",
     "i\u{307}\u{323}",
+    // Some byte-level vocabularies have no token for 0x04, 0x0B, or the 0xF1 that starts U+40000.
+    "a\u{4}b\u{b}c",
+    "\u{4}\u{b}",
+    "a\u{40000}b",
+    // Numeric characters outside ASCII. `Digits` cuts them, `[0-9]` does not.
+    "x² ½ ١٢٣ 4,5",
+    // The last byte of `β`, `в` and `²` is one that `Digits` matches after the byte map.
+    "β12345 в1 1²3 αβγ",
+    // A digit and a symbol new in Unicode 17.
+    " \u{11DE0}",
+    " \u{1FAEA}",
+    // pplx-embed-v1-0.6b lists the model token for this character again as an added token.
+    "\u{2f57}",
+    // glm-5.2 merges a character here with a neighbour before its own bytes are merged.
+    "小组件",
+    // Regexes that 0.23 read in Oniguruma's dialect. ERNIE groups digits from the right.
+    "Population: 1234567",
+    // WeMM replaces a newline at the end of a line.
+    "a\n\nb",
+    // Oniguruma's `\w` takes `²` and not the zero-width joiner, which moves Cohere's `\b`.
+    "1234² 5678",
+    "x1234\u{200d}5",
+    "的件",
+    // hyperclovax-seed-text-instruct-0.5b has unreachable single-character 3-byte Korean vocab entries.
+    "△고추 △무 △배추",
+    "초",
+    "중",
 ];
 
-/// [`TEXTS`] plus one input long enough for the parallel encoder to take over.
+/// [`TEXTS`] plus inputs long enough for the parallel encoder and the hot/cold queue to take over.
 ///
 /// Both halves clear `PARALLEL_MIN_BYTES`, so the planner splits the sequence at the added token
 /// and encodes each chunk on its own.
@@ -104,78 +158,54 @@ fn cases() -> Vec<String> {
         word.to_string() + &format!(" {word}").repeat(repeats)
     };
     out.push(format!("{}</s>{}", side("alpha"), side("beta")));
+    out.push("-\u{4}".repeat(20));
+    out.push("\u{b}".repeat(30));
     out
 }
 
 /// The encode settings each text is compared under. Truncating to 6 and then padding to 12 gives
 /// 12 ids, so a pass that padded first would show up as 6.
 fn cells() -> Vec<(&'static str, EncodeOptions)> {
-    let truncate = |direction| TruncationParams {
-        max_length: 6,
-        direction,
-        ..TruncationParams::default()
-    };
-    let pad = PaddingParams {
-        strategy: PaddingStrategy::Fixed(12),
-        pad_id: 7,
-        pad_type_id: 1,
-        ..PaddingParams::default()
-    };
+    fn truncate(direction: TruncationDirection) -> Override<TruncationParams> {
+        let mut truncation = TruncationParams::default();
+        truncation.max_length = 6;
+        truncation.direction = direction;
+        Override::With(truncation)
+    }
+    let mut pad = PaddingParams::default();
+    pad.strategy = PaddingStrategy::Fixed(12);
+    pad.pad_id = 7;
+    pad.pad_type_id = 1;
+    let pad = Override::With(pad);
+
+    let mut encode_specials = EncodeOptions::no_specials();
+    encode_specials.encode_special_tokens = true;
+    let mut truncate_right = EncodeOptions::default();
+    truncate_right.truncation = truncate(TruncationDirection::Right);
+    let mut truncate_left = EncodeOptions::default();
+    truncate_left.truncation = truncate(TruncationDirection::Left);
+    let mut padded = EncodeOptions::default();
+    padded.padding = pad.clone();
+    let mut truncate_and_pad = EncodeOptions::default();
+    truncate_and_pad.padding = pad.clone();
+    truncate_and_pad.truncation = truncate(TruncationDirection::Right);
+    let mut truncate_and_pad_no_specials = EncodeOptions::no_specials();
+    truncate_and_pad_no_specials.padding = pad;
+    truncate_and_pad_no_specials.truncation = truncate(TruncationDirection::Right);
+    let mut both_off = EncodeOptions::default();
+    both_off.padding = Override::Off;
+    both_off.truncation = Override::Off;
+
     vec![
         ("no specials", EncodeOptions::no_specials()),
         ("specials", EncodeOptions::default()),
-        (
-            "encode specials",
-            EncodeOptions {
-                encode_special_tokens: true,
-                ..EncodeOptions::no_specials()
-            },
-        ),
-        (
-            "truncate right",
-            EncodeOptions {
-                truncation: Override::With(truncate(TruncationDirection::Right)),
-                ..EncodeOptions::default()
-            },
-        ),
-        (
-            "truncate left",
-            EncodeOptions {
-                truncation: Override::With(truncate(TruncationDirection::Left)),
-                ..EncodeOptions::default()
-            },
-        ),
-        (
-            "pad",
-            EncodeOptions {
-                padding: Override::With(pad.clone()),
-                ..EncodeOptions::default()
-            },
-        ),
-        (
-            "truncate & pad",
-            EncodeOptions {
-                padding: Override::With(pad.clone()),
-                truncation: Override::With(truncate(TruncationDirection::Right)),
-                ..EncodeOptions::default()
-            },
-        ),
-        (
-            "truncate & pad, no specials",
-            EncodeOptions {
-                padding: Override::With(pad),
-                truncation: Override::With(truncate(TruncationDirection::Right)),
-                ..EncodeOptions::no_specials()
-            },
-        ),
-        (
-            "padding and truncation off",
-            EncodeOptions {
-                padding: Override::Off,
-                truncation: Override::Off,
-                ..EncodeOptions::default()
-            },
-        ),
+        ("encode specials", encode_specials),
+        ("truncate right", truncate_right),
+        ("truncate left", truncate_left),
+        ("pad", padded),
+        ("truncate & pad", truncate_and_pad),
+        ("truncate & pad, no specials", truncate_and_pad_no_specials),
+        ("padding and truncation off", both_off),
     ]
 }
 
@@ -210,9 +240,10 @@ fn released_with(base: &Released, options: &EncodeOptions) -> Released {
 
 fn released_padding(params: &PaddingParams) -> release::PaddingParams {
     release::PaddingParams {
-        strategy: match params.strategy {
+        strategy: match &params.strategy {
             PaddingStrategy::BatchLongest => release::PaddingStrategy::BatchLongest,
-            PaddingStrategy::Fixed(length) => release::PaddingStrategy::Fixed(length),
+            PaddingStrategy::Fixed(length) => release::PaddingStrategy::Fixed(*length),
+            other => panic!("0.23 has no padding strategy {other:?}"),
         },
         direction: match params.direction {
             PaddingDirection::Left => release::PaddingDirection::Left,
@@ -220,7 +251,7 @@ fn released_padding(params: &PaddingParams) -> release::PaddingParams {
         },
         pad_to_multiple_of: params.pad_to_multiple_of,
         pad_id: params.pad_id,
-        pad_type_id: params.pad_type_id,
+        pad_type_id: u32::from(params.pad_type_id),
         pad_token: params.pad_token.clone(),
     }
 }
@@ -236,9 +267,27 @@ fn released_truncation(params: &TruncationParams) -> release::TruncationParams {
             TruncationStrategy::LongestFirst => release::TruncationStrategy::LongestFirst,
             TruncationStrategy::OnlyFirst => release::TruncationStrategy::OnlyFirst,
             TruncationStrategy::OnlySecond => release::TruncationStrategy::OnlySecond,
+            other => panic!("0.23 has no truncation strategy {other:?}"),
         },
         stride: params.stride,
     }
+}
+
+/// Long documents that each stress a regex in a different way.
+fn long_contexts() -> [String; 3] {
+    const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut base64 = String::new();
+    for _ in 0..40_000 {
+        for _ in 0..76 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            base64.push(BASE64[(state >> 58) as usize] as char);
+        }
+        base64.push('\n');
+    }
+    ["word ".repeat(1_000_000), "\n".repeat(1_050_000), base64]
 }
 
 fn assert_matches_released(repo: &str, file: &str) {
@@ -268,7 +317,7 @@ fn assert_matches_released(repo: &str, file: &str) {
             let ids = want.get_ids().to_vec();
             let encodings = pipeline.encode(text, &options).wait().unwrap();
             let encoding = &encodings[0];
-            let got: Vec<u32> = encoding.ids().iter().map(|t| t.id()).collect();
+            let got = encoding.ids();
             if ids != got {
                 diverged.push(format!("encode {cell:?} {text:?}"));
                 continue; // decoding ids we already disagree about says nothing
@@ -289,7 +338,8 @@ fn assert_matches_released(repo: &str, file: &str) {
             }
             for skip in [false, true] {
                 let decoded = released.decode(&ids, skip).unwrap();
-                if pipeline.decode(&ids, skip).unwrap_or_default() != decoded {
+                let decode_options = DecodeOptions::default().with_skip_special_tokens(skip);
+                if pipeline.decode(&ids, &decode_options).unwrap_or_default() != decoded {
                     diverged.push(format!("decode {cell:?} skip={skip} {text:?}"));
                 }
             }
@@ -300,6 +350,19 @@ fn assert_matches_released(repo: &str, file: &str) {
         "{repo} diverges from the released crate:\n{}",
         diverged.join("\n")
     );
+
+    for text in long_contexts() {
+        let encodings = pipeline
+            .encode(text.as_str(), &EncodeOptions::no_specials())
+            .wait()
+            .unwrap_or_else(|e| panic!("{repo}: encode failed on {} chars: {e}", text.len()));
+        pipeline
+            .decode(
+                encodings[0].ids(),
+                &DecodeOptions::default().with_skip_special_tokens(false),
+            )
+            .unwrap_or_else(|e| panic!("{repo}: decode failed on {} chars: {e}", text.len()));
+    }
 }
 
 #[test]
@@ -368,4 +431,167 @@ fn modernbert_base() {
         "answerdotai/ModernBERT-base",
         "fixtures/models/modernbert-base.json",
     );
+}
+
+#[test]
+fn smollm2_135m() {
+    assert_matches_released(
+        "HuggingFaceTB/SmolLM2-135M",
+        "fixtures/models/smollm2-135m.json",
+    );
+}
+
+#[test]
+fn bloomz_560m() {
+    assert_matches_released("bigscience/bloomz-560m", "fixtures/models/bloomz-560m.json");
+}
+
+#[test]
+fn siglip2_base_patch16_224() {
+    assert_matches_released(
+        "google/siglip2-base-patch16-224",
+        "fixtures/models/siglip2-base-patch16-224.json",
+    );
+}
+
+#[test]
+fn parakeet_tdt_0_6b_v3() {
+    assert_matches_released(
+        "nvidia/parakeet-tdt-0.6b-v3",
+        "fixtures/models/parakeet-tdt-0.6b-v3.json",
+    );
+}
+
+#[test]
+fn deepseek_v4() {
+    assert_matches_released("deepseek-v4", "deepseek-v4.json");
+}
+
+#[test]
+fn pplx_embed_v1_0_6b() {
+    assert_matches_released(
+        "pplx-embed-v1-0.6b",
+        "fixtures/models/pplx-embed-v1-0.6b.json",
+    );
+}
+
+#[test]
+fn glm_5_2() {
+    assert_matches_released("zai-org/GLM-5.2", "glm-5.2.json");
+}
+
+#[test]
+fn indonesian_roberta_base_posp_tagger() {
+    assert_matches_released(
+        "w11wo/indonesian-roberta-base-posp-tagger",
+        "fixtures/models/indonesian-roberta-base-posp-tagger.json",
+    );
+}
+
+#[test]
+fn bge_reranker_base() {
+    assert_matches_released(
+        "BAAI/bge-reranker-base",
+        "fixtures/models/bge-reranker-base.json",
+    );
+}
+
+#[test]
+fn blenderbot_400m_distill() {
+    assert_matches_released(
+        "facebook/blenderbot-400M-distill",
+        "fixtures/models/blenderbot-400m-distill.json",
+    );
+}
+
+#[test]
+fn robertuito_sentiment_analysis() {
+    assert_matches_released(
+        "pysentimiento/robertuito-sentiment-analysis",
+        "fixtures/models/robertuito-sentiment-analysis.json",
+    );
+}
+
+#[test]
+fn maira_2() {
+    assert_matches_released("microsoft/maira-2", "fixtures/models/maira-2.json");
+}
+
+#[test]
+fn hyperclovax_seed_text_instruct_0_5b() {
+    assert_matches_released(
+        "naver-hyperclovax/HyperCLOVAX-SEED-Text-Instruct-0.5B",
+        "fixtures/models/hyperclovax-seed-text-instruct-0.5b.json",
+    );
+}
+
+#[test]
+fn inclusively_reformulation_it5() {
+    assert_matches_released(
+        "E-MIMIC/inclusively-reformulation-it5",
+        "fixtures/models/inclusively-reformulation-it5.json",
+    );
+}
+
+#[test]
+fn falcon_h1_0_5b_base() {
+    assert_matches_released(
+        "tiiuae/Falcon-H1-0.5B-Base",
+        "fixtures/models/falcon-h1-0.5b-base.json",
+    );
+}
+
+#[test]
+fn falcon_7b() {
+    assert_matches_released("tiiuae/falcon-7b", "fixtures/models/falcon-7b.json");
+}
+
+#[test]
+fn falcon3_1b_base() {
+    assert_matches_released(
+        "tiiuae/Falcon3-1B-Base",
+        "fixtures/models/falcon3-1b-base.json",
+    );
+}
+
+#[test]
+fn bamibert() {
+    assert_matches_released(
+        "Qualcomm-AI-Research/BamiBERT",
+        "fixtures/models/bamibert.json",
+    );
+}
+
+#[test]
+fn ernie_5_5_flash_base() {
+    assert_matches_released(
+        "baidu/ERNIE-5.5-Flash-Base",
+        "fixtures/models/ernie-5.5-flash-base.json",
+    );
+}
+
+#[test]
+fn wemm_embedding_2b() {
+    assert_matches_released(
+        "tencent/WeMM-Embedding-2B",
+        "fixtures/models/wemm-embedding-2b.json",
+    );
+}
+
+#[test]
+fn tiny_cohere2() {
+    assert_matches_released(
+        "trl-internal-testing/tiny-Cohere2ForCausalLM",
+        "fixtures/models/tiny-cohere2.json",
+    );
+}
+
+#[test]
+fn laguna_xs_2() {
+    assert_matches_released("poolside/Laguna-XS.2", "fixtures/models/laguna-xs-2.json");
+}
+
+#[test]
+fn llm_jp_3_150m() {
+    assert_matches_released("llm-jp/llm-jp-3-150m", "fixtures/models/llm-jp-3-150m.json");
 }
