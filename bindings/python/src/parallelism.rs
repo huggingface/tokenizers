@@ -29,7 +29,7 @@ impl FromPyObject<'_, '_> for MaxThreads {
 
 /// Returns the maximum number of threads a single encode call uses, the calling thread included.
 ///
-/// `1` means serial encoding. Defaults to the number of available CPU cores, or the value set
+/// `1` means serial encoding. Defaults to `RAYON_NUM_THREADS` if set, else the number of available CPU cores, or the value set
 /// with `set_max_threads`.
 ///
 /// A child process forked after the worker pool has already been created encodes serially
@@ -45,7 +45,7 @@ pub(crate) fn get_max_threads() -> usize {
 /// Sets the maximum number of threads a single encode call uses, for the whole process.
 ///
 /// The count includes the calling thread, so `1` disables the worker pool and encodes serially.
-/// Pass `None` to restore the default (every available CPU core).
+/// Pass `None` to restore the default (`RAYON_NUM_THREADS` if set, else every available CPU core).
 ///
 /// Args:
 ///     max_threads: int or None

@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-/// The value set with [`set_max_threads`]; 0 defaults to the number of available cores.
+/// The value set with [`set_max_threads`]; 0 defaults to `RAYON_NUM_THREADS`, else the number of available cores.
 static MAX_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Bumped when [`set_max_threads`] changes value, so the next [`pool`] call builds a pool of the new size.
@@ -102,13 +102,24 @@ pub(crate) fn pool() -> Option<Arc<rayon::ThreadPool>> {
 
 /// The most threads one encode uses, the calling thread included. `1` means serial.
 ///
-/// The value set with [`set_max_threads`], else every available core. A child forked after this
-/// process asked for its pool encodes serially regardless.
+/// The value set with [`set_max_threads`], else [`MAX_THREADS_ENV`], else every available core.
+/// A child forked after this process asked for its pool encodes serially regardless.
 pub fn max_threads() -> usize {
     match MAX_THREADS.load(Ordering::Acquire) {
-        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        0 => default_max_threads(std::env::var(MAX_THREADS_ENV).ok().as_deref()),
         n => n,
     }
+}
+
+/// Environment variable that sets [`max_threads`] when [`set_max_threads`] was not called, as it
+/// did for rayon's global pool before 1.0.
+pub const MAX_THREADS_ENV: &str = "RAYON_NUM_THREADS";
+
+/// `RAYON_NUM_THREADS` when it is a positive number, otherwise every available core.
+fn default_max_threads(env: Option<&str>) -> usize {
+    env.and_then(|v| v.trim().parse().ok())
+        .filter(|&n: &usize| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 /// Sets [`max_threads`] for the whole process. `0` restores the default.
@@ -153,6 +164,16 @@ mod tests {
             .flat_map(|caller| caller.join().unwrap())
             .collect();
         assert_eq!(seen.len(), 1, "contended callers built pools of their own");
+    }
+
+    #[test]
+    fn default_max_threads_reads_rayon_num_threads() {
+        let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(default_max_threads(Some("3")), 3);
+        assert_eq!(default_max_threads(Some(" 5 ")), 5);
+        assert_eq!(default_max_threads(None), all);
+        assert_eq!(default_max_threads(Some("0")), all);
+        assert_eq!(default_max_threads(Some("many")), all);
     }
 
     /// The calling thread encodes too, so the pool must hold one thread fewer than the maximum.
