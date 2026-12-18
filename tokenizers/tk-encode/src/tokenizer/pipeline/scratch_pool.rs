@@ -1,22 +1,22 @@
 use std::{
     mem,
     sync::{
-        Mutex, PoisonError,
+        Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 use bitcannon::Span;
 
-use crate::pipeline::{Model, PipelineModel, PipelineModelScratch, PreTokenizerScratch};
-
-pub trait ModelScratch {}
+use crate::pipeline::{Model, ModelScratch, PreTokenizerScratch, Tokenize};
 
 #[derive(Default)]
 pub(crate) struct EncodeScratch {
-    pub(crate) model: PipelineModelScratch,
+    pub(crate) model: ModelScratch,
     pub(crate) split: PreTokenizerScratch,
     pub(crate) pre_tokens: Vec<Span>,
+    /// The piece of text being encoded, after the piece normalizers.
+    pub(crate) normalized_piece: String,
 }
 
 /// How many independent sub-pools the scratch pool keeps.
@@ -31,11 +31,11 @@ fn scratch_shard() -> usize {
     SHARD.with(|shard| *shard)
 }
 
-/// A pool of [`PipelineModelScratch`], split into [`SCRATCH_SHARDS`] independent sub-pools.
+/// A pool of [`ModelScratch`], split into [`SCRATCH_SHARDS`] independent sub-pools.
 ///
 /// Sharding the thread pool considerably reduces contention on machines with a very high number of threads (NVIDIA Vera, Intel GNR, AMD Turin) - see https://github.com/huggingface/tokenizers/pull/2365
 ///
-/// When calling [`PipelineTokenizer::encode`], an instance of [`PipelineModelScratch`] is taken out of this pool
+/// When calling [`Tokenizer::encode`], an instance of [`ModelScratch`] is taken out of this pool
 /// and given to the tokenizer. When the encoding is done, the scratch buffer is returned to the pool and can be
 /// reused by later calls.
 ///
@@ -54,42 +54,57 @@ impl ScratchPool {
 
     /// Get a scratch buffer from the pool, wrapped in a [`ScratchGuard`].
     /// When the [`ScratchGuard`] gets dropped, the scratch buffer is pushed back to the pool.
-    pub(crate) fn get<'a>(&'a self, model: &PipelineModel) -> ScratchGuard<'a> {
+    pub(crate) fn get<'a>(&'a self, model: &Model) -> ScratchGuard<'a> {
         self.get_with(|| EncodeScratch {
             model: model.init_scratch(),
             split: PreTokenizerScratch::default(),
             pre_tokens: Vec::new(),
+            normalized_piece: String::new(),
         })
     }
 
     pub(crate) fn get_with<'a>(&'a self, init: impl FnOnce() -> EncodeScratch) -> ScratchGuard<'a> {
         let shard = scratch_shard();
-        // The Mutex lock is held just long enough to pop the scratch out of the sub-pool
-        let mut taken = self.0[shard]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop();
-        if taken.is_none() {
-            taken = self.take_from_another(shard);
-        }
         ScratchGuard {
-            scratch: taken.unwrap_or_else(init),
+            scratch: self.take(shard).unwrap_or_else(init),
             pool: self,
             shard,
         }
     }
 
-    /// Take a scratch from a sub-pool other than `own`, for a thread whose own is empty.
+    /// Takes a scratch from the sub-pool `own`, or else from the first other one that has one.
     ///
-    /// `try_lock` so a miss skips a busy sub-pool instead of queueing behind its owner.
-    fn take_from_another(&self, own: usize) -> Option<EncodeScratch> {
-        (1..self.0.len())
-            .map(|step| (own + step) % self.0.len())
-            .find_map(|shard| self.0[shard].try_lock().ok()?.pop())
+    /// Never waits on a lock: a busy sub-pool is skipped. In a forked child, a sub-pool locked by
+    /// a thread the fork didn't copy stays locked forever.
+    fn take(&self, own: usize) -> Option<EncodeScratch> {
+        for step in 0..SCRATCH_SHARDS {
+            let shard = (own + step) % SCRATCH_SHARDS;
+            let Ok(mut scratches) = self.0[shard].try_lock() else {
+                continue;
+            };
+            if let Some(scratch) = scratches.pop() {
+                return Some(scratch);
+            }
+        }
+        None
+    }
+
+    /// Returns a scratch to the sub-pool `own`, or else to the first other one that is free.
+    ///
+    /// Never waits on a lock, like [`Self::take`]. Drops the scratch if every sub-pool is busy.
+    fn put(&self, own: usize, scratch: EncodeScratch) {
+        for step in 0..SCRATCH_SHARDS {
+            let shard = (own + step) % SCRATCH_SHARDS;
+            if let Ok(mut scratches) = self.0[shard].try_lock() {
+                scratches.push(scratch);
+                return;
+            }
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
+        use std::sync::PoisonError;
         self.0
             .iter()
             .map(|shard| shard.lock().unwrap_or_else(PoisonError::into_inner).len())
@@ -97,11 +112,11 @@ impl ScratchPool {
     }
 }
 
-/// A wrapper around [`PipelineModelScratch`].
-/// Implements [`Deref`] and [`DerefMut`], so it behaves as [`PipelineModelScratch`].
+/// A wrapper around [`ModelScratch`].
+/// Implements [`Deref`] and [`DerefMut`], so it behaves as [`ModelScratch`].
 ///
 /// When it gets dropped, it pushes [`Self::scratch`] back into the shared [`Self::pool`] so it can
-/// get reused by a later call to [`PipelineTokenizer::encode`].
+/// get reused by a later call to [`Tokenizer::encode`].
 ///
 pub(super) struct ScratchGuard<'a> {
     scratch: EncodeScratch,
@@ -112,13 +127,9 @@ pub(super) struct ScratchGuard<'a> {
 
 impl Drop for ScratchGuard<'_> {
     fn drop(&mut self) {
-        // Steals the scratch buffer from self, replaces it with PipelineModelScratch::default()
+        // Steals the scratch buffer from self, replaces it with ModelScratch::default()
         let scratch = mem::take(&mut self.scratch);
-        // Push the scratch back in the pool
-        self.pool.0[self.shard]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(scratch);
+        self.pool.put(self.shard, scratch);
     }
 }
 
@@ -143,17 +154,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::models::bpe::PipelineBPE;
-    use crate::pipeline::{
-        EncodeOptions, PipelineModel, PipelinePostProcessor, PipelinePreTokenizer,
-        PipelineTokenizer,
-    };
-    use crate::pre_tokenizers::sequence::PipelineSequence;
+    use crate::models::bpe::BPE;
+    use crate::pipeline::{EncodeOptions, Model, PostProcessor, PreTokenizer, Tokenizer};
+    use crate::pre_tokenizers::sequence::Sequence;
     use crate::pre_tokenizers::whitespace::Whitespace;
     use crate::vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary;
 
     /// A BPE model that merges "hello" into the single id 7.
-    fn hello_bpe() -> PipelineBPE {
+    fn hello_bpe() -> BPE {
         use crate::models::bpe::{BpeConfig, Merges, Vocab};
 
         let vocab: Vocab = [
@@ -175,7 +183,7 @@ mod tests {
             ("hel".to_string(), "l".to_string()),
             ("hell".to_string(), "o".to_string()),
         ];
-        PipelineBPE::from_config(BpeConfig {
+        BPE::from_config(BpeConfig {
             vocab,
             merges,
             ..BpeConfig::default()
@@ -185,13 +193,14 @@ mod tests {
 
     /// Assembled through `from_parts` rather than from a `Tokenizer`: the config layer lives in
     /// `tk-convert` now, and the scratch pool does not care which reader filled the parts.
-    fn hello_pipeline_with(pre_tokenizer: PipelinePreTokenizer) -> PipelineTokenizer {
-        PipelineTokenizer::from_parts(
+    fn hello_pipeline_with(pre_tokenizer: PreTokenizer) -> Tokenizer {
+        Tokenizer::from_parts(
             BucketAddedVocabulary::new(),
             Vec::new(),
+            None,
             pre_tokenizer,
-            PipelineModel::BPE(hello_bpe()),
-            PipelinePostProcessor::default(),
+            Model::BPE(hello_bpe()),
+            PostProcessor::default(),
             None,
             Default::default(),
             None,
@@ -199,27 +208,27 @@ mod tests {
         )
     }
 
-    fn hello_pipeline() -> PipelineTokenizer {
-        hello_pipeline_with(PipelinePreTokenizer::None)
+    fn hello_pipeline() -> Tokenizer {
+        hello_pipeline_with(PreTokenizer::None)
     }
 
     /// The same model, with a pre-tokenizer that cuts one span per word. A pipeline with no
     /// pre-tokenizer leaves the whole chunk as a single span, which barely exercises
     /// [`EncodeScratch::pre_tokens`].
-    fn hello_pipeline_split_on_words() -> PipelineTokenizer {
-        hello_pipeline_with(PipelinePreTokenizer::Whitespace(Whitespace))
+    fn hello_pipeline_split_on_words() -> Tokenizer {
+        hello_pipeline_with(PreTokenizer::Whitespace(Whitespace))
     }
 
     /// The same model, with a `Sequence` of two real children: the shape that runs
-    /// [`PipelineSequence`]'s child loop, where a single child or a recognized deepseek
+    /// [`Sequence`]'s child loop, where a single child or a recognized deepseek
     /// composition would take a fast path above it instead.
-    fn hello_pipeline_sequence() -> PipelineTokenizer {
+    fn hello_pipeline_sequence() -> Tokenizer {
         use crate::pre_tokenizers::digits::Digits;
         use crate::pre_tokenizers::whitespace::WhitespaceSplit;
 
-        hello_pipeline_with(PipelinePreTokenizer::Sequence(PipelineSequence::new(vec![
-            PipelinePreTokenizer::WhitespaceSplit(WhitespaceSplit),
-            PipelinePreTokenizer::Digits(Digits::default()),
+        hello_pipeline_with(PreTokenizer::Sequence(Sequence::new(vec![
+            PreTokenizer::WhitespaceSplit(WhitespaceSplit),
+            PreTokenizer::Digits(Digits::default()),
         ])))
     }
 
@@ -283,7 +292,7 @@ mod tests {
     // Sharding must not turn "the pool has a scratch" into "this thread has none". A thread whose
     // own sub-pool is empty has to take one that exists somewhere else rather than build, or a pool
     // serving threads that come and go would allocate alongside the scratches it is already
-    // holding. Driven through `take_from_another` rather than through a second thread on purpose:
+    // holding. Driven through `take` rather than through a second thread on purpose:
     // sub-pool indices come from a counter shared with every other test in the binary, so which
     // index a spawned thread lands on is not something a test can pin down.
     #[test]
@@ -296,7 +305,7 @@ mod tests {
 
         let elsewhere = (scratch_shard() + 1) % SCRATCH_SHARDS;
         assert!(
-            pool.take_from_another(elsewhere).is_some(),
+            pool.take(elsewhere).is_some(),
             "a sub-pool with nothing in it did not find the scratch another one held"
         );
         assert_eq!(
@@ -333,7 +342,7 @@ mod tests {
     // EncodeScratch, holding the None model variant, behind in the guard. The pool must end up
     // holding the scratch the model used: if the default leftover were pushed instead, the pool
     // would still count one scratch, and the next encode would take it and panic in
-    // PipelineModel::tokenize_pipeline.
+    // Model::tokenize.
     #[test]
     fn the_pool_gets_back_the_used_scratch_not_the_none_leftover() {
         let pipeline = hello_pipeline();
@@ -344,7 +353,7 @@ mod tests {
         assert_eq!(pipeline.inner.scratch_pool.len(), 1);
         let scratch = pipeline.inner.scratch_pool.get(&pipeline.inner.model);
         assert!(
-            matches!(scratch.model, PipelineModelScratch::BPE(_)),
+            matches!(scratch.model, ModelScratch::BPE(_)),
             "the pooled scratch is not the BPE scratch the model used"
         );
     }
@@ -358,9 +367,9 @@ mod tests {
         symbols: (usize, usize),
     }
 
-    fn pooled_buffers(pipeline: &PipelineTokenizer) -> Buffers {
+    fn pooled_buffers(pipeline: &Tokenizer) -> Buffers {
         let scratch = pipeline.inner.scratch_pool.get(&pipeline.inner.model);
-        let PipelineModelScratch::BPE(bpe) = &scratch.model else {
+        let ModelScratch::BPE(bpe) = &scratch.model else {
             panic!("a BPE pipeline encodes with a BPE scratch");
         };
         Buffers {
@@ -413,7 +422,7 @@ mod tests {
     }
 
     /// The addresses of the three span buffers a sequence encode rotates between.
-    fn pooled_span_buffers(pipeline: &PipelineTokenizer) -> BTreeSet<usize> {
+    fn pooled_span_buffers(pipeline: &Tokenizer) -> BTreeSet<usize> {
         let scratch = pipeline.inner.scratch_pool.get(&pipeline.inner.model);
         let [first, second] = &scratch.split.pair;
         [&scratch.pre_tokens, first, second]
@@ -422,7 +431,7 @@ mod tests {
             .collect()
     }
 
-    // `PipelineSequence` swaps its two buffers with `pre_tokens` rather than copying out of them,
+    // `Sequence` swaps its two buffers with `pre_tokens` rather than copying out of them,
     // so no one buffer keeps the same allocation from call to call and the per-buffer comparison
     // above would not hold here. What must hold is that the three allocations a warm pipeline
     // rotates are still the three it uses: a call that allocated a fresh buffer instead of taking
@@ -474,10 +483,43 @@ mod tests {
             .unwrap();
 
         let mut scratch = pipeline.inner.scratch_pool.get(&pipeline.inner.model);
-        let PipelineModelScratch::BPE(bpe) = &mut scratch.model else {
+        let ModelScratch::BPE(bpe) = &mut scratch.model else {
             panic!("a BPE pipeline encodes with a BPE scratch");
         };
         let cache = bpe.word_cache.as_mut().expect("BPE encodes with a cache");
         assert_eq!(cache.lookup(b"helo").hit(), Some(&[5u32, 3][..]));
+    }
+
+    /// A thread the fork didn't copy may hold this thread's sub-pool lock, and it never unlocks
+    /// in the child. The child must still encode, and still reuse its scratch.
+    #[cfg(unix)]
+    #[test]
+    fn child_forked_while_its_sub_pool_is_locked_reuses_its_scratch() {
+        use crate::test_utils::in_forked_child;
+        use std::sync::mpsc;
+
+        let pool = ScratchPool::new();
+        let shard = scratch_shard();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let pool = &pool;
+            scope.spawn(move || {
+                let _held = pool.0[shard].lock().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            locked_rx.recv().unwrap();
+
+            let child_ok = in_forked_child(|| {
+                let built = AtomicUsize::new(0);
+                drop(pool.get_with(|| counting_init(&built)));
+                drop(pool.get_with(|| counting_init(&built)));
+                i32::from(built.load(Ordering::Relaxed) != 1)
+            });
+
+            release_tx.send(()).unwrap();
+            assert!(child_ok, "the child hung, or built a second scratch");
+        });
     }
 }
