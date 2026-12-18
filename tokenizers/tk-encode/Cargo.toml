@@ -43,12 +43,9 @@ rayon = { version = "1.12", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 spm_precompiled = { version = "0.1.4", optional = true }
 fancy-regex = { version = "0.19", optional = true }
-# `~2.3`, not `2`: each ICU4X minor version ships a new Unicode version's data, and
-# `StripAccents` keeps Unicode 9 behaviour by listing the marks added since then (see
-# `src/utils/unicode.rs`). A data bump has to come with an update to that list.
-# 2.1 to 2.3 ship Unicode 17, the version of `unicode-normalization` 0.1.25 and tokenizers
-# 0.23.3; 2.4 moves to Unicode 18, which changes NFC/NFKC/NFKD output on code points new in it.
+# `~2.3` pins unicode 17. Updating Unicode can change token ids.
 icu_normalizer = { version = "~2.3", default-features = false, features = ["compiled_data"], optional = true }
+# `~2.3` pins unicode 17. Updating Unicode can change token ids.
 icu_properties = { version = "~2.3", default-features = false, features = ["compiled_data"], optional = true }
 yada = { version = "0.7.0", optional = true }
 # The n-best heap in `models/unigram/lattice.rs`, which is `unigram`-gated.

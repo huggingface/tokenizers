@@ -5,14 +5,6 @@ use crate::tokenizer::Result;
 
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 
-// `normalize` borrows the input when it is already normalized, so the common case of
-// text that needs no change allocates nothing.
-//
-// ASCII is fixed under all four forms. ICU's own quick check scans one byte at a time,
-// while `str::is_ascii` checks 64 bytes per step, so testing for ASCII first makes
-// mostly-ASCII text much faster and costs almost nothing otherwise: `is_ascii` stops
-// at the first non-ASCII byte.
-
 #[derive(Default, Copy, Clone, Debug)]
 pub struct NFD;
 impl pipeline::Normalize for NFD {

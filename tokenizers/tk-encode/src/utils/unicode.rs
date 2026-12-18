@@ -3,10 +3,7 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use ptr_hash::PtrHashParams;
 
-/// Whether `c` is a combining mark (`Mn`, `Mc` or `Me`) in the Unicode version of the ICU4X data,
-/// which is Unicode 17 for the `~2.3` the crate pins. [`MARKS_ONLY_IN_UNICODE_17`] and
-/// [`MARKS_ONLY_IN_UNICODE_9`] map it back to Unicode 9; `icu_data_is_unicode_17` fails if the
-/// data moves without them.
+/// Whether `c` is a combining mark (`Mn`, `Mc` or `Me`) in the icu_normalizer version.
 pub(crate) fn is_combining_mark(c: char) -> bool {
     GeneralCategoryGroup::Mark.contains(CodePointMapData::<GeneralCategory>::new().get(c))
 }
@@ -143,30 +140,29 @@ mod tests {
         }
     }
 
-    /// The exception lists are only right for one Unicode version, and the ICU4X data has no
-    /// version constant to assert at compile time. So pin the data itself: the set of every
-    /// combining mark, as one FNV-1a digest, plus the edges of the two lists.
+    /// Make sure icu_normalizer uses Unicode 17 data
+    /// This test fails when the unicode version of icu_normalizer changes
     ///
-    /// If this fires after an ICU4X bump: add the new version's marks to
+    /// If this fires after a version bump: add the new version's marks to
     /// `MARKS_ONLY_IN_UNICODE_17` (and rename it), move any that stopped being marks into
     /// `MARKS_ONLY_IN_UNICODE_9`, then update the digest.
     #[test]
     fn icu_data_is_unicode_17() {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
         let mut count = 0;
         for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
             if is_combining_mark(c) {
                 count += 1;
                 for b in (c as u32).to_le_bytes() {
-                    hash ^= u64::from(b);
-                    hash = hash.wrapping_mul(0x100_0000_01b3);
+                    digest ^= u64::from(b);
+                    digest = digest.wrapping_mul(0x100_0000_01b3);
                 }
             }
         }
         assert_eq!(
-            (count, hash),
+            (count, digest),
             (2543, 0x32ca_e48c_7516_1e57),
-            "mark set moved: ({count}, {hash:#018x})"
+            "mark set moved: ({count}, {digest:#018x})"
         );
         assert!(
             MARKS_ONLY_IN_UNICODE_17
