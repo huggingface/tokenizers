@@ -91,9 +91,15 @@ impl WordPieceTrainerBuilder {
 }
 
 /// Trains a `WordPiece` model.
-#[derive(Default, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct WordPieceTrainer {
     bpe_trainer: BpeTrainer,
+}
+
+impl Default for WordPieceTrainer {
+    fn default() -> Self {
+        Self::builder().build()
+    }
 }
 
 impl WordPieceTrainer {
@@ -168,5 +174,48 @@ impl Trainer for WordPieceTrainer {
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
         self.bpe_trainer.feed(iterator, process)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tk_encode::models::wordpiece::WordPiece;
+    use tk_encode::pipeline::Tokenize;
+
+    #[test]
+    fn default_trainer_learns_continuation_pieces() {
+        let mut trainer = WordPieceTrainer::default();
+        trainer
+            .feed(["ab", "dc"].into_iter(), |word| Ok(vec![word.to_owned()]))
+            .unwrap();
+        let mut config = WordPieceConfig::default();
+        trainer.train(&mut config).unwrap();
+
+        // Neither training word can be used whole when encoding "acb".
+        let expected = ["a", "##c", "##b"].map(|piece| config.vocab[piece]);
+        let model = WordPiece::from_config(config).unwrap();
+        let mut tokens = Vec::new();
+        model
+            .tokenize("acb", &mut model.init_scratch(), &mut tokens)
+            .unwrap();
+        assert_eq!(tokens.iter().map(|t| t.id()).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn explicit_continuation_prefix_is_preserved() {
+        for prefix in ["@@", ""] {
+            let mut trainer = WordPieceTrainer::builder()
+                .continuing_subword_prefix(prefix.into())
+                .build();
+            trainer
+                .feed(["ab"].into_iter(), |word| Ok(vec![word.to_owned()]))
+                .unwrap();
+            let mut config = WordPieceConfig::default();
+            trainer.train(&mut config).unwrap();
+
+            assert_eq!(config.continuing_subword_prefix, prefix);
+            assert!(config.vocab.contains_key(&format!("{prefix}b")));
+        }
     }
 }
