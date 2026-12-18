@@ -41,30 +41,28 @@ pub(super) fn leading_kept_len(bytes: &[u8], ascii_kept: impl Fn(u8) -> bool) ->
     len
 }
 
-/// The number of leading bytes before the first char that starts a run `leading_kept_len` accepts:
-/// an ASCII byte that satisfies `ascii_kept`, or the lead byte of a char of
-/// [`predicates::KEPT_2BYTE`]
+/// The number of leading bytes before the first char that starts a run with a fast path: kept
+/// ASCII, a kept 2-byte char or a Latin letter
 pub(super) fn leading_other_len(bytes: &[u8], ascii_kept: impl Fn(u8) -> bool) -> usize {
     let mut len = 0;
     while len + 17 <= bytes.len() {
         let window: &[u8; 17] = bytes[len..len + 17].try_into().unwrap();
         let (cur, next) = (&window[..16], &window[1..]);
         // A chunk with no byte that may start a run, such as CJK, is skipped on this alone.
-        let may_start = |b: u8| ascii_kept(b) | predicates::may_start_kept_2byte(b);
+        let may_start =
+            |b: u8| starts_run_outright(b, &ascii_kept) | predicates::may_start_kept_2byte(b);
         if cur.iter().fold(false, |any, &b| any | may_start(b)) {
             let candidates = cur
                 .iter()
                 .enumerate()
                 .fold(0u16, |m, (i, &b)| m | (u16::from(may_start(b)) << i));
-            // One scalar byte: keeping the ASCII lanes as a mask of their own splits the fold
-            // above.
+            // One scalar byte: keeping these lanes as a mask of their own splits the fold above.
             let first = candidates.trailing_zeros() as usize;
-            if ascii_kept(cur[first]) {
+            if starts_run_outright(cur[first], &ascii_kept) {
                 return len + first;
             }
-            let starts: [bool; 16] = std::array::from_fn(|i| {
-                ascii_kept(cur[i]) | predicates::starts_kept_2byte(cur[i], next[i])
-            });
+            let starts: [bool; 16] =
+                std::array::from_fn(|i| starts_run(cur[i], next[i], &ascii_kept));
             let starts = mask(&starts);
             if starts != 0 {
                 return len + starts.trailing_zeros() as usize;
@@ -73,12 +71,18 @@ pub(super) fn leading_other_len(bytes: &[u8], ascii_kept: impl Fn(u8) -> bool) -
         len += 16;
     }
     let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
-    while len < bytes.len()
-        && !(ascii_kept(bytes[len]) | predicates::starts_kept_2byte(bytes[len], at(len + 1)))
-    {
+    while len < bytes.len() && !starts_run(bytes[len], at(len + 1), &ascii_kept) {
         len += 1;
     }
     len
+}
+
+fn starts_run(b: u8, next: u8, ascii_kept: &impl Fn(u8) -> bool) -> bool {
+    starts_run_outright(b, ascii_kept) | predicates::starts_kept_2byte(b, next)
+}
+
+fn starts_run_outright(b: u8, ascii_kept: &impl Fn(u8) -> bool) -> bool {
+    ascii_kept(b) | predicates::starts_latin(b)
 }
 
 pub(super) fn mask(lanes: &[bool; 16]) -> u16 {
