@@ -9,11 +9,13 @@
 //!   gaps; deepseek's three passes do leave gaps, hence `split_iso`.
 #![cfg(not(target_arch = "wasm32"))]
 
-use bitcannon::Span;
 use bitcannon::classify::classify;
 use bitcannon::regexes::{
     CL100K, DEEPSEEK_BIG as DS_BIG, DEEPSEEK_CJK as DS_CJK, DEEPSEEK_NUM as DS_NUM, GPT2, KIMI_K2,
     O200K, QWEN35, TEKKEN,
+};
+use bitcannon::{
+    Span, bitcannon_kimi as bs_kimi, bitcannon_o200k as bs_o200k, bitcannon_tekken as bs_tekken,
 };
 use onig::Regex;
 
@@ -36,8 +38,7 @@ const UNICODE_17: &str = " \u{1FAEA} \u{1FAEA}\u{1FAEA}a \u{088F}a\u{088F}1 x\u{
      \u{A7CE}\u{A7CF}b \u{A7F1} \u{10ED0}\u{10ED0} \u{11B61}c 4\u{11DE0}5 \u{16FF4}\u{1CEF0}?\r\n\
      \u{1FAEA}\n \u{088F}  \u{1ACF}";
 
-/// A bitstream splitter, normalised to one shape (`starts` + `flag` + `later` scratch; only the
-/// o200k family reads `later`, and deepseek ignores `flag` too).
+/// Use the o200k family signature for all splitters. The unused `later` slice can be empty.
 type Split = fn(&[u8], &[u8], &mut [u64], &mut [u64], &mut [u64], &mut [Span]) -> usize;
 
 fn bs_deepseek(
@@ -80,36 +81,6 @@ fn bs_qwen(
 ) -> usize {
     bitcannon::bitcannon_qwen(t, g, s, f, o)
 }
-fn bs_o200k(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_o200k(t, g, s, f, _l, o)
-}
-fn bs_tekken(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_tekken(t, g, s, f, _l, o)
-}
-fn bs_kimi(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_kimi(t, g, s, f, _l, o)
-}
 
 fn spans(f: Split, s: &str) -> Vec<Span> {
     if s.is_empty() {
@@ -120,9 +91,8 @@ fn spans(f: Split, s: &str) -> Vec<Span> {
     classify(b, &mut tags);
     let nblk = b.len().div_ceil(64);
     let (mut starts, mut flag) = (vec![0u64; nblk], vec![0u64; nblk]);
-    let mut later = vec![0u64; 2 * nblk];
     let mut out = vec![Span::default(); b.len() + 1];
-    let k = f(b, &tags, &mut starts, &mut flag, &mut later, &mut out);
+    let k = f(b, &tags, &mut starts, &mut flag, &mut [], &mut out);
     out.truncate(k);
     out
 }
@@ -335,6 +305,18 @@ fn deepseek_parity() {
     check_fuzz("deepseek", bs_deepseek, &Oracle::DeepSeek);
 }
 
+fn check_pending_cut(f: Split, oracle: &Oracle) {
+    // `ひ` is caseless even in Kimi. Spaces shift the cut without forcing a lowercase split.
+    let upper = "A".repeat(189); // with ひ, exactly three blocks
+    for phase in 0..64 {
+        let prefix = " ".repeat(phase);
+        for end in ["", "!", "z", "ひ", "中", "\u{0301}"] {
+            let text = format!("{prefix}ひ{upper}{end}");
+            assert_eq!(spans(f, &text), oracle.spans(&text), "{phase}: {end:?}");
+        }
+    }
+}
+
 /// o200k_base / GPT-4o — and byte-for-byte the regex Llama-4, gpt-oss and MiniMax-M2 ship, so this
 /// one test covers four families.
 #[test]
@@ -342,6 +324,7 @@ fn o200k_parity() {
     let o = Oracle::Whole(Regex::new(O200K).unwrap());
     check("o200k", bs_o200k, &o);
     check_fuzz("o200k", bs_o200k, &o);
+    check_pending_cut(bs_o200k, &o);
 }
 
 #[test]
@@ -349,6 +332,7 @@ fn tekken_parity() {
     let o = Oracle::Whole(Regex::new(TEKKEN).unwrap());
     check("tekken", bs_tekken, &o);
     check_fuzz("tekken", bs_tekken, &o);
+    check_pending_cut(bs_tekken, &o);
 }
 
 #[test]
@@ -411,6 +395,7 @@ fn kimi_parity() {
     let o = Oracle::Whole(Regex::new(KIMI_K2).unwrap());
     check("kimi", bs_kimi, &o);
     check_fuzz("kimi", bs_kimi, &o);
+    check_pending_cut(bs_kimi, &o);
 }
 
 /// Negative control: the gate above only means something if it can fail. gpt2 and cl100k disagree

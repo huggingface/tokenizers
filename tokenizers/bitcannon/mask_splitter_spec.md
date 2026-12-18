@@ -302,6 +302,11 @@ block edge — every cl100k failure was this. Backward needs only a shift carry.
        peek 1 char forward ◄─────────┼───   makes every `n1` exact at the edge
 ```
 
+**Letter case in o200k, Tekken and Kimi.** An uppercase run after a caseless letter or mark
+can start a token. For example, `ひABC` splits before `A`, but `ひABCz` stays together.
+If the run crosses a block boundary, the forward scan saves one possible start bit and its
+block index. It sets that bit only if the run reaches the end of the letter sequence or input.
+
 Other pitfalls, each caught by the fuzzer:
 
 - Mask shifted-in zeros at u64 edges **before** inverting, or runs truncate silently.
@@ -309,7 +314,7 @@ Other pitfalls, each caught by the fuzzer:
 - Cont-resolution needs prev-chunk context (`vext`), so starts land on leads.
 - Bounded repetition needs a single-byte fast path — three `advance_char`s collapse to one `<< 3`
   against `n & (n<<1) & (n<<2)`. Without it, dense digits run **0.58×** the FSM.
-- One backward-in-time rule survives (`\s*[\r\n]+`'s "after the LAST newline"): patch the
+- For the split after the last newline in `\s*[\r\n]+`, patch the
   already-written bitmap. The patch must NOT fire on a bit that a punct tail's `[\r\n]*` already
   made a run start — the absorption cut the whitespace run, so a later newline cannot reach past it.
 
@@ -337,18 +342,15 @@ Non-negotiable, because every one of these caught a real bug:
       gpt2.rs           rules only
       cl100k.rs         digit cap 3 for cl100k, 1 for Qwen
                         Qwen3.5 and Qwen3.8 use [\p{L}\p{M}]+ for letter runs
-      family_o200k.rs   ONE grammar for o200k / tekken / kimi + their scalar escape
+      family_o200k.rs   shared grammar for o200k / tekken / kimi
       o200k.rs  tekken.rs  kimi.rs    entry points: three knob settings each
       deepseek.rs       rules only (its own grammar)
   tests/
     parity.rs      byte-exactness vs the oniguruma oracle, over a block-phase sweep
 ```
 
-o200k, tekken and kimi are one parameterised grammar because they were three files whose bitstream
-halves were 97%/91% identical and whose atom table, decode and entire scalar escape were
-byte-identical — a fix had to be applied three times to be a fix. The knobs are `CONTR` (letter
-tokens take a contraction suffix), `DIGITS` (rule-3 cap) and `HAN` (Script=Han gets its own LUT
-code, kimi's alternative 1). deepseek, cl100k and gpt2 stay separate: their grammars diverge.
+o200k, Tekken and Kimi share the same case rules. The entry points select the contraction
+suffix, digit limit, punctuation tail and Han handling.
 
 Each grammar is independently testable against the oracle, which is what keeps the shared layer
 honest.
@@ -379,8 +381,3 @@ honest.
   unassigned) — so it stays a range test, which is fine: it is two contiguous ranges and the
   builder's path for it is already vectorised. Going past this needs a 128-entry LUT
   (2 x `vqtbl4q_u8` + a select on bit 6).
-- **The letter case split is not non-local.** `[UC]*[LC]+ | [UC]+[LC]*` currently escapes to a
-  scalar walker on the grounds that whether `中Qz` is one token turns on whether a lowercase appears
-  LATER in the run. But "does a marker appear later in this run" is exactly `fill_to_last` on
-  reversed streams, which this file already uses four lines away to compute `runs_needing`. The
-  walker and its gate are ~250 of `family_o200k`'s ~410 lines; they should collapse.
