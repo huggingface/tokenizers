@@ -22,6 +22,7 @@ name = "tk_train"
 path = "src/lib.rs"
 
 [dependencies]
+smallvec = { version = "1", features = ["union"] }
 tk-encode = { path = "../tk-encode", version = "0.1.0-dev.2", default-features = false, features = [
   "parallelism",
 ] }

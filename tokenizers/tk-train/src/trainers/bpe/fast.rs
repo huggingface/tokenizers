@@ -15,6 +15,9 @@
 //! then takes in its changes from every chunk on its own task.
 use super::Pair;
 use ahash::AHashMap;
+use smallvec::SmallVec;
+/// A pair's occurrences: up to 4 inline (most pairs are rare), no allocation.
+type Occ = SmallVec<[u32; 4]>;
 use compact_str::CompactString;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -110,7 +113,7 @@ struct Shard {
     index: AHashMap<u64, u32>,
     keys: Vec<u64>,
     count: Vec<i64>,
-    occ: Vec<Vec<u32>>,
+    occ: Vec<Occ>,
     queued: Vec<u32>,
 }
 
@@ -122,7 +125,7 @@ impl Shard {
         if i == n {
             self.keys.push(k);
             self.count.push(0);
-            self.occ.push(Vec::new());
+            self.occ.push(Occ::new());
             self.queued.push(u32::MAX);
         }
         i as usize
@@ -138,10 +141,14 @@ impl Shard {
         grown: &mut Vec<(i64, Reverse<u64>)>,
     ) {
         let mut born = Vec::new();
+        let mut gone = Vec::new();
         for part in parts {
             for &(k, d, from, to) in &part.by[s] {
                 let i = self.get(k);
                 self.count[i] += d;
+                if d < 0 {
+                    gone.push(i);
+                }
                 if from != to {
                     self.occ[i].extend_from_slice(&part.at[from as usize..to as usize]);
                     if self.queued[i] != rule {
@@ -149,6 +156,12 @@ impl Shard {
                         born.push(i);
                     }
                 }
+            }
+        }
+        // a pair whose count fell to 0 has no live occurrence left: free its list
+        for i in gone {
+            if self.count[i] == 0 {
+                self.occ[i] = Occ::new();
             }
         }
         grown.extend(
@@ -286,24 +299,52 @@ pub(super) fn train(
     cuts.push(tok.len());
     let mut pairs: Vec<Shard> = (0..SHARDS).map(|_| Shard::default()).collect();
     let mut queue = Queue::new();
-    // initial pairs: each chunk's pairs as changes by shard, then each shard takes in all chunks
-    let mut pool: Vec<Collect> = (0..cuts.len() - 1).map(|_| Collect::default()).collect();
-    chunks(&mut tok, &cuts)
-        .into_iter()
-        .zip(pool.iter_mut())
-        .collect::<Vec<_>>()
-        .into_maybe_par_iter()
-        .for_each(|((base, tok), c)| {
-            for p in 1..tok.len().saturating_sub(1) {
-                let (l, r) = (tok[p], tok[p + 1]);
-                if l != SEP && r != SEP {
-                    let at = (base + p) as u32;
-                    c.add(key(l, r), ws.at(at), at);
+    // initial pairs: the corpus cut into ROUNDS x threads pieces, one round of `threads` pieces at a time (each
+    // piece's pairs as changes by shard, then each shard takes in the round), so the change buffers hold only a
+    // slice of the corpus; then the buffers are dropped (the merge batches are far smaller). Counts only grow
+    // here, so the queue's last entry per pair holds its count and the earlier ones are repaired on pop.
+    const ROUNDS: usize = 4;
+    let n = threads * ROUNDS;
+    let mut fine = vec![0];
+    for k in 1..n {
+        let mut x = (tok.len() * k / n).max(fine[fine.len() - 1] + 1);
+        while x < tok.len() && tok[x] != SEP {
+            x += 1;
+        }
+        if x < tok.len() {
+            fine.push(x);
+        }
+    }
+    fine.push(tok.len());
+    let mut pool: Vec<Collect> = (0..threads).map(|_| Collect::default()).collect();
+    let mut it = chunks(&mut tok, &fine).into_iter().peekable();
+    let mut round_id = u32::MAX - 1; // its own rule number per round, so each round queues the pairs it grew
+    while it.peek().is_some() {
+        round_id -= 1;
+        let round: Vec<_> = it.by_ref().take(threads).collect();
+        let m = round.len();
+        round
+            .into_iter()
+            .zip(pool.iter_mut())
+            .collect::<Vec<_>>()
+            .into_maybe_par_iter()
+            .for_each(|((base, tok), c)| {
+                for p in 1..tok.len().saturating_sub(1) {
+                    let (l, r) = (tok[p], tok[p + 1]);
+                    if l != SEP && r != SEP {
+                        let at = (base + p) as u32;
+                        c.add(key(l, r), ws.at(at), at);
+                    }
                 }
-            }
-            c.finish();
-        });
-    commit(&mut pairs, &pool, 0, &mut queue);
+                c.finish();
+            });
+        commit(&mut pairs, &pool[..m], round_id, &mut queue);
+    }
+    drop(it);
+    let mut pool: Vec<Collect> = (0..cuts.len() - 1).map(|_| Collect::default()).collect();
+    for sh in pairs.iter_mut() {
+        sh.occ.iter_mut().for_each(|o| o.shrink_to_fit());
+    }
     let floor = min_frequency.max(1) as i64;
     let mut merges = Vec::new();
     let mut done = false;
@@ -313,7 +354,7 @@ pub(super) fn train(
         // rule priority"): new result IDs, no rule (A, A), no rule whose left token is an earlier rule's right
         // token or the other way round. Then no rule changes a later rule's count, and no pair born in the batch
         // can rank before a later rule.
-        let mut batch: Vec<(u32, u32, u32, Vec<u32>)> = Vec::new();
+        let mut batch: Vec<(u32, u32, u32, Occ)> = Vec::new();
         let mut fresh: AHashMap<CompactString, ()> = AHashMap::new();
         while batch.len() < BATCH && vocab.len() + batch.len() < vocab_size {
             let Some((n, Reverse(k))) = queue.pop() else {
@@ -477,6 +518,7 @@ fn merge(
         tok[e] = id;
     }
 }
+
 
 /// Start loading the cache line of `x` (no effect on results).
 #[inline(always)]
