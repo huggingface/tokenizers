@@ -162,6 +162,85 @@ pub(super) fn starts_latin(b: u8) -> bool {
     b.wrapping_sub(0xC3) <= 0xC5 - 0xC3
 }
 
+/// 3-byte code points that are NFD starters and that every config keeps as they are, but for
+/// the ideographs ([`is_ideograph`]), which get padded, and the voiced kana ([`is_voiced_kana`]),
+/// which lose their voicing mark.
+pub(super) const CJK_3BYTE: [(u16, u16); 10] = [
+    (0x2010, 0x2027), // General punctuation: dashes, quotes, bullets, ellipsis
+    (0x2030, 0x205E), // General punctuation: per mille, primes, ...
+    (0x3001, 0x3029), // CJK punctuation 、。「」 (U+3000 is a space)
+    (0x3030, 0x303F), // CJK punctuation (U+302A..U+302F are marks)
+    (0x3041, 0x3096), // Hiragana
+    (0x309B, 0x30FF), // Kana marks, katakana (U+3099, U+309A are combining)
+    (0x3400, 0x4DBF), // CJK Unified Ideographs Extension A
+    (0x4E00, 0x9FFF), // CJK Unified Ideographs
+    (0xFF01, 0xFF20), // Fullwidth punctuation, digits
+    (0xFF3B, 0xFF9F), // Fullwidth punctuation, lowercase letters, halfwidth katakana
+];
+
+fn code_point_3byte([b0, b1, b2]: [u8; 3]) -> u16 {
+    (u16::from(b0 & 0x0F) << 12) | (u16::from(b1 & 0x3F) << 6) | u16::from(b2 & 0x3F)
+}
+
+pub(super) fn starts_cjk_3byte(bytes: [u8; 3]) -> bool {
+    let is_lead3 = bytes[0] & 0xF0 == 0xE0;
+    let cp = code_point_3byte(bytes);
+    let in_set = CJK_3BYTE.iter().fold(false, |any, &(lo, hi)| {
+        any | (cp.wrapping_sub(lo) <= hi - lo)
+    });
+    is_lead3 & in_set
+}
+
+/// As in [`byte_kept`], any continuation byte passes.
+pub(super) fn in_cjk_3byte(bytes: [u8; 3]) -> bool {
+    starts_cjk_3byte(bytes) | is_cont(bytes[0])
+}
+
+/// A superset of [`starts_cjk_3byte`] on one byte, which Korean and Indic scripts fail
+pub(super) fn may_start_cjk_3byte(b: u8) -> bool {
+    (b.wrapping_sub(0xE2) <= 0xE9 - 0xE2) | (b == 0xEF)
+}
+
+/// Whether a char of [`CJK_3BYTE`] is in `U+3400..=U+4DBF` (`E3 90..` to `E4 B6..`) or
+/// `U+4E00..=U+9FFF` (`E4 B8..` to `E9 ..`)
+pub(super) fn is_ideograph([b0, b1, _]: [u8; 3]) -> bool {
+    ((b0 == 0xE3) & (b1 >= 0x90)) | ((b0 == 0xE4) & (b1 != 0xB7)) | (b0.wrapping_sub(0xE5) <= 4)
+}
+
+/// The kana that NFD splits into a base kana and a voicing mark, `が` into `か` and `U+3099`
+const VOICED_KANA: [u16; 58] = [
+    0x304C, 0x304E, 0x3050, 0x3052, 0x3054, 0x3056, 0x3058, 0x305A, 0x305C, 0x305E, 0x3060, 0x3062,
+    0x3065, 0x3067, 0x3069, 0x3070, 0x3071, 0x3073, 0x3074, 0x3076, 0x3077, 0x3079, 0x307A, 0x307C,
+    0x307D, 0x3094, 0x309E, 0x30AC, 0x30AE, 0x30B0, 0x30B2, 0x30B4, 0x30B6, 0x30B8, 0x30BA, 0x30BC,
+    0x30BE, 0x30C0, 0x30C2, 0x30C5, 0x30C7, 0x30C9, 0x30D0, 0x30D1, 0x30D3, 0x30D4, 0x30D6, 0x30D7,
+    0x30D9, 0x30DA, 0x30DC, 0x30DD, 0x30F4, 0x30F7, 0x30F8, 0x30F9, 0x30FA, 0x30FE,
+];
+
+const VOICED_KANA_BITS: [u64; 4] = {
+    let mut bits = [0; 4];
+    let mut i = 0;
+    while i < VOICED_KANA.len() {
+        let low = VOICED_KANA[i] as u8;
+        bits[(low >> 6) as usize] |= 1 << (low & 63);
+        i += 1;
+    }
+    bits
+};
+
+pub(super) fn is_voiced_kana(bytes: [u8; 3]) -> bool {
+    let cp = code_point_3byte(bytes);
+    let low = cp as u8;
+    (cp >> 8 == 0x30) && VOICED_KANA_BITS[usize::from(low >> 6)] >> (low & 63) & 1 != 0
+}
+
+pub(super) fn kana_base(c: char) -> char {
+    use icu_normalizer::properties::{CanonicalDecompositionBorrowed, Decomposed};
+    match CanonicalDecompositionBorrowed::new().decompose(c) {
+        Decomposed::Expansion(base, _) => base,
+        _ => c,
+    }
+}
+
 fn is_cont(b: u8) -> bool {
     b & 0xC0 == 0x80
 }

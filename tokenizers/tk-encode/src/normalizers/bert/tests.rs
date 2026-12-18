@@ -80,7 +80,7 @@ fn normalize_matches_reference() {
         .for_each(|s| assert_matches_reference(s));
 
     let n = BertNormalizer::default();
-    let chars = ('\u{80}'..'\u{800}').chain(
+    let chars = ('\u{80}'..'\u{800}').chain('\u{3000}'..='\u{30FF}').chain(
         ('\u{1000}'..=char::MAX)
             .filter(|&c| n.clean(c) != Some(c))
             .step_by(7),
@@ -184,6 +184,17 @@ fn tables_match_definitions() {
             if kept {
                 assert!(ccc.get_u8(c) == 0 && unchanged, "{c:?}");
             }
+        }
+        let cjk = c.len_utf8() == 3 && in_ranges(&predicates::CJK_3BYTE, c);
+        assert!((cjk::leading_cjk_len(bytes) == 3) == cjk, "{c:?}");
+        if cjk {
+            let bytes = bytes.try_into().unwrap();
+            assert!(ccc.get_u8(c) == 0, "{c:?}");
+            assert!(
+                predicates::is_ideograph(bytes) == predicates::is_chinese_char(c),
+                "{c:?}"
+            );
+            assert!(predicates::is_voiced_kana(bytes) != unchanged, "{c:?}");
         }
     }
 }
