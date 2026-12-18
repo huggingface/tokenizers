@@ -1,4 +1,4 @@
-//! Exports the fields of an `Encoding` as DLPack tensors.
+//! Imports token ids and exports the fields of an `Encoding` through DLPack.
 //!
 //! DLPack is the protocol array libraries use to hand each other tensors.
 //! `torch.tensor(x)` calls `x.__dlpack__()` and reads the tensor that call returns.
@@ -22,13 +22,88 @@
 //! The struct has two layouts: the legacy one, and the versioned one that adds a version and flags.
 //! The reader picks the layout with `max_version`.
 
-use pyo3::exceptions::PyBufferError;
+use pyo3::exceptions::{PyBufferError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::encoding::Encoding;
 
 /// Where every export lives: host memory.
 const DEVICE: dlpark::ffi::DLDevice = dlpark::ffi::DLDevice::CPU;
+
+/// Converts a producer's host integers into the decoder's owned token ids.
+pub(crate) fn import_ids(
+    object: pyo3::Borrowed<'_, '_, PyAny>,
+    allow_scalar: bool,
+) -> PyResult<Vec<u32>> {
+    use dlpark::ffi::DLDeviceType;
+    let request = dlpark::python::ImportRequest::new(object)?;
+    let device = request.device()?.device_type;
+    if !matches!(
+        device,
+        DLDeviceType::CPU | DLDeviceType::CUDAHOST | DLDeviceType::ROCMHOST
+    ) {
+        return Err(PyBufferError::new_err(
+            "DLPack token ids must be in CPU-accessible host memory",
+        ));
+    }
+    // ImportRequest checks that the capsule reports the same device as the producer.
+    let imported = request.import(None, None)?;
+    let tensor = imported
+        .validate()
+        .map_err(|e| PyBufferError::new_err(e.to_string()))?;
+    if tensor.ndim() != 1 && !(allow_scalar && tensor.ndim() == 0) {
+        return Err(PyValueError::new_err(
+            "DLPack token ids must be one-dimensional",
+        ));
+    }
+    if !tensor
+        .is_compact()
+        .map_err(|e| PyBufferError::new_err(e.to_string()))?
+    {
+        // Some array types were already accepted as sequences, including strided
+        // NumPy views. Preserve their indexing semantics without reading a raw slice.
+        return object
+            .extract::<Vec<u32>>()
+            .map_err(|_| PyBufferError::new_err("DLPack token ids must be contiguous"));
+    }
+    if tensor.num_bytes() > isize::MAX as usize {
+        return Err(PyBufferError::new_err("DLPack token buffer is too large"));
+    }
+
+    fn copy_ids<T: dlpark::DlpackElement + Copy + TryInto<u32>>(
+        tensor: &dlpark::TensorRef<'_>,
+    ) -> PyResult<Vec<u32>> {
+        // SAFETY: the validated tensor is compact and in host memory, including
+        // pinned host allocations. offset_data_ptr checks dtype, offset and alignment
+        // and handles empty tensors. The producer keeps the storage initialized
+        // and readable while the imported owner lives; callers synchronize writes.
+        let ids = unsafe {
+            let ptr = tensor
+                .offset_data_ptr::<T>()
+                .map_err(|e| PyBufferError::new_err(e.to_string()))?;
+            std::slice::from_raw_parts(ptr, tensor.num_elements())
+        };
+        ids.iter()
+            .map(|&id| {
+                id.try_into().map_err(|_| {
+                    PyOverflowError::new_err("DLPack token ids must be between 0 and 4294967295")
+                })
+            })
+            .collect()
+    }
+
+    macro_rules! integer_types {
+        ($($ty:ty),*) => {$(
+            if tensor.dtype().is::<$ty>() {
+                return copy_ids::<$ty>(&tensor);
+            }
+        )*};
+    }
+    integer_types!(i8, i16, i32, i64, u8, u16, u32, u64);
+    Err(PyTypeError::new_err(
+        "DLPack token ids must have an integer dtype",
+    ))
+}
 
 /// Which field of an `Encoding` a `DLPackExporter` exports.
 pub(crate) enum Field {
