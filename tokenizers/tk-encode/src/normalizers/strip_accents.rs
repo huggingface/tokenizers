@@ -29,12 +29,12 @@ impl StripAccents {
         if is_combining_mark(c) {
             // Keep backwards compatibility with Unicode 9:
             // Don't strip combining marks that were not combining in
-            // Unicode 9 but are in Unicode 18
+            // Unicode 9 but are in Unicode 17
             !self.newer_accents.contains(c)
         } else {
             // Keep backwards compatibility with Unicode 9:
             // Do strip combining marks that were combining in
-            // Unicode 9 but are not in Unicode 18
+            // Unicode 9 but are not in Unicode 17
             MARKS_ONLY_IN_UNICODE_9.contains(&c)
         }
     }
