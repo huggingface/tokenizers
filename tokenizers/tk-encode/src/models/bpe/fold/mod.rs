@@ -36,6 +36,10 @@ use crate::models::bpe::{At, MergeMap, Vocab};
 /// codepoint's slot in the `symbols` table, count the set bits before it: `row_start` has the count for all
 /// earlier rows, and one popcount covers the bits before `col` in its own row.
 pub struct SparseFold {
+    /// Three-byte scalars for dense byte-level vocabularies. The high bit
+    /// requires both adjacent bytes (if present) to be non-ASCII.
+    #[cfg(feature = "speculative-bpe")]
+    pub(super) interior: Box<[u32]>,
     /// One bit per codepoint: set iff it folds. If it does we emit the corresponding u32 directly.
     rows: Box<[u64]>,
     /// indexed by the row, indexes the symbols
@@ -48,6 +52,9 @@ pub struct SparseFold {
     /// be worth optimizing at all.
     non_bmp: AHashMap<char, u32>,
 }
+
+#[cfg(feature = "speculative-bpe")]
+const INTERIOR: u32 = 1 << 31;
 
 impl SparseFold {
     /// Each 3-byte UTF-8 lead covers 64 consecutive bitmap rows. The
@@ -97,6 +104,8 @@ impl SparseFold {
             };
         }
         Self {
+            #[cfg(feature = "speculative-bpe")]
+            interior: Box::default(),
             rows: rows.into_boxed_slice(),
             row_start: row_start.into_boxed_slice(),
             symbols: symbols.into_boxed_slice(),
@@ -106,7 +115,10 @@ impl SparseFold {
     }
 
     fn footprint(&self) -> usize {
-        self.rows.len() * 8 + self.row_start.len() * 4 + self.symbols.len() * 4 + 512
+        let bytes = self.rows.len() * 8 + self.row_start.len() * 4 + self.symbols.len() * 4 + 512;
+        #[cfg(feature = "speculative-bpe")]
+        let bytes = bytes + std::mem::size_of_val(&*self.interior);
+        bytes
     }
 
     /// The symbol at (row, col), or [`NO_SYMBOL`] if that codepoint does not fold.
@@ -139,6 +151,22 @@ impl SparseFold {
     ///            (1F)11111   111111(3F)
     #[inline(always)]
     pub fn get_bytes(&self, bytes: &[u8], start: usize, lead: u8, char_len: usize) -> u32 {
+        #[cfg(feature = "speculative-bpe")]
+        if char_len == 3 && !self.interior.is_empty() {
+            let cp = (((lead & 15) as usize) << 12)
+                | (((bytes[start + 1] & 63) as usize) << 6)
+                | (bytes[start + 2] & 63) as usize;
+            let symbol = self.interior[cp];
+            if symbol == NO_SYMBOL || symbol & INTERIOR == 0 {
+                return symbol;
+            }
+            if (start == 0 || !bytes[start - 1].is_ascii())
+                && (start + 3 == bytes.len() || !bytes[start + 3].is_ascii())
+            {
+                return symbol & !INTERIOR;
+            }
+            return NO_SYMBOL;
+        }
         match char_len {
             3 => self.get(
                 (((lead & 0x0F) as usize) << 6) | (bytes.at(start + 1) & 0x3F) as usize,
@@ -197,6 +225,8 @@ pub(super) fn build(
     let mut non_bmp: AHashMap<char, u32> = AHashMap::new();
     let (mut folded, mut unsafe_chars) = (0usize, 0usize);
     let mut byte_internal = [NO_SYMBOL; 256];
+    #[cfg(feature = "speculative-bpe")]
+    let mut conditional = Vec::new();
     if byte_level {
         // A character reaches the merge loop as bytes, so folding it means proving the
         // merges are  predetermined. See `byte_level`.
@@ -208,7 +238,17 @@ pub(super) fn build(
                     place(&mut cp_to_internal_id, &mut non_bmp, ch, id);
                     folded += 1;
                 }
-                Fold::Unsafe => unsafe_chars += 1,
+                Fold::Unsafe => {
+                    unsafe_chars += 1;
+                    // Repeat the same proof, including the last step, with
+                    // a strictly smaller set of possible external neighbours.
+                    #[cfg(feature = "speculative-bpe")]
+                    if let Fold::Folds(ch, id) = folder.interior(s, *external)
+                        && ch.len_utf8() == 3
+                    {
+                        conditional.push((ch, id));
+                    }
+                }
                 Fold::Skip => {}
             }
         }
@@ -229,8 +269,22 @@ pub(super) fn build(
     info!("fold table: {folded} characters fold, {unsafe_chars} formable but boundary-unsafe");
 
     let fold = SparseFold::compact(&cp_to_internal_id, &byte_internal, non_bmp);
+    #[cfg(feature = "speculative-bpe")]
+    let fold = {
+        let mut fold = fold;
+        // Reuse the build buffer only where the trie omits dense leads.
+        // Missing bytes can disappear during conversion, so they invalidate
+        // the adjacency proof. Internal ids fit in 30 bits (tables::ID_MASK).
+        if byte_level && !byte_internal.contains(&NO_SYMBOL) && fold.dense_leads().contains(&true) {
+            for (ch, id) in conditional {
+                cp_to_internal_id[ch as usize] = id | INTERIOR;
+            }
+            fold.interior = cp_to_internal_id.into_boxed_slice();
+        }
+        fold
+    };
     info!(
-        "fold table: {:.1} KB sparse (flat would be {:.1} KB)",
+        "fold table: {:.1} KB (flat BMP would be {:.1} KB)",
         fold.footprint() as f64 / 1024.0,
         65536.0 * 4.0 / 1024.0
     );

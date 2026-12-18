@@ -225,6 +225,19 @@ impl BPE {
 fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut SymbolSink<M>) {
     let mut pos = 0usize;
     while pos < bytes.len() {
+        // Decode consecutive, proven three-byte scalars without classifying
+        // each lead again. Leave the first miss to ordinary byte conversion.
+        #[cfg(feature = "speculative-bpe")]
+        if !tables.fold.interior.is_empty() {
+            while let Some(&lead @ 0xe0..=0xef) = bytes.get(pos) {
+                let f = tables.fold.get_bytes(bytes, pos, lead, 3);
+                if f == NO_SYMBOL {
+                    break;
+                }
+                sink.push_symbol(tables, f);
+                pos += 3;
+            }
+        }
         // An ASCII character is exactly one symbol whether or not it folds, so this loop needs
         // no fold branch. `get` gives the bounds check and the byte in one step.
         while let Some(&ascii) = bytes.get(pos) {

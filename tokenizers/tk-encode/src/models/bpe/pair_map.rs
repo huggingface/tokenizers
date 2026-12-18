@@ -28,6 +28,17 @@ pub struct MphfMap {
     entries: Box<[Slot]>,
 }
 
+// A pair is already a packed integer. Use the same bijective mixer
+// as dense runs of integer ids for both construction and lookup. The
+// perfect-hash slot still compares the complete key on every probe.
+#[inline(always)]
+fn hash_pair(_hasher: &RandomState, key: u64) -> u64 {
+    #[cfg(feature = "speculative-bpe")]
+    return crate::utils::perfect_hash::splitmix64(key);
+    #[cfg(not(feature = "speculative-bpe"))]
+    _hasher.hash_one(key)
+}
+
 impl MphfMap {
     pub fn build(keys: Vec<(u32, u32)>, values: Vec<u64>) -> Self {
         assert!(
@@ -39,7 +50,7 @@ impl MphfMap {
         // 1. Pre-hash token bytes -> u64 keys using near perfect hash func
         let h_keys: Vec<u64> = keys
             .iter()
-            .map(|(a, b)| hasher.hash_one((*a as u64) << 32 | *b as u64))
+            .map(|(a, b)| hash_pair(&hasher, (*a as u64) << 32 | *b as u64))
             .collect();
 
         // 2. A perfect hash needs distinct keys. Collisions are astronomically unlikely
@@ -105,7 +116,7 @@ impl MphfMap {
     #[inline]
     // from the key pair, returns the rank, the flags and the new id.
     pub fn get(&self, key: u64) -> u64 {
-        let slot = self.mphf.index(&self.hasher.hash_one(key));
+        let slot = self.mphf.index(&hash_pair(&self.hasher, key));
         let e = &self.entries[slot];
         if e.key == key { e.val } else { u64::MAX }
     }
@@ -128,5 +139,24 @@ mod test {
         let pair_table = MphfMap::build(keys, values);
         let value = 1u64 << 32 | 5_u64;
         assert_eq!(pair_table.get(1u64 << 32 | 2u64), value);
+    }
+
+    // Exercise both dense runs of ids and strided keys. The slot picked
+    // for an absent pair still needs a full-key comparison.
+    #[cfg(feature = "speculative-bpe")]
+    #[test]
+    fn repeated_operands_and_absent_pairs() {
+        for left in [true, false] {
+            let pair = |i| if left { (512, i) } else { (i, 512) };
+            let keys = (0..16_384).map(pair).collect();
+            let values = (0..16_384).map(|i| (i as u64) << 32).collect();
+            let table = MphfMap::build(keys, values);
+            for i in 0..16_384 {
+                let (a, b) = pair(i);
+                let key = ((a as u64) << 32) | b as u64;
+                assert_eq!(table.get(key), (i as u64) << 32);
+                assert_eq!(table.get(key ^ (1 << 63)), u64::MAX);
+            }
+        }
     }
 }

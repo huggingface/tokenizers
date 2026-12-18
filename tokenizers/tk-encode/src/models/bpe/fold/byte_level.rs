@@ -15,11 +15,42 @@
 //! merge loop assembles them, which is always exact. The fold is a shortcut, never a
 //! requirement; a missing entry only costs speed.
 
-use std::cmp;
-
 use crate::models::bpe::tables::NO_SYMBOL;
 use crate::models::bpe::{MergeMap, Vocab};
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
+
+// The second bound omits neighbours whose adjacent byte is ASCII.
+// That byte cannot change while the intervening boundary survives.
+#[derive(Clone, Copy)]
+struct Edge {
+    any: u32,
+    #[cfg(feature = "speculative-bpe")]
+    non_ascii: u32,
+}
+
+impl Edge {
+    const EMPTY: Self = Self {
+        any: u32::MAX,
+        #[cfg(feature = "speculative-bpe")]
+        non_ascii: u32::MAX,
+    };
+
+    fn record(&mut self, rank: u32, _byte: u8) {
+        self.any = self.any.min(rank);
+        #[cfg(feature = "speculative-bpe")]
+        if !_byte.is_ascii() {
+            self.non_ascii = self.non_ascii.min(rank);
+        }
+    }
+
+    fn limit(self, _interior: bool) -> u32 {
+        #[cfg(feature = "speculative-bpe")]
+        if _interior {
+            return self.non_ascii;
+        }
+        self.any
+    }
+}
 
 /// What one vocab token is worth to the fold table.
 pub(super) enum Fold {
@@ -38,8 +69,8 @@ pub(super) struct ByteLevelFold<'a> {
     byte_internal: [u32; 256],
     /// Lowest rank at which the symbol can be taken from the left / right, counting only
     /// neighbours reachable at a character boundary.
-    merge_rank_left: Vec<u32>,
-    merge_rank_right: Vec<u32>,
+    merge_rank_left: Vec<Edge>,
+    merge_rank_right: Vec<Edge>,
     merges: &'a MergeMap,
     internal_id_map: &'a [u32],
     unmap: &'a [u32],
@@ -95,6 +126,15 @@ impl<'a> ByteLevelFold<'a> {
 
     /// Verdict for `token`, whose external id is `external`.
     pub(super) fn fold(&self, token: &str, external: u32) -> Fold {
+        self.check(token, external, false)
+    }
+
+    #[cfg(feature = "speculative-bpe")]
+    pub(super) fn interior(&self, token: &str, external: u32) -> Fold {
+        self.check(token, external, true)
+    }
+
+    fn check(&self, token: &str, external: u32, interior: bool) -> Fold {
         let Some(bytes) = token.chars().map(char_to_byte).collect::<Option<Vec<u8>>>() else {
             // if any of the byte was not in the lookup return
             return Fold::Skip;
@@ -136,8 +176,8 @@ impl<'a> ByteLevelFold<'a> {
             let Some((i, rank, product)) = best else {
                 return Fold::Skip; // stuck above one symbol: reference BPE stops here too
             };
-            if rank >= self.merge_rank_right[running[0] as usize]
-                || rank >= self.merge_rank_left[*running.last().unwrap() as usize]
+            if rank >= self.merge_rank_right[running[0] as usize].limit(interior)
+                || rank >= self.merge_rank_left[*running.last().unwrap() as usize].limit(interior)
             {
                 return Fold::Unsafe;
             }
@@ -148,8 +188,8 @@ impl<'a> ByteLevelFold<'a> {
         // A multi-byte character only exists after its highest-ranked step.
         // No neighbour may merge with it at a lower rank.
         if bytes.len() > 1
-            && (highest_rank >= self.merge_rank_right[running[0] as usize]
-                || highest_rank >= self.merge_rank_left[running[0] as usize])
+            && (highest_rank >= self.merge_rank_right[running[0] as usize].limit(interior)
+                || highest_rank >= self.merge_rank_left[running[0] as usize].limit(interior))
         {
             return Fold::Unsafe;
         }
@@ -169,7 +209,7 @@ fn boundary_merge_ranks(
     merges: &MergeMap,
     internal_id_map: &[u32],
     n_internal: usize,
-) -> (Vec<u32>, Vec<u32>) {
+) -> (Vec<Edge>, Vec<Edge>) {
     // First and last real byte of every token.
     let (mut first, mut last) = (vec![0xFFu8; n_internal], vec![0xFFu8; n_internal]);
     for (token, external) in vocab {
@@ -198,8 +238,8 @@ fn boundary_merge_ranks(
             .copied()
             .unwrap_or(NO_SYMBOL)
     };
-    let mut left = vec![u32::MAX; internal_id_map.len()];
-    let mut right = vec![u32::MAX; internal_id_map.len()];
+    let mut left = vec![Edge::EMPTY; n_internal];
+    let mut right = vec![Edge::EMPTY; n_internal];
     for ((a, b), (rank, _)) in merges.iter() {
         let (ia, ib) = (iid(*a), iid(*b));
         if ia == NO_SYMBOL
@@ -210,10 +250,10 @@ fn boundary_merge_ranks(
             continue;
         }
         if starts_at_boundary(ib) {
-            left[ia as usize] = cmp::min(left[ia as usize], *rank);
+            left[ia as usize].record(*rank, first[ib as usize]);
         }
         if ends_at_boundary(ia) {
-            right[ib as usize] = cmp::min(right[ib as usize], *rank);
+            right[ib as usize].record(*rank, last[ia as usize]);
         }
     }
     (left, right)
@@ -359,6 +399,8 @@ mod test {
         let (vocab, merges, ids) = cjk_vocab(Thief::Lead);
         let f = ByteLevelFold::new(&vocab, &merges, &ids, &ids);
         assert!(matches!(f.fold("æľĿ", 4), Fold::Unsafe));
+        #[cfg(feature = "speculative-bpe")]
+        assert!(matches!(f.interior("æľĿ", 4), Fold::Unsafe));
     }
 
     #[test]

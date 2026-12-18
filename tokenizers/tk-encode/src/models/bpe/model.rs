@@ -204,6 +204,11 @@ impl BPE {
             && !(bytes[0] | bytes[1]).is_ascii()
             && let Some(trie) = &self.trie
             && !trie.dense[lead]
+            // Each dense lead is a three-byte scalar and rejects the
+            // whole proposal. Sample the next and last three-byte positions
+            // before walking a mixed-script prefix. The full check remains.
+            && !trie.dense[bytes[bytes.len() - 3] as usize]
+            && !trie.dense[bytes[3] as usize]
             && trie.try_merge(&self.tables, bytes, symbols)
         {
             return;

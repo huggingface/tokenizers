@@ -360,8 +360,7 @@ fn merge(tables: &BpeTables, bytes: &[u8], result: &mut Vec<u32>) {
     merge_multipass(tables, result, best);
 }
 
-#[test]
-fn dense_three_byte_leads_do_not_count_shorter_encodings() {
+fn dense_alphabet(end: u32) -> (Vocab, Vec<(String, String)>) {
     let mut vocab: Vocab = BYTES_CHAR_LOOKUP
         .iter()
         .enumerate()
@@ -370,7 +369,7 @@ fn dense_three_byte_leads_do_not_count_shorter_encodings() {
     let mut merges = Vec::new();
     // Enough two-byte folds to trip the cutoff if E0 counts the whole
     // bitmap block, and enough E5 folds to deliberately trip it.
-    for cp in (0x400..0x500).chain(0x5000..0x5100) {
+    for cp in (0x400..0x500).chain(0x5000..end) {
         let mut buf = [0; 4];
         let bytes = char::from_u32(cp).unwrap().encode_utf8(&mut buf).as_bytes();
         let mut left = BYTES_CHAR_LOOKUP[bytes[0] as usize].to_string();
@@ -384,6 +383,12 @@ fn dense_three_byte_leads_do_not_count_shorter_encodings() {
             left = key;
         }
     }
+    (vocab, merges)
+}
+
+#[test]
+fn dense_three_byte_leads_do_not_count_shorter_encodings() {
+    let (vocab, merges) = dense_alphabet(0x5100);
     let model = BPE::from_config(BpeConfig {
         vocab,
         merges,
@@ -396,4 +401,47 @@ fn dense_three_byte_leads_do_not_count_shorter_encodings() {
     assert!(trie.dense[0xe5]);
     let mut ids = Vec::new();
     assert!(!trie.try_merge(&model.tables, "\u{400}\u{401}\u{5000}".as_bytes(), &mut ids));
+}
+
+#[test]
+fn a_conditional_fold_never_steals_from_ascii() {
+    // A rule taking 9D also disqualifies some E5 scalars. Keep more
+    // than 256 unconditional folds so we exercise the dense path.
+    let (mut vocab, mut merges) = dense_alphabet(0x5200);
+    // The ASCII steals outrank both steps assembling 朝. The extra
+    // folds must stay out of the unconditional table and out of the trie.
+    for (left, right) in [("æ", "ľ"), ("æľ", "Ŀ"), ("x", "æ"), ("Ŀ", "x")] {
+        vocab.insert(format!("{left}{right}"), vocab.len() as u32);
+        merges.insert(0, (left.into(), right.into()));
+    }
+    let model = BPE::from_config(BpeConfig {
+        vocab,
+        merges,
+        byte_level: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let fold = &model.tables.fold;
+    assert_eq!(fold.get_char('朝'), NO_SYMBOL);
+    let inside = fold.get_bytes("朝朝".as_bytes(), 0, 0xe6, 3);
+    assert_ne!(inside, NO_SYMBOL);
+    assert_eq!(fold.get_bytes("朝朝".as_bytes(), 3, 0xe6, 3), inside);
+    assert_eq!(fold.get_bytes("x朝".as_bytes(), 1, 0xe6, 3), NO_SYMBOL);
+    assert_eq!(fold.get_bytes("朝x".as_bytes(), 0, 0xe6, 3), NO_SYMBOL);
+
+    // Compare the actual multipass and queue conversions to byte BPE
+    // without seeding any folds, including consecutive conditional folds.
+    let mut ids = Vec::new();
+    let mut queue = Default::default();
+    let mut reference = Vec::new();
+    for left in ["", "x", "朝", "倀", "é", "🙂"] {
+        for right in ["", "x", "朝", "倀", "é", "🙂"] {
+            for n in 1..=5 {
+                let word = format!("{left}{}{right}", "朝".repeat(n));
+                model.merge_word(&word, &mut ids, &mut queue);
+                merge(&model.tables, word.as_bytes(), &mut reference);
+                assert_eq!(ids, reference, "{word}");
+            }
+        }
+    }
 }
