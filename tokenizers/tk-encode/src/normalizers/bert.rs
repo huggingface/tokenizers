@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use crate::{pipeline, tokenizer::Result};
 
 use super::utils::lowercases_to_self;
+use crate::utils::unicode::{MARKS_ONLY_IN_UNICODE_9, is_combining_mark};
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use unicode_categories::UnicodeCategories;
@@ -30,12 +31,52 @@ fn is_control(c: char) -> bool {
 
 /// Whether BERT text cleaning removes `c` entirely
 fn clean_text_removes(c: char) -> bool {
-    c == '\0' || c == '\u{fffd}' || is_control(c)
+    c == '\0' || c == '\u{fffd}' || (may_be_other(c) && is_control(c))
+}
+
+/// A cheap superset of `is_other` (`Cc`, `Cf` or `Co`), which binary-searches two tables. The
+/// non-ASCII `Cc` are `U+0080..=U+009F`, the `Co` are three ranges, and every `Cf` below `U+110BD`
+/// lies in the ranges here. `may_be_other_covers_is_other` checks every code point.
+fn may_be_other(c: char) -> bool {
+    matches!(c,
+        '\0'..='\u{1F}' | '\u{7F}'..='\u{AD}' | '\u{600}'..='\u{70F}' | '\u{180E}'
+        | '\u{200B}'..='\u{206F}' | '\u{E000}'..='\u{F8FF}' | '\u{FEFF}'..='\u{FFFB}'
+        | '\u{110BD}'..)
+}
+
+/// `Mn`, as `unicode_categories` has it: a binary search over 1567 chars, behind ICU's
+/// trie lookup for combining marks (plus the two marks Unicode later reclassified), which is a
+/// superset of it. `is_combining_mark_covers_mark_nonspacing` checks every code point.
+fn is_mark_nonspacing(c: char) -> bool {
+    (is_combining_mark(c) || MARKS_ONLY_IN_UNICODE_9.contains(&c)) && c.is_mark_nonspacing()
+}
+
+/// Whether lowercasing changes `c`. Only uppercase chars and the titlecase digraphs (`ǅ`, `ᾈ`, ...)
+/// have a lowercase mapping, and `is_uppercase` is a quick bitset test where `to_lowercase` is a
+/// binary search. `lowercase_changes_matches_to_lowercase` checks every code point.
+fn lowercase_changes(c: char) -> bool {
+    (c.is_uppercase() || matches!(c, '\u{1C5}'..='\u{1F2}' | '\u{1F88}'..='\u{1FFC}'))
+        && !lowercases_to_self(c)
 }
 
 /// The whitespace folding BERT text cleaning applies to kept characters
 fn clean_text_map(c: char) -> char {
     if is_whitespace(c) { ' ' } else { c }
+}
+
+/// The index of the first byte of `bytes` that `pred` holds for, or `bytes.len()`. It tests 16
+/// bytes per step, with a `fold` that has no early exit: LLVM compiles that to a few vector
+/// compares and one `pmovmskb`, where a plain `position` stays a byte-at-a-time loop.
+fn find_byte(bytes: &[u8], pred: impl Fn(u8) -> bool) -> usize {
+    let skip = bytes
+        .chunks_exact(16)
+        .take_while(|chunk| !chunk.iter().fold(false, |acc, &b| acc | pred(b)))
+        .count()
+        * 16;
+    skip + bytes[skip..]
+        .iter()
+        .position(|&b| pred(b))
+        .unwrap_or(bytes.len() - skip)
 }
 
 /// Checks whether a character is chinese
@@ -113,33 +154,53 @@ impl BertNormalizer {
         }
     }
 
-    fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
-        // ASCII is already in NFD; `is_ascii` checks it far faster than icu_normalizer
-        if strip_accents
-            && !input.is_ascii()
-            && !DecomposingNormalizerBorrowed::new_nfd().is_normalized(input)
-        {
+    /// The length of the span at the start of `bytes` that a copy plus `make_ascii_lowercase`
+    /// normalizes: it ends at the first non-ASCII byte and, with clean-text on, at the first
+    /// control byte (removed, or mapped to a space). Either way the bytes that may stay in the span
+    /// are one contiguous range, so the test is a single unsigned compare.
+    fn ascii_span_len(&self, bytes: &[u8]) -> usize {
+        let (lo, len) = if self.clean_text {
+            (0x20, 0x7F - 0x20)
+        } else {
+            (0, 0x80)
+        };
+        find_byte(bytes, |b| b.wrapping_sub(lo) >= len)
+    }
+
+    /// Where the non-ASCII run starting at `start` ends: at the next ASCII byte that is kept, so
+    /// the run takes in any control byte clean-text removes. Every kept ASCII char is an NFD
+    /// starter that decomposes to itself, so NFD of the whole input is NFD of each run in turn; a
+    /// removed byte between two combining marks would split them before NFD could reorder them.
+    fn non_ascii_run_end(&self, bytes: &[u8], start: usize) -> usize {
+        let mut end = start;
+        loop {
+            end += find_byte(&bytes[end..], |b| b.is_ascii());
+            if end == bytes.len()
+                || !(self.clean_text && clean_text_removes(char::from(bytes[end])))
+            {
+                return end;
+            }
+            end += 1;
+        }
+    }
+
+    /// Whether `run` (non-ASCII, cut as in [`Self::non_ascii_run_end`]) comes out unchanged
+    fn run_is_noop(&self, run: &str, strip_accents: bool) -> bool {
+        if strip_accents && !DecomposingNormalizerBorrowed::new_nfd().is_normalized(run) {
             return false;
         }
         let changes = |c: char| {
             (self.clean_text && (clean_text_removes(c) || clean_text_map(c) != c))
                 || (self.handle_chinese_chars && is_chinese_char(c))
-                || (strip_accents && c.is_mark_nonspacing())
-                || (self.lowercase && !lowercases_to_self(c))
+                || (strip_accents && is_mark_nonspacing(c))
+                || (self.lowercase && lowercase_changes(c))
         };
-        !input.chars().any(changes)
+        !run.chars().any(changes)
     }
-}
 
-impl pipeline::Normalize for BertNormalizer {
-    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
-
-        if self.is_noop(input, strip_accents) {
-            return Ok(input.into());
-        }
-
-        let cleaned = input
+    /// Appends the normalized `run` to `out`: the general, char-by-char pipeline
+    fn push_run(&self, run: &str, strip_accents: bool, out: &mut String) {
+        let cleaned = run
             .chars()
             .filter(|&c| !(self.clean_text && clean_text_removes(c)))
             .flat_map(|c| {
@@ -156,26 +217,87 @@ impl pipeline::Normalize for BertNormalizer {
             })
             .flatten();
 
-        // NFD changes the iterator's type, so the stage toggles can't be
-        // plain `if`s mid-chain: each config combination gets its own
-        // statically-typed chain, all funneled into one pre-sized String.
-        let nfd = DecomposingNormalizerBorrowed::new_nfd();
-        let mut normalized = String::with_capacity(input.len());
-        match (strip_accents, self.lowercase) {
-            (true, true) => normalized.extend(
-                nfd.normalize_iter(cleaned)
-                    .filter(|c| !c.is_mark_nonspacing())
-                    .flat_map(char::to_lowercase),
-            ),
-            (true, false) => normalized.extend(
-                nfd.normalize_iter(cleaned)
-                    .filter(|c| !c.is_mark_nonspacing()),
-            ),
-            (false, true) => normalized.extend(cleaned.flat_map(char::to_lowercase)),
-            (false, false) => normalized.extend(cleaned),
+        let emit = |c: char| {
+            if strip_accents && is_mark_nonspacing(c) {
+                return;
+            }
+            if self.lowercase && lowercase_changes(c) {
+                out.extend(c.to_lowercase());
+            } else {
+                out.push(c);
+            }
+        };
+        if strip_accents {
+            DecomposingNormalizerBorrowed::new_nfd()
+                .normalize_iter(cleaned)
+                .for_each(emit);
+        } else {
+            cleaned.for_each(emit);
+        }
+    }
+}
+
+impl pipeline::Normalize for BertNormalizer {
+    /// One pass over `input`, in spans. ASCII has a fixed answer for every stage -- no NFD, no
+    /// marks, no CJK, lowercasing is `A-Z` only, and clean-text maps `\t\n\r` to a space and
+    /// removes the other controls -- so ASCII spans are copied and lowercased in bulk, and only
+    /// non-ASCII runs go through ICU and the Unicode tables. Spans that come out unchanged are not
+    /// copied until something changes, and an input that never changes is returned borrowed.
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
+        let strip_accents = self.strip_accents.unwrap_or(self.lowercase);
+        let bytes = input.as_bytes();
+
+        // `input[..done]` is accounted for: in `out`, or, while `out` is empty, unchanged.
+        let mut out = String::new();
+        let mut done = 0;
+        // Copies the unchanged `input[done..to]` into `out`, allocating it on first use.
+        let flush = |out: &mut String, done: usize, to: usize| {
+            if out.capacity() == 0 {
+                out.reserve(input.len());
+            }
+            out.push_str(&input[done..to]);
+        };
+
+        let mut i = 0;
+        while i < bytes.len() {
+            let span = self.ascii_span_len(&bytes[i..]);
+            if span > 0 {
+                let end = i + span;
+                let span = &bytes[i..end];
+                if self.lowercase && find_byte(span, |b| b.is_ascii_uppercase()) < span.len() {
+                    flush(&mut out, done, end);
+                    let start = out.len() - (end - done);
+                    out[start..].make_ascii_lowercase();
+                    done = end;
+                }
+                i = end;
+            } else if bytes[i].is_ascii() {
+                // A control byte, with clean-text on: `\t\n\r` map to a space, the rest go.
+                flush(&mut out, done, i);
+                let c = char::from(bytes[i]);
+                if !clean_text_removes(c) {
+                    out.push(clean_text_map(c));
+                }
+                i += 1;
+                done = i;
+            } else {
+                let end = self.non_ascii_run_end(bytes, i);
+                let run = &input[i..end];
+                // Once `out` is allocated, writing an unchanged run costs less than checking it.
+                if out.capacity() > 0 || !self.run_is_noop(run, strip_accents) {
+                    flush(&mut out, done, i);
+                    self.push_run(run, strip_accents, &mut out);
+                    done = end;
+                }
+                i = end;
+            }
         }
 
-        Ok(Cow::Owned(normalized))
+        if done == 0 {
+            return Ok(Cow::Borrowed(input));
+        }
+        out.push_str(&input[done..]);
+        Ok(Cow::Owned(out))
     }
 }
 
@@ -208,6 +330,66 @@ mod tests {
     /// removed it, so it still encodes exactly what the two implementations agreed on.
     ///
     /// If this fires, print the pairs in the loop below and diff them to find the cell that moved.
+    /// Clean-text removes `\x07` before NFD runs, so NFD sees two adjacent spacing marks
+    /// (`Mc`, which strip-accents keeps) and puts them in canonical order: ccc 216 before 226.
+    /// A run split at the removed byte would keep them in input order.
+    #[test]
+    fn removed_control_does_not_split_nfd_reordering() {
+        let n = BertNormalizer::default();
+        let out = pipeline::Normalize::normalize(&n, "x\u{1D16D}\x07\u{1D165}y").unwrap();
+        assert_eq!(out, "x\u{1D165}\u{1D16D}y");
+    }
+
+    #[test]
+    fn unchanged_input_is_borrowed() {
+        let n = BertNormalizer::default();
+        for input in [
+            "",
+            "already normalized text, 123!",
+            "caf\u{e9}",
+            "\u{3b1}\u{3b2}\u{3b3} \u{dd9}",
+        ] {
+            let out = pipeline::Normalize::normalize(&n, input).unwrap();
+            assert!(
+                matches!(out, Cow::Borrowed(_)) == (out == input),
+                "{input:?} -> {out:?}"
+            );
+        }
+        let out = pipeline::Normalize::normalize(&n, "already normalized text, 123!").unwrap();
+        assert!(matches!(out, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn may_be_other_covers_is_other() {
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            assert!(may_be_other(c) || !c.is_other(), "U+{:04X}", c as u32);
+        }
+    }
+
+    #[test]
+    fn is_combining_mark_covers_mark_nonspacing() {
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            assert_eq!(
+                is_mark_nonspacing(c),
+                c.is_mark_nonspacing(),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn lowercase_changes_matches_to_lowercase() {
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            assert_eq!(
+                lowercase_changes(c),
+                !lowercases_to_self(c),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
+
     #[test]
     fn pipeline_bert_sweep_digest() {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
