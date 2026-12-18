@@ -1,3 +1,5 @@
-pub mod bucket_added_vocabulary;
-pub mod bucket_vocab_store;
-pub mod buckets;
+pub(crate) mod bucket_added_vocabulary;
+pub(crate) mod bucket_vocab_store;
+pub(crate) mod buckets;
+
+pub use bucket_added_vocabulary::{AddedToken, AddedVocabulary};

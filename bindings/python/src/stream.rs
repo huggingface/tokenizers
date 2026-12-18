@@ -1,9 +1,9 @@
-//! `Tokenizer.encode_file`: toki's streaming encode driver behind a Python iterator.
+//! `CompiledTokenizer.encode_file`: toki's streaming encode driver behind a Python iterator.
 //!
 //! Worker threads cut the file into ~`chunk` byte pieces where encoding restarts identically (`stream_cut`: before
 //! a `\n` with an ASCII letter or digit on both sides, or before a space for a splitting `Metaspace`), read each piece with pread and encode it with
 //! `encode_into` (no `Encoding`). Finished pieces wait in a reorder buffer; the iterator hands them out in file
-//! order, one numpy `uint32` array each, without a copy. Workers run at most `window` pieces ahead of the
+//! order, one DLPack exporter each (`numpy.from_dlpack` / `torch.from_dlpack` read it as `int64`). Workers run at most `window` pieces ahead of the
 //! consumer, so memory stays bounded whatever the file size, and the GIL is released while Python waits.
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -11,12 +11,11 @@ use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use numpy::PyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use tk_encode::pipeline::{EncodeOptions, PipelineTokenizer as Pipeline};
+use tk::pipeline::{EncodeOptions, Tokenizer as Pipeline};
 
-use crate::type_hints::{NDArray, U32Array};
+use crate::dlpack::DLPackExporter;
 
 struct State {
     claimed: usize,                   // next piece a worker takes
@@ -30,7 +29,7 @@ struct Shared {
     cv: Condvar,
 }
 
-/// Iterator over the token ids of a file, one `uint32` numpy array per piece, in file order.
+/// Iterator over the token ids of a file, one `DLPackExporter` per piece, in file order.
 #[pyclass(module = "tokenizers")]
 pub struct EncodeStream {
     shared: Arc<Shared>,
@@ -175,7 +174,7 @@ impl EncodeStream {
         slf
     }
 
-    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<U32Array<'py>>> {
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<DLPackExporter>> {
         let (shared, n) = (self.shared.clone(), self.n_pieces);
         let ids = py.detach(move || {
             let mut st = shared.state.lock().unwrap();
@@ -196,7 +195,7 @@ impl EncodeStream {
             }
         });
         match ids.map_err(PyValueError::new_err)? {
-            Some(ids) => Ok(Some(NDArray(PyArray1::from_vec(py, ids)))),
+            Some(ids) => Ok(Some(DLPackExporter::from_ids(ids))),
             None => {
                 for w in self.workers.drain(..) {
                     let _ = w.join();

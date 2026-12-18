@@ -1,83 +1,130 @@
 # tokenizers Python bindings
 
-This module is still experimental, expect the API to change or break.
-If used in a production setting, please pin the version number.
-
 ## Install
 
 ```
-uv sync
+pip install tokenizers
 ```
 
 
 ## Usage
 
 ```python
+import numpy as np
+import torch
 from tokenizers import Padding, Tokenizer
 
+# A `Tokenizer` represents a tokenizer's spec (json) and can be edited.
+# You can load it from the JSON file
 tokenizer = Tokenizer.from_file("tokenizer.json")
-# Or the `tokenizer.json` of a model repo on the Hub. `huggingface_hub` downloads and caches it,
-# with the same cache, login token and offline switch as transformers.
-tokenizer = Tokenizer.from_pretrained("openai-community/gpt2", revision="main")
+# Or load the `tokenizer.json` of a model repo on the Hub.
+# Downloads go through the `huggingface_hub` package
+tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3.5-9B", revision="main")
 
-encoding = tokenizer.encode("Hello there, how are you?")
-encoding.ids             # [101, 7592, 2045, 1010, 2129, 2024, 2017, 1029, 102]
-encoding.type_ids        # [0, 0, 0, 0, 0, 0, 0, 0, 0]
-encoding.attention_mask  # [1, 1, 1, 1, 1, 1, 1, 1, 1]
+# `compile()` compiles the specification to an optimized tokenizer in rust.
+# The resulting `CompiledTokenizer` object can encode text to token ids and decode ids back to text.
+# It's immutable and can be shared among threads.
+compiled = tokenizer.compile()
 
-# The same fields as numpy arrays. Each read returns a new copy that the caller owns.
-encoding.ids_array             # array([101, 7592, 2045, 1010, 2129, 2024, 2017, 1029, 102], dtype=uint32)
-encoding.type_ids_array        # array([0, 0, 0, 0, 0, 0, 0, 0, 0], dtype=uint32)
-encoding.attention_mask_array  # array([1, 1, 1, 1, 1, 1, 1, 1, 1], dtype=uint32)
-torch.from_numpy(encoding.ids_array)  # no-copy translation
+encoding = compiled.encode("Hello there, how are you?")
+encoding.ids             # [9419, 1017, 11, 1204, 513, 488, 30]
+encoding.type_ids        # [0, 0, 0, 0, 0, 0, 0]
+encoding.attention_mask  # [1, 1, 1, 1, 1, 1, 1]
 
-tokenizer.encode("Hello", add_special_tokens=False).ids  # no [CLS]/[SEP]
-tokenizer.decode(encoding.ids)                           # "hello there, how are you?"
-tokenizer.decode(encoding.ids_array)                     # a numpy array works too
-tokenizer.decode(encoding.ids, skip_special_tokens=False)
+# The same fields for array libraries, through DLPack. Each read is an `int64` copy.
+torch.tensor(encoding.ids_dlpack)   # tensor([9419, 1017, ...]), torch 2.6 or later
+np.from_dlpack(encoding.attention_mask_dlpack)  # array([1, 1, ...])
 
-# Override the `Padding` settings. `length=None` pads each batch to its longest
-# item; `None` switches padding off.
-tokenizer.padding = Padding(direction="left", pad_id=0, pad_token="[PAD]")
-short, long = tokenizer.encode_batch(["Hello", "Hello there, how are you?"])
+compiled.decode(encoding.ids)  # "Hello there, how are you?"
+
+# Special tokens in the text match as one id, unless `encode_special_tokens=True`.
+chat = compiled.encode("<|im_start|>user")
+chat.ids                                                     # [248045, 846]
+compiled.encode("<|im_start|>user", encode_special_tokens=True).ids  # [27, 91, 316, 4747, 91, 29, 846]
+compiled.decode(chat.ids)                            # "user"
+compiled.decode(chat.ids, skip_special_tokens=False)  # "<|im_start|>user"
+
+# Pad one call. `length=None` pads each batch to its longest item.
+short, long = compiled.encode_batch(
+    ["Hello", "Hello there, how are you?"],
+    padding=Padding(direction="left", pad_id=248044, pad_token="<|endoftext|>"),
+)
 len(short) == len(long)  # True
-short.attention_mask     # [0, 0, 0, 0, 0, 0, 1, 1, 1]
+short.attention_mask     # [0, 0, 0, 0, 0, 0, 1]
+compiled.encode("Hello", padding=Padding(length=16))  # exactly 16 ids
 
-tokenizer.padding = Padding(length=16)            # every encoding is exactly 16 ids
+# Padding and truncation can also be set on the spec.
+# `padding=None` switches the default off for one call.
 tokenizer.padding = Padding(pad_to_multiple_of=8)
-tokenizer.padding = None
-
-# Or for one call only, leaving the attribute as it is. `None` switches it off for that call.
-tokenizer.encode_batch(["Hello", "Hello there"], padding=Padding(length=16))
-tokenizer.encode("Hello", padding=None)
+padded = tokenizer.compile()
+padded.encode("Hello", padding=None)
 ```
 
 `examples/` holds a runnable script for each of these; `make examples` runs them all.
 
-## Worker processes
+## Parallelism
 
-Every class here can be pickled, so a tokenizer can be sent to a worker process and its encodings
-sent back: `multiprocessing`, a PyTorch `DataLoader`, `datasets.map(num_proc=...)`.
+Large inputs and batches encode in parallel across threads in Rust, using at most `get_max_threads()`
+threads (the calling thread included). By default this equals the number of available CPU cores.
+
+Control the process-wide limit with `set_max_threads`:
 
 ```python
-def encode(tokenizer, texts):
-    return tokenizer.encode_batch(texts)
+import tokenizers
 
-
-with multiprocessing.get_context("spawn").Pool(4) as pool:
-    encoded = pool.starmap(encode, [(tokenizer, chunk) for chunk in chunks])
+tokenizers.get_max_threads()  # defaults to the number of available cores
+tokenizers.set_max_threads(4)  # cap encoding to 4 threads (caller + 3 workers)
+tokenizers.set_max_threads(1)  # disable the worker pool (encode serially)
+tokenizers.set_max_threads(None)  # restore the default
 ```
 
-The tokenizer is pickled again with every task it is sent with, so give each worker one big chunk
-of texts rather than many small tasks. `examples/multiprocessing_workers.py` is the whole script.
+A child process forked after the worker pool has already been created encodes serially regardless
+of this setting.
 
-## Day to day
+## multiprocessing and Worker processes
 
-- `make develop` regenerates the `.pyi` stub, rebuilds the extension (debug) and reinstalls it
-  in editable mode.
+Every class can be pickled, so a tokenizer can be sent to a worker process:
+`multiprocessing`, a PyTorch `DataLoader`, `datasets.map(num_proc=...)`.
+
+A pickled `CompiledTokenizer` carries the bytes of `tokenizer.json`, and unpickling compiles it again.
+Compiling a large vocabulary can take up to a few seconds, so the method for sending the tokenizer
+to the workers matters.
+
+- With `"spawn"` or `"forkserver"`, pass the `Tokenizer` (uncompiled spec) to the pool's `initializer` and compile once per worker.
+- With `"fork"`, compile before starting the pool. The workers inherit the compiled tokenizer.
+- **Never** pass a tokenizer as a task argument, as in `pool.imap(partial(encode, compiled), texts)`.
+  The pool would pickle it with every chunk of tasks, and every chunk would compile it again.
+
+How many times the tokenizer gets compiled per method:
+
+| How the tokenizer reaches the workers | fork | forkserver, spawn |
+|---|---|---|
+| `CompiledTokenizer` compiled before the pool | once, in the parent | n/a |
+| `Tokenizer` in `initargs`, compiled in the initializer | once per worker | once per worker |
+| `CompiledTokenizer` in `initargs` | once, in the parent | once in the parent, then once per worker |
+| `CompiledTokenizer` as a task argument | once per chunk of tasks | once per chunk of tasks |
+
+```python
+def compile_tokenizer(tokenizer):
+    global compiled
+    compiled = tokenizer.compile()
+
+
+def encode(text):
+    return compiled.encode(text)
+
+
+with multiprocessing.get_context("spawn").Pool(4, initializer=compile_tokenizer, initargs=(tokenizer,)) as pool:
+    encoded = list(pool.imap(encode, texts, chunksize=32))
+```
+
+## Developers
+
+- `make develop` regenerates the `.pyi` stubs, builds the extension in release mode and
+  reinstalls it in editable mode.
 - `make test` does the above, then runs `tests/` with pytest.
 - `make examples` does the above, then runs every script in `examples/`.
-- `make stubs` regenerates `python/tokenizers/tokenizers.pyi`, including the members
+- `make stubs` regenerates the `.pyi` stub of every module, including the members
   `python/tokenizers/__init__.py` attaches to the Rust classes.
 - `make style` / `make check-style` regenerate the stub, then format/lint the Rust and
   Python sides and type-check with `ty`. CI runs `make check-style` and fails if the
