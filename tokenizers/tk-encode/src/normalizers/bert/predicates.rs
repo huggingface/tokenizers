@@ -118,25 +118,89 @@ const _: () = {
     }
 };
 
-/// Whether code point `page << 8 | low` is in [`KEPT_2BYTE`]
-fn is_kept_2byte_point(page: u8, low: u8) -> bool {
-    KEPT_2BYTE.iter().fold(false, |any, &(lo, hi)| {
+/// 2-byte capitals that are NFD starters without a decomposition, and whose lowercase is the
+/// code point `0x20` above: the lead byte gains `cont >> 5 & 1` and the continuation byte flips
+/// bit 5. (`Й` and the Greek capitals with tonos decompose, and `U+0400..=U+040F` are `0x50` away.)
+pub(super) const CAPS_2BYTE: [(u16, u16); 4] = [
+    (0x0391, 0x03A1), // Greek Α..Ρ
+    (0x03A3, 0x03A9), // Greek Σ..Ω (U+03A2 is unassigned)
+    (0x0410, 0x0418), // Cyrillic А..И
+    (0x041A, 0x042F), // Cyrillic К..Я (Й decomposes)
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < CAPS_2BYTE.len() {
+        let (lo, hi) = CAPS_2BYTE[i];
+        assert!(lo >> 8 == hi >> 8, "a range crosses a page");
+        // Adding 0x20 to the continuation byte's 6 bits flips bit 5 and carries its old value
+        // into the lead byte, which `|` adds only when the lead byte is even.
+        assert!(lo >> 6 == hi >> 6, "a range crosses a lead byte");
+        assert!((lo >> 6) & 1 == 0, "a lead byte is odd");
+        i += 1;
+    }
+};
+
+fn in_ranges(ranges: &[(u16, u16)], page: u8, low: u8) -> bool {
+    ranges.iter().fold(false, |any, &(lo, hi)| {
         let in_page = page == (lo >> 8) as u8;
         any | (in_page & (low.wrapping_sub(lo as u8) <= (hi - lo) as u8))
     })
 }
 
+/// Whether code point `page << 8 | low` is in [`KEPT_2BYTE`], or with `CAPS` in [`CAPS_2BYTE`]
+fn is_kept_2byte_point<const CAPS: bool>(page: u8, low: u8) -> bool {
+    if CAPS {
+        in_bulk_2byte(page, low)
+    } else {
+        in_ranges(&KEPT_2BYTE, page, low)
+    }
+}
+
+/// [`KEPT_2BYTE`] and [`CAPS_2BYTE`] as 8 ranges and 4 holes: their 13 ranges cost Arabic text
+/// 4% more instructions in the bulk scan.
+const BULK_2BYTE: [(u16, u16); 8] = [
+    (0x00A1, 0x00BF), // Latin-1 punctuation
+    (0x024F, 0x02FF), // IPA, spacing modifiers
+    (0x0391, 0x03A9), // Greek Α..Ω
+    (0x03B1, 0x03C9), // Greek α..ω
+    (0x0410, 0x044F), // Cyrillic А..я
+    (0x05D0, 0x05EA), // Hebrew letters
+    (0x0627, 0x064A), // Arabic letters
+    (0x0671, 0x06BF), // Arabic extended letters
+];
+
+/// The code points in [`BULK_2BYTE`]'s ranges that are not bulk text
+const BULK_2BYTE_HOLES: [u16; 4] = [
+    0x00AD, // soft hyphen, which clean-text removes
+    0x03A2, // unassigned
+    0x0419, // Й, which decomposes
+    0x0439, // й, which decomposes
+];
+
+fn in_bulk_2byte(page: u8, low: u8) -> bool {
+    let is_hole = BULK_2BYTE_HOLES.iter().fold(false, |any, &cp| {
+        any | ((page == (cp >> 8) as u8) & (low == cp as u8))
+    });
+    in_ranges(&BULK_2BYTE, page, low) & !is_hole
+}
+
 /// Whether byte `b`, followed by `next`, belongs to a kept char. Any continuation byte passes: a
 /// scan that stops at the first failing byte reaches one only after its lead passed.
-pub(super) fn byte_kept(b: u8, next: u8, ascii_kept: &impl Fn(u8) -> bool) -> bool {
-    ascii_kept(b) | in_kept_2byte(b, next)
+pub(super) fn byte_kept<const CAPS: bool>(
+    b: u8,
+    next: u8,
+    ascii_kept: &impl Fn(u8) -> bool,
+) -> bool {
+    ascii_kept(b) | in_kept_2byte::<CAPS>(b, next)
 }
 
-pub(super) fn in_kept_2byte(b: u8, next: u8) -> bool {
-    starts_kept_2byte(b, next) | is_cont(b)
+pub(super) fn in_kept_2byte<const CAPS: bool>(b: u8, next: u8) -> bool {
+    starts_kept_2byte::<CAPS>(b, next) | is_cont(b)
 }
 
-/// A superset of [`starts_kept_2byte`] on one byte
+/// A superset of [`starts_kept_2byte`] on one byte, with or without `CAPS`: the capitals' lead
+/// bytes, `CE` and `D0`, are those of `α..ο` and `а..п`.
 pub(super) fn may_start_kept_2byte(b: u8) -> bool {
     KEPT_2BYTE.iter().fold(false, |any, &(lo, hi)| {
         let first_lead = 0xC0 | (lo >> 6) as u8;
@@ -144,17 +208,45 @@ pub(super) fn may_start_kept_2byte(b: u8) -> bool {
     })
 }
 
+const _: () = {
+    let mut i = 0;
+    while i < CAPS_2BYTE.len() {
+        let lead = 0xC0 | (CAPS_2BYTE[i].0 >> 6);
+        let mut covered = false;
+        let mut k = 0;
+        while k < KEPT_2BYTE.len() {
+            let (lo, hi) = KEPT_2BYTE[k];
+            covered |= 0xC0 | (lo >> 6) <= lead && lead <= 0xC0 | (hi >> 6);
+            k += 1;
+        }
+        assert!(covered, "a capital's lead byte is not a kept char's");
+        i += 1;
+    }
+};
+
 pub(super) fn may_be_in_kept_2byte(b: u8) -> bool {
     is_cont(b) | may_start_kept_2byte(b)
 }
 
-/// Whether byte `b`, followed by `next`, is the lead byte of a char of [`KEPT_2BYTE`]
-pub(super) fn starts_kept_2byte(b: u8, next: u8) -> bool {
-    let is_lead2 = b & 0xE0 == 0xC0;
+/// Whether byte `b`, followed by `next`, is the lead byte of a char of [`KEPT_2BYTE`], or with
+/// `CAPS` of [`CAPS_2BYTE`]
+pub(super) fn starts_kept_2byte<const CAPS: bool>(b: u8, next: u8) -> bool {
     // A 2-byte char `110ppp_ll 10_llllll` is code point `ppp_ll_llllll`.
     let page = (b >> 2) & 0x07;
     let low = (b << 6) | (next & 0x3F);
-    is_lead2 & is_cont(next) & is_kept_2byte_point(page, low)
+    let is_lead2 = b & 0xE0 == 0xC0;
+    is_lead2 & is_cont(next) & is_kept_2byte_point::<CAPS>(page, low)
+}
+
+/// Whether `lead`, followed by `cont`, starts a capital in bulk text, whose only other chars with
+/// lead byte `CE` or `D0` are `α..ο` and `а..п` (from `0xB1` and `0xB0`)
+pub(super) fn is_cap_in_bulk(lead: u8, cont: u8) -> bool {
+    ((lead == 0xCE) | (lead == 0xD0)) & (cont < 0xB0)
+}
+
+/// A superset of the capitals' lead bytes in one compare
+pub(super) fn may_be_cap_lead(b: u8) -> bool {
+    b.wrapping_sub(0xCE) <= 0xD0 - 0xCE
 }
 
 /// Whether `b` is the lead byte of a char of U+00C0..=U+017F
