@@ -1,5 +1,4 @@
-//! Tests [`DecodeStream`] on real tokenizer configs. The expected values are what the
-//! released 0.23.3 `DecodeStream` returns for the same ids.
+//! Tests incremental decoding and prefix handling in [`DecodeStream`].
 
 use tk_encode::pipeline::{DecodeOptions, DecodeStream, Tokenizer};
 
@@ -39,15 +38,33 @@ fn prompt_ids_are_context_not_output() {
 }
 
 #[test]
-fn a_rewritten_prefix_is_an_invalid_prefix_error() {
+fn byte_fallback_preserves_the_emitted_prefix() {
     let llama2 = load("llama-2.json");
     let mut stream = llama2.decode_stream(Vec::new(), DecodeOptions::keep_specials());
 
     // <0x61> decodes to "a". <0xD5> starts a character, but the next token is not a byte.
-    // The ByteFallback decoder then turns both bytes into U+FFFD.
+    // Only the incomplete byte is replaced.
     assert_eq!(stream.step(&[100]).unwrap(), Some("a".into()));
     assert_eq!(stream.step(&[216]).unwrap(), None);
-    let error = stream.step(&[31479]).unwrap_err().to_string();
+    assert_eq!(stream.step(&[31479]).unwrap(), Some("�写".into()));
+}
+
+#[test]
+fn a_rewritten_prefix_is_an_invalid_prefix_error() {
+    // Fusing "a" and "b" makes the replacement match across the token boundary.
+    let tokenizer = tk_serialize::from_json(
+        r#"{
+        "version": "2.0", "model": {"type": "BPE", "byte_level": false,
+            "vocab": {"a": 0, "b": 1}, "merges": []},
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Fuse"}, {"type": "Replace", "pattern": {"String": "ab"}, "content": "XY"}
+        ]}
+    }"#,
+    )
+    .unwrap();
+    let mut stream = tokenizer.decode_stream(Vec::new(), DecodeOptions::keep_specials());
+    assert_eq!(stream.step(&[0]).unwrap(), Some("a".into()));
+    let error = stream.step(&[1]).unwrap_err().to_string();
     // vLLM resets its stream when an error message starts with these words
     // (vllm/v1/engine/detokenizer.py).
     assert!(error.starts_with("Invalid prefix encountered"), "{error}");
