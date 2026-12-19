@@ -1,17 +1,31 @@
 {
   "name": "tokenizers",
-  "version": "1.0.0-dev.2",
+  "version": "1.0.1-dev.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/huggingface/tokenizers.git"
+    "url": "git+https://github.com/huggingface/tokenizers.git",
+    "directory": "bindings/node"
   },
   "bugs": {
     "url": "https://github.com/huggingface/tokenizers/issues"
   },
-  "homepage": "https://github.com/huggingface/tokenizers/tree/master/bindings/node",
-  "author": "Anthony MOI <m.anthony.moi@gmail.com>, Arthur Zucker <arthur@huggingface.co>,Luc Georges <luc@huggingface.co>, Simon Brandeis <simon@huggingface.co>",
+  "homepage": "https://github.com/huggingface/tokenizers/tree/main/bindings/node",
+  "contributors": [
+    "Arthur Zucker <arthur@huggingface.co>",
+    "Luc Georges <luc@huggingface.co>",
+    "Simon Brandeis <simon@huggingface.co>"
+  ],
   "license": "Apache-2.0",
-  "description": "Provides an implementation of today's most used tokenizers, with a focus on performances and versatility.",
+  "description": "Fast State-of-the-Art Tokenizers optimized for Production",
+  "keywords": [
+    "tokenizer",
+    "tokenizers",
+    "huggingface",
+    "NLP",
+    "BPE",
+    "transformer",
+    "napi-rs"
+  ],
   "files": [
     "index.d.ts",
     "index.js",
@@ -30,13 +44,12 @@
       "aarch64-pc-windows-msvc",
       "aarch64-linux-android",
       "armv7-unknown-linux-gnueabihf",
-      "i686-pc-windows-msvc",
       "armv7-linux-androideabi",
       "universal-apple-darwin"
     ]
   },
   "engines": {
-    "node": ">= 10"
+    "node": ">= 22"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
@@ -44,8 +57,8 @@
   },
   "scripts": {
     "artifacts": "napi artifacts",
-    "build": "napi build --platform --release",
-    "build:debug": "napi build --platform",
+    "build": "napi build --platform --release \"$@\" && prettier -w index.js index.d.ts",
+    "build:debug": "napi build --platform \"$@\" && prettier -w index.js index.d.ts",
     "format": "prettier . -w && cargo fmt && taplo format",
     "format:prettier": "prettier . -w",
     "format:toml": "taplo format",

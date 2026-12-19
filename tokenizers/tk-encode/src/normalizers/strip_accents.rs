@@ -1,14 +1,15 @@
 use crate::pipeline;
 use crate::tokenizer::Result;
-use crate::utils::unicode::{MARKS_ONLY_IN_UNICODE_9, Unicode9IgnoredCombiningMarks};
+use crate::utils::unicode::{
+    MARKS_ONLY_IN_UNICODE_9, Unicode9IgnoredCombiningMarks, is_combining_mark,
+};
 use std::borrow::Cow;
-use unicode_normalization::char::is_combining_mark;
 
 /// Removes combining marks from the text
 #[derive(Clone)]
 pub struct StripAccents {
     // This is needed for backwards compatibility with Unicode 9
-    unicode_17_accents: Unicode9IgnoredCombiningMarks,
+    newer_accents: Unicode9IgnoredCombiningMarks,
 }
 
 impl Default for StripAccents {
@@ -20,7 +21,7 @@ impl Default for StripAccents {
 impl StripAccents {
     pub fn new() -> Self {
         Self {
-            unicode_17_accents: Unicode9IgnoredCombiningMarks::new(),
+            newer_accents: Unicode9IgnoredCombiningMarks::new(),
         }
     }
 
@@ -29,7 +30,7 @@ impl StripAccents {
             // Keep backwards compatibility with Unicode 9:
             // Don't strip combining marks that were not combining in
             // Unicode 9 but are in Unicode 17
-            !self.unicode_17_accents.contains(c)
+            !self.newer_accents.contains(c)
         } else {
             // Keep backwards compatibility with Unicode 9:
             // Do strip combining marks that were combining in
@@ -45,8 +46,8 @@ impl std::fmt::Debug for StripAccents {
     }
 }
 
-impl pipeline::Normalizer for StripAccents {
-    fn normalize<'a>(&self, input: &'a str, _offset: usize) -> Result<Cow<'a, str>> {
+impl pipeline::Normalize for StripAccents {
+    fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
         if input.chars().any(|c| self.is_combining_mark(c)) {
             Ok(Cow::Owned(
                 input
@@ -80,7 +81,7 @@ mod tests {
             ("a\u{1CF2}b", "ab"),
         ] {
             assert_eq!(
-                &*pipeline::Normalizer::normalize(&n, input, 0).unwrap(),
+                &*pipeline::Normalize::normalize(&n, input).unwrap(),
                 expected,
                 "input={input:?}"
             );
@@ -91,7 +92,7 @@ mod tests {
     fn strip_accents_borrows_text_without_marks() {
         let n = StripAccents::new();
         assert!(matches!(
-            pipeline::Normalizer::normalize(&n, "café", 0).unwrap(),
+            pipeline::Normalize::normalize(&n, "café").unwrap(),
             Cow::Borrowed(_)
         ));
     }
