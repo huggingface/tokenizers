@@ -184,7 +184,30 @@ impl UnigramTrainer {
         !(char_string.is_empty() || n > self.max_piece_length)
     }
 
-    fn finalize(&self, model: Unigram, required_chars: AHashSet<String>) -> Result<Unigram> {
+    fn reserved_tokens(&self) -> (Vec<SentencePiece>, Option<u32>) {
+        let mut tokens = self
+            .special_tokens
+            .iter()
+            .map(|t| (t.content.clone(), 0.0))
+            .collect::<Vec<_>>();
+        let unk_id = self.unk_token.as_ref().map(|unk| {
+            if let Some(i) = tokens.iter().position(|(token, _)| token == unk) {
+                i as u32
+            } else {
+                tokens.insert(0, (unk.clone(), 0.0));
+                0
+            }
+        });
+        (tokens, unk_id)
+    }
+
+    fn finalize(
+        &self,
+        model: Unigram,
+        required_chars: AHashSet<String>,
+        mut reserved: Vec<SentencePiece>,
+        unk_id: Option<u32>,
+    ) -> Result<Unigram> {
         let mut min_score_penalty = 0.0;
         let min_score_penalty_delta = 0.0001;
 
@@ -208,55 +231,21 @@ impl UnigramTrainer {
             }
         }
 
-        let (unk_id, need_add_unk) = if let Some(ref unk) = self.unk_token {
-            let unk_id = self.special_tokens.iter().enumerate().find_map(|(i, t)| {
-                if t.content == *unk {
-                    Some(i as u32)
-                } else {
-                    None
-                }
-            });
-            match unk_id {
-                Some(id) => (Some(id), false),
-                None => (Some(0), true),
-            }
-        } else {
-            (None, false)
-        };
-
-        let vocab_size_without_special_tokens = if need_add_unk {
-            self.vocab_size as usize - self.special_tokens.len() - 1
-        } else {
-            self.vocab_size as usize - self.special_tokens.len()
-        };
+        let piece_limit = self.vocab_size as usize - reserved.len();
         for (token, score) in model.vocab().iter() {
+            if pieces.len() == piece_limit {
+                break;
+            }
             if inserted.contains::<str>(token) {
                 continue;
             }
             inserted.insert(token.to_string());
             pieces.push((token.to_string(), if score.is_nan() { 0.0 } else { *score }));
-
-            if pieces.len() == vocab_size_without_special_tokens {
-                break;
-            }
         }
         pieces.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap());
 
-        // Insert the necessary tokens
-        let mut special_tokens = self
-            .special_tokens
-            .iter()
-            .map(|t| (t.content.clone(), 0.0))
-            .collect::<Vec<_>>();
-        if need_add_unk {
-            special_tokens.insert(0, (self.unk_token.clone().unwrap(), 0.0));
-        }
-
-        Unigram::from(
-            special_tokens.into_iter().chain(pieces).collect(),
-            unk_id,
-            model.byte_fallback(),
-        )
+        reserved.extend(pieces);
+        Unigram::from(reserved, unk_id, model.byte_fallback())
     }
 
     fn required_chars(&self, word_counts: &[Sentence]) -> AHashSet<String> {
@@ -353,6 +342,7 @@ impl UnigramTrainer {
         model: &Unigram,
         pieces: &[SentencePiece],
         sentences: &[Sentence],
+        desired_vocab_size: usize,
     ) -> Vec<SentencePiece> {
         let mut always_keep = vec![true; pieces.len()];
         let mut alternatives: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
@@ -490,7 +480,6 @@ impl UnigramTrainer {
                 candidates.push((id, loss));
             }
         }
-        let desired_vocab_size: usize = (self.vocab_size as usize * 11) / 10; // * 1.1
         let pruned_size: usize = ((pieces.len() as f64) * self.shrinking_factor) as usize;
         let pruned_size = desired_vocab_size.max(pruned_size);
 
@@ -605,6 +594,12 @@ impl UnigramTrainer {
         sentences: Vec<Sentence>,
         model: &mut Unigram,
     ) -> Result<Vec<AddedToken>> {
+        let required_chars = self.required_chars(&sentences);
+        let (reserved, unk_id) = self.reserved_tokens();
+        if required_chars.len() + reserved.len() > self.vocab_size as usize {
+            return Err(Box::new(UnigramTrainerError::VocabularyTooSmall));
+        }
+
         let progress = self.setup_progress();
         //
         // 1. Compute frequent substrings
@@ -625,7 +620,8 @@ impl UnigramTrainer {
             sentences.len()
         );
 
-        let desired_vocab_size: usize = (self.vocab_size as usize * 11) / 10; // * 1.1
+        // EM always keeps a temporary <UNK>, even if the final model has none.
+        let desired_vocab_size = (self.vocab_size as usize * 11 / 10).max(required_chars.len() + 1);
 
         // 2. Run E-M Loops to fine grain the pieces.
         // We will shrink the vocab by shrinking_factor every loop on average
@@ -637,10 +633,6 @@ impl UnigramTrainer {
             + 1;
         let expected_updates = expected_loops * self.n_sub_iterations as usize;
         self.update_progress(&progress, expected_updates, "EM training");
-        let required_chars = self.required_chars(&sentences);
-        if required_chars.len() as u32 > self.vocab_size {
-            return Err(Box::new(UnigramTrainerError::VocabularyTooSmall));
-        }
         let mut new_model = Unigram::from(pieces.clone(), Some(0), false)?;
         loop {
             // Sub-EM iteration.
@@ -673,13 +665,14 @@ impl UnigramTrainer {
             }
 
             // Prunes pieces.
-            pieces = self.prune_sentence_pieces(&new_model, &pieces, &sentences);
+            pieces =
+                self.prune_sentence_pieces(&new_model, &pieces, &sentences, desired_vocab_size);
             new_model = Unigram::from(pieces.clone(), Some(0), false)?;
         }
         self.finalize_progress(&progress, expected_updates);
 
         // Finally, adjusts the size of sentencepices to be |vocab_size|.
-        *model = self.finalize(new_model, required_chars)?;
+        *model = self.finalize(new_model, required_chars, reserved, unk_id)?;
 
         Ok(self.special_tokens.clone())
     }
@@ -886,6 +879,60 @@ mod tests {
         let mut pieces = unigram.vocab().iter();
         assert_eq!(pieces.next(), Some(&("[SEP]".into(), 0.0)));
         assert_eq!(pieces.next(), Some(&("[CLS]".into(), 0.0)));
+    }
+
+    #[test]
+    fn test_unigram_alphabet_fills_vocab() {
+        let trainer = UnigramTrainerBuilder::default()
+            .show_progress(false)
+            .vocab_size(2)
+            .build()
+            .unwrap();
+        let mut model = Unigram::default();
+        trainer
+            .do_train(vec![("abababab".into(), 100)], &mut model)
+            .unwrap();
+        assert_eq!(model.len(), 2);
+        assert_eq!(model.unk_id(), None);
+    }
+
+    #[test]
+    fn test_unigram_reserved_vocab() {
+        let train = |size, specials: &[&str]| -> Result<Unigram> {
+            let trainer = UnigramTrainerBuilder::default()
+                .show_progress(false)
+                .vocab_size(size)
+                .special_tokens(
+                    specials
+                        .iter()
+                        .map(|s| AddedToken::from(*s, true))
+                        .collect(),
+                )
+                .unk_token(Some("[UNK]".into()))
+                .build()
+                .unwrap();
+            let mut model = Unigram::default();
+            trainer.do_train(vec![("abababab".into(), 100)], &mut model)?;
+            Ok(model)
+        };
+
+        let specials = &["[CLS]", "[SEP]"];
+        for size in [0, 2, 4] {
+            let err = train(size, specials).unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<UnigramTrainerError>(),
+                Some(UnigramTrainerError::VocabularyTooSmall)
+            ));
+        }
+
+        // No room for a learned substring once a, b and the three specials fit.
+        let model = train(5, specials).unwrap();
+        assert_eq!(model.len(), 5);
+        assert_eq!(model.unk_id(), Some(0));
+
+        let model = train(5, &["[CLS]", "[UNK]", "[SEP]"]).unwrap();
+        assert_eq!(model.len(), 5);
+        assert_eq!(model.unk_id(), Some(1));
     }
 
     #[test]
