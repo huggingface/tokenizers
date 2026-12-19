@@ -66,10 +66,7 @@ pub(super) fn read_one_decoder(cfg: &Json<'_>) -> Result<Decoder> {
             cfg.need(&owner, "cleanup", Json::as_bool)?,
         )),
         "Sequence" => {
-            let members = cfg
-                .field("decoders")
-                .and_then(Json::as_array)
-                .unwrap_or(&[]);
+            let members = cfg.need(&owner, "decoders", Json::as_array)?;
             Decoder::Sequence(
                 members
                     .iter()
