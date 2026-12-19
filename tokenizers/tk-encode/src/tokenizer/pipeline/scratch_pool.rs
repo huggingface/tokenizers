@@ -41,15 +41,68 @@ fn scratch_shard() -> usize {
 ///
 /// The reusability matters because the scratch buffer may hold cache structures which are more useful when reused,
 /// and less importantly it saves an extra allocation for an fresh buffer every time.
-pub(super) struct ScratchPool(Box<[Mutex<Vec<EncodeScratch>>]>);
+pub(super) struct ScratchPool(Box<[SubPool]>);
+
+/// One sub-pool, and the counts that keep it from growing past what its threads use.
+///
+/// A take skips a busy sub-pool, so it can miss a pooled scratch and build another. Keeping every
+/// such scratch would grow the pool on each contended call, so a sub-pool's threads keep no more
+/// scratches than the most of them that ever held one at once. The counts are per sub-pool, as the
+/// lock is: an encode touches only its own sub-pool's cache line.
+#[repr(align(128))]
+struct SubPool {
+    scratches: Mutex<Vec<EncodeScratch>>,
+    /// Scratches this sub-pool's threads hold right now.
+    holders: AtomicUsize,
+    /// The most scratches this sub-pool's threads ever held at once.
+    peak_holders: AtomicUsize,
+    /// Scratches this sub-pool's threads built and did not drop, wherever they are now.
+    live: AtomicUsize,
+}
+
+impl SubPool {
+    fn new() -> Self {
+        Self {
+            scratches: Mutex::new(Vec::new()),
+            holders: AtomicUsize::new(0),
+            peak_holders: AtomicUsize::new(0),
+            live: AtomicUsize::new(0),
+        }
+    }
+
+    fn hold(&self) {
+        let holders = self.holders.fetch_add(1, Ordering::Relaxed) + 1;
+        if holders > self.peak_holders.load(Ordering::Relaxed) {
+            self.peak_holders.fetch_max(holders, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts one fewer live scratch, unless the count is already 0. A scratch built by one
+    /// sub-pool's thread can be dropped by another's, so one count can reach 0 before its own
+    /// scratches are gone.
+    fn forget_one(&self) {
+        let _ = self
+            .live
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                live.checked_sub(1)
+            });
+    }
+
+    /// Counts a returned scratch as dropped if this sub-pool's threads have more live scratches
+    /// than they ever held at once.
+    fn drop_if_surplus(&self) -> bool {
+        let peak = self.peak_holders.load(Ordering::Relaxed);
+        self.live
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                (live > peak).then(|| live - 1)
+            })
+            .is_ok()
+    }
+}
 
 impl ScratchPool {
     pub(crate) fn new() -> Self {
-        Self(
-            (0..SCRATCH_SHARDS)
-                .map(|_| Mutex::new(Vec::new()))
-                .collect(),
-        )
+        Self((0..SCRATCH_SHARDS).map(|_| SubPool::new()).collect())
     }
 
     /// Get a scratch buffer from the pool, wrapped in a [`ScratchGuard`].
@@ -65,8 +118,14 @@ impl ScratchPool {
 
     pub(crate) fn get_with<'a>(&'a self, init: impl FnOnce() -> EncodeScratch) -> ScratchGuard<'a> {
         let shard = scratch_shard();
+        let own = &self.0[shard];
+        own.hold();
+        let scratch = self.take(shard).unwrap_or_else(|| {
+            own.live.fetch_add(1, Ordering::Relaxed);
+            init()
+        });
         ScratchGuard {
-            scratch: self.take(shard).unwrap_or_else(init),
+            scratch,
             pool: self,
             shard,
         }
@@ -79,7 +138,7 @@ impl ScratchPool {
     fn take(&self, own: usize) -> Option<EncodeScratch> {
         for step in 0..SCRATCH_SHARDS {
             let shard = (own + step) % SCRATCH_SHARDS;
-            let Ok(mut scratches) = self.0[shard].try_lock() else {
+            let Ok(mut scratches) = self.0[shard].scratches.try_lock() else {
                 continue;
             };
             if let Some(scratch) = scratches.pop() {
@@ -91,15 +150,20 @@ impl ScratchPool {
 
     /// Returns a scratch to the sub-pool `own`, or else to the first other one that is free.
     ///
-    /// Never waits on a lock, like [`Self::take`]. Drops the scratch if every sub-pool is busy.
+    /// Never waits on a lock, like [`Self::take`]. Drops the scratch if every sub-pool is busy, or
+    /// if `own`'s threads already have a scratch for the most of them that ever held one at once.
     fn put(&self, own: usize, scratch: EncodeScratch) {
+        if self.0[own].drop_if_surplus() {
+            return;
+        }
         for step in 0..SCRATCH_SHARDS {
             let shard = (own + step) % SCRATCH_SHARDS;
-            if let Ok(mut scratches) = self.0[shard].try_lock() {
+            if let Ok(mut scratches) = self.0[shard].scratches.try_lock() {
                 scratches.push(scratch);
                 return;
             }
         }
+        self.0[own].forget_one();
     }
 
     #[cfg(test)]
@@ -107,7 +171,13 @@ impl ScratchPool {
         use std::sync::PoisonError;
         self.0
             .iter()
-            .map(|shard| shard.lock().unwrap_or_else(PoisonError::into_inner).len())
+            .map(|shard| {
+                shard
+                    .scratches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len()
+            })
             .sum()
     }
 }
@@ -130,6 +200,9 @@ impl Drop for ScratchGuard<'_> {
         // Steals the scratch buffer from self, replaces it with ModelScratch::default()
         let scratch = mem::take(&mut self.scratch);
         self.pool.put(self.shard, scratch);
+        self.pool.0[self.shard]
+            .holders
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -312,6 +385,36 @@ mod tests {
             pool.len(),
             0,
             "the scratch was handed out and is still in the pool"
+        );
+    }
+
+    // A take that finds its own sub-pool busy misses the scratch pooled there and builds another.
+    // Two threads on one sub-pool hit that on most calls, and keeping each of those scratches grew
+    // the pool, and the process, without bound (#2908). Locking the sub-pool here stands in for
+    // the other thread holding it while it takes or returns.
+    #[test]
+    fn a_scratch_built_past_a_busy_sub_pool_is_not_kept() {
+        let pool = ScratchPool::new();
+        let built = AtomicUsize::new(0);
+        drop(pool.get_with(|| counting_init(&built)));
+
+        let shard = scratch_shard();
+        for _ in 0..100 {
+            let busy = pool.0[shard].scratches.lock().unwrap();
+            let scratch = pool.get_with(|| counting_init(&built));
+            drop(busy);
+            drop(scratch);
+        }
+
+        assert_eq!(
+            built.load(Ordering::Relaxed),
+            101,
+            "the busy sub-pool did not make the take miss"
+        );
+        assert_eq!(
+            pool.len(),
+            1,
+            "a pool that never had more than one holder at once kept extra scratches"
         );
     }
 
@@ -505,7 +608,7 @@ mod tests {
         std::thread::scope(|scope| {
             let pool = &pool;
             scope.spawn(move || {
-                let _held = pool.0[shard].lock().unwrap();
+                let _held = pool.0[shard].scratches.lock().unwrap();
                 locked_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             });
