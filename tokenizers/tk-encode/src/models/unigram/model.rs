@@ -9,8 +9,6 @@ use crate::{
     pipeline::{self, Token},
     tokenizer::Result,
 };
-use std::collections::HashMap;
-use crate::{utils::cache::DEFAULT_CACHE_CAPACITY, vocab::bucket_vocab_store::BucketVocabStore};
 
 pub(crate) type Vocab = Vec<(String, f64)>;
 
@@ -19,7 +17,11 @@ pub(crate) type Vocab = Vec<(String, f64)>;
 pub struct Unigram {
     token_to_ids: BucketVocabStore,
     pub(crate) vocab: Vocab,
-    trie: Trie<u8>,
+    // Compact, cache-friendly copy of `vocab`'s scores, indexed by vocabulary id.
+    // `vocab` stores `(String, f64)` pairs, so reading a score through it strides
+    // 16+ bytes and chases a heap allocation; this array is 8 bytes per entry.
+    scores: Vec<f64>,
+    trie: Trie,
     min_score: f64,
     pub(super) unk_id: Option<u32>,
     bos_id: usize,
@@ -217,7 +219,7 @@ impl Unigram {
             min_score,
             bos_id,
             eos_id,
-            unk_id,
+            unk_id: unk_id.map(|id| id as u32),
             fuse_unk: true,
             is_optimized: true,
             byte_fallback: false,
@@ -350,29 +352,40 @@ impl Unigram {
                     || candidate_best_path_score > target_node.best_path_score
                 {
                     target_node.best_path_score = candidate_best_path_score;
-                    target_node.starts_at = Some(starts_at);
-                    target_node.id = self.unk_id.ok_or(UnigramError::MissingUnkId)? as usize;
+                    target_node.starts_at = starts_at as u32;
+                    target_node.id = self.unk_id.ok_or(UnigramError::MissingUnkId)?;
                 }
             }
             starts_at += mblen;
         }
-        let mut ends_at = size;
-        let mut results: Vec<String> = vec![];
-        let mut token = vec![];
-        while ends_at > 0 {
-            let node = &best_path_ends_at[ends_at];
-            let starts_at = node.starts_at.unwrap();
-            if self.fuse_unk && self.unk_id.is_some_and(|id| node.id == id as usize) {
-                token.push(sentence[starts_at..ends_at].to_string());
-            } else {
-                if !token.is_empty() {
-                    token.reverse();
-                    results.push(token.concat());
-                    token = vec![];
-                }
-                results.push(sentence[starts_at..ends_at].to_string());
+        Ok(())
+    }
+
+    /// Walk the best path and hand the caller each piece, one span of `sentence` at a time,
+    /// with runs of unknown tokens fused into a single piece when [`Unigram::fuse_unk`] says so.
+    ///
+    /// The path is walked forwards here, which is the reverse of the order it was backtracked
+    /// in, so a fused run ends up as one `first..last` span of the input rather than a
+    /// concatenation of its parts.
+    fn for_each_piece<'s>(
+        &self,
+        sentence: &'s str,
+        path: &[(usize, usize, usize)],
+        mut emit: impl FnMut(Piece<'s>) -> Result<()>,
+    ) -> Result<()> {
+        let mut fused: Option<(usize, usize)> = None;
+        for &(start, end, id) in path.iter().rev() {
+            if self.fuse_unk && Some(id as u32) == self.unk_id {
+                fused = Some(match fused {
+                    Some((first, _)) => (first, end),
+                    None => (start, end),
+                });
+                continue;
             }
-            emit(match Some(id) == self.unk_id {
+            if let Some((first, last)) = fused.take() {
+                emit(Piece::Unknown(&sentence[first..last]))?;
+            }
+            emit(match Some(id as u32) == self.unk_id {
                 true => Piece::Unknown(&sentence[start..end]),
                 false => Piece::Token {
                     text: &sentence[start..end],
@@ -467,8 +480,8 @@ impl Unigram {
             let mut results = vec![];
             let mut token = String::new();
             for node in path.iter() {
-                let item = lattice.piece(&node.borrow());
-                if node.borrow().id == self.unk_id.ok_or(UnigramError::MissingUnkId)? as usize {
+                let item = lattice.piece(node);
+                if node.id as u32 == self.unk_id.ok_or(UnigramError::MissingUnkId)? {
                     token.push_str(&item);
                 } else {
                     if !token.is_empty() {
@@ -619,9 +632,9 @@ impl pipeline::Tokenize for Unigram {
                     Some(id) => {
                         output.push(Token::from(id));
                     }
-                    output.push(Token::from(self.unk_id.ok_or(UnigramError::MissingUnkId)?));
+                    None => self.push_unknown(&string, output)?,
                 }
-            };
+            }
         }
 
         // Sampling skipped the lookup, so `placement` is `None` and this stores

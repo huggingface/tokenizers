@@ -6,7 +6,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tk_encode::models::unigram::Unigram;
-use tk_encode::tokenizer::pipeline::{Token, Tokenize};
+use tk_encode::pipeline::{Token, Tokenize};
 
 struct Counting;
 

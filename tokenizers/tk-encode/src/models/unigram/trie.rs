@@ -8,6 +8,9 @@ use std::borrow::Cow;
 use yada::DoubleArray;
 use yada::builder::DoubleArrayBuilder;
 
+/// yada cannot store the NUL byte as a label, so the trie holds NUL as 0xFF instead.
+/// 0xFF is not a valid UTF-8 byte, and every key/query here comes from a `&str`
+/// (vocabulary tokens and input text), so the mapping cannot collide with real input.
 const NUL_IN_TRIE: u8 = 0xFF;
 
 #[inline]
@@ -38,8 +41,17 @@ impl TrieBuilder {
     }
 
     pub fn build(mut self) -> Trie {
+        let max_key_len = self
+            .entries
+            .iter()
+            .map(|(key, _)| key.len())
+            .max()
+            .unwrap_or(0);
+        // Stable sort: equal keys keep push order, so `dedup_by` below
+        // deterministically retains the last-pushed value for a duplicate key
+        // (`sort_unstable_by` would leave that choice arbitrary).
         self.entries
-            .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            .sort_by(|(left, _), (right, _)| left.cmp(right));
         self.entries.dedup_by(|right, left| {
             if left.0 == right.0 {
                 left.1 = right.1;
@@ -57,6 +69,7 @@ impl TrieBuilder {
             .expect("Unigram trie keys contain no NULs and values fit a u32");
         Trie {
             trie: Some(DoubleArray::new(bytes).expect("valid double-array trie")),
+            max_key_len,
         }
     }
 }
@@ -64,6 +77,10 @@ impl TrieBuilder {
 #[derive(Clone, Default)]
 pub struct Trie {
     trie: Option<DoubleArray<Vec<u8>>>,
+    /// Longest key, in bytes. Queries are truncated to this before the NUL
+    /// scan/mapping, so looking up every position of a long input costs
+    /// O(input * max_key_len), not O(input^2) when the input has no NUL.
+    max_key_len: usize,
 }
 
 impl Trie {
@@ -72,7 +89,7 @@ impl Trie {
         let Some(trie) = &self.trie else {
             return;
         };
-        let key = trie_key(labels);
+        let key = trie_key(&labels[..labels.len().min(self.max_key_len)]);
         for (value, length) in trie.common_prefix_search(&key) {
             visit(length, value);
         }
@@ -106,12 +123,26 @@ mod tests {
 
     #[test]
     fn duplicate_keys_keep_the_latest_value() {
+        // Values are pushed out of order on purpose: the winner must be the
+        // last pushed (7), not the largest value or an arbitrary equal key.
         let mut builder = TrieBuilder::default();
-        builder.push_with_value(b"token", 3);
         builder.push_with_value(b"token", 9);
+        builder.push_with_value(b"token", 3);
+        builder.push_with_value(b"token", 7);
         let trie = builder.build();
 
-        assert_eq!(values(&trie, b"token"), [(5, 9)]);
+        assert_eq!(values(&trie, b"token"), [(5, 7)]);
+    }
+
+    #[test]
+    fn long_queries_are_truncated_to_the_longest_key() {
+        let mut builder = TrieBuilder::default();
+        builder.push_with_value(b"ab", 3);
+        let trie = builder.build();
+
+        let mut query = vec![b'a', b'b'];
+        query.extend(std::iter::repeat_n(b'x', 10_000));
+        assert_eq!(values(&trie, &query), [(2, 3)]);
     }
 
     #[test]

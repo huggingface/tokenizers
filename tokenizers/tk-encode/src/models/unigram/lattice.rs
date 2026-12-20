@@ -113,8 +113,15 @@ impl Ord for Hypothesis {
 
 /// Structure to implement Viterbi algorithm to find the best encoding, or sample
 /// from all possible encodings of a given sentence.
+///
+/// Internal layout (changed from the `Rc<RefCell<Node>>` version, so low-level
+/// users cannot rely on the old `begin_nodes`/`end_nodes` vectors of node refs):
+/// nodes are plain values in `nodes` (0 = BOS, 1 = EOS, then inserted nodes),
+/// begin/end indexes are packed `ArenaBuffer`s of node indices, and the
+/// Viterbi/forward-backward state lives in parallel arrays indexed by node
+/// index or byte position instead of on each node.
+/// Public for tk-train, which builds lattices to train Unigram.
 #[derive(Debug)]
-// Public for tk-train, which builds lattices to train Unigram.
 #[doc(hidden)]
 pub struct Lattice<'a> {
     pub(super) sentence: &'a str,
@@ -136,11 +143,11 @@ impl std::fmt::Display for Lattice<'_> {
         let slots = self.len + 1;
         let mut begin: Vec<Vec<String>> = vec![vec![]; slots];
         let mut end: Vec<Vec<String>> = vec![vec![]; slots];
-        for (i, node) in self.nodes.iter().enumerate() {
-            if i != 0 {
+        for (index, node) in self.nodes.iter().enumerate() {
+            if index != 0 {
                 begin[node.pos as usize].push(self.piece(node));
             }
-            if i != 1 {
+            if index != 1 {
                 end[node.pos as usize + node.length as usize].push(self.piece(node));
             }
         }
@@ -152,9 +159,12 @@ impl std::fmt::Display for Lattice<'_> {
     }
 }
 
-/// A node from the lattice, that helps reconstruct the underlying `String`
+/// A node from the lattice, that helps reconstruct the underlying `String`.
+///
+/// Returned by `Lattice`'s methods, public with it. There is no per-node
+/// `node_id`/`prev`/`backtrace_score` anymore: a node's identity is its index
+/// in `Lattice.nodes`, and that state lives in the lattice's parallel arrays.
 #[derive(Debug, Clone)]
-// Returned by `Lattice`'s methods, public with it.
 #[doc(hidden)]
 pub struct Node {
     // Vocabulary id
@@ -446,6 +456,8 @@ impl<'a> Lattice<'a> {
         &self.nodes[1]
     }
 
+    /// Takes `&mut self` (unlike the old `&self` version) because the
+    /// forward/backward buffers are reused across sentences.
     pub fn populate_marginal(&mut self, freq: f64, expected: &mut [f64]) -> f64 {
         self.ensure_nodes();
         let len = self.len();
@@ -537,8 +549,9 @@ impl<'a> Lattice<'a> {
         let mut alpha = vec![0.0; self.nodes.len()];
         for pos in 0..=len {
             let ending_node_ids = self.end_nodes.at(pos);
-            if ending_node_ids.is_empty() { continue; }
-            let first_end = ending_node_ids[0] as usize;
+            if ending_node_ids.is_empty() {
+                continue;
+            }
             let first_end = ending_node_ids[0] as usize;
             let beginning_node_ids = self.begin_nodes.at(pos);
             for &beginning_node_id in beginning_node_ids {
@@ -971,6 +984,17 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn sample_multibyte() {
+        // `é` is 2 bytes, so byte offset 1 is mid-character: no node starts or
+        // ends there, and `sample` must skip that empty slot instead of indexing it.
+        let mut lattice = Lattice::from("é", 1, 2);
+        lattice.insert(0, 2, 0.0, 3);
+        let sampled = lattice.sample(1.0);
+        assert_eq!(sampled.len(), 1);
+        assert_eq!(lattice.piece(&sampled[0]), "é");
+    }
+
     #[test]
     fn test_populate() {
         let mut lattice = Lattice::from("ABC", 1, 2);
