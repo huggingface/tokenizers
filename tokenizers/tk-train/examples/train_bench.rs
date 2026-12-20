@@ -2,9 +2,11 @@
 //! settings trained repeatedly, with feed and train timed separately and the
 //! resulting vocabulary hashed so a run that produced different output is
 //! marked `differ` instead of ranked. Unlike encode, training is not a
-//! deterministic function today (hash-map order feeds the EM sums), so the
-//! gate is token-set identity plus a `--score-tolerance` on score drift; the
-//! exact order+score hash is still reported for `--expect-hash` A/B checks.
+//! deterministic function today (hash-map order feeds the EM sums; the same
+//! drift vs main appears on an unmodified main), so the hard gate is
+//! token-set identity, score drift is reported and gated only when
+//! `--score-tolerance` is given, and the exact order+score hash is still
+//! reported for `--expect-hash` checks on deterministic paths.
 //!
 //! Corpora come from the public
 //! [`huggingface/tokbench-corpora`](https://huggingface.co/datasets/huggingface/tokbench-corpora)
@@ -134,7 +136,10 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             } else {
                 f64::INFINITY
             };
-            let verified = same_tokens && max_score_delta <= args.score_tolerance;
+            let verified = same_tokens
+                && args
+                    .score_tolerance
+                    .is_none_or(|tolerance| max_score_delta <= tolerance);
             all_verified &= verified;
 
             let median_train = median(reps.iter().map(|rep| rep.train_secs).collect());
@@ -154,8 +159,10 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 if verified { "" } else { "differ" }
             );
             println!(
-                "  vocab_size={vocab_size} token_hash={} same_tokens={same_tokens} max_score_delta={max_score_delta:e} score_tolerance={:e}",
-                reps[0].token_hash, args.score_tolerance
+                "  vocab_size={vocab_size} token_hash={} same_tokens={same_tokens} max_score_delta={max_score_delta:e} score_tolerance={}",
+                reps[0].token_hash,
+                args.score_tolerance
+                    .map_or_else(|| "none".to_string(), |tolerance| format!("{tolerance:e}"))
             );
             if !verified {
                 for (index, rep) in reps.iter().enumerate() {
@@ -208,7 +215,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                     "{{\"trainer\":\"unigram\",\"corpus\":\"{}\",\"sentences\":{},\"bytes\":{},\"vocab_size\":{},\"vocab\":{},\
                      \"reps\":{},\"median_feed_seconds\":{},\"median_train_seconds\":{},\"train_mbps\":{},\
                      \"ids_hash\":\"{}\",\"token_hash\":\"{}\",\"same_tokens\":{},\"max_score_delta\":{},\
-                     \"score_tolerance\":{:e},\"verified\":{},\"unk_id\":{},\"runs\":[{}]}}",
+                     \"score_tolerance\":{},\"verified\":{},\"unk_id\":{},\"runs\":[{}]}}",
                     row.corpus,
                     row.sentences,
                     row.bytes,
@@ -222,7 +229,8 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                     row.token_hash,
                     row.same_tokens,
                     row.max_score_delta.map_or_else(|| "null".to_string(), |delta| format!("{delta:e}")),
-                    args.score_tolerance,
+                    args.score_tolerance
+                        .map_or_else(|| "null".to_string(), |tolerance| format!("{tolerance:e}")),
                     row.verified,
                     row.unk_id.map_or_else(|| "null".to_string(), |id| id.to_string()),
                     runs.join(","),
@@ -487,7 +495,7 @@ struct Args {
     expect_hash: Option<String>,
     json_out: Option<String>,
     dump_vocab: Option<String>,
-    score_tolerance: f64,
+    score_tolerance: Option<f64>,
 }
 
 #[cfg(feature = "unigram")]
@@ -507,7 +515,7 @@ impl Args {
             expect_hash: None,
             json_out: None,
             dump_vocab: None,
-            score_tolerance: 0.0,
+            score_tolerance: None,
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -550,7 +558,7 @@ impl Args {
                 "--expect-hash" => args.expect_hash = Some(value!()),
                 "--json-out" => args.json_out = Some(value!()),
                 "--dump-vocab" => args.dump_vocab = Some(value!()),
-                "--score-tolerance" => args.score_tolerance = value!().parse()?,
+                "--score-tolerance" => args.score_tolerance = Some(value!().parse()?),
                 other => return Err(format!("unknown argument {other} (try --help)").into()),
             }
         }
