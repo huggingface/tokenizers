@@ -971,6 +971,7 @@ mod tests {
             );
         }
     }
+    #[test]
     fn test_populate() {
         let mut lattice = Lattice::from("ABC", 1, 2);
         lattice.insert(0, 1, 1.0, 3); // A
