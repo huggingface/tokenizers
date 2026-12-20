@@ -13,6 +13,8 @@ pub(crate) use unrolled_regex::{Grammar, is_deepseek, recognize};
 pub(crate) mod byte_level;
 pub(crate) mod padding;
 pub(crate) mod perfect_hash;
+#[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+pub(crate) mod rvv;
 pub(crate) mod search;
 pub(crate) mod truncation;
 
