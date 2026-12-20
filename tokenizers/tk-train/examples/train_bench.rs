@@ -13,6 +13,11 @@
 //! line), or a built-in synthetic corpus.
 //!
 //! ```console
+//! Corpus sources combine and cross with every `--vocab-size`, tokbench's
+//! full-matrix sweep: `--corpus-name english --synthetic-sents 2000
+//! --vocab-size 2000 --vocab-size 8000` trains four cells. `--all-corpora`
+//! sweeps every public tokbench corpus.
+//!
 //! cargo run --release --example train_bench -p tk-train -- --corpus-name english --reps 3
 //! cargo run --release --example train_bench -p tk-train -- --synthetic-sents 100000 --reps 3
 //! cargo run --release --example train_bench -p tk-train -- --corpus corpus.txt --vocab-size 8000 --json-out result.json
@@ -36,47 +41,49 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args = Args::parse()?;
     let sources = load_sources(&args)?;
 
-    let train_once =
-        |corpus: &[String], timed: bool| -> Result<Rep, Box<dyn Error + Send + Sync>> {
-            let mut trainer = UnigramTrainer::builder()
-                .show_progress(false)
-                .vocab_size(args.vocab_size)
-                .n_sub_iterations(args.n_sub_iterations)
-                .seed_size(args.seed_size)
-                .build()?;
+    let train_once = |corpus: &[String],
+                      vocab_size: u32,
+                      timed: bool|
+     -> Result<Rep, Box<dyn Error + Send + Sync>> {
+        let mut trainer = UnigramTrainer::builder()
+            .show_progress(false)
+            .vocab_size(vocab_size)
+            .n_sub_iterations(args.n_sub_iterations)
+            .seed_size(args.seed_size)
+            .build()?;
 
-            let feed_start = Instant::now();
-            trainer.feed(corpus.iter().map(String::as_str), |sentence| {
-                Ok(vec![sentence.to_owned()])
-            })?;
-            let feed_secs = feed_start.elapsed().as_secs_f64();
+        let feed_start = Instant::now();
+        trainer.feed(corpus.iter().map(String::as_str), |sentence| {
+            Ok(vec![sentence.to_owned()])
+        })?;
+        let feed_secs = feed_start.elapsed().as_secs_f64();
 
-            let mut model = Unigram::default();
-            let train_start = Instant::now();
-            trainer.train(&mut model)?;
-            let train_secs = train_start.elapsed().as_secs_f64();
+        let mut model = Unigram::default();
+        let train_start = Instant::now();
+        trainer.train(&mut model)?;
+        let train_secs = train_start.elapsed().as_secs_f64();
 
-            let rep = Rep {
-                feed_secs: if timed { feed_secs } else { 0.0 },
-                train_secs: if timed { train_secs } else { 0.0 },
-                hash: vocab_hash(model.vocab()),
-                token_hash: token_set_hash(model.vocab()),
-                vocab: model.vocab().to_vec(),
-                unk_id: model.unk_id(),
-            };
-            if let Some(path) = &args.dump_vocab {
-                let mut text = String::from("[\n");
-                for (index, (token, score)) in model.vocab().iter().enumerate() {
-                    if index > 0 {
-                        text.push_str(",\n");
-                    }
-                    text.push_str(&format!("  [{token:?}, {score}]"));
-                }
-                text.push_str("\n]\n");
-                std::fs::write(path, text)?;
-            }
-            Ok(rep)
+        let rep = Rep {
+            feed_secs: if timed { feed_secs } else { 0.0 },
+            train_secs: if timed { train_secs } else { 0.0 },
+            hash: vocab_hash(model.vocab()),
+            token_hash: token_set_hash(model.vocab()),
+            vocab: model.vocab().to_vec(),
+            unk_id: model.unk_id(),
         };
+        if let Some(path) = &args.dump_vocab {
+            let mut text = String::from("[\n");
+            for (index, (token, score)) in model.vocab().iter().enumerate() {
+                if index > 0 {
+                    text.push_str(",\n");
+                }
+                text.push_str(&format!("  [{token:?}, {score}]"));
+            }
+            text.push_str("\n]\n");
+            std::fs::write(path, text)?;
+        }
+        Ok(rep)
+    };
 
     println!(
         "{:<10} {:<16} {:>9} {:>8} {:>10} {:>10} {:>18}  {}",
@@ -93,94 +100,97 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut results = Vec::with_capacity(sources.len());
     let mut all_verified = true;
     for (label, corpus) in &sources {
-        let corpus_bytes: usize = corpus.iter().map(String::len).sum();
+        for &vocab_size in &args.vocab_sizes {
+            let corpus_bytes: usize = corpus.iter().map(String::len).sum();
 
-        for _ in 0..args.warmup {
-            train_once(corpus, false)?;
-        }
-        let mut reps = Vec::with_capacity(args.reps as usize);
-        for _ in 0..args.reps {
-            reps.push(train_once(corpus, true)?);
-        }
-        if reps.is_empty() {
-            return Err("--reps must be at least 1".into());
-        }
-
-        // Training is not a deterministic function today (hash-map iteration
-        // order feeds the EM sums), so exact-hash equality is reported but
-        // the gate is: same token set in every rep, score drift in tolerance.
-        let same_tokens = reps.iter().all(|rep| rep.token_hash == reps[0].token_hash);
-        let max_score_delta = if same_tokens {
-            let baseline: std::collections::HashMap<&str, f64> = reps[0]
-                .vocab
-                .iter()
-                .map(|(token, score)| (token.as_str(), *score))
-                .collect();
-            reps.iter()
-                .flat_map(|rep| {
-                    rep.vocab
-                        .iter()
-                        .map(|(token, score)| (score - baseline[token.as_str()]).abs())
-                })
-                .fold(0.0_f64, f64::max)
-        } else {
-            f64::INFINITY
-        };
-        let verified = same_tokens && max_score_delta <= args.score_tolerance;
-        all_verified &= verified;
-
-        let median_train = median(reps.iter().map(|rep| rep.train_secs).collect());
-        let median_feed = median(reps.iter().map(|rep| rep.feed_secs).collect());
-        let mbps = corpus_bytes as f64 / median_train / 1e6;
-
-        println!(
-            "{:<10} {:<16} {:>9} {:>8} {:>10.4} {:>10.4} {:>18.2}  {} {}",
-            "unigram",
-            label,
-            corpus.len(),
-            reps[0].vocab.len(),
-            median_feed,
-            median_train,
-            mbps,
-            reps[0].hash,
-            if verified { "" } else { "differ" }
-        );
-        println!(
-            "  token_hash={} same_tokens={same_tokens} max_score_delta={max_score_delta:e} score_tolerance={:e}",
-            reps[0].token_hash, args.score_tolerance
-        );
-        if !verified {
-            for (index, rep) in reps.iter().enumerate() {
-                println!(
-                    "  rep {index}: feed={:.4}s train={:.4}s hash={}",
-                    rep.feed_secs, rep.train_secs, rep.hash
-                );
+            for _ in 0..args.warmup {
+                train_once(corpus, vocab_size, false)?;
             }
-        }
+            let mut reps = Vec::with_capacity(args.reps as usize);
+            for _ in 0..args.reps {
+                reps.push(train_once(corpus, vocab_size, true)?);
+            }
+            if reps.is_empty() {
+                return Err("--reps must be at least 1".into());
+            }
 
-        results.push(ResultRow {
-            corpus: label.clone(),
-            sentences: corpus.len(),
-            bytes: corpus_bytes,
-            vocab: reps[0].vocab.len(),
-            median_feed,
-            median_train,
-            mbps,
-            ids_hash: reps[0].hash.clone(),
-            token_hash: reps[0].token_hash.clone(),
-            same_tokens,
-            max_score_delta: if same_tokens {
-                Some(max_score_delta)
+            // Training is not a deterministic function today (hash-map iteration
+            // order feeds the EM sums), so exact-hash equality is reported but
+            // the gate is: same token set in every rep, score drift in tolerance.
+            let same_tokens = reps.iter().all(|rep| rep.token_hash == reps[0].token_hash);
+            let max_score_delta = if same_tokens {
+                let baseline: std::collections::HashMap<&str, f64> = reps[0]
+                    .vocab
+                    .iter()
+                    .map(|(token, score)| (token.as_str(), *score))
+                    .collect();
+                reps.iter()
+                    .flat_map(|rep| {
+                        rep.vocab
+                            .iter()
+                            .map(|(token, score)| (score - baseline[token.as_str()]).abs())
+                    })
+                    .fold(0.0_f64, f64::max)
             } else {
-                None
-            },
-            verified,
-            unk_id: reps[0].unk_id,
-            runs: reps
-                .into_iter()
-                .map(|rep| (rep.feed_secs, rep.train_secs, rep.hash))
-                .collect(),
-        });
+                f64::INFINITY
+            };
+            let verified = same_tokens && max_score_delta <= args.score_tolerance;
+            all_verified &= verified;
+
+            let median_train = median(reps.iter().map(|rep| rep.train_secs).collect());
+            let median_feed = median(reps.iter().map(|rep| rep.feed_secs).collect());
+            let mbps = corpus_bytes as f64 / median_train / 1e6;
+
+            println!(
+                "{:<10} {:<16} {:>9} {:>8} {:>10.4} {:>10.4} {:>18.2}  {} {}",
+                "unigram",
+                label,
+                corpus.len(),
+                reps[0].vocab.len(),
+                median_feed,
+                median_train,
+                mbps,
+                reps[0].hash,
+                if verified { "" } else { "differ" }
+            );
+            println!(
+                "  vocab_size={vocab_size} token_hash={} same_tokens={same_tokens} max_score_delta={max_score_delta:e} score_tolerance={:e}",
+                reps[0].token_hash, args.score_tolerance
+            );
+            if !verified {
+                for (index, rep) in reps.iter().enumerate() {
+                    println!(
+                        "  rep {index}: feed={:.4}s train={:.4}s hash={}",
+                        rep.feed_secs, rep.train_secs, rep.hash
+                    );
+                }
+            }
+
+            results.push(ResultRow {
+                corpus: label.clone(),
+                sentences: corpus.len(),
+                bytes: corpus_bytes,
+                vocab_size,
+                vocab: reps[0].vocab.len(),
+                median_feed,
+                median_train,
+                mbps,
+                ids_hash: reps[0].hash.clone(),
+                token_hash: reps[0].token_hash.clone(),
+                same_tokens,
+                max_score_delta: if same_tokens {
+                    Some(max_score_delta)
+                } else {
+                    None
+                },
+                verified,
+                unk_id: reps[0].unk_id,
+                runs: reps
+                    .into_iter()
+                    .map(|rep| (rep.feed_secs, rep.train_secs, rep.hash))
+                    .collect(),
+            });
+        }
     }
 
     if let Some(path) = &args.json_out {
@@ -195,13 +205,14 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                     })
                     .collect();
                 format!(
-                    "{{\"trainer\":\"unigram\",\"corpus\":\"{}\",\"sentences\":{},\"bytes\":{},\"vocab\":{},\
+                    "{{\"trainer\":\"unigram\",\"corpus\":\"{}\",\"sentences\":{},\"bytes\":{},\"vocab_size\":{},\"vocab\":{},\
                      \"reps\":{},\"median_feed_seconds\":{},\"median_train_seconds\":{},\"train_mbps\":{},\
                      \"ids_hash\":\"{}\",\"token_hash\":\"{}\",\"same_tokens\":{},\"max_score_delta\":{},\
                      \"score_tolerance\":{:e},\"verified\":{},\"unk_id\":{},\"runs\":[{}]}}",
                     row.corpus,
                     row.sentences,
                     row.bytes,
+                    row.vocab_size,
                     row.vocab,
                     row.runs.len(),
                     row.median_feed,
@@ -250,6 +261,7 @@ struct ResultRow {
     corpus: String,
     sentences: usize,
     bytes: usize,
+    vocab_size: u32,
     vocab: usize,
     median_feed: f64,
     median_train: f64,
@@ -263,29 +275,70 @@ struct ResultRow {
     runs: Vec<(f64, f64, String)>,
 }
 
-/// Resolve the requested corpora to `(label, sentences)`: tokbench-corpora
-/// names (downloaded via `hf` into `<data-dir>/fixtures/` when missing, like
-/// tokbench's Makefile), else a local file, else the synthetic corpus.
+/// Public tokbench corpora (`FIXTURE_CORPORA` in tokbench's Makefile minus
+/// the internal, non-redistributable ones), for `--all-corpora`.
+#[cfg(feature = "unigram")]
+const PUBLIC_CORPORA: &[&str] = &[
+    "amharic",
+    "arabic",
+    "bengali",
+    "chinese",
+    "english",
+    "georgian",
+    "greek",
+    "hebrew",
+    "hindi",
+    "japanese",
+    "korean",
+    "russian",
+    "tamil",
+    "thai",
+    "agentic-swe",
+    "math-latex",
+    "added-special-dense",
+    "added-special-sparse",
+    "added-normalized-dense",
+    "added-normalized-sparse",
+    "chat-llama3",
+    "chat-chatml",
+    "chat-mistral",
+    "chat-deepseek",
+];
+
+/// Resolve every requested corpus source to `(label, sentences)`, in flag
+/// order: tokbench-corpora names (downloaded via `hf` into
+/// `<data-dir>/fixtures/` when missing, like tokbench's Makefile), a local
+/// file, and/or the synthetic corpus. Sources combine — pass several to
+/// sweep them all. No source at all means the synthetic corpus.
 #[cfg(feature = "unigram")]
 fn load_sources(args: &Args) -> Result<Vec<(String, Vec<String>)>, Box<dyn Error + Send + Sync>> {
-    if !args.corpus_names.is_empty() {
-        let mut sources = Vec::with_capacity(args.corpus_names.len());
-        for name in &args.corpus_names {
-            let path = format!("{}/fixtures/{name}.txt", args.data_dir);
-            if !std::path::Path::new(&path).exists() {
-                download_corpus(name, &args.data_dir, &path)?;
+    let mut names = args.corpus_names.clone();
+    if args.all_corpora {
+        for name in PUBLIC_CORPORA {
+            if !names.iter().any(|existing| existing == name) {
+                names.push((*name).to_string());
             }
-            sources.push((name.clone(), read_sentences(&path)?));
         }
-        return Ok(sources);
+    }
+
+    let mut sources = Vec::new();
+    for name in &names {
+        let path = format!("{}/fixtures/{name}.txt", args.data_dir);
+        if !std::path::Path::new(&path).exists() {
+            download_corpus(name, &args.data_dir, &path)?;
+        }
+        sources.push((name.clone(), read_sentences(&path)?));
     }
     if let Some(path) = &args.corpus {
-        return Ok(vec![(path.clone(), read_sentences(path)?)]);
+        sources.push((path.clone(), read_sentences(path)?));
     }
-    Ok(vec![(
-        "synthetic".to_string(),
-        synthetic_corpus(args.synthetic_sents),
-    )])
+    if let Some(sentence_count) = args.synthetic_sents {
+        sources.push(("synthetic".to_string(), synthetic_corpus(sentence_count)));
+    }
+    if sources.is_empty() {
+        sources.push(("synthetic".to_string(), synthetic_corpus(10_000)));
+    }
+    Ok(sources)
 }
 
 #[cfg(feature = "unigram")]
@@ -423,9 +476,10 @@ fn synthetic_corpus(sentence_count: usize) -> Vec<String> {
 struct Args {
     corpus: Option<String>,
     corpus_names: Vec<String>,
+    all_corpora: bool,
     data_dir: String,
-    synthetic_sents: usize,
-    vocab_size: u32,
+    synthetic_sents: Option<usize>,
+    vocab_sizes: Vec<u32>,
     n_sub_iterations: u32,
     seed_size: usize,
     reps: u32,
@@ -442,9 +496,10 @@ impl Args {
         let mut args = Self {
             corpus: None,
             corpus_names: Vec::new(),
+            all_corpora: false,
             data_dir: "data".to_string(),
-            synthetic_sents: 10_000,
-            vocab_size: 8000,
+            synthetic_sents: None,
+            vocab_sizes: Vec::new(),
             n_sub_iterations: 2,
             seed_size: 1_000_000,
             reps: 3,
@@ -473,18 +528,21 @@ impl Args {
             match key.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "usage: train_bench [--corpus-name NAME ... | --corpus FILE | --synthetic-sents N] \
-                         [--data-dir DIR] [--vocab-size N] [--n-sub-iterations N] [--seed-size N] \
-                         [--reps N] [--warmup N] [--expect-hash HEX] [--json-out FILE] \
-                         [--dump-vocab FILE] [--score-tolerance F]"
+                        "usage: train_bench [--corpus-name NAME ...] [--all-corpora] [--corpus FILE] \
+                         [--synthetic-sents N] [--data-dir DIR] [--vocab-size N ...] \
+                         [--n-sub-iterations N] [--seed-size N] [--reps N] [--warmup N] \
+                         [--expect-hash HEX] [--json-out FILE] [--dump-vocab FILE] [--score-tolerance F]\n\
+                         Corpus sources combine and cross with every --vocab-size (the full matrix); \
+                         no source means the synthetic corpus, no --vocab-size means 8000."
                     );
                     std::process::exit(0);
                 }
                 "--corpus" => args.corpus = Some(value!()),
                 "--corpus-name" => args.corpus_names.push(value!()),
+                "--all-corpora" => args.all_corpora = true,
                 "--data-dir" => args.data_dir = value!(),
-                "--synthetic-sents" => args.synthetic_sents = value!().parse()?,
-                "--vocab-size" => args.vocab_size = value!().parse()?,
+                "--synthetic-sents" => args.synthetic_sents = Some(value!().parse()?),
+                "--vocab-size" => args.vocab_sizes.push(value!().parse()?),
                 "--n-sub-iterations" => args.n_sub_iterations = value!().parse()?,
                 "--seed-size" => args.seed_size = value!().parse()?,
                 "--reps" => args.reps = value!().parse()?,
@@ -495,6 +553,9 @@ impl Args {
                 "--score-tolerance" => args.score_tolerance = value!().parse()?,
                 other => return Err(format!("unknown argument {other} (try --help)").into()),
             }
+        }
+        if args.vocab_sizes.is_empty() {
+            args.vocab_sizes.push(8000);
         }
         Ok(args)
     }
