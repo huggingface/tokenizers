@@ -537,6 +537,8 @@ impl<'a> Lattice<'a> {
         let mut alpha = vec![0.0; self.nodes.len()];
         for pos in 0..=len {
             let ending_node_ids = self.end_nodes.at(pos);
+            if ending_node_ids.is_empty() { continue; }
+            let first_end = ending_node_ids[0] as usize;
             let first_end = ending_node_ids[0] as usize;
             let beginning_node_ids = self.begin_nodes.at(pos);
             for &beginning_node_id in beginning_node_ids {
