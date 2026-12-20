@@ -1688,25 +1688,28 @@ mod tests {
         use TruncationStrategy::{OnlyFirst, OnlySecond};
 
         // "h" and "hello" each take one token. The pair template adds three more.
-        for (strategy, ids, type_ids) in [
-            (OnlyFirst, [CLS, SEP, 7, SEP], [0, 0, 1, 1]),
-            (OnlySecond, [CLS, 0, SEP, SEP], [0, 0, 0, 1]),
+        for (strategy, empty_other, ids, type_ids) in [
+            (OnlyFirst, ("h", ""), [CLS, SEP, 7, SEP], [0, 0, 1, 1]),
+            (OnlySecond, ("", "hello"), [CLS, 0, SEP, SEP], [0, 0, 0, 1]),
         ] {
-            let encode = |max_length| {
+            let encode = |pair, max_length| {
                 pipeline_with(bert_post_processor(), truncation(max_length, strategy))
-                    .encode(("h", "hello"), &EncodeOptions::default())
+                    .encode(pair, &EncodeOptions::default())
                     .wait()
             };
 
-            let encodings = encode(4).unwrap();
+            let pair = ("h", "hello");
+            let encodings = encode(pair, 4).unwrap();
             assert_eq!(encodings[0].ids(), ids);
             assert_eq!(encodings[0].type_ids().unwrap(), type_ids);
+            assert_eq!(encode(empty_other, 3).unwrap()[0].ids(), [CLS, SEP, SEP]);
 
-            let err = encode(3).err().unwrap();
-            assert!(matches!(
-                err.downcast_ref::<TruncationError>(),
-                Some(TruncationError::SequenceTooShort)
-            ));
+            for result in [encode(pair, 3), encode(empty_other, 2)] {
+                assert!(matches!(
+                    result.err().unwrap().downcast_ref::<TruncationError>(),
+                    Some(TruncationError::SequenceTooShort)
+                ));
+            }
         }
     }
 

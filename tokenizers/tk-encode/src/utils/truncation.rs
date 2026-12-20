@@ -107,19 +107,23 @@ pub(crate) fn truncate_pair(
     let seq_len = s1.len() + maybe_s2.as_ref().map_or(0, Vec::len);
 
     if let Some(truncation) = truncation {
-        let truncate_to_length = truncation
-            .max_length
-            .saturating_sub(num_added_special_tokens);
-
-        // OnlyFirst and OnlySecond must still check that the other sequence fits.
-        if truncate_to_length == 0 && truncation.strategy == TruncationStrategy::LongestFirst {
+        // OnlyFirst and OnlySecond must still check that the other sequence and specials fit.
+        if truncation.strategy == TruncationStrategy::LongestFirst
+            && truncation.max_length <= num_added_special_tokens
+        {
             // XXX: maybe we should error out when instantiating the Tokenizer to avoid this
             warn!(
                 "Truncation max_length is too short to include the tokens: `max_length` is {}, the post-processor adds {num_added_special_tokens} special tokens. Returning an empty sequence",
                 truncation.max_length
             );
-            Ok((Vec::new(), maybe_s2.and(Some(Vec::new()))))
-        } else if seq_len > truncate_to_length {
+            return Ok((Vec::new(), maybe_s2.and(Some(Vec::new()))));
+        }
+
+        let truncate_to_length = truncation
+            .max_length
+            .checked_sub(num_added_special_tokens)
+            .ok_or(TruncationError::SequenceTooShort)?;
+        if seq_len > truncate_to_length {
             let num_removed = seq_len - truncate_to_length;
 
             match truncation.strategy {
