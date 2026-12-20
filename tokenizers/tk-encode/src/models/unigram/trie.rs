@@ -1,16 +1,21 @@
 //! Byte trie used for Unigram prefix enumeration.
 //!
-//! This uses `yada`, the project's existing double-array trie implementation, so construction and
-//! prefix lookup share the same layout and behavior as the other model crates.
+//! This is a deliberate replacement of the `yada` double-array that used to
+//! back [`Trie`]. A Unigram training loop rebuilds the model -- and with it the
+//! trie -- dozens of times, and `yada`'s offset search made that rebuild the
+//! single largest cost of training (about 10s of 17s on the Japanese tokbench
+//! corpus). WordPiece still uses `yada` directly; only the Unigram trie moved.
+//!
+//! The trie is stored as a flat node array. A node with one child keeps that
+//! child inline (label and id), which is the common case in a vocabulary trie;
+//! only branching nodes point into a separate, sorted edge array. This is the
+//! shape a lookup wants: one cache line touched per byte walked, like the
+//! double-array it replaced, while construction stays a single depth-first
+//! pass over the sorted keys.
 
-use std::borrow::Cow;
-
-use yada::DoubleArray;
-use yada::builder::DoubleArrayBuilder;
-
-/// yada cannot store the NUL byte as a label, so the trie holds NUL as 0xFF instead.
-/// 0xFF is not a valid UTF-8 byte, and every key/query here comes from a `&str`
-/// (vocabulary tokens and input text), so the mapping cannot collide with real input.
+/// NUL is a valid byte in a `&str` but not a useful edge label, so the trie
+/// holds it as 0xFF. 0xFF is not valid UTF-8, and every key/query here comes
+/// from a `&str`, so the mapping cannot collide with real input.
 const NUL_IN_TRIE: u8 = 0xFF;
 
 #[inline]
@@ -18,13 +23,8 @@ fn trie_byte(byte: u8) -> u8 {
     if byte == 0 { NUL_IN_TRIE } else { byte }
 }
 
-fn trie_key(bytes: &[u8]) -> Cow<'_, [u8]> {
-    if !bytes.contains(&0) {
-        Cow::Borrowed(bytes)
-    } else {
-        Cow::Owned(bytes.iter().copied().map(trie_byte).collect())
-    }
-}
+const TERMINAL: u8 = 1;
+const BRANCHING: u8 = 2;
 
 #[derive(Default)]
 pub struct TrieBuilder {
@@ -41,12 +41,6 @@ impl TrieBuilder {
     }
 
     pub fn build(mut self) -> Trie {
-        let max_key_len = self
-            .entries
-            .iter()
-            .map(|(key, _)| key.len())
-            .max()
-            .unwrap_or(0);
         // Stable sort: equal keys keep push order, so `dedup_by` below
         // deterministically retains the last-pushed value for a duplicate key
         // (`sort_unstable_by` would leave that choice arbitrary).
@@ -61,39 +55,187 @@ impl TrieBuilder {
             }
         });
 
-        if self.entries.is_empty() {
-            return Trie::default();
+        let mut trie = Trie::default();
+        if !self.entries.is_empty() {
+            trie.build_node(&self.entries, 0, self.entries.len(), 0);
+            let root = trie.nodes[0];
+            if root.flags & BRANCHING == 0 {
+                trie.root[root.label as usize] = root.child;
+            } else {
+                for edge in
+                    &trie.edges[root.child as usize..(root.child + root.num_children) as usize]
+                {
+                    trie.root[edge.label as usize] = edge.child;
+                }
+            }
         }
-
-        let bytes = DoubleArrayBuilder::build(&self.entries)
-            .expect("Unigram trie keys contain no NULs and values fit a u32");
-        Trie {
-            trie: Some(DoubleArray::new(bytes).expect("valid double-array trie")),
-            max_key_len,
-        }
+        trie
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
+struct TrieNode {
+    /// Terminal value, valid when `flags & TERMINAL`.
+    value: u32,
+    /// The only child's node id when not branching, else the first edge index.
+    child: u32,
+    /// The only child's label when not branching.
+    label: u8,
+    flags: u8,
+    /// Child count, valid when branching.
+    num_children: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Edge {
+    label: u8,
+    child: u32,
+}
+
+#[derive(Clone)]
 pub struct Trie {
-    trie: Option<DoubleArray<Vec<u8>>>,
-    /// Longest key, in bytes. Queries are truncated to this before the NUL
-    /// scan/mapping, so looking up every position of a long input costs
-    /// O(input * max_key_len), not O(input^2) when the input has no NUL.
-    max_key_len: usize,
+    nodes: Vec<TrieNode>,
+    edges: Vec<Edge>,
+    /// Root children by first byte, so the widest node needs no search.
+    root: [u32; 256],
+}
+
+impl Default for Trie {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            root: [u32::MAX; 256],
+        }
+    }
 }
 
 impl Trie {
+    /// Build the subtree for `entries[begin..end]`, all sharing `depth` bytes,
+    /// and return its node id.
+    fn build_node(
+        &mut self,
+        entries: &[(Vec<u8>, u32)],
+        begin: usize,
+        end: usize,
+        depth: usize,
+    ) -> u32 {
+        let node_id = self.nodes.len() as u32;
+        self.nodes.push(TrieNode::default());
+
+        let mut child_count = 0;
+        let mut index = begin;
+        while index < end {
+            if entries[index].0.len() == depth {
+                let node = &mut self.nodes[node_id as usize];
+                node.value = entries[index].1;
+                node.flags |= TERMINAL;
+                index += 1;
+                continue;
+            }
+            index = group_end(entries, index, end, depth);
+            child_count += 1;
+        }
+
+        match child_count {
+            0 => {}
+            1 => {
+                let mut index = begin;
+                while entries[index].0.len() == depth {
+                    index += 1;
+                }
+                let label = entries[index].0[depth];
+                let end_of_group = group_end(entries, index, end, depth);
+                let child = self.build_node(entries, index, end_of_group, depth + 1);
+                let node = &mut self.nodes[node_id as usize];
+                node.label = label;
+                node.child = child;
+            }
+            _ => {
+                // Reserve the edge range before recursing so the children stay
+                // contiguous; the recursion appends its own edges after it.
+                let first_edge = self.edges.len() as u32;
+                self.edges
+                    .resize(first_edge as usize + child_count, Edge::default());
+                {
+                    let node = &mut self.nodes[node_id as usize];
+                    node.flags |= BRANCHING;
+                    node.child = first_edge;
+                    node.num_children = child_count as u32;
+                }
+
+                let mut slot = first_edge as usize;
+                let mut index = begin;
+                while index < end {
+                    if entries[index].0.len() == depth {
+                        index += 1;
+                        continue;
+                    }
+                    let end_of_group = group_end(entries, index, end, depth);
+                    let label = entries[index].0[depth];
+                    let child = self.build_node(entries, index, end_of_group, depth + 1);
+                    self.edges[slot] = Edge { label, child };
+                    slot += 1;
+                    index = end_of_group;
+                }
+            }
+        }
+        node_id
+    }
+
     #[inline]
     pub fn for_each_common_prefix_value(&self, labels: &[u8], mut visit: impl FnMut(usize, u32)) {
-        let Some(trie) = &self.trie else {
+        let Some(&first) = labels.first() else {
             return;
         };
-        let key = trie_key(&labels[..labels.len().min(self.max_key_len)]);
-        for (value, length) in trie.common_prefix_search(&key) {
-            visit(length, value);
+        // SAFETY: the root table is always 256 entries and `trie_byte` is a byte.
+        let mut node = unsafe { *self.root.get_unchecked(trie_byte(first) as usize) };
+        if node == u32::MAX {
+            return;
+        }
+        let mut index = 0;
+        loop {
+            // SAFETY: every child id stored in the trie is a valid node index.
+            let current = unsafe { *self.nodes.get_unchecked(node as usize) };
+            if current.flags & TERMINAL != 0 {
+                visit(index + 1, current.value);
+            }
+            index += 1;
+            let Some(&byte) = labels.get(index) else {
+                return;
+            };
+            let label = trie_byte(byte);
+            node = if current.flags & BRANCHING == 0 {
+                if current.label == label {
+                    current.child
+                } else {
+                    return;
+                }
+            } else {
+                let start = current.child as usize;
+                let count = current.num_children as usize;
+                // SAFETY: a branching node's children are a contiguous, valid edge range.
+                let children = unsafe { self.edges.get_unchecked(start..start + count) };
+                match children.binary_search_by_key(&label, |edge| edge.label) {
+                    // SAFETY: `Ok(position)` is inside `children`.
+                    Ok(position) => unsafe { children.get_unchecked(position).child },
+                    Err(_) => return,
+                }
+            };
         }
     }
+}
+
+/// End of the run of `entries[begin..end]` that shares `entries[begin]`'s
+/// `depth`-th byte. Sorted keys make each run contiguous.
+#[inline]
+fn group_end(entries: &[(Vec<u8>, u32)], begin: usize, end: usize, depth: usize) -> usize {
+    let label = entries[begin].0[depth];
+    let mut index = begin + 1;
+    while index < end && entries[index].0.len() > depth && entries[index].0[depth] == label {
+        index += 1;
+    }
+    index
 }
 
 #[cfg(test)]

@@ -337,6 +337,10 @@ impl<'a> Lattice<'a> {
             self.prev.resize(node_count, u32::MAX);
             self.backtrace_score.resize(node_count, 0.0);
         }
+        // BOS is the only node whose backtrace score is read before it is
+        // written, and a lattice reused across sentences still holds the
+        // previous sentence's value there.
+        self.backtrace_score[0] = 0.0;
         let mut pos = 0;
         while pos <= len {
             let beginning_node_ids = self.begin_nodes.at(pos);
@@ -472,7 +476,11 @@ impl<'a> Lattice<'a> {
         self.alpha[0] = 0.0;
         self.beta[len] = 0.0;
 
-        for pos in 0..=len {
+        // Nodes only start and end on character boundaries, so the bytes in
+        // between (two thirds of a Japanese sentence) have nothing to add.
+        let bytes = self.sentence.as_bytes();
+        let mut pos = 0;
+        loop {
             let ending_node_ids = self.end_nodes.at(pos);
             if ending_node_ids.is_empty() {
                 self.alpha[pos] = 0.0;
@@ -497,9 +505,14 @@ impl<'a> Lattice<'a> {
                 }
                 self.alpha[pos] = alpha;
             }
+            if pos == len {
+                break;
+            }
+            pos += utf8_char_width(bytes[pos]);
         }
         let sentence_log_sum = self.alpha[len];
-        for pos in (0..=len).rev() {
+        let mut pos = len;
+        loop {
             let beginning_node_ids = self.begin_nodes.at(pos);
             if beginning_node_ids.is_empty() {
                 self.beta[pos] = 0.0;
@@ -535,6 +548,13 @@ impl<'a> Lattice<'a> {
                     }
                 }
                 self.beta[pos] = beta;
+            }
+            if pos == 0 {
+                break;
+            }
+            pos -= 1;
+            while bytes[pos] & 0xC0 == 0x80 {
+                pos -= 1;
             }
         }
         freq * sentence_log_sum
