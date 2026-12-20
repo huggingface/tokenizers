@@ -228,6 +228,33 @@ impl Unigram {
         })
     }
 
+    /// Rebuild this model in place from a piece table that is a subset of the
+    /// current one, where `old_ids[i]` is the previous id of new piece `i`.
+    ///
+    /// The trie is pruned and remapped instead of rebuilt: a Unigram training
+    /// only ever drops pieces, so re-sorting the keys is wasted work.
+    pub fn retrain(&mut self, vocab: Vec<(String, f64)>, old_ids: &[u32]) {
+        let mut remap = vec![u32::MAX; self.vocab.len()];
+        for (new_id, &old_id) in old_ids.iter().enumerate() {
+            remap[old_id as usize] = new_id as u32;
+        }
+        self.trie.retain(&remap);
+
+        let mut min_score = f64::INFINITY;
+        self.scores.clear();
+        self.scores.reserve(vocab.len());
+        for (_, score) in &vocab {
+            self.scores.push(*score);
+            if *score < min_score {
+                min_score = *score;
+            }
+        }
+        self.min_score = min_score;
+        self.vocab = vocab;
+        self.bos_id = self.vocab.len() + 1;
+        self.eos_id = self.vocab.len() + 2;
+    }
+
     #[cfg(test)]
     pub(super) fn set_fuse_unk(&mut self, fuse_unk: bool) {
         self.fuse_unk = fuse_unk;

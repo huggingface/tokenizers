@@ -183,6 +183,62 @@ impl Trie {
         node_id
     }
 
+    /// Keep only terminals whose value maps to a real id in `remap`
+    /// (`u32::MAX` drops it), remapping the rest, and drop branches that lead
+    /// to no kept terminal. A Unigram trainer's piece set only shrinks, so this
+    /// is how its trie is rebuilt: no re-sort and no key copies.
+    pub fn retain(&mut self, remap: &[u32]) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut survives = vec![false; self.nodes.len()];
+        self.mark_surviving(0, remap, &mut survives);
+
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        let mut edges = Vec::with_capacity(self.edges.len());
+        copy_node(
+            &self.nodes,
+            &self.edges,
+            0,
+            remap,
+            &survives,
+            &mut nodes,
+            &mut edges,
+        );
+        self.nodes = nodes;
+        self.edges = edges;
+
+        self.root = [u32::MAX; 256];
+        let root = self.nodes[0];
+        if root.flags & BRANCHING == 0 {
+            if root.child != 0 {
+                self.root[root.label as usize] = root.child;
+            }
+        } else {
+            for edge in &self.edges[root.child as usize..(root.child + root.num_children) as usize]
+            {
+                self.root[edge.label as usize] = edge.child;
+            }
+        }
+    }
+
+    fn mark_surviving(&self, id: u32, remap: &[u32], survives: &mut [bool]) -> bool {
+        let node = self.nodes[id as usize];
+        let mut keep = node.flags & TERMINAL != 0 && remap[node.value as usize] != u32::MAX;
+        if node.flags & BRANCHING == 0 {
+            if node.child != 0 {
+                keep |= self.mark_surviving(node.child, remap, survives);
+            }
+        } else {
+            for edge in &self.edges[node.child as usize..(node.child + node.num_children) as usize]
+            {
+                keep |= self.mark_surviving(edge.child, remap, survives);
+            }
+        }
+        survives[id as usize] = keep;
+        keep
+    }
+
     #[inline]
     pub fn for_each_common_prefix_value(&self, labels: &[u8], mut visit: impl FnMut(usize, u32)) {
         let Some(&first) = labels.first() else {
@@ -226,6 +282,88 @@ impl Trie {
     }
 }
 
+/// Copy the surviving part of the trie rooted at `id` into `nodes`/`edges`,
+/// remapping terminal values, and return the new node id (or `None` if nothing
+/// under it survives).
+fn copy_node(
+    old_nodes: &[TrieNode],
+    old_edges: &[Edge],
+    id: u32,
+    remap: &[u32],
+    survives: &[bool],
+    nodes: &mut Vec<TrieNode>,
+    edges: &mut Vec<Edge>,
+) -> Option<u32> {
+    if !survives[id as usize] {
+        return None;
+    }
+    let old = old_nodes[id as usize];
+    let new_id = nodes.len() as u32;
+    let terminal = old.flags & TERMINAL != 0 && remap[old.value as usize] != u32::MAX;
+    let mut node = TrieNode {
+        value: if terminal {
+            remap[old.value as usize]
+        } else {
+            0
+        },
+        flags: if terminal { TERMINAL } else { 0 },
+        ..TrieNode::default()
+    };
+    nodes.push(node);
+
+    if old.flags & BRANCHING == 0 {
+        if old.child != 0
+            && let Some(child) = copy_node(
+                old_nodes, old_edges, old.child, remap, survives, nodes, edges,
+            )
+        {
+            node.label = old.label;
+            node.child = child;
+        }
+    } else {
+        let start = old.child as usize;
+        let end = start + old.num_children as usize;
+        let kept = old_edges[start..end]
+            .iter()
+            .filter(|edge| survives[edge.child as usize])
+            .count();
+        if kept == 1 {
+            // Canonical single-child form, as a fresh build would produce.
+            let edge = old_edges[start..end]
+                .iter()
+                .find(|edge| survives[edge.child as usize])
+                .unwrap();
+            let child = copy_node(
+                old_nodes, old_edges, edge.child, remap, survives, nodes, edges,
+            )
+            .unwrap();
+            node.label = edge.label;
+            node.child = child;
+        } else if kept > 1 {
+            let first_edge = edges.len() as u32;
+            edges.resize(first_edge as usize + kept, Edge::default());
+            let mut slot = first_edge as usize;
+            for edge in &old_edges[start..end] {
+                let Some(child) = copy_node(
+                    old_nodes, old_edges, edge.child, remap, survives, nodes, edges,
+                ) else {
+                    continue;
+                };
+                edges[slot] = Edge {
+                    label: edge.label,
+                    child,
+                };
+                slot += 1;
+            }
+            node.flags |= BRANCHING;
+            node.child = first_edge;
+            node.num_children = kept as u32;
+        }
+    }
+    nodes[new_id as usize] = node;
+    Some(new_id)
+}
+
 /// End of the run of `entries[begin..end]` that shares `entries[begin]`'s
 /// `depth`-th byte. Sorted keys make each run contiguous.
 #[inline]
@@ -261,6 +399,34 @@ mod tests {
         assert_eq!(values(&trie, b"abcd"), [(1, 3), (2, 7), (3, 11)]);
         assert_eq!(values(&trie, b"ax"), [(1, 3)]);
         assert!(values(&trie, b"x").is_empty());
+    }
+
+    #[test]
+    fn retain_matches_a_fresh_build() {
+        let words = ["a", "ab", "abc", "b", "ba", "bad", "c"];
+        let mut builder = TrieBuilder::default();
+        for (id, word) in words.iter().enumerate() {
+            builder.push_with_value(word.as_bytes(), id as u32);
+        }
+        let mut trie = builder.build();
+
+        // Keep "a"(0), "abc"(2), "ba"(4), "c"(6), remapped to 0..=3.
+        let remap = [0, u32::MAX, 1, u32::MAX, 2, u32::MAX, 3];
+        trie.retain(&remap);
+
+        let kept = ["a", "abc", "ba", "c"];
+        let mut builder = TrieBuilder::default();
+        for (id, word) in kept.iter().enumerate() {
+            builder.push_with_value(word.as_bytes(), id as u32);
+        }
+        let fresh = builder.build();
+
+        for query in ["a", "abc", "abcd", "b", "ba", "bad", "c", "d"] {
+            assert_eq!(
+                values(&trie, query.as_bytes()),
+                values(&fresh, query.as_bytes())
+            );
+        }
     }
 
     #[test]

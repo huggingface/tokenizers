@@ -335,7 +335,17 @@ impl UnigramTrainer {
         }
 
         // sort by decreasing score
+        //
+        // Only the best `seed_size` entries are kept, and every substring is
+        // unique, so selecting that prefix gives exactly the set a full sort
+        // would, without ordering the millions that are thrown away.
+        let wanted = self.seed_size.saturating_sub(seed_sentencepieces.len());
+        if substr_index.len() > wanted {
+            substr_index.select_nth_unstable_by(wanted, |a, b| b.cmp(a));
+            substr_index.truncate(wanted);
+        }
         substr_index.sort_by_key(|&a| Reverse(a));
+
         for (score, char_string) in substr_index {
             // Just in case
             assert!(self.is_valid_sentencepiece(char_string));
@@ -345,7 +355,9 @@ impl UnigramTrainer {
                 break;
             }
         }
+
         to_log_prob(&mut seed_sentencepieces);
+
         seed_sentencepieces
     }
     fn prune_sentence_pieces(
@@ -353,7 +365,7 @@ impl UnigramTrainer {
         model: &Unigram,
         pieces: &[SentencePiece],
         sentences: &[Sentence],
-    ) -> Vec<SentencePiece> {
+    ) -> (Vec<SentencePiece>, Vec<u32>) {
         // First, segments the current sentencepieces to know
         // how each sentencepiece is resegmented if this sentencepiece is removed
         // from the vocabulary.
@@ -429,7 +441,9 @@ impl UnigramTrainer {
         let logsum = sum.ln();
         let mut candidates: Vec<(usize, f64)> = vec![];
         let mut new_pieces: Vec<SentencePiece> = Vec::with_capacity(self.vocab_size as usize);
+        let mut kept_ids: Vec<u32> = Vec::with_capacity(self.vocab_size as usize);
         new_pieces.push(pieces[0].clone());
+        kept_ids.push(0);
 
         // Finally, computes how likely the LM likelihood is reduced if
         // the sentencepiece[i] is removed from the vocabulary.
@@ -446,6 +460,7 @@ impl UnigramTrainer {
             } else if alternatives[id].is_empty() {
                 // no alternatives. Keeps this entry.
                 new_pieces.push((token.to_string(), *score));
+                kept_ids.push(id as u32);
             } else {
                 // The frequency of pieces[i] in the Viterbi paths, which the
                 // segmentation pass above accumulated into `freq`.
@@ -490,9 +505,10 @@ impl UnigramTrainer {
                 break;
             }
             new_pieces.push(pieces[id].clone());
+            kept_ids.push(id as u32);
         }
 
-        new_pieces
+        (new_pieces, kept_ids)
     }
 
     /// Update the progress bar with the new provided length and message
@@ -558,7 +574,11 @@ impl UnigramTrainer {
 
         collected
     }
-    fn run_m_step(&self, pieces: &[SentencePiece], expected: &[f64]) -> Vec<SentencePiece> {
+    fn run_m_step(
+        &self,
+        pieces: &[SentencePiece],
+        expected: &[f64],
+    ) -> (Vec<SentencePiece>, Vec<u32>) {
         if pieces.len() != expected.len() {
             panic!(
                 "Those two iterators are supposed to be the same length ({} vs {})",
@@ -568,6 +588,7 @@ impl UnigramTrainer {
         }
         let mut new_pieces: Vec<SentencePiece> =
             Vec::with_capacity(self.vocab_size.try_into().unwrap());
+        let mut kept_ids: Vec<u32> = Vec::with_capacity(self.vocab_size as usize);
 
         let mut sum = 0.0;
         let expected_frequency_threshold = 0.5;
@@ -576,12 +597,14 @@ impl UnigramTrainer {
             // Always keep unk.
             if i == 0 {
                 new_pieces.push((piece.clone(), f64::NAN));
+                kept_ids.push(0);
                 continue;
             }
             if *freq < expected_frequency_threshold {
                 continue;
             }
             new_pieces.push((piece.clone(), *freq));
+            kept_ids.push(i as u32);
             sum += freq;
         }
         // // Here we do not use the original EM, but use the
@@ -593,7 +616,7 @@ impl UnigramTrainer {
             .into_iter()
             .map(|(s, c)| (s, digamma(c) - logsum))
             .collect();
-        new_pieces
+        (new_pieces, kept_ids)
     }
     pub fn do_train(
         &self,
@@ -644,8 +667,8 @@ impl UnigramTrainer {
                 let (_objective, _num_tokens, expected) = self.run_e_step(&new_model, &sentences);
 
                 // Executes M step.
-                let pieces = self.run_m_step(new_model.vocab(), &expected);
-                new_model = Unigram::from_for_training(pieces, Some(0))?;
+                let (pieces, kept_ids) = self.run_m_step(new_model.vocab(), &expected);
+                new_model.retrain(pieces, &kept_ids);
 
                 // Useful comment for checking compatibility with spm
                 debug!(
@@ -668,8 +691,9 @@ impl UnigramTrainer {
             }
 
             // Prunes pieces.
-            let pieces = self.prune_sentence_pieces(&new_model, new_model.vocab(), &sentences);
-            new_model = Unigram::from_for_training(pieces, Some(0))?;
+            let (pieces, kept_ids) =
+                self.prune_sentence_pieces(&new_model, new_model.vocab(), &sentences);
+            new_model.retrain(pieces, &kept_ids);
         }
         self.finalize_progress(&progress, expected_updates);
 

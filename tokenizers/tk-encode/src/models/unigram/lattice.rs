@@ -348,27 +348,26 @@ impl<'a> Lattice<'a> {
                 return false;
             }
             let ending_node_ids = self.end_nodes.at(pos);
+            // The best predecessor is the same for every node starting here,
+            // so find it once instead of once per beginning node.
+            let mut best_prev = u32::MAX;
+            let mut best_prev_score = 0.0;
+            for &ending_node_id in ending_node_ids {
+                let ending_node_id = ending_node_id as usize;
+                let score = self.backtrace_score[ending_node_id];
+                if best_prev == u32::MAX || score > best_prev_score {
+                    best_prev = ending_node_id as u32;
+                    best_prev_score = score;
+                }
+            }
+            if best_prev == u32::MAX {
+                return false;
+            }
             for &beginning_node_id in beginning_node_ids {
                 let beginning_node_id = beginning_node_id as usize;
-                self.prev[beginning_node_id] = u32::MAX;
-                let mut best_score = 0.0;
-                let mut best_node: Option<u32> = None;
-                let beginning_node_score = self.nodes[beginning_node_id].score;
-                for &ending_node_id in ending_node_ids {
-                    let ending_node_id = ending_node_id as usize;
-                    let score = self.backtrace_score[ending_node_id] + beginning_node_score;
-                    if best_node.is_none() || score > best_score {
-                        best_node = Some(ending_node_id as u32);
-                        best_score = score;
-                    }
-                }
-                match best_node {
-                    Some(bnode) => {
-                        self.prev[beginning_node_id] = bnode;
-                        self.backtrace_score[beginning_node_id] = best_score;
-                    }
-                    None => return false,
-                }
+                self.prev[beginning_node_id] = best_prev;
+                self.backtrace_score[beginning_node_id] =
+                    best_prev_score + self.nodes[beginning_node_id].score;
             }
             if pos < self.len {
                 pos += utf8_char_width(self.sentence.as_bytes()[pos]);
