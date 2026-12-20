@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use tk::vocab::bucket_added_vocabulary::AddedToken;
+use tk::vocab::AddedToken;
 
 use crate::added_token;
 

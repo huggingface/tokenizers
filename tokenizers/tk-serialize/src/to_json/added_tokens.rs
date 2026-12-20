@@ -1,10 +1,10 @@
 //! Most important part is to save in order of ids!
 
 use super::writer::Out;
-use tk_encode::vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary;
+use tk_encode::vocab::AddedVocabulary as BucketAddedVocabulary;
 
 pub(super) fn write_added_tokens(out: &mut Out, added: &BucketAddedVocabulary) {
-    let mut tokens: Vec<_> = added.get_added_tokens_decoder().into_iter().collect();
+    let mut tokens: Vec<_> = added.get_added_tokens_decoder().collect();
     tokens.sort_unstable_by_key(|&(id, _)| id);
 
     out.arr_open();

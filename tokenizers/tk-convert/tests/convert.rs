@@ -27,6 +27,15 @@ fn err(model: &str, extra: &str) -> String {
         .to_string()
 }
 
+/// A regex pattern as the canonical file spells it, in each syntax.
+fn fancy(pattern: &str) -> Value {
+    serde_json::json!({"Regex": {"pattern": pattern, "syntax": "fancy_regex"}})
+}
+
+fn oniguruma(pattern: &str) -> Value {
+    serde_json::json!({"Regex": {"pattern": pattern, "syntax": "oniguruma"}})
+}
+
 const UNIGRAM: &str = r#"{"type": "Unigram", "vocab": [["a", 0.0]], "unk_id": 0}"#;
 
 const BPE: &str = r#"{"vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]}"#;
@@ -61,6 +70,15 @@ fn assert_no_legacy_residue(v: &Value, what: &str) {
         .unwrap_or(&Vec::new())
     {
         assert!(!m.is_string(), "{what}: a merge is still space-joined");
+    }
+    for key in ["normalizer", "pre_tokenizer", "decoder"] {
+        walk(&v[key], &mut |o| {
+            let bare = o.get("Regex").is_some_and(Value::is_string);
+            assert!(
+                !bare,
+                "{what}: a regex in the {key} does not state its syntax. This is required in v1 "
+            );
+        });
     }
     // Both are two components in disguise; the canonical file spells them as what they are.
     walk(&v["pre_tokenizer"], &mut |o| {
@@ -327,7 +345,10 @@ fn a_byte_level_pre_tokenizer_becomes_a_model_flag_and_a_split() {
     let v = done(BPE, r#", "pre_tokenizer": {"type": "ByteLevel"}"#);
     let pretok = &v["pre_tokenizer"];
     assert_eq!(v["model"]["byte_level"], true);
-    assert_eq!(pretok["pattern"]["Regex"], bitcannon::regexes::GPT2);
+    assert_eq!(
+        pretok["pattern"]["Regex"],
+        serde_json::json!({"pattern": bitcannon::regexes::GPT2, "syntax": "fancy_regex"})
+    );
 
     // `use_regex: false` asked only for the byte map, so the member simply goes.
     let v = done(
@@ -400,9 +421,9 @@ fn a_byte_level_before_digit_cuts_leaves_its_regex_in_place_and_moves_its_byte_m
         v["pre_tokenizer"]["pretokenizers"],
         serde_json::json!([
             {"type": "Punctuation", "behavior": "Contiguous"},
-            {"type": "Split", "pattern": {"Regex": bitcannon::regexes::GPT2}},
-            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Contiguous"},
-            {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated"}])
+            {"type": "Split", "pattern": fancy(bitcannon::regexes::GPT2)},
+            {"type": "Split", "pattern": fancy("[0-9]"), "behavior": "Contiguous"},
+            {"type": "Split", "pattern": oniguruma("[0-9][0-9][0-9]"), "behavior": "Isolated"}])
     );
 
     // Falcon3's shape.
@@ -414,8 +435,8 @@ fn a_byte_level_before_digit_cuts_leaves_its_regex_in_place_and_moves_its_byte_m
     assert_eq!(
         v["pre_tokenizer"]["pretokenizers"],
         serde_json::json!([
-            {"type": "Split", "pattern": {"Regex": bitcannon::regexes::GPT2}},
-            {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}])
+            {"type": "Split", "pattern": fancy(bitcannon::regexes::GPT2)},
+            {"type": "Split", "pattern": fancy("[0-9]"), "behavior": "Isolated"}])
     );
 
     // Falcon-H1's shape.
@@ -427,7 +448,7 @@ fn a_byte_level_before_digit_cuts_leaves_its_regex_in_place_and_moves_its_byte_m
     );
     assert_eq!(
         v["pre_tokenizer"]["pretokenizers"],
-        serde_json::json!([{"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"}])
+        serde_json::json!([{"type": "Split", "pattern": oniguruma("[0-9]"), "behavior": "Isolated"}])
     );
 }
 
@@ -725,4 +746,35 @@ fn refuses_added_tokens_that_are_not_an_array_of_objects() {
         canonicalize_value(&mut not_an_object).unwrap_err(),
         ConvertError::AddedTokenNotObject { .. }
     ));
+}
+
+#[test]
+fn the_regexes_of_a_1_0_file_become_oniguruma() {
+    let split = |pattern: &str| {
+        format!(
+            r#"{{"type": "Split", "pattern": {pattern}, "behavior": "Isolated", "invert": false}}"#
+        )
+    };
+    let regex = r#"{"Regex": "\\d{3}+"}"#;
+    let components = format!(
+        r#", "pre_tokenizer": {{"type": "Sequence", "pretokenizers": [{}, {}]}},
+           "decoder": {{"type": "Replace", "pattern": {regex}, "content": ""}}"#,
+        split(regex),
+        split(r#"{"String": "-"}"#),
+    );
+    let v = done(UNIGRAM, &components);
+    let splits = &v["pre_tokenizer"]["pretokenizers"];
+    assert_eq!(splits[0]["pattern"], oniguruma(r"\d{3}+"));
+    assert_eq!(splits[1]["pattern"], serde_json::json!({"String": "-"}));
+    assert_eq!(v["decoder"]["pattern"], oniguruma(r"\d{3}+"));
+
+    // A `"2.0"` file states its syntaxes itself, so its regexes are left as written.
+    let stated = r#"{"Regex": {"pattern": "a", "syntax": "fancy_regex"}}"#;
+    let text = format!(
+        r#"{{"version": "2.0", "model": {UNIGRAM}, "pre_tokenizer": {}}}"#,
+        split(stated)
+    );
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    canonicalize_value(&mut v).unwrap();
+    assert_eq!(v["pre_tokenizer"]["pattern"], fancy("a"));
 }

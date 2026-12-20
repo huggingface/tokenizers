@@ -9,7 +9,7 @@ multi-byte UTF-8 characters or spacing.
 
 Tokenizers provides two ways to inspect token IDs, and they serve different purposes:
 
-| Method | Runs the decoder? | Default `skip_special_tokens` | When to use |
+| Method | Runs the decoder? | Default `skip_special_tokens` (Python / JS) | When to use |
 | --- | --- | --- | --- |
 | **`decode`** | Yes | `True` (hides special tokens) | Displaying readable text to a user or downstream app |
 | **`decode_tokens`** | No (raw vocabulary strings) | `False` (keeps special tokens) | Inspecting or debugging how a tokenizer split the text |
@@ -143,20 +143,25 @@ print(compiled.decode_tokens(encoding.ids))
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::EncodeOptions;
+use tokenizers::{DecodeOptions, EncodeOptions};
 
 let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
 let ids = encodings[0].ids();
 
-// Decode one sequence (true = skip special tokens)
-let text = tokenizer.decode(ids, true)?;
+// Decode one sequence (skips special tokens by default)
+let text = tokenizer.decode(ids, &DecodeOptions::default())?;
+
+// Keep special tokens visible
+let with_specials = tokenizer.decode(ids, &DecodeOptions::keep_specials())?;
 
 // Decode a batch of ID sequences
-let texts = tokenizer.decode_batch(&[ids], true)?;
+let texts = tokenizer.decode_batch(&[ids], &DecodeOptions::default())?;
 
-// Raw vocabulary tokens (false = keep special tokens)
-let raw_tokens = tokenizer.decode_tokens(ids, false);
+// Raw vocabulary tokens (keep special tokens explicitly)
+let raw_tokens = tokenizer.decode_tokens(ids, &DecodeOptions::keep_specials());
 ```
+
+In Rust, `decode`, `decode_batch`, `decode_tokens`, `decode_stream`, and `DecodeStream::new` all take a `DecodeOptions`. `DecodeOptions::default()` skips special tokens (`skip_special_tokens = true`), `DecodeOptions::keep_specials()` keeps them (`skip_special_tokens = false`), and `DecodeOptions::default().with_skip_special_tokens(skip)` sets it from a `bool`.
 
 </hfoption>
 <hfoption id="JavaScript & WebAssembly">
@@ -244,14 +249,14 @@ chunk = stream.step([9707, 11])
 <hfoption id="Rust">
 
 ```rust
-use tokenizers::pipeline::EncodeOptions;
+use tokenizers::{DecodeOptions, EncodeOptions};
 
 let encodings = tokenizer
     .encode("Hello, streaming world! 😁", &EncodeOptions::default())
     .wait()?;
 let ids = encodings[0].ids();
 
-let mut stream = tokenizer.decode_stream(Vec::new(), true);
+let mut stream = tokenizer.decode_stream(Vec::new(), DecodeOptions::default());
 for &id in ids {
     if let Some(chunk) = stream.step(&[id])? {
         print!("{chunk}");

@@ -15,11 +15,10 @@
 //! merge loop assembles them, which is always exact. The fold is a shortcut, never a
 //! requirement; a missing entry only costs speed.
 
-use ahash::AHashMap;
 use std::cmp;
 
-use crate::models::bpe::MergeMap;
 use crate::models::bpe::tables::NO_SYMBOL;
+use crate::models::bpe::{MergeMap, Vocab};
 use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 
 /// What one vocab token is worth to the fold table.
@@ -54,7 +53,7 @@ impl<'a> ByteLevelFold<'a> {
     }
 
     pub(super) fn new(
-        vocab: &AHashMap<String, u32>,
+        vocab: &Vocab,
         merges: &'a MergeMap,
         internal_id_map: &'a [u32],
         unmap: &'a [u32],
@@ -166,7 +165,7 @@ impl<'a> ByteLevelFold<'a> {
 /// - right neighbour = the next character's FIRST byte -> ASCII or a lead byte, never 0x80..=0xBF
 /// - left  neighbour = the previous character's LAST byte -> never a lead byte, so always < 0xC0
 fn boundary_merge_ranks(
-    vocab: &AHashMap<String, u32>,
+    vocab: &Vocab,
     merges: &MergeMap,
     internal_id_map: &[u32],
     n_internal: usize,
@@ -223,14 +222,13 @@ fn boundary_merge_ranks(
 #[cfg(test)]
 mod test {
     use super::{ByteLevelFold, Fold};
-    use crate::models::bpe::MergeMap;
+    use crate::models::bpe::{MergeMap, Vocab};
     use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
-    use ahash::AHashMap;
 
     /// 'é' is U+00E9 = bytes C3 A9; both are printable latin-1, so the byte-level names are the
     /// identity chars 'Ã' and '©' and the vocab spells the character "Ã©".
-    fn setup(extra_merge: bool) -> (AHashMap<String, u32>, MergeMap) {
-        let vocab = AHashMap::from_iter(vec![
+    fn setup(extra_merge: bool) -> (Vocab, MergeMap) {
+        let vocab = Vocab::from_iter(vec![
             ("Ã".to_string(), 0),  // byte 0xC3
             ("©".to_string(), 1),  // byte 0xA9
             ("Ã©".to_string(), 2), // the character é
@@ -265,7 +263,7 @@ mod test {
 
     #[test]
     fn rejects_a_merge_that_takes_the_finished_character_too_early() {
-        let vocab = AHashMap::from_iter(vec![
+        let vocab = Vocab::from_iter(vec![
             ("a".to_string(), 0),
             ("Ã".to_string(), 1),
             ("©".to_string(), 2),
@@ -317,12 +315,12 @@ mod test {
         Continuation,
     }
 
-    fn cjk_vocab(thief: Thief) -> (AHashMap<String, u32>, MergeMap, Vec<u32>) {
+    fn cjk_vocab(thief: Thief) -> (Vocab, MergeMap, Vec<u32>) {
         assert_eq!(
             [0xE6u8, 0x9C, 0x9D].map(|b| BYTES_CHAR_LOOKUP[b as usize]),
             ['æ', 'ľ', 'Ŀ']
         );
-        let mut vocab = AHashMap::from_iter(vec![
+        let mut vocab = Vocab::from_iter(vec![
             ("æ".to_string(), 0),   // E6
             ("ľ".to_string(), 1),   // 9C
             ("Ŀ".to_string(), 2),   // 9D

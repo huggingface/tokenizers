@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use tk_encode::Result;
 use tk_encode::models::bpe::{Merges, Vocab};
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 #[derive(Debug, Eq)]
 struct PairMerge {

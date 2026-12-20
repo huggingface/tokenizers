@@ -10,6 +10,7 @@ use crate::{
     tokenizer::Result,
 };
 use std::collections::HashMap;
+use crate::{utils::cache::DEFAULT_CACHE_CAPACITY, vocab::bucket_vocab_store::BucketVocabStore};
 
 pub(crate) type Vocab = Vec<(String, f64)>;
 
@@ -18,15 +19,11 @@ pub(crate) type Vocab = Vec<(String, f64)>;
 pub struct Unigram {
     token_to_ids: BucketVocabStore,
     pub(crate) vocab: Vocab,
-    // Compact, cache-friendly copy of `vocab`'s scores, indexed by vocabulary id.
-    // `vocab` stores `(String, f64)` pairs, so reading a score through it strides
-    // 16+ bytes and chases a heap allocation; this array is 8 bytes per entry.
-    scores: Vec<f64>,
-    trie: Trie,
-    pub min_score: f64,
+    trie: Trie<u8>,
+    min_score: f64,
     pub(super) unk_id: Option<u32>,
-    pub bos_id: usize,
-    pub eos_id: usize,
+    bos_id: usize,
+    eos_id: usize,
 
     fuse_unk: bool,
     is_optimized: bool,
@@ -248,6 +245,8 @@ impl Unigram {
         self.vocab.is_empty()
     }
 
+    // Public for tk-train, which fills its own lattices.
+    #[doc(hidden)]
     pub fn populate_nodes(&self, lattice: &mut Lattice) {
         let sentence_len = lattice.sentence.len();
         let unk_score = self.min_score - K_UNK_PENALTY;
@@ -489,41 +488,33 @@ impl Unigram {
         }
     }
 
-    /// Iterate of vocabulary of the model as a pair of `(token, score)`.
-    pub fn iter(&self) -> UnigramIterator<'_> {
-        UnigramIterator { model: self, i: 0 }
-    }
-
     /// The id of the unknown-token entry, if this model declares one.
     pub fn unk_id(&self) -> Option<u32> {
         self.unk_id
     }
 
-    /// The `(token, score)` table, in id order. [`Self::iter`] is the same data, one entry at a
-    /// time.
+    /// The lowest score in the vocabulary.
+    pub fn min_score(&self) -> f64 {
+        self.min_score
+    }
+
+    /// The id [`Lattice`] gives its start node.
+    // Public for tk-train, which builds its own lattices.
+    #[doc(hidden)]
+    pub fn bos_id(&self) -> usize {
+        self.bos_id
+    }
+
+    /// The id [`Lattice`] gives its end node.
+    // Public for tk-train, which builds its own lattices.
+    #[doc(hidden)]
+    pub fn eos_id(&self) -> usize {
+        self.eos_id
+    }
+
+    /// The `(token, score)` table, in id order.
     pub fn vocab(&self) -> &[(String, f64)] {
         &self.vocab
-    }
-}
-
-/// Iterator to iterate of vocabulary of the model, and their relative score.
-pub struct UnigramIterator<'a> {
-    model: &'a Unigram,
-    i: usize,
-}
-
-impl<'a> Iterator for UnigramIterator<'a> {
-    type Item = &'a (String, f64);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let i = self.i;
-        if i < self.model.len() {
-            let r = Some(&self.model.vocab[i]);
-            self.i += 1;
-            r
-        } else {
-            None
-        }
     }
 }
 
@@ -531,8 +522,8 @@ impl<'a> Iterator for UnigramIterator<'a> {
 /// `Model` trait; that trait had no implementor left that needed polymorphism, so they are
 /// plain inherent methods now and every call site is unchanged.
 impl Unigram {
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
-        self.token_to_ids.content().into_iter().collect()
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        self.token_to_ids.content().into_iter()
     }
 
     pub fn get_vocab_size(&self) -> usize {
@@ -564,6 +555,8 @@ fn backtrack(best_path: &[BestPathNode], path: &mut Vec<(usize, usize, usize)>) 
 /// How many ids an inline word-cache hit writes into the output at once.
 const MAX_INLINE_IDS: usize = crate::utils::word_cache::MAX_INLINE_IDS;
 
+// The `Tokenize::Scratch` of `Unigram`, public with `Tokenize`.
+#[doc(hidden)]
 pub struct UnigramScratch {
     /// Outlives the encode call that fills it, or it would never see a word twice.
     pub(crate) word_cache: WordCache,

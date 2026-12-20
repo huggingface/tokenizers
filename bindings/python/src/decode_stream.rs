@@ -43,7 +43,9 @@ impl DecodeStream {
             Some(ids) => ids.as_slice().to_vec(),
             None => Vec::new(),
         };
-        Self(tokenizer.decode_stream(prompt, skip_special_tokens))
+        let options =
+            pipeline::DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
+        Self(tokenizer.decode_stream(prompt, options))
     }
 }
 

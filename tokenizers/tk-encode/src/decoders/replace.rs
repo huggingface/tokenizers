@@ -1,7 +1,8 @@
 //! The `Replace` **decoder**.
 //! It is convenient to do the inverse operation of a Replace normalizer.
 
-use crate::tokenizer::{Decode, Result};
+use crate::decoders::Decode;
+use crate::tokenizer::Result;
 use crate::utils::search::{ReplacePattern, Search};
 
 /// Replaces every occurrence of `pattern` with `content` in each token being decoded.

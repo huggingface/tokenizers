@@ -1,7 +1,7 @@
 //! The `model` object, with an explicit `"type"` on every one of them.
 use super::writer::Out;
+use tk_encode::Result;
 use tk_encode::pipeline::Model;
-use tk_encode::tokenizer::Result;
 
 pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
     match model {
@@ -74,11 +74,17 @@ pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
                 "continuing_subword_prefix",
                 wordpiece.continuing_subword_prefix(),
             );
-            out.field_usize(
-                "max_input_chars_per_word",
-                wordpiece.max_input_chars_per_word(),
+            match wordpiece.max_input_chars_per_word() {
+                Some(max_chars) => out.field_usize("max_input_chars_per_word", max_chars),
+                None => out.field_null("max_input_chars_per_word"),
+            }
+            write_vocab_object(
+                out,
+                wordpiece
+                    .vocab()
+                    .map(|(token, id)| (token.to_owned(), id))
+                    .collect(),
             );
-            write_vocab_object(out, wordpiece.vocab());
             out.obj_close();
         }
         #[cfg(feature = "wordlevel")]
@@ -90,8 +96,7 @@ pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
                 out,
                 wordlevel
                     .vocab()
-                    .iter()
-                    .map(|(token, &id)| (token.clone(), id))
+                    .map(|(token, id)| (token.to_owned(), id))
                     .collect(),
             );
             out.obj_close();

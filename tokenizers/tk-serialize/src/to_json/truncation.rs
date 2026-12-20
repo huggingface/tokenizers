@@ -1,7 +1,7 @@
 //! The `truncation` object, written back from the `TruncationParams` the tokenizer cuts with.
 
 use super::writer::Out;
-use tk_encode::tokenizer::{Result, TruncationDirection, TruncationParams, TruncationStrategy};
+use tk_encode::{Result, TruncationDirection, TruncationParams, TruncationStrategy};
 
 pub(super) fn write_truncation(out: &mut Out, truncation: Option<&TruncationParams>) -> Result<()> {
     // A missing `truncation` reads back as `None`, so absent is exact.

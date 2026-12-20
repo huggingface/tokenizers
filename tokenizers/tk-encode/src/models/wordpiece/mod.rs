@@ -5,7 +5,6 @@ use crate::pipeline::{self, Token};
 use crate::tokenizer::Result;
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::word_cache::{Lookup, WordCache};
-use ahash::AHashMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use yada::DoubleArray;
@@ -20,14 +19,12 @@ pub enum Error {
     EmptyVocab,
 }
 
-type Vocab = AHashMap<String, u32>;
+type Vocab = HashMap<String, u32>;
 
 /// The fields of a [`WordPiece`] model in `tokenizer.json`. [`WordPiece::from_config`] builds the
 /// model from them.
-// There is no way to load a vocabulary from its own files in rc0, in any spelling: `read_file` /
-// `read_bytes` / `from_file` for a `vocab.txt`, `from_bytes` for a serialized model (which needs
-// serde), and `from_bpe` all lived in the config layer, which is deleted. A `tokenizer.json`
-// read by `tk-serialize` is the only route to a model now. See `REQUIRED_FOR_V1.md` §4.
+// There is no loader for a bare `vocab.txt`: a `tokenizer.json` read by `tk-serialize` is the
+// only route to a model.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WordPieceConfig {
@@ -37,8 +34,8 @@ pub struct WordPieceConfig {
     pub unk_token: String,
     /// Prefix carried by every piece that is not the first of its word.
     pub continuing_subword_prefix: String,
-    /// A word longer than this, in characters, becomes one unk token.
-    pub max_input_chars_per_word: usize,
+    /// A word longer than this, in characters, becomes one unk token. `None` sets no limit.
+    pub max_input_chars_per_word: Option<usize>,
 }
 
 impl std::fmt::Debug for WordPieceConfig {
@@ -55,14 +52,16 @@ impl std::fmt::Debug for WordPieceConfig {
 impl Default for WordPieceConfig {
     fn default() -> Self {
         Self {
-            vocab: AHashMap::new(),
+            vocab: HashMap::new(),
             unk_token: String::from("[UNK]"),
             continuing_subword_prefix: String::from("##"),
-            max_input_chars_per_word: 100,
+            max_input_chars_per_word: Some(100),
         }
     }
 }
 
+// The `Tokenize::Scratch` of `WordPiece`, public with `Tokenize`.
+#[doc(hidden)]
 pub struct WordPieceScratch {
     candidate: Vec<u8>,
     /// Outlives the encode call that fills it, or it would never see a word twice.
@@ -89,9 +88,11 @@ pub struct WordPiece {
     vocab_trie: yada::DoubleArray<Vec<u8>>,
     vocab_r: Box<[Option<Box<str>>]>,
     vocab_size: usize,
+    /// The longest token, in bytes.
+    max_token_len: usize,
     unk_token: Option<u32>,
     continuing_subword_prefix: String,
-    max_input_chars_per_word: usize,
+    max_input_chars_per_word: Option<usize>,
 }
 
 impl WordPiece {
@@ -108,7 +109,7 @@ impl WordPiece {
         let unk_token = vocab.get(&unk_token).copied();
 
         let keyset: Vec<(String, u32)> = vocab.into_iter().collect();
-        let vocab_trie = {
+        let (vocab_trie, max_token_len) = {
             // yada cannot hold the empty token, and no pre-token can be "".
             // Some vocabs store it anyway.
             let mut trie_keys: Vec<(Cow<[u8]>, u32)> = keyset
@@ -119,8 +120,16 @@ impl WordPiece {
             if trie_keys.is_empty() {
                 return Err(Error::EmptyVocab.into());
             }
+            let max_token_len = trie_keys
+                .iter()
+                .map(|(key, _)| key.len())
+                .max()
+                .unwrap_or(0);
             trie_keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-            DoubleArray::new(DoubleArrayBuilder::build(&trie_keys)?)?
+            (
+                DoubleArray::new(DoubleArrayBuilder::build(&trie_keys)?)?,
+                max_token_len,
+            )
         };
         let vocab_size = keyset.len();
         let max_id = keyset.iter().map(|&(_, id)| id).max().unwrap_or(0) as usize;
@@ -136,6 +145,7 @@ impl WordPiece {
             vocab_trie,
             vocab_r: vocab_r.into_boxed_slice(),
             vocab_size,
+            max_token_len,
         })
     }
 
@@ -151,8 +161,9 @@ impl WordPiece {
     ) -> Result<()> {
         let checkpoint = output.len();
 
-        let char_len = sequence.chars().count();
-        if char_len > self.max_input_chars_per_word {
+        if let Some(max_chars) = self.max_input_chars_per_word
+            && sequence.chars().count() > max_chars
+        {
             let unk_id = self.unk_token.ok_or(Error::MissingUnkToken)?;
             output.push(Token::from(unk_id));
             return Ok(());
@@ -161,15 +172,16 @@ impl WordPiece {
         let mut start = 0;
 
         while start < sequence.len() {
-            candidate.clear();
-            let prefix_len = if start > 0 {
-                let prefix = self.continuing_subword_prefix.as_bytes();
-                candidate.extend(prefix.iter().copied().map(trie_byte));
-                prefix.len()
+            let prefix = if start > 0 {
+                self.continuing_subword_prefix.as_str()
             } else {
-                0
+                ""
             };
-            candidate.extend(sequence[start..].bytes().map(trie_byte));
+            let budget = self.max_token_len.saturating_sub(prefix.len());
+
+            candidate.clear();
+            candidate.extend(prefix.bytes().map(trie_byte));
+            candidate.extend(sequence.bytes().skip(start).take(budget).map(trie_byte));
 
             // Matches must extend past the continuing-subword prefix: the
             // prefix alone (or a fragment of it) is not a valid subword here,
@@ -177,7 +189,7 @@ impl WordPiece {
             let Some((token_id, match_len)) = self
                 .vocab_trie
                 .common_prefix_search(&candidate)
-                .filter(|&(_, len)| len > prefix_len)
+                .filter(|&(_, len)| len > prefix.len())
                 .last()
             else {
                 let unk_id = self.unk_token.ok_or(Error::MissingUnkToken)?;
@@ -186,7 +198,7 @@ impl WordPiece {
                 return Ok(());
             };
             output.push(Token::from(token_id));
-            start += match_len - prefix_len;
+            start += match_len - prefix.len();
         }
         Ok(())
     }
@@ -205,22 +217,21 @@ impl WordPiece {
             .exact_match_search(trie_key(token.as_bytes()))
     }
 
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
-        self.vocab().into_iter().collect()
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        self.vocab().map(|(token, id)| (token.to_owned(), id))
     }
 
     pub(crate) fn get_vocab_size(&self) -> usize {
         self.vocab_size
     }
 
-    /// `{"token": id}`, in id order. For a writer; the reverse table is dense over the ids, so the
-    /// holes a config left are the `None`s that get skipped.
-    pub fn vocab(&self) -> Vec<(String, u32)> {
+    /// Iterate over `(token, id)` entries, in id order. The reverse table is dense over the ids,
+    /// so any holes a config left are skipped.
+    pub fn vocab(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
         self.vocab_r
             .iter()
             .enumerate()
-            .filter_map(|(id, token)| Some((token.as_deref()?.to_string(), id as u32)))
-            .collect()
+            .filter_map(|(id, token)| Some((token.as_deref()?, id as u32)))
     }
 
     /// The unknown token, or `None` when the config named one that is not in the vocabulary -- the
@@ -233,7 +244,7 @@ impl WordPiece {
         &self.continuing_subword_prefix
     }
 
-    pub fn max_input_chars_per_word(&self) -> usize {
+    pub fn max_input_chars_per_word(&self) -> Option<usize> {
         self.max_input_chars_per_word
     }
 }
@@ -243,7 +254,7 @@ impl pipeline::Tokenize for WordPiece {
 
     fn init_scratch(&self) -> Self::Scratch {
         Self::Scratch {
-            candidate: Vec::with_capacity(self.max_input_chars_per_word),
+            candidate: Vec::with_capacity(self.max_token_len),
             word_cache: WordCache::new(DEFAULT_CACHE_CAPACITY),
         }
     }
@@ -305,7 +316,7 @@ mod tests {
         .collect();
         let model = WordPieceConfig {
             vocab,
-            max_input_chars_per_word: 8,
+            max_input_chars_per_word: Some(8),
             ..Default::default()
         };
         WordPiece::from_config(model).unwrap()
@@ -357,6 +368,26 @@ mod tests {
         });
 
         assert_eq!(warm, cold);
+    }
+
+    #[test]
+    fn no_max_input_chars_per_word_splits_any_length() {
+        let vocab: Vocab = [("[UNK]", 0u32), ("a", 1), ("##a", 2)]
+            .into_iter()
+            .map(|(token, id)| (token.to_string(), id))
+            .collect();
+        let model = WordPieceConfig {
+            vocab,
+            max_input_chars_per_word: None,
+            ..Default::default()
+        };
+        let model = WordPiece::from_config(model).unwrap();
+        let mut scratch = pipeline::Tokenize::init_scratch(&model);
+
+        let ids = pipeline_ids(&model, &"a".repeat(500), &mut scratch);
+        assert_eq!(ids.len(), 500);
+        assert_eq!(ids[0], 1);
+        assert!(ids[1..].iter().all(|&id| id == 2));
     }
 
     #[test]

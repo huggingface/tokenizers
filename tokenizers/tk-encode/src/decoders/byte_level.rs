@@ -5,7 +5,8 @@
 //!
 //! This is the whole reason you see 'Ġ' everywhere! It's the encode " " char.
 
-use crate::tokenizer::{Decode, Result};
+use crate::decoders::Decode;
+use crate::tokenizer::Result;
 use crate::utils::byte_level::char_to_byte;
 
 /// Maps the byte-level alphabet back to the bytes it stands for.

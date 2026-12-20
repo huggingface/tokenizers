@@ -2,11 +2,10 @@ use std::collections::HashSet;
 
 use crate::Trainer;
 use crate::trainers::bpe::{BpeTrainer, BpeTrainerBuilder};
-use ahash::AHashSet;
 use serde::{Deserialize, Serialize};
 use tk_encode::Result;
 use tk_encode::models::wordpiece::WordPieceConfig;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 
 /// A `WordPieceTrainerBuilder` can be used to create a `WordPieceTrainer` with a custom
 /// configuration.
@@ -118,16 +117,16 @@ impl WordPieceTrainer {
         self.bpe_trainer.limit_alphabet
     }
 
-    pub fn initial_alphabet(&self) -> &AHashSet<char> {
-        &self.bpe_trainer.initial_alphabet
+    pub fn initial_alphabet(&self) -> impl ExactSizeIterator<Item = char> + '_ {
+        self.bpe_trainer.initial_alphabet.iter().copied()
     }
 
-    pub fn continuing_subword_prefix(&self) -> &Option<String> {
-        &self.bpe_trainer.continuing_subword_prefix
+    pub fn continuing_subword_prefix(&self) -> Option<&str> {
+        self.bpe_trainer.continuing_subword_prefix.as_deref()
     }
 
-    pub fn end_of_word_suffix(&self) -> &Option<String> {
-        &self.bpe_trainer.end_of_word_suffix
+    pub fn end_of_word_suffix(&self) -> Option<&str> {
+        self.bpe_trainer.end_of_word_suffix.as_deref()
     }
 
     pub fn builder() -> WordPieceTrainerBuilder {

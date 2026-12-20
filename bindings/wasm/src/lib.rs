@@ -141,9 +141,9 @@ impl Tokenizer {
         ids: &[u32],
         #[wasm_bindgen(js_name = skipSpecialTokens)] skip_special_tokens: Option<bool>,
     ) -> Result<String, JsError> {
-        self.0
-            .decode(ids, skip_special_tokens.unwrap_or(true))
-            .map_err(js_err)
+        let options = pipeline::DecodeOptions::default()
+            .with_skip_special_tokens(skip_special_tokens.unwrap_or(true));
+        self.0.decode(ids, &options).map_err(js_err)
     }
 
     /// Converts token ids to their tokens. This does not run the decoder, so each token keeps its
@@ -158,8 +158,9 @@ impl Tokenizer {
         ids: &[u32],
         #[wasm_bindgen(js_name = skipSpecialTokens)] skip_special_tokens: Option<bool>,
     ) -> Vec<String> {
-        self.0
-            .decode_tokens(ids, skip_special_tokens.unwrap_or(false))
+        let options = pipeline::DecodeOptions::default()
+            .with_skip_special_tokens(skip_special_tokens.unwrap_or(false));
+        self.0.decode_tokens(ids, &options)
     }
 }
 

@@ -1,4 +1,5 @@
-use crate::tokenizer::{Decode, Result};
+use crate::decoders::Decode;
+use crate::tokenizer::Result;
 
 #[derive(Clone, Debug)]
 /// Allows decoding Original BPE by joining all the tokens and then replacing

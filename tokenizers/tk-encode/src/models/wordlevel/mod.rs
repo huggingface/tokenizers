@@ -1,7 +1,6 @@
 use crate::pipeline::{self, Token};
 use crate::tokenizer::Result;
 use ahash::AHashMap;
-use std::collections::HashMap;
 
 /// Only the tests name this now: reading a `vocab.json` into one is `tk-convert`'s job.
 #[cfg(test)]
@@ -44,12 +43,12 @@ impl WordLevelBuilder {
 
     /// Set the vocab (token -> ID) mapping.
     #[must_use]
-    pub fn vocab(mut self, vocab: AHashMap<String, u32>) -> Self {
-        self.config.vocab = vocab;
+    pub fn vocab(mut self, vocab: impl IntoIterator<Item = (String, u32)>) -> Self {
+        self.config.vocab = vocab.into_iter().collect();
         self
     }
 
-    /// The the `UNK` token for the vocab.
+    /// Set the `UNK` token for the vocab.
     #[must_use]
     pub fn unk_token(mut self, unk_token: String) -> Self {
         self.config.unk_token = unk_token;
@@ -95,9 +94,9 @@ impl WordLevel {
         WordLevelBuilder::new()
     }
 
-    /// The token to id mapping.
-    pub fn vocab(&self) -> &AHashMap<String, u32> {
-        &self.vocab
+    /// Iterate over `(token, id)` entries in the vocabulary.
+    pub fn vocab(&self) -> impl ExactSizeIterator<Item = (&str, u32)> + '_ {
+        self.vocab.iter().map(|(token, &id)| (token.as_str(), id))
     }
 
     /// The token a word outside the vocabulary encodes to.
@@ -128,8 +127,8 @@ impl WordLevel {
         self.vocab_r.get(&id).cloned()
     }
 
-    pub(crate) fn get_vocab(&self) -> HashMap<String, u32> {
-        self.vocab.clone().into_iter().collect()
+    pub(crate) fn vocab_iter(&self) -> impl Iterator<Item = (String, u32)> + '_ {
+        self.vocab.iter().map(|(token, &id)| (token.clone(), id))
     }
 
     pub fn get_vocab_size(&self) -> usize {
