@@ -111,7 +111,8 @@ pub(crate) fn truncate_pair(
             .max_length
             .saturating_sub(num_added_special_tokens);
 
-        if truncate_to_length == 0 {
+        // OnlyFirst and OnlySecond must still check that the other sequence fits.
+        if truncate_to_length == 0 && truncation.strategy == TruncationStrategy::LongestFirst {
             // XXX: maybe we should error out when instantiating the Tokenizer to avoid this
             warn!(
                 "Truncation max_length is too short to include the tokens: `max_length` is {}, the post-processor adds {num_added_special_tokens} special tokens. Returning an empty sequence",
@@ -173,7 +174,7 @@ pub(crate) fn truncate_pair(
                             return Err(Box::new(TruncationError::SecondSequenceNotProvided));
                         };
                     let sequence_length = sequence_to_truncate.len();
-                    if sequence_length > num_removed {
+                    if sequence_length >= num_removed {
                         truncate_tokens(
                             &mut sequence_to_truncate,
                             sequence_length - num_removed,

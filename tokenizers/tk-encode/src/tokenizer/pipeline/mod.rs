@@ -1683,6 +1683,33 @@ mod tests {
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 0, 0, 1, 1]);
     }
 
+    #[test]
+    fn one_sided_truncation_keeps_the_other_sequence_or_errors() {
+        use TruncationStrategy::{OnlyFirst, OnlySecond};
+
+        // "h" and "hello" each take one token. The pair template adds three more.
+        for (strategy, ids, type_ids) in [
+            (OnlyFirst, [CLS, SEP, 7, SEP], [0, 0, 1, 1]),
+            (OnlySecond, [CLS, 0, SEP, SEP], [0, 0, 0, 1]),
+        ] {
+            let encode = |max_length| {
+                pipeline_with(bert_post_processor(), truncation(max_length, strategy))
+                    .encode(("h", "hello"), &EncodeOptions::default())
+                    .wait()
+            };
+
+            let encodings = encode(4).unwrap();
+            assert_eq!(encodings[0].ids(), ids);
+            assert_eq!(encodings[0].type_ids().unwrap(), type_ids);
+
+            let err = encode(3).err().unwrap();
+            assert!(matches!(
+                err.downcast_ref::<TruncationError>(),
+                Some(TruncationError::SequenceTooShort)
+            ));
+        }
+    }
+
     // `OnlySecond` names the sequence to cut, so a lone sequence has nothing to cut. The error has
     // to come back out of `post_process` rather than the first sequence being cut instead.
     #[test]
