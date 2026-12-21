@@ -398,12 +398,22 @@ mod test {
         assert!(matches!(f.fold("æľĿ", 4), Fold::Folds('朝', 4)));
     }
 
+    // The encoder only uses conditional entries for a complete byte alphabet.
+    fn complete_table(mut vocab: Vocab, merges: MergeMap) -> super::super::SparseFold {
+        for c in BYTES_CHAR_LOOKUP.iter() {
+            let next = vocab.len() as u32;
+            vocab.entry(c.to_string()).or_insert(next);
+        }
+        let ids: Vec<_> = (0..vocab.len() as u32).collect();
+        super::super::build(&vocab, &merges, &ids, &ids, true).0
+    }
+
     #[test]
     fn refuses_the_same_char_once_a_lead_byte_can_steal() {
         let (vocab, merges, ids) = cjk_vocab(Thief::Lead);
         let f = ByteLevelFold::new(&vocab, &merges, &ids, &ids);
         assert!(matches!(f.fold("æľĿ", 4), Fold::Context('朝', 4, 0xfb)));
-        let (table, _) = super::super::build(&vocab, &merges, &ids, &ids, true);
+        let table = complete_table(vocab, merges);
         let get = |s: &str, pos| table.get_bytes(s.as_bytes(), pos, 0xe6, 3);
         let none = crate::models::bpe::tables::NO_SYMBOL;
         assert_eq!(get("朝朝", 0), none);
@@ -414,12 +424,27 @@ mod test {
     }
 
     #[test]
+    fn a_merged_right_neighbour_can_take_the_finished_han_symbol() {
+        let (mut vocab, mut merges, _) = cjk_vocab(Thief::None);
+        // The right operand is itself a merge product. Even a tie with
+        // the last assembly step must keep the E6 context on the byte path.
+        vocab.insert("æľĿæľ".to_string(), 5);
+        merges.insert((4, 3), (2, 5));
+        let table = complete_table(vocab, merges);
+        for (i, next) in ["一", "好", "朝", "爱", "藏", "高"].iter().enumerate() {
+            let text = format!("朝{next}");
+            let got = table.get_bytes(text.as_bytes(), 0, 0xe6, 3);
+            let none = crate::models::bpe::tables::NO_SYMBOL;
+            assert_eq!(got, if i == 2 { none } else { 4 }, "{text}");
+        }
+    }
+
+    #[test]
     fn a_left_thief_of_the_finished_symbol_requires_span_start() {
-        let (mut vocab, mut merges, mut ids) = cjk_vocab(Thief::None);
+        let (mut vocab, mut merges, _) = cjk_vocab(Thief::None);
         vocab.insert("ĿæľĿ".to_string(), 5);
-        ids.push(5);
         merges.insert((2, 4), (2, 5));
-        let (table, _) = super::super::build(&vocab, &merges, &ids, &ids, true);
+        let table = complete_table(vocab, merges);
         let bytes = "朝朝".as_bytes();
         assert_eq!(table.get_bytes("朝一".as_bytes(), 0, 0xe6, 3), 4);
         assert_eq!(

@@ -206,6 +206,9 @@ pub(super) fn build(
         // merges are  predetermined. See `byte_level`.
         let folder = ByteLevelFold::new(vocab, merges, internal_id_map, unmap);
         byte_internal = folder.byte_internal();
+        // Dropping an unknown byte can expose a different neighbour to BPE.
+        // Only trust the input's UTF-8 boundaries when every byte survives.
+        let complete_alphabet = !byte_internal.contains(&NO_SYMBOL);
         for (s, external) in vocab.iter() {
             match folder.fold(s, *external) {
                 Fold::Folds(ch, id) => {
@@ -215,7 +218,7 @@ pub(super) fn build(
                 Fold::Unsafe => unsafe_chars += 1,
                 Fold::Context(ch, id, mask) => {
                     let entry = (u32::from(mask) << 24) | id;
-                    if id <= SYMBOL_MASK && entry != NO_SYMBOL {
+                    if complete_alphabet && id <= SYMBOL_MASK && entry != NO_SYMBOL {
                         cp_to_internal_id[ch as usize] = entry;
                     }
                 }
