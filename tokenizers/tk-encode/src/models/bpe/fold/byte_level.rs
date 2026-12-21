@@ -25,12 +25,19 @@ use crate::utils::byte_level::{BYTES_CHAR_LOOKUP, char_to_byte};
 pub(super) enum Fold {
     /// A single character whose bytes assemble to exactly this token, un-stealably.
     Folds(char, u32),
+    /// Only valid with the indicated neighbours inside this pre-token.
+    Context(char, u32, u8),
     /// Formable, but some step could be pre-empted by a neighbour. Worth counting: a high count
     /// means the vocab has lots of near-misses, not that the fold is broken.
     Unsafe,
     /// Not a single character, or its bytes never assemble at all. Nothing to record.
     Skip,
 }
+
+// Build-time minima over *all* possible neighbours, including merged tokens.
+// Index 0 is a left neighbour ending in a continuation byte. Indices 1..=6
+// are right neighbours beginning with E4..E9.
+type ContextRanks = [u32; 7];
 
 pub(super) struct ByteLevelFold<'a> {
     /// byte -> internal id of that byte's own one-character token. A byte's VALUE is not its
@@ -40,6 +47,7 @@ pub(super) struct ByteLevelFold<'a> {
     /// neighbours reachable at a character boundary.
     merge_rank_left: Vec<u32>,
     merge_rank_right: Vec<u32>,
+    context: Vec<ContextRanks>,
     merges: &'a MergeMap,
     internal_id_map: &'a [u32],
     unmap: &'a [u32],
@@ -73,13 +81,14 @@ impl<'a> ByteLevelFold<'a> {
             }
         }
 
-        let (merge_rank_left, merge_rank_right) =
+        let (merge_rank_left, merge_rank_right, context) =
             boundary_merge_ranks(vocab, merges, internal_id_map, unmap.len());
 
         Self {
             byte_internal,
             merge_rank_left,
             merge_rank_right,
+            context,
             merges,
             internal_id_map,
             unmap,
@@ -119,6 +128,30 @@ impl<'a> ByteLevelFold<'a> {
         // Now we loop over the bytes of the char and apply bpe: loop on global merge, merge then
         // loop on global merge, merge, etc
         let mut highest_rank = 0;
+        let mut mask = 0x7fu8;
+        let mut conditional = false;
+        let mut guard = |left: u32, right: u32, rank: u32| {
+            if rank < self.merge_rank_right[left as usize]
+                && rank < self.merge_rank_left[right as usize]
+            {
+                return true;
+            }
+            if !(0x4e00..0xa000).contains(&(ch as u32)) {
+                return false;
+            }
+            conditional = true;
+            // A missing neighbour never competes. Bit 7 requires the start of
+            // the span, bits 0..5 allow E4..E9, bit 6 allows the end.
+            if rank >= self.context[left as usize][0] {
+                mask |= 0x80;
+            }
+            for (i, &other) in self.context[right as usize][1..].iter().enumerate() {
+                if other <= rank {
+                    mask &= !(1 << i);
+                }
+            }
+            true
+        };
         while running.len() > 1 {
             let mut best: Option<(usize, u32, u32)> = None;
             // we loop on the ranks of the different global merges and comput the best
@@ -136,9 +169,7 @@ impl<'a> ByteLevelFold<'a> {
             let Some((i, rank, product)) = best else {
                 return Fold::Skip; // stuck above one symbol: reference BPE stops here too
             };
-            if rank >= self.merge_rank_right[running[0] as usize]
-                || rank >= self.merge_rank_left[*running.last().unwrap() as usize]
-            {
+            if !guard(running[0], *running.last().unwrap(), rank) {
                 return Fold::Unsafe;
             }
             running[i] = product;
@@ -147,14 +178,14 @@ impl<'a> ByteLevelFold<'a> {
         }
         // A multi-byte character only exists after its highest-ranked step.
         // No neighbour may merge with it at a lower rank.
-        if bytes.len() > 1
-            && (highest_rank >= self.merge_rank_right[running[0] as usize]
-                || highest_rank >= self.merge_rank_left[running[0] as usize])
-        {
+        if bytes.len() > 1 && !guard(running[0], running[0], highest_rank) {
             return Fold::Unsafe;
         }
 
         debug_assert_eq!(running[0], self.iid(external));
+        if conditional {
+            return Fold::Context(ch, running[0], mask);
+        }
         Fold::Folds(ch, running[0])
     }
 }
@@ -169,7 +200,7 @@ fn boundary_merge_ranks(
     merges: &MergeMap,
     internal_id_map: &[u32],
     n_internal: usize,
-) -> (Vec<u32>, Vec<u32>) {
+) -> (Vec<u32>, Vec<u32>, Vec<ContextRanks>) {
     // First and last real byte of every token.
     let (mut first, mut last) = (vec![0xFFu8; n_internal], vec![0xFFu8; n_internal]);
     for (token, external) in vocab {
@@ -199,6 +230,7 @@ fn boundary_merge_ranks(
             .unwrap_or(NO_SYMBOL)
     };
     let mut left = vec![u32::MAX; internal_id_map.len()];
+    let mut context = vec![[u32::MAX; 7]; n_internal];
     let mut right = vec![u32::MAX; internal_id_map.len()];
     for ((a, b), (rank, _)) in merges.iter() {
         let (ia, ib) = (iid(*a), iid(*b));
@@ -211,12 +243,24 @@ fn boundary_merge_ranks(
         }
         if starts_at_boundary(ib) {
             left[ia as usize] = cmp::min(left[ia as usize], *rank);
+            let lead = first[ib as usize];
+            if (0xe4..=0xe9).contains(&lead) || lead == 0xff {
+                for (i, slot) in context[ia as usize][1..].iter_mut().enumerate() {
+                    if lead == 0xff || lead == 0xe4 + i as u8 {
+                        *slot = (*slot).min(*rank);
+                    }
+                }
+            }
+        }
+        if (0x80..=0xbf).contains(&last[ia as usize]) || last[ia as usize] == 0xff {
+            let slot = &mut context[ib as usize][0];
+            *slot = (*slot).min(*rank);
         }
         if ends_at_boundary(ia) {
             right[ib as usize] = cmp::min(right[ib as usize], *rank);
         }
     }
-    (left, right)
+    (left, right, context)
 }
 
 #[cfg(test)]
@@ -358,7 +402,30 @@ mod test {
     fn refuses_the_same_char_once_a_lead_byte_can_steal() {
         let (vocab, merges, ids) = cjk_vocab(Thief::Lead);
         let f = ByteLevelFold::new(&vocab, &merges, &ids, &ids);
-        assert!(matches!(f.fold("æľĿ", 4), Fold::Unsafe));
+        assert!(matches!(f.fold("æľĿ", 4), Fold::Context('朝', 4, 0xfb)));
+        let (table, _) = super::super::build(&vocab, &merges, &ids, &ids, true);
+        let get = |s: &str, pos| table.get_bytes(s.as_bytes(), pos, 0xe6, 3);
+        let none = crate::models::bpe::tables::NO_SYMBOL;
+        assert_eq!(get("朝朝", 0), none);
+        assert_eq!(get("朝朝", 3), none);
+        assert_eq!(get("朝一", 0), 4);
+        assert_eq!(get("a朝", 1), none);
+        assert_eq!(get("朝a", 0), none);
+    }
+
+    #[test]
+    fn a_left_thief_of_the_finished_symbol_requires_span_start() {
+        let (mut vocab, mut merges, mut ids) = cjk_vocab(Thief::None);
+        vocab.insert("ĿæľĿ".to_string(), 5);
+        ids.push(5);
+        merges.insert((2, 4), (2, 5));
+        let (table, _) = super::super::build(&vocab, &merges, &ids, &ids, true);
+        let bytes = "朝朝".as_bytes();
+        assert_eq!(table.get_bytes("朝一".as_bytes(), 0, 0xe6, 3), 4);
+        assert_eq!(
+            table.get_bytes(bytes, 3, 0xe6, 3),
+            crate::models::bpe::tables::NO_SYMBOL
+        );
     }
 
     #[test]

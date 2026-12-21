@@ -47,6 +47,8 @@ pub struct SparseFold {
     /// The same mapping for codepoints past 0xFFFF (emoji, CJK ext). Too few and too spread out to
     /// be worth optimizing at all.
     non_bmp: AHashMap<char, u32>,
+    // High byte: allowed contexts. Low 24 bits: internal ID.
+    han: Box<[u32]>,
 }
 
 impl SparseFold {
@@ -87,11 +89,16 @@ impl SparseFold {
             symbols: symbols.into_boxed_slice(),
             ascii,
             non_bmp,
+            han: Box::default(),
         }
     }
 
     fn footprint(&self) -> usize {
-        self.rows.len() * 8 + self.row_start.len() * 4 + self.symbols.len() * 4 + 512
+        self.rows.len() * 8
+            + self.row_start.len() * 4
+            + self.symbols.len() * 4
+            + 512
+            + self.han.len() * 4
     }
 
     /// The symbol at (row, col), or [`NO_SYMBOL`] if that codepoint does not fold.
@@ -125,10 +132,25 @@ impl SparseFold {
     #[inline(always)]
     pub fn get_bytes(&self, bytes: &[u8], start: usize, lead: u8, char_len: usize) -> u32 {
         match char_len {
-            3 => self.get(
-                (((lead & 0x0F) as usize) << 6) | (bytes.at(start + 1) & 0x3F) as usize,
-                (bytes.at(start + 2) & 0x3F) as u32,
-            ),
+            3 => {
+                let row = (((lead & 0x0F) as usize) << 6) | (bytes.at(start + 1) & 0x3F) as usize;
+                let col = (bytes.at(start + 2) & 0x3F) as u32;
+                let index = (row * 64 + col as usize).wrapping_sub(0x4e00);
+                if let Some(&entry) = self.han.get(index)
+                    && entry != 0
+                    && (start == 0 || (entry >> 31 == 0 && bytes[start - 1] >= 0x80))
+                {
+                    let bit = match bytes.get(start + 3) {
+                        None => 6,
+                        Some(&b @ 0xe4..=0xe9) => b - 0xe4,
+                        _ => return NO_SYMBOL,
+                    };
+                    if entry & (1 << (24 + bit)) != 0 {
+                        return entry & 0x00ff_ffff;
+                    }
+                }
+                self.get(row, col)
+            }
             2 => self.get((lead & 0x1F) as usize, (bytes.at(start + 1) & 0x3F) as u32),
             // four bytes: past the Basic Multilingual Plane, so the bitmap does not cover it
             _ => {
@@ -182,6 +204,7 @@ pub(super) fn build(
     let mut non_bmp: AHashMap<char, u32> = AHashMap::new();
     let (mut folded, mut unsafe_chars) = (0usize, 0usize);
     let mut byte_internal = [NO_SYMBOL; 256];
+    let mut han = Vec::new();
     if byte_level {
         // A character reaches the merge loop as bytes, so folding it means proving the
         // merges are  predetermined. See `byte_level`.
@@ -194,6 +217,14 @@ pub(super) fn build(
                     folded += 1;
                 }
                 Fold::Unsafe => unsafe_chars += 1,
+                Fold::Context(ch, id, mask) => {
+                    if id < (1 << 24) {
+                        if han.is_empty() {
+                            han.resize(0xa000 - 0x4e00, 0);
+                        }
+                        han[ch as usize - 0x4e00] = (u32::from(mask) << 24) | id;
+                    }
+                }
                 Fold::Skip => {}
             }
         }
@@ -213,7 +244,8 @@ pub(super) fn build(
     }
     info!("fold table: {folded} characters fold, {unsafe_chars} formable but boundary-unsafe");
 
-    let fold = SparseFold::compact(&cp_to_internal_id, &byte_internal, non_bmp);
+    let mut fold = SparseFold::compact(&cp_to_internal_id, &byte_internal, non_bmp);
+    fold.han = han.into_boxed_slice();
     info!(
         "fold table: {:.1} KB sparse (flat would be {:.1} KB)",
         fold.footprint() as f64 / 1024.0,
