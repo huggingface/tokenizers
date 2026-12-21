@@ -2,7 +2,7 @@
 //! it (`merge_multipass` or `merge_hot_cold_queue`) wants to start from.
 use crate::models::bpe::At;
 use crate::models::bpe::merge_hot_cold_queue::{Entry, MergeQueue, QueueScratch};
-use crate::models::bpe::model::{Atoms, BPE};
+use crate::models::bpe::model::{Atoms, BPE, Unk};
 use crate::models::bpe::tables::{BpeTables, ID_MASK, NO_SYMBOL, RANK_MASK};
 use crate::vocab::bucket_vocab_store::BucketVocabStore;
 
@@ -104,47 +104,73 @@ impl SinkMode for QueueSink<'_> {
 struct SymbolSink<M> {
     mode: M,
     previous_symbol: u32,
+    unk: Option<Unk>,
+    /// True when the last symbol came from [`SymbolSink::push_unk`], so [`Unk::fuse`] can merge
+    /// the next one into it.
+    previous_is_unk: bool,
 }
 
 impl<M: SinkMode> SymbolSink<M> {
-    // inlining here is very important
-    #[inline(always)]
-    fn push(&mut self, tables: &BpeTables, symbol: u32) {
-        // This byte is not in the vocabulary: skip it
-        if symbol == NO_SYMBOL {
+    /// Called when an atom maps to no symbol.
+    /// Depending on the model's config, this can push the symbol for the `unk` token,
+    /// or do nothing.
+    /// It maintains necessary state to fuse contiguous unk token spans.
+    fn push_unknown(&mut self, tables: &BpeTables) {
+        let Some(unk) = self.unk else {
             return;
+        };
+        if !(unk.fuse && self.previous_is_unk) {
+            self.push_symbol(tables, unk.symbol);
         }
+        self.previous_is_unk = true;
+    }
+
+    /// Push a symbol in the sink.
+    // inlining here is very important!!!
+    #[inline(always)]
+    fn push_symbol(&mut self, tables: &BpeTables, symbol: u32) {
         if self.previous_symbol != NO_SYMBOL {
             let merge = tables.get_value(&self.previous_symbol, &symbol);
             self.mode.record_pair(merge, self.previous_symbol, symbol);
         }
         self.previous_symbol = symbol;
+        self.previous_is_unk = false;
         self.mode.push_symbol(symbol);
     }
 
-    /// Pushes each of `bytes` as the symbol `byte_symbols` maps it to.
+    /// Maps each byte of `bytes` to a symbol via `bytes_symbol`, and pushes the result.
+    /// Defers to [`push_symbol`] or [`push_unknown`].
     #[inline(always)]
-    fn push_bytes(&mut self, tables: &BpeTables, byte_symbols: &[u32; 256], bytes: &[u8]) {
+    fn push_byte_symbols(&mut self, tables: &BpeTables, byte_symbols: &[u32; 256], bytes: &[u8]) {
         for &byte in bytes {
-            self.push(tables, byte_symbols.at(byte as usize));
+            match byte_symbols.at(byte as usize) {
+                NO_SYMBOL => self.push_unknown(tables),
+                symbol => self.push_symbol(tables, symbol),
+            }
         }
     }
 }
 
 impl BPE {
+    fn make_sink<M: SinkMode>(&self, mode: M) -> SymbolSink<M> {
+        SymbolSink {
+            mode,
+            previous_symbol: NO_SYMBOL,
+            unk: self.unk,
+            previous_is_unk: false,
+        }
+    }
+
     /// Converts one pretoken to internal IDs, returning the lowest-ranked adjacent pair,
     /// `u64::MAX` when no pair merges.
     pub(super) fn convert_multipass(&self, sequence: &str, symbols: &mut Vec<u32>) -> u64 {
         symbols.clear();
         // a word never has more symbols than bytes, so one reserve covers every push
         symbols.reserve(sequence.len());
-        let mut sink = SymbolSink {
-            mode: MultipassSink {
-                symbols,
-                lowest_merge: u64::MAX,
-            },
-            previous_symbol: NO_SYMBOL,
-        };
+        let mut sink = self.make_sink(MultipassSink {
+            symbols,
+            lowest_merge: u64::MAX,
+        });
         self.convert(sequence, &mut sink);
         sink.mode.lowest_merge
     }
@@ -165,10 +191,7 @@ impl BPE {
         // a word never has more symbols than bytes, so one reserve covers every push
         entries.reserve(sequence.len());
         queue.clear(sequence.len());
-        let mut sink = SymbolSink {
-            mode: QueueSink { entries, queue },
-            previous_symbol: NO_SYMBOL,
-        };
+        let mut sink = self.make_sink(QueueSink { entries, queue });
         self.convert(sequence, &mut sink);
         let last = sink.previous_symbol;
         match entries.last_mut() {
@@ -191,14 +214,15 @@ impl BPE {
         } else {
             match &self.atoms {
                 Atoms::Bytes => convert_bytes(&self.tables, sequence.as_bytes(), sink),
-                Atoms::Chars { .. } => convert_chars(&self.tables, &self.atoms, sequence, sink),
+                Atoms::Chars { byte_fallback } => {
+                    convert_chars(&self.tables, byte_fallback.as_ref(), sequence, sink)
+                }
             }
         }
     }
 }
 
 fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut SymbolSink<M>) {
-    let byte_symbols = &tables.byte_internal[..];
     let mut pos = 0usize;
     while pos < bytes.len() {
         // An ASCII character is exactly one symbol whether or not it folds, so this loop needs
@@ -207,7 +231,10 @@ fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut Symbo
             if ascii >= 0x80 {
                 break;
             }
-            sink.push(tables, tables.fold.get_ascii(ascii));
+            match tables.fold.get_ascii(ascii) {
+                NO_SYMBOL => sink.push_unknown(tables),
+                symbol => sink.push_symbol(tables, symbol),
+            }
             pos += 1;
         }
         if pos >= bytes.len() {
@@ -217,12 +244,9 @@ fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut Symbo
         let char_len = UTF8_LEN[lead as usize] as usize;
         let folded = tables.fold.get_bytes(bytes, pos, lead, char_len);
         if folded != NO_SYMBOL {
-            sink.push(tables, folded);
+            sink.push_symbol(tables, folded);
         } else {
-            for offset in 0..char_len {
-                let byte = bytes.at(pos + offset) as usize;
-                sink.push(tables, byte_symbols.at(byte));
-            }
+            sink.push_byte_symbols(tables, &tables.byte_internal, &bytes[pos..pos + char_len]);
         }
         pos += char_len;
     }
@@ -232,20 +256,23 @@ fn convert_bytes<M: SinkMode>(tables: &BpeTables, bytes: &[u8], sink: &mut Symbo
 /// of one character has a fold entry, so there is no byte decomposition to do here.
 fn convert_chars<M: SinkMode>(
     tables: &BpeTables,
-    atoms: &Atoms,
+    byte_fallback: Option<&[u32; 256]>,
     sequence: &str,
     sink: &mut SymbolSink<M>,
 ) {
-    let mut in_unk_run = false;
     let sequence_bytes = sequence.as_bytes();
     for (start, character) in sequence.char_indices() {
         let symbol = tables.fold.get_char(character);
         if symbol != NO_SYMBOL {
-            in_unk_run = false;
-            sink.push(tables, symbol);
-        } else {
-            let atom_bytes = &sequence_bytes[start..start + character.len_utf8()];
-            push_unknown(tables, atoms, &mut in_unk_run, atom_bytes, sink);
+            sink.push_symbol(tables, symbol);
+            continue;
+        }
+        match byte_fallback {
+            Some(fallback) => {
+                let atom = &sequence_bytes[start..start + character.len_utf8()];
+                sink.push_byte_symbols(tables, fallback, atom);
+            }
+            None => sink.push_unknown(tables),
         }
     }
 }
@@ -265,7 +292,6 @@ fn convert_affixed<M: SinkMode>(
 ) {
     let sequence_bytes = sequence.as_bytes();
     let mut buffer = [0u8; AFFIX_BUF];
-    let mut in_unk_run = false;
     let mut pos = 0;
     while pos < sequence_bytes.len() {
         let atom_len = match atoms {
@@ -290,46 +316,23 @@ fn convert_affixed<M: SinkMode>(
             len += suffix.len();
         }
 
+        let decorated_atom = &buffer[..len];
         let symbol = vocab
-            .get_bytes(&buffer[..len])
+            .get_bytes(decorated_atom)
             .and_then(|external| affixes.to_internal.get(external as usize).copied())
             .filter(|&symbol| symbol != NO_SYMBOL);
-        match symbol {
-            Some(symbol) => {
-                in_unk_run = false;
-                sink.push(tables, symbol);
-            }
-            None => push_unknown(tables, atoms, &mut in_unk_run, atom, sink),
-        }
-    }
-}
-
-/// An atom missing from the vocab: its bytes if the model is byte-level or has `byte_fallback`,
-/// else `unk`. `in_unk_run` is true while the atoms just before were all turned into `unk`.
-#[inline(always)]
-fn push_unknown<M: SinkMode>(
-    tables: &BpeTables,
-    atoms: &Atoms,
-    in_unk_run: &mut bool,
-    atom: &[u8],
-    sink: &mut SymbolSink<M>,
-) {
-    match atoms {
-        Atoms::Bytes => sink.push_bytes(tables, &tables.byte_internal, atom),
-        Atoms::Chars {
-            byte_fallback,
-            unk_token,
-            fuse_unk,
-        } => {
-            if let Some(fallback) = byte_fallback {
-                sink.push_bytes(tables, fallback, atom);
-                *in_unk_run = false;
-            } else if let Some(unk) = unk_token {
-                // with fuse_unk the run already emitted its unk, so this atom adds nothing
-                if !(*fuse_unk && *in_unk_run) {
-                    sink.push(tables, *unk);
+        if let Some(symbol) = symbol {
+            sink.push_symbol(tables, symbol);
+        } else {
+            match atoms {
+                Atoms::Chars {
+                    byte_fallback: Some(fallback),
+                } => {
+                    // Byte fallback pushes the bytes of the _decorated_ atom
+                    // Mimics the 0.23 behavior
+                    sink.push_byte_symbols(tables, fallback, decorated_atom)
                 }
-                *in_unk_run = true;
+                _ => sink.push_unknown(tables),
             }
         }
     }

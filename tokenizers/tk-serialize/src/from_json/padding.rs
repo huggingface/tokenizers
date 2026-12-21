@@ -1,7 +1,7 @@
 //! The `padding` object, read into the `PaddingParams` the tokenizer pads with.
 
 use crate::json::Json;
-use tk_encode::tokenizer::{PaddingDirection, PaddingParams, PaddingStrategy, Result};
+use tk_encode::{PaddingDirection, PaddingParams, PaddingStrategy, Result};
 
 /// `{"strategy": {"Fixed": 128}, "direction": "Right", ...}`, which every `encode` then applies.
 /// Absent or `null` means the config declares no padding.

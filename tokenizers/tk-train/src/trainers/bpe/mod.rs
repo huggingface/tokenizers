@@ -1,7 +1,7 @@
 #![allow(clippy::map_entry)]
 
 #[cfg(feature = "parity-aware-bpe")]
-pub mod parity_trainer;
+pub(crate) mod parity_trainer;
 mod word;
 #[cfg(feature = "parity-aware-bpe")]
 pub use parity_trainer::{ParityBpeTrainer, ParityBpeTrainerBuilder, ParityVariant};
@@ -13,7 +13,7 @@ use dary_heap::OctonaryHeap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::vocab::AddedToken;
 // The `Word` machinery a trainer merges into is training-only, so it lives here rather than in the
 // inference crate. `BPE` is the only BPE left; a trainer reaches it through
 // `from_config`, the same serde-free door a reader walks through, because its fields are
@@ -757,7 +757,7 @@ mod tests {
 
         // Vocab should contain all of the characters from the `word_counts` mapping
         // as well as three merges: 're', 'are', and 'is'.
-        let expected_vocab: AHashMap<String, u32> = [
+        let expected_vocab: super::Vocab = [
             ("-".into(), 0),
             ("2".into(), 1),
             ("B".into(), 2),
@@ -869,7 +869,7 @@ mod tests {
             .build();
         let (trained_vocab, _merges, _special_tokens) =
             trainer.do_train(&long_word_counts).unwrap();
-        let expected_vocab: AHashMap<String, u32> = [
+        let expected_vocab: super::Vocab = [
             ("短", 12),
             ("n", 6),
             ("i", 5),

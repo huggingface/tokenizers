@@ -1,5 +1,13 @@
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::error::Error;
+
+use super::oniguruma_compat;
+use crate::{RegexPattern, RegexSyntax};
+
+// A search that finds no match counts about two backtracks per byte it scans, and the default
+// limit of 1M stops it at ~500 KB. 100M should let a 1M-token document through with some extra room.
+const BACKTRACK_LIMIT: usize = 100_000_000;
 
 #[derive(Debug)]
 pub struct SysRegex {
@@ -17,10 +25,20 @@ impl SysRegex {
         }
     }
 
-    pub fn new(regex_str: &str) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
-        Ok(Self {
-            regex: Regex::new(regex_str)?,
-        })
+    pub fn new(regex: &RegexPattern) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
+        let pattern = match regex.syntax {
+            RegexSyntax::FancyRegex => Cow::Borrowed(regex.pattern.as_str()),
+            RegexSyntax::Oniguruma => {
+                Cow::Owned(oniguruma_compat::rewrite_word_class(&regex.pattern))
+            }
+        };
+        let mut builder = RegexBuilder::new(&pattern);
+        builder.backtrack_limit(BACKTRACK_LIMIT);
+        if regex.syntax == RegexSyntax::Oniguruma {
+            builder.oniguruma_mode(true).multi_line(true);
+        }
+        let regex = builder.build()?;
+        Ok(Self { regex })
     }
 }
 

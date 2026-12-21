@@ -4,14 +4,11 @@
 //! pre-tokenization and post-processing are defined by the traits in [`pipeline`]; what stays here
 //! is the input/output vocabulary they are written against.
 
-pub mod pattern;
+pub(crate) mod pattern;
 pub mod pipeline;
 
-pub use crate::decoders::{Decode, Decoder};
-pub use crate::utils::padding::{PaddingDirection, PaddingParams, PaddingStrategy, pad_encodings};
-pub use crate::utils::truncation::{
-    TruncationDirection, TruncationParams, TruncationStrategy, truncate_pair,
-};
+pub use crate::utils::padding::{PaddingDirection, PaddingParams, PaddingStrategy};
+pub use crate::utils::truncation::{TruncationDirection, TruncationParams, TruncationStrategy};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

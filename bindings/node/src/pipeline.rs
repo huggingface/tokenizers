@@ -306,9 +306,9 @@ impl Tokenizer {
     Ok(encodings.into_iter().map(Encoding).collect())
   }
 
-  /// Drops the two remaining per-call costs of [`Self::encode`]: the JS string -> UTF-8 copy
-  /// (as fast as the tokenizer itself, so it halves throughput) and the fresh `ArrayBuffer`
-  /// (388 ns of a 789 ns call). Returns how many ids were written.
+  /// Encodes UTF-8 bytes into `out` and returns how many ids it wrote.
+  /// Unlike `encode`, it skips the string to UTF-8 copy and allocates no new array.
+  /// Throws if `out` is too short to hold the ids.
   #[napi]
   pub fn encode_bytes_into(
     &self,
@@ -341,10 +341,9 @@ impl Tokenizer {
   /// `skipSpecialTokens` drops special tokens from the text. `true` when left out.
   #[napi]
   pub fn decode(&self, ids: &[u32], skip_special_tokens: Option<bool>) -> Result<String> {
-    self
-      .0
-      .decode(ids, skip_special_tokens.unwrap_or(true))
-      .map_err(err)
+    let options = pipeline::DecodeOptions::default()
+      .with_skip_special_tokens(skip_special_tokens.unwrap_or(true));
+    self.0.decode(ids, &options).map_err(err)
   }
 
   /// Converts token ids to their tokens. This does not run the decoder, so each token keeps its
@@ -354,8 +353,8 @@ impl Tokenizer {
   /// are dropped.
   #[napi]
   pub fn decode_tokens(&self, ids: &[u32], skip_special_tokens: Option<bool>) -> Vec<String> {
-    self
-      .0
-      .decode_tokens(ids, skip_special_tokens.unwrap_or(false))
+    let options = pipeline::DecodeOptions::default()
+      .with_skip_special_tokens(skip_special_tokens.unwrap_or(false));
+    self.0.decode_tokens(ids, &options)
   }
 }

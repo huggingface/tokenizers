@@ -50,6 +50,8 @@ impl Ord for Hypothesis {
 /// Structure to implement Viterbi algorithm to find the best encoding, or sample
 /// from all possible encodings of a given sentence.
 #[derive(Debug)]
+// Public for tk-train, which builds lattices to train Unigram.
+#[doc(hidden)]
 pub struct Lattice<'a> {
     pub(super) sentence: &'a str,
     len: usize,
@@ -83,6 +85,8 @@ impl std::fmt::Display for Lattice<'_> {
 
 /// A node from the lattice, that helps reconstruct the underlying `String`
 #[derive(Debug, Clone)]
+// Returned by `Lattice`'s methods, public with it.
+#[doc(hidden)]
 pub struct Node {
     // Vocabulary id
     pub id: usize,

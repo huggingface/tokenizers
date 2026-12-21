@@ -1,9 +1,9 @@
 use super::unsupported;
 use crate::json::Json;
+use tk_encode::Result;
 use tk_encode::models::bpe::{BpeConfig, Merges, Vocab};
 #[cfg(feature = "wordpiece")]
 use tk_encode::models::wordpiece::WordPieceConfig;
-use tk_encode::tokenizer::Result;
 
 pub(super) fn read_bpe(cfg: &Json<'_>) -> Result<(Vocab, Merges, BpeConfig)> {
     // Stated on the model, not inferred from a `ByteLevel` pre-tokenizer: it describes how the
@@ -80,11 +80,19 @@ fn read_vocab_object(cfg: &Json<'_>) -> Result<Vocab> {
 pub(super) fn read_wordpiece(cfg: &Json<'_>) -> Result<WordPieceConfig> {
     let mut config = WordPieceConfig::default();
     config.vocab = read_vocab_object(cfg)?;
-    config.max_input_chars_per_word = cfg.need(
-        "WordPiece model",
-        "max_input_chars_per_word",
-        Json::as_usize,
-    )?;
+    let max_chars = cfg
+        .get("max_input_chars_per_word")
+        .ok_or_else(|| -> tk_encode::Error {
+            "WordPiece model has no `max_input_chars_per_word` (spell it `null` for no limit)"
+                .into()
+        })?;
+    config.max_input_chars_per_word = if max_chars.is_null() {
+        None
+    } else {
+        Some(max_chars.as_usize().ok_or_else(|| -> tk_encode::Error {
+            "WordPiece model has a bad `max_input_chars_per_word`".into()
+        })?)
+    };
     config.unk_token = cfg
         .need("WordPiece model", "unk_token", Json::as_str)?
         .to_string();

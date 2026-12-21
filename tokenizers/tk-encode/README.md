@@ -12,7 +12,7 @@ The various steps of the pipeline are:
 1. The `Normalizer`: in charge of normalizing the text. Common examples of normalization are
    the [unicode normalization standards](https://unicode.org/reports/tr15/#Norm_Forms), such as `NFD` or `NFKC`.
    More details about how to use the `Normalizers` are available on the
-   [Hugging Face blog](https://huggingface.co/docs/tokenizers/components#normalizers)
+   [Tokenizers documentation](https://huggingface.co/docs/tokenizers/guides/pipeline#normalization)
 2. The `PreTokenizer`: in charge of creating initial words splits in the text. The most common way of
    splitting text is simply on whitespace.
 3. The `Model`: in charge of doing the actual tokenization. An example of a `Model` would be
@@ -43,8 +43,8 @@ There is no builder here to mutate a tokenizer through. What you get is a finish
 [`pipeline::Tokenizer::from_parts`] if you assemble the components yourself — and once
 built it is read-only: getters, `encode` and `decode`, but no setters, no `save`, and no
 `from_pretrained` constructor. Upgrading a config written by an older version is `tk-convert`'s
-one remaining job (`canonicalize_file`, re-exported by the `tokenizers` umbrella crate). What an
-authoring surface would have to add back is `REQUIRED_FOR_V1.md` at the repository root.
+one remaining job (`canonicalize_file`, re-exported by the `tokenizers` umbrella crate). See
+the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for what is missing.
 
 Training is not part of this crate either: it lives in `tk-train`, which the `tokenizers`
 umbrella crate re-exports behind its `train` feature.

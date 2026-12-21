@@ -98,7 +98,7 @@ impl std::convert::AsRef<str> for TruncationStrategy {
     }
 }
 
-pub fn truncate_pair(
+pub(crate) fn truncate_pair(
     mut s1: Vec<Token>,
     maybe_s2: Option<Vec<Token>>,
     truncation: Option<&TruncationParams>,

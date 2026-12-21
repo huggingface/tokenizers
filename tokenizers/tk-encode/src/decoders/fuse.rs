@@ -1,4 +1,5 @@
-use crate::tokenizer::{Decode, Result};
+use crate::decoders::Decode;
+use crate::tokenizer::Result;
 
 #[derive(Clone, Debug, Default)]
 /// Fuse simply fuses all tokens into one big string.

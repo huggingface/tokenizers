@@ -286,6 +286,7 @@ const BERT: &[(&str, &str)] = &[];
 #[rustfmt::skip]
 const WORDPIECE: &[(&str, &str)] = &[
     ("model", r###"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##", "max_input_chars_per_word": 100, "vocab": {"[UNK]": 0, "a": 1, "##b": 2}}"###),
+    ("model", r###"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##", "max_input_chars_per_word": null, "vocab": {"[UNK]": 0, "a": 1, "##b": 2}}"###),
 ];
 #[cfg(not(feature = "wordpiece"))]
 const WORDPIECE: &[(&str, &str)] = &[];
@@ -553,11 +554,12 @@ fn role_to_token_survives_a_round_trip() {
     // Absent means no roles, and comes back out as `null`.
     let bare = rewrite(&config(&[]));
     assert_eq!(field_of(&bare, "role_to_token"), serde_json::Value::Null);
-    assert!(
+    assert_eq!(
         from_json(&config(&[]))
             .expect("the config reads")
             .get_role_to_token()
-            .is_empty()
+            .len(),
+        0
     );
 }
 

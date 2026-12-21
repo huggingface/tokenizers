@@ -90,7 +90,7 @@ impl Metaspace {
     /// sequence, which is what [`PrependScheme::First`] acts on.
     ///
     /// `scratch` and `words` are working buffers, whatever they hold is overwritten.
-    pub fn normalize_into(
+    pub(crate) fn normalize_into(
         &self,
         piece: &str,
         opens_sequence: bool,

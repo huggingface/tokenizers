@@ -7,6 +7,7 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use tk_encode::pipeline::DecodeOptions;
 use tk_encode::pipeline::EncodeOptions;
 use tk_encode::pipeline::Tokenizer;
 
@@ -66,9 +67,10 @@ pub fn decode(c: &mut Criterion) {
             .map(|chunk| chunk.iter().map(Vec::as_slice).collect())
             .collect();
 
+        let decode_options = DecodeOptions::keep_specials();
         let total_decoded_bytes: usize = lines
             .iter()
-            .map(|line| tokenizer.decode(line, false).unwrap().len())
+            .map(|line| tokenizer.decode(line, &decode_options).unwrap().len())
             .sum();
 
         let mut group = c.benchmark_group(name);
@@ -79,14 +81,14 @@ pub fn decode(c: &mut Criterion) {
         group.bench_function("decode", |bencher| {
             bencher.iter(|| {
                 for line in &lines {
-                    black_box(tokenizer.decode(line, false).unwrap());
+                    black_box(tokenizer.decode(line, &decode_options).unwrap());
                 }
             })
         });
         group.bench_function("decode_batch", |bencher| {
             bencher.iter(|| {
                 for batch in &batches {
-                    black_box(tokenizer.decode_batch(batch, false).unwrap());
+                    black_box(tokenizer.decode_batch(batch, &decode_options).unwrap());
                 }
             })
         });
@@ -101,7 +103,7 @@ pub fn decode(c: &mut Criterion) {
         group.bench_function("decode_stream, short lines", |bencher| {
             bencher.iter(|| {
                 for line in stream_lines {
-                    let mut stream = tokenizer.decode_stream(Vec::new(), false);
+                    let mut stream = tokenizer.decode_stream(Vec::new(), decode_options.clone());
                     for &id in line {
                         black_box(stream.step(&[id]).unwrap());
                     }
@@ -115,7 +117,7 @@ pub fn decode(c: &mut Criterion) {
         group.bench_function("decode_stream, long lines", |bencher| {
             bencher.iter(|| {
                 for line in stream_fused {
-                    let mut stream = tokenizer.decode_stream(Vec::new(), false);
+                    let mut stream = tokenizer.decode_stream(Vec::new(), decode_options.clone());
                     for &id in line {
                         black_box(stream.step(&[id]).unwrap());
                     }
