@@ -260,10 +260,15 @@ impl UnigramTrainer {
     }
 
     fn required_chars(&self, word_counts: &[Sentence]) -> AHashSet<String> {
+        // Dedup as `char` first: mapping every occurrence to an owned String
+        // would allocate once per character in the corpus, not once per
+        // distinct character.
         word_counts
             .iter()
             .flat_map(|(s, _count)| s.chars())
             .chain(self.initial_alphabet.iter().copied())
+            .collect::<AHashSet<char>>()
+            .into_iter()
             .map(|c| c.to_string())
             .collect()
     }
