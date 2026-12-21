@@ -99,12 +99,7 @@ impl WorkerGroup {
                         }
                         let n = iters.load(Ordering::Acquire);
                         for _ in 0..n {
-                            black_box(
-                                tokenizer
-                                    .encode(prompt.as_str(), &options)
-                                    .wait()
-                                    .unwrap(),
-                            );
+                            black_box(tokenizer.encode(prompt.as_str(), &options).wait().unwrap());
                         }
                         end_barrier.wait();
                     }
@@ -144,10 +139,30 @@ pub fn scratch_scaling(c: &mut Criterion) {
     let canonical = tk_convert::canonicalize_file(FIXTURE).unwrap();
     let text = std::fs::read_to_string("../data/big.txt").unwrap();
     let cases = [
-        ("distinct", Arc::new(prompt(&text, false)), EncodeOptions::default(), 1),
-        ("repeated", Arc::new(prompt(&text, true)), EncodeOptions::default(), 1),
-        ("empty", Arc::new(String::new()), EncodeOptions::no_specials(), 100),
-        ("tiny-word", Arc::new("hello".to_string()), EncodeOptions::no_specials(), 100),
+        (
+            "distinct",
+            Arc::new(prompt(&text, false)),
+            EncodeOptions::default(),
+            1,
+        ),
+        (
+            "repeated",
+            Arc::new(prompt(&text, true)),
+            EncodeOptions::default(),
+            1,
+        ),
+        (
+            "empty",
+            Arc::new(String::new()),
+            EncodeOptions::no_specials(),
+            100,
+        ),
+        (
+            "tiny-word",
+            Arc::new("hello".to_string()),
+            EncodeOptions::no_specials(),
+            100,
+        ),
     ];
     let threads = thread_counts();
     let warmup_width = std::thread::available_parallelism().map_or(1, |n| n.get());
