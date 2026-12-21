@@ -10,8 +10,10 @@ This directory contains a generated Java binding for the Rust `tokenizers` crate
 - `tools/rust-api-scanner/`: Rust API scanner that emits the C ABI and shim from the crate source.
 - `tools/generator/`: Java generator that emits the Java API and JNI glue from the ABI JSON.
 - `tools/bridge-build.sh`: end-to-end build driver: Rust scanner -> C ABI -> JNI -> Java.
-- `tools/build-native-unix.sh`: Linux/macOS JNI shared-library compiler and Maven staging helper.
-- `tools/build-native-windows.ps1`: Windows x86_64 JNI DLL compiler and Maven staging helper.
+- `tools/build-committed-native.sh`: Linux/macOS compiler for the committed JNI source; verifies the checked-in binding surface.
+- `tools/build-committed-native.ps1`: Windows x86_64 compiler for the committed JNI source.
+- `tools/build-native-unix.sh`: Linux/macOS full generator-driven bridge build for regenerating the committed sources.
+- `tools/build-native-windows.ps1`: Windows x86_64 full generator-driven bridge build.
 - `examples/`: stress, training, serialization, and parity examples written against the generated Java API.
 - `pom.xml`, `java/pom.xml`: Maven build for the Java glue artifact `ai.huggingface:tokenizers`.
 
@@ -37,12 +39,22 @@ Prerequisites: JDK 22+, Maven, Rust/Cargo, a C++17 compiler, and Gson on the loc
 Build and package the Java binding plus the native library for the current host:
 
 ```bash
-# Linux and macOS
+# Linux and macOS: compile the committed JNI source for this host
+bindings/java/tools/build-committed-native.sh /tmp/hf-tokenizers-java-bridge
+```
+
+```powershell
+# Windows x86_64: compile the committed JNI source
+bindings/java/tools/build-committed-native.ps1 -OutputDir C:\hf-tokenizers-java-bridge
+```
+
+To regenerate every binding source from the Rust crate (development only):
+
+```bash
 bindings/java/tools/bridge-build.sh tokenizers /tmp/hf-tokenizers-java-bridge
 ```
 
 ```powershell
-# Windows x86_64 (Developer PowerShell or PowerShell with Visual Studio installed)
 bindings/java/tools/build-native-windows.ps1 -Integration tokenizers -OutputDir C:\hf-tokenizers-java-bridge
 ```
 
