@@ -14,6 +14,11 @@
   <packaging>jar</packaging>
   <name>Hugging Face Tokenizers (Java glue)</name>
 
+  <properties>
+    <tokenizers.native.classifier>linux-x86_64</tokenizers.native.classifier>
+    <tokenizers.native.resource>native/${tokenizers.native.classifier}/libtokenizers_jni.so</tokenizers.native.resource>
+  </properties>
+
   <build>
     <sourceDirectory>../src/main/java</sourceDirectory>
     <plugins>
@@ -24,16 +29,62 @@
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-resources-plugin</artifactId>
+        <version>3.3.1</version>
+        <executions>
+          <execution>
+            <id>stage-native</id>
+            <phase>process-resources</phase>
+            <goals><goal>copy-resources</goal></goals>
+            <configuration>
+              <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+              <resources>
+                <resource>
+                  <directory>${project.basedir}</directory>
+                  <includes><include>${tokenizers.native.resource}</include></includes>
+                </resource>
+              </resources>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-jar-plugin</artifactId>
         <version>3.4.1</version>
-        <configuration>
-          <archive>
-            <manifestEntries>
-              <Implementation-Title>tokenizers</Implementation-Title>
-              <Implementation-Version>${project.version}</Implementation-Version>
-            </manifestEntries>
-          </archive>
-        </configuration>
+        <executions>
+          <execution>
+            <id>default-jar</id>
+            <configuration>
+              <excludes>
+                <exclude>native/**</exclude>
+              </excludes>
+              <archive>
+                <manifestEntries>
+                  <Implementation-Title>tokenizers</Implementation-Title>
+                  <Implementation-Version>${project.version}</Implementation-Version>
+                </manifestEntries>
+              </archive>
+            </configuration>
+          </execution>
+          <execution>
+            <id>native-jar</id>
+            <phase>package</phase>
+            <goals><goal>jar</goal></goals>
+            <configuration>
+              <classifier>${tokenizers.native.classifier}</classifier>
+              <includes>
+                <include>${tokenizers.native.resource}</include>
+              </includes>
+              <archive>
+                <manifestEntries>
+                  <Implementation-Title>tokenizers native</Implementation-Title>
+                  <Implementation-Version>${project.version}</Implementation-Version>
+                </manifestEntries>
+              </archive>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>

@@ -15,6 +15,8 @@ This directory contains a generated Java binding for the Rust `tokenizers` crate
 
 The generated Java package is `ai.huggingface.tokenizers`. The generated native library is `tokenizers_jni`.
 
+The Maven artifact is `ai.huggingface:tokenizers:0.22.1`. The main JAR contains only Java classes; each platform-native library is attached to the same coordinates with a classifier, for example `ai.huggingface:tokenizers:0.22.1:linux-x86_64`. The loader extracts `native/<classifier>/libtokenizers_jni.so` from the matching classifier JAR automatically; `java.library.path` can still be used for an unpackaged native library.
+
 ## Build
 
 Prerequisites: JDK 22+, Maven, Rust/Cargo, a C++17 compiler, and Gson on the local Maven repository.

@@ -687,6 +687,10 @@ public final class BindingGenerator {
         out.append("        if (resource != null && !resource.isBlank()) candidates.add(resource);\n");
         out.append("        String base = \"").append(model.nativeLibrary()).append("\";\n");
         out.append("        String suffix = System.getProperty(\"os.name\", \"\").toLowerCase(java.util.Locale.ROOT).contains(\"win\") ? \".dll\" : \".so\";\n");
+        out.append("        candidates.add(\"native/linux-x86_64/lib\" + base + suffix);\n");
+        out.append("        candidates.add(\"native/macosx-x86_64/lib\" + base + suffix);\n");
+        out.append("        candidates.add(\"native/macosx-arm64/lib\" + base + suffix);\n");
+        out.append("        candidates.add(\"native/windows-x86_64/\" + base + suffix);\n");
         out.append("        candidates.add(\"lib\" + base + suffix);\n");
         out.append("        candidates.add(base + suffix);\n");
         out.append("        for (String candidate : candidates) {\n");

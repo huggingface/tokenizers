@@ -34,6 +34,10 @@ public final class NativeTokenizers implements AutoCloseable {
         if (resource != null && !resource.isBlank()) candidates.add(resource);
         String base = "tokenizers_jni";
         String suffix = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win") ? ".dll" : ".so";
+        candidates.add("native/linux-x86_64/lib" + base + suffix);
+        candidates.add("native/macosx-x86_64/lib" + base + suffix);
+        candidates.add("native/macosx-arm64/lib" + base + suffix);
+        candidates.add("native/windows-x86_64/" + base + suffix);
         candidates.add("lib" + base + suffix);
         candidates.add(base + suffix);
         for (String candidate : candidates) {
