@@ -284,6 +284,9 @@ impl Unigram {
         while begin_pos < sentence_len {
             let mblen = utf8_char_width(lattice.sentence.as_bytes()[begin_pos]);
             let mut has_single_node = false;
+            // Nodes go in position by position, so the begin index is just
+            // these recorded offsets.
+            lattice.note_begin_position(begin_pos);
 
             self.trie.for_each_common_prefix_value(
                 &lattice.sentence.as_bytes()[begin_pos..],
@@ -302,6 +305,7 @@ impl Unigram {
 
             begin_pos += mblen;
         }
+        lattice.finish_begin_positions();
     }
 
     /// Whether [`Unigram::alpha`] asks for a tokenization drawn at random from the

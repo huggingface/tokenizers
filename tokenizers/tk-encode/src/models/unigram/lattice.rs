@@ -129,6 +129,12 @@ pub struct Lattice<'a> {
     pub(super) nodes: Vec<Node>,
     begin_nodes: ArenaBuffer,
     end_nodes: ArenaBuffer,
+    /// Start offsets recorded by the caller as it inserts nodes in start order
+    /// (`populate_nodes` does), so the begin index needs no counting pass.
+    /// Active only between `finish_begin_positions` and the next sentence
+    /// change or full index build.
+    begin_direct: Vec<u32>,
+    begin_direct_active: bool,
     /// Viterbi-only state, kept out of [`Node`] so the E-step touches 24 bytes per node.
     backtrace_score: Vec<f64>,
     /// Per-position forward accumulator (log-sum or max of the paths ending
@@ -140,6 +146,45 @@ pub struct Lattice<'a> {
     beta: Vec<f64>,
     _bos_id: usize,
     _eos_id: usize,
+}
+
+/// The node ids starting at one position, see [`Lattice::begin_node_ids`].
+pub(super) enum BeginNodes<'l> {
+    Direct(std::ops::Range<u32>),
+    Arena(&'l [u32]),
+}
+
+/// Node ids starting at `pos`: a plain range when `populate_nodes` recorded
+/// the starts, the arena otherwise. Takes the fields rather than `&Lattice` so
+/// a caller can keep mutating other fields while it iterates.
+#[inline]
+fn begin_node_ids<'l>(
+    begin_nodes: &'l ArenaBuffer,
+    begin_direct: &'l [u32],
+    direct: bool,
+    pos: usize,
+) -> BeginNodes<'l> {
+    if direct {
+        BeginNodes::Direct(begin_direct[pos]..begin_direct[pos + 1])
+    } else {
+        BeginNodes::Arena(begin_nodes.at(pos))
+    }
+}
+
+impl Iterator for BeginNodes<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            BeginNodes::Direct(range) => range.next(),
+            BeginNodes::Arena(items) => {
+                let (&first, rest) = items.split_first()?;
+                *items = rest;
+                Some(first)
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Lattice<'_> {
@@ -242,6 +287,8 @@ impl<'a> Lattice<'a> {
             nodes: Vec::with_capacity(k_reserved_node_size),
             begin_nodes: ArenaBuffer::default(),
             end_nodes: ArenaBuffer::default(),
+            begin_direct: Vec::new(),
+            begin_direct_active: false,
             backtrace_score: Vec::new(),
             forward: Vec::new(),
             back: Vec::new(),
@@ -258,6 +305,7 @@ impl<'a> Lattice<'a> {
         self.nodes.clear();
         self.begin_nodes.invalidate();
         self.end_nodes.invalidate();
+        self.begin_direct_active = false;
 
         self.sentence = sentence;
         self.len = sentence.len();
@@ -276,11 +324,49 @@ impl<'a> Lattice<'a> {
         }
     }
 
+    /// Record where the nodes starting at `pos` begin. Callers that insert a
+    /// position's nodes together (in ascending `pos`, as `populate_nodes`
+    /// does) can then skip building the begin index from the nodes again.
+    /// The first call for a sentence must be `pos == 0`.
+    #[inline]
+    pub(crate) fn note_begin_position(&mut self, pos: usize) {
+        if pos == 0 {
+            if self.begin_direct.len() < self.len + 1 {
+                self.begin_direct.resize(self.len + 1, u32::MAX);
+            }
+            // Drop the previous sentence's records; this walk overwrites them.
+            self.begin_direct[..=self.len].fill(u32::MAX);
+        }
+        self.begin_direct[pos] = self.nodes.len() as u32;
+    }
+
+    /// Close the positions recorded by [`Self::note_begin_position`] and make
+    /// them the begin index until the next sentence change or full build.
+    pub(crate) fn finish_begin_positions(&mut self) {
+        if self.begin_direct.len() < self.len + 2 {
+            self.begin_direct.resize(self.len + 2, u32::MAX);
+        }
+        // Positions with no nodes get an empty range, so they take the start
+        // of the next recorded position.
+        let mut next = self.nodes.len() as u32;
+        for pos in (0..=self.len).rev() {
+            if self.begin_direct[pos] == u32::MAX {
+                self.begin_direct[pos] = next;
+            } else {
+                next = self.begin_direct[pos];
+            }
+        }
+        self.begin_direct[self.len + 1] = self.nodes.len() as u32;
+        self.begin_direct_active = true;
+    }
+
     pub(super) fn ensure_nodes(&mut self) {
         let slots = self.len + 1;
         if self.begin_nodes.is_built_for(slots) && self.end_nodes.is_built_for(slots) {
             return;
         }
+        // The full begin index includes EOS, which the direct one leaves out.
+        self.begin_direct_active = false;
 
         let nodes = &self.nodes;
         self.begin_nodes.build(slots, nodes.len(), |node_index| {
@@ -294,6 +380,9 @@ impl<'a> Lattice<'a> {
     /// Build only the start index. The E-step walks nodes in start order and
     /// accumulates paths by end position, so it never needs the end index.
     pub(super) fn ensure_begin_nodes(&mut self) {
+        if self.begin_direct_active {
+            return;
+        }
         let slots = self.len + 1;
         if self.begin_nodes.is_built_for(slots) {
             return;
@@ -368,7 +457,12 @@ impl<'a> Lattice<'a> {
         let mut pos = 0;
         loop {
             // `forward[pos]` is final: every node ending here starts before it.
-            for &beginning_node_id in self.begin_nodes.at(pos) {
+            for beginning_node_id in begin_node_ids(
+                &self.begin_nodes,
+                &self.begin_direct,
+                self.begin_direct_active,
+                pos,
+            ) {
                 let beginning_node_id = beginning_node_id as usize;
                 let candidate = self.forward[pos] + self.nodes[beginning_node_id].score;
                 self.backtrace_score[beginning_node_id] = candidate;
@@ -504,7 +598,12 @@ impl<'a> Lattice<'a> {
                     accumulated
                 };
             }
-            for &beginning_node_id in self.begin_nodes.at(pos) {
+            for beginning_node_id in begin_node_ids(
+                &self.begin_nodes,
+                &self.begin_direct,
+                self.begin_direct_active,
+                pos,
+            ) {
                 let beginning_node_id = beginning_node_id as usize;
                 let node = &self.nodes[beginning_node_id];
                 let candidate_score = node.score + self.alpha[pos];
@@ -528,42 +627,36 @@ impl<'a> Lattice<'a> {
         let sentence_log_sum = self.alpha[len];
         let mut pos = len;
         loop {
-            let beginning_node_ids = self.begin_nodes.at(pos);
-            if beginning_node_ids.is_empty() {
-                self.beta[pos] = 0.0;
-            } else {
-                let first = beginning_node_ids[0] as usize;
-                let node = &self.nodes[first];
-                let mut beta = node.score + self.beta[node.end()];
+            let mut beta = f64::NEG_INFINITY;
+            let mut any = false;
+            for beginning_node_id in begin_node_ids(
+                &self.begin_nodes,
+                &self.begin_direct,
+                self.begin_direct_active,
+                pos,
+            ) {
+                let beginning_node_id = beginning_node_id as usize;
+                let node = &self.nodes[beginning_node_id];
+                let candidate_score = node.score + self.beta[node.end()];
+                let (vmin, vmax) = if beta > candidate_score {
+                    (candidate_score, beta)
+                } else {
+                    (beta, candidate_score)
+                };
+                beta = if vmax > vmin + LOG_SUM_EXP_CUTOFF {
+                    vmax
+                } else {
+                    vmax + ((vmin - vmax).exp() + 1.0).ln()
+                };
                 if pos < len {
                     let forward_score = self.alpha[pos];
                     let total =
                         forward_score + node.score + self.beta[node.end()] - sentence_log_sum;
                     expected[node.id] += freq * total.exp();
                 }
-                for &beginning_node_id in &beginning_node_ids[1..] {
-                    let beginning_node_id = beginning_node_id as usize;
-                    let node = &self.nodes[beginning_node_id];
-                    let candidate_score = node.score + self.beta[node.end()];
-                    let (vmin, vmax) = if beta > candidate_score {
-                        (candidate_score, beta)
-                    } else {
-                        (beta, candidate_score)
-                    };
-                    beta = if vmax > vmin + LOG_SUM_EXP_CUTOFF {
-                        vmax
-                    } else {
-                        vmax + ((vmin - vmax).exp() + 1.0).ln()
-                    };
-                    if pos < len {
-                        let forward_score = self.alpha[pos];
-                        let total =
-                            forward_score + node.score + self.beta[node.end()] - sentence_log_sum;
-                        expected[node.id] += freq * total.exp();
-                    }
-                }
-                self.beta[pos] = beta;
+                any = true;
             }
+            self.beta[pos] = if any { beta } else { 0.0 };
             if pos == 0 {
                 break;
             }
