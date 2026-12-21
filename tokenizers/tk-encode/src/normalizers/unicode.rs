@@ -3,19 +3,16 @@ use std::borrow::Cow;
 use crate::pipeline;
 use crate::tokenizer::Result;
 
-use unicode_normalization::{
-    IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick, is_nfkc_quick, is_nfkd_quick,
-};
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 
 #[derive(Default, Copy, Clone, Debug)]
 pub struct NFD;
 impl pipeline::Normalize for NFD {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfd_quick(input.chars()) {
-            Ok(input.into())
-        } else {
-            Ok(Cow::Owned(input.nfd().collect()))
+        if input.is_ascii() {
+            return Ok(input.into());
         }
+        Ok(DecomposingNormalizerBorrowed::new_nfd().normalize(input))
     }
 }
 
@@ -23,11 +20,10 @@ impl pipeline::Normalize for NFD {
 pub struct NFKD;
 impl pipeline::Normalize for NFKD {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfkd_quick(input.chars()) {
-            Ok(input.into())
-        } else {
-            Ok(Cow::Owned(input.nfkd().collect()))
+        if input.is_ascii() {
+            return Ok(input.into());
         }
+        Ok(DecomposingNormalizerBorrowed::new_nfkd().normalize(input))
     }
 }
 
@@ -35,11 +31,10 @@ impl pipeline::Normalize for NFKD {
 pub struct NFC;
 impl pipeline::Normalize for NFC {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfc_quick(input.chars()) {
-            Ok(input.into())
-        } else {
-            Ok(Cow::Owned(input.nfc().collect()))
+        if input.is_ascii() {
+            return Ok(input.into());
         }
+        Ok(ComposingNormalizerBorrowed::new_nfc().normalize(input))
     }
 }
 
@@ -47,11 +42,10 @@ impl pipeline::Normalize for NFC {
 pub struct NFKC;
 impl pipeline::Normalize for NFKC {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        if let IsNormalized::Yes = is_nfkc_quick(input.chars()) {
-            Ok(input.into())
-        } else {
-            Ok(Cow::Owned(input.nfkc().collect()))
+        if input.is_ascii() {
+            return Ok(input.into());
         }
+        Ok(ComposingNormalizerBorrowed::new_nfkc().normalize(input))
     }
 }
 
@@ -110,6 +104,27 @@ impl pipeline::Normalize for Nmt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every ASCII byte is its own NFD/NFKD/NFC/NFKC, and the ASCII early return hands the
+    /// input back without allocating. Text with a non-ASCII byte still goes through ICU.
+    #[test]
+    fn ascii_is_borrowed_unchanged() {
+        use pipeline::Normalize;
+        let all_ascii: String = (0u8..=0x7f).map(char::from).collect();
+        let normalizers: [&dyn Normalize; 4] = [&NFD, &NFKD, &NFC, &NFKC];
+        for n in normalizers {
+            assert!(matches!(n.normalize(&all_ascii).unwrap(), Cow::Borrowed(s) if s == all_ascii));
+            assert!(matches!(n.normalize("").unwrap(), Cow::Borrowed("")));
+        }
+        assert_eq!(
+            NFD.normalize("ascii then \u{e9}").unwrap(),
+            "ascii then e\u{301}"
+        );
+        assert_eq!(
+            NFKC.normalize("ascii then \u{fb01}").unwrap(),
+            "ascii then fi"
+        );
+    }
 
     /// Expectations come from Python's `unicodedata.normalize` -- an implementation independent
     /// of both this crate and the legacy normalizer this test used to compare against, so it
