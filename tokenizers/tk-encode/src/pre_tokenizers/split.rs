@@ -252,10 +252,8 @@ mod tests {
         assert_eq!(gpt2.fsm, Some(Grammar::Gpt2));
     }
 
-    #[cfg(feature = "fancy-regex")]
     use SplitDelimiterBehavior::*;
 
-    #[cfg(feature = "fancy-regex")] // only the gated tests below drive it
     fn pipeline_split(
         pattern: SplitPattern,
         behavior: SplitDelimiterBehavior,
@@ -271,6 +269,16 @@ mod tests {
             .iter()
             .map(|s| (&text[s.range()], (s.start, s.end)))
             .collect()
+    }
+
+    #[test]
+    fn qwen35_keeps_combining_marks_in_letter_runs() {
+        let pattern = SplitPattern::Regex(bitcannon::regexes::QWEN35.into());
+        let text = "a\u{0301}b";
+        assert_eq!(
+            pipeline_split(pattern, Isolated, false, text),
+            [(text, (0, 4))]
+        );
     }
 
     #[cfg(feature = "fancy-regex")] // needs a system-regex backend

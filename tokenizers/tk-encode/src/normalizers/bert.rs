@@ -4,8 +4,8 @@ use crate::{pipeline, tokenizer::Result};
 
 use super::utils::lowercases_to_self;
 
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use unicode_categories::UnicodeCategories;
-use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfd_quick};
 
 /// Checks whether a character is whitespace
 fn is_whitespace(c: char) -> bool {
@@ -114,7 +114,11 @@ impl BertNormalizer {
     }
 
     fn is_noop(&self, input: &str, strip_accents: bool) -> bool {
-        if strip_accents && !matches!(is_nfd_quick(input.chars()), IsNormalized::Yes) {
+        // ASCII is already in NFD; `is_ascii` checks it far faster than icu_normalizer
+        if strip_accents
+            && !input.is_ascii()
+            && !DecomposingNormalizerBorrowed::new_nfd().is_normalized(input)
+        {
             return false;
         }
         let changes = |c: char| {
@@ -152,18 +156,21 @@ impl pipeline::Normalize for BertNormalizer {
             })
             .flatten();
 
-        // `.nfd()` changes the iterator's type, so the stage toggles can't be
+        // NFD changes the iterator's type, so the stage toggles can't be
         // plain `if`s mid-chain: each config combination gets its own
         // statically-typed chain, all funneled into one pre-sized String.
+        let nfd = DecomposingNormalizerBorrowed::new_nfd();
         let mut normalized = String::with_capacity(input.len());
         match (strip_accents, self.lowercase) {
             (true, true) => normalized.extend(
-                cleaned
-                    .nfd()
+                nfd.normalize_iter(cleaned)
                     .filter(|c| !c.is_mark_nonspacing())
                     .flat_map(char::to_lowercase),
             ),
-            (true, false) => normalized.extend(cleaned.nfd().filter(|c| !c.is_mark_nonspacing())),
+            (true, false) => normalized.extend(
+                nfd.normalize_iter(cleaned)
+                    .filter(|c| !c.is_mark_nonspacing()),
+            ),
             (false, true) => normalized.extend(cleaned.flat_map(char::to_lowercase)),
             (false, false) => normalized.extend(cleaned),
         }

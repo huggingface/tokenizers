@@ -7,10 +7,8 @@
 
 use crate::{AUX_NONE, CODE_CONT, build_block, contr_len};
 
-/// Atom tag → dense 3-bit code. Unlike deepseek's table, `Mark` is NOT a letter here (`\p{L}`
-/// excludes it, so it belongs to the "other" class), and `Apostrophe` gets its own code so the
-/// contraction escape can be flagged with one AND — it is still "other" for every run rule, which
-/// `cls` restores.
+/// The base table maps `Mark` and `HanMark` to "other". Qwen3.5 and Qwen3.8 override both.
+/// `Apostrophe` has its own 3-bit code for contraction detection. `cls` includes it in "other".
 pub(crate) const LUT: [u8; 64] = {
     let mut t = [2u8; 64]; // other = [^\s\p{L}\p{N}]
     t[0x00] = 0;
@@ -23,7 +21,7 @@ pub(crate) const LUT: [u8; 64] = {
     t[0x03] = 3; // Newline
     t[0x04] = 4; // Space
     t[0x05] = 5; // WsOther
-    t[0x36] = 2; // Han marks remain other in the GPT family.
+    t[0x36] = 2; // Han marks
     t[0x38] = 2; // Han punctuation
     t[0x3A] = 2; // Han \p{S} — "other", like every other symbol
     t[0x09] = 6; // Apostrophe
@@ -48,10 +46,17 @@ streams!(
 );
 
 /// Build one block's streams; returns the fill seed for the block after.
-pub(crate) fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, code: u8) -> (Cls, u8) {
+pub(crate) fn cls(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    code: u8,
+    lut: &[u8; 64],
+) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (b, last_code) =
-        build_block::<{ AUX_NONE }, false>(text, tags, base, len, &LUT, code, false);
+        build_block::<{ AUX_NONE }, false>(text, tags, base, len, lut, code, false);
     let (p0, p1, p2) = (b.p0, b.p1, b.p2);
     let a = !p2 & !p1;
     let nl = !p2 & p1 & p0;
