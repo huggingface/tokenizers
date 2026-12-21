@@ -457,6 +457,7 @@ impl<'a> Lattice<'a> {
         let mut pos = 0;
         loop {
             // `forward[pos]` is final: every node ending here starts before it.
+            let start_score = self.forward[pos];
             for beginning_node_id in begin_node_ids(
                 &self.begin_nodes,
                 &self.begin_direct,
@@ -464,7 +465,7 @@ impl<'a> Lattice<'a> {
                 pos,
             ) {
                 let beginning_node_id = beginning_node_id as usize;
-                let candidate = self.forward[pos] + self.nodes[beginning_node_id].score;
+                let candidate = start_score + self.nodes[beginning_node_id].score;
                 self.backtrace_score[beginning_node_id] = candidate;
                 let end = self.nodes[beginning_node_id].end();
                 if candidate > self.forward[end] {
@@ -598,6 +599,7 @@ impl<'a> Lattice<'a> {
                     accumulated
                 };
             }
+            let start_score = self.alpha[pos];
             for beginning_node_id in begin_node_ids(
                 &self.begin_nodes,
                 &self.begin_direct,
@@ -606,7 +608,7 @@ impl<'a> Lattice<'a> {
             ) {
                 let beginning_node_id = beginning_node_id as usize;
                 let node = &self.nodes[beginning_node_id];
-                let candidate_score = node.score + self.alpha[pos];
+                let candidate_score = node.score + start_score;
                 let target = &mut self.forward[node.end()];
                 let (vmin, vmax) = if *target > candidate_score {
                     (candidate_score, *target)
@@ -629,6 +631,7 @@ impl<'a> Lattice<'a> {
         loop {
             let mut beta = f64::NEG_INFINITY;
             let mut any = false;
+            let forward_score = self.alpha[pos];
             for beginning_node_id in begin_node_ids(
                 &self.begin_nodes,
                 &self.begin_direct,
@@ -637,7 +640,8 @@ impl<'a> Lattice<'a> {
             ) {
                 let beginning_node_id = beginning_node_id as usize;
                 let node = &self.nodes[beginning_node_id];
-                let candidate_score = node.score + self.beta[node.end()];
+                let end_score = self.beta[node.end()];
+                let candidate_score = node.score + end_score;
                 let (vmin, vmax) = if beta > candidate_score {
                     (candidate_score, beta)
                 } else {
@@ -649,9 +653,7 @@ impl<'a> Lattice<'a> {
                     vmax + ((vmin - vmax).exp() + 1.0).ln()
                 };
                 if pos < len {
-                    let forward_score = self.alpha[pos];
-                    let total =
-                        forward_score + node.score + self.beta[node.end()] - sentence_log_sum;
+                    let total = forward_score + node.score + end_score - sentence_log_sum;
                     expected[node.id] += freq * total.exp();
                 }
                 any = true;
