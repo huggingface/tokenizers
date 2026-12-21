@@ -2,7 +2,7 @@ use fancy_regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::error::Error;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::oniguruma_compat;
 use crate::utils::thread_index;
@@ -12,37 +12,42 @@ use crate::{RegexPattern, RegexSyntax};
 // limit of 1M stops it at ~500 KB. 100M should let a 1M-token document through with some extra room.
 const BACKTRACK_LIMIT: usize = 100_000_000;
 
-// Bound the number of compiled programs. A later thread can reuse a slot, but
-// only the first thread to search it gets the regex engine's faster scratch path.
-const SLOTS: usize = u32::BITS as usize;
+// Cap compiled slot copies. A later thread can reuse a slot, though only the first gets the
+// regex engine's fast scratch path.
+const SLOTS: usize = 32;
+
+#[derive(Debug, Default)]
+struct RegexSlot {
+    claimed: AtomicBool,
+    regex: OnceLock<Regex>,
+}
 
 #[derive(Debug)]
 pub struct SysRegex {
-    regex: Regex,
+    fallback: Regex,
     builder: RegexBuilder,
-    claimed: AtomicU32,
-    copies: Box<[OnceLock<Box<Regex>>; SLOTS]>,
+    slots: Box<[RegexSlot; SLOTS]>,
 }
 
 impl SysRegex {
-    fn for_slot(&self, slot: usize) -> &Regex {
-        let bit = 1 << slot;
-        let copy = &self.copies[slot];
-        // The bitmap selects one writer per slot. OnceLock publishes the copy.
-        if self.claimed.load(Ordering::Relaxed) & bit == 0 {
-            let previous = self.claimed.fetch_or(bit, Ordering::Relaxed);
-            // Reuse the original for the first slot or if another caller won the race.
-            if previous == 0 || previous & bit != 0 {
-                return &self.regex;
+    pub fn new(regex: &RegexPattern) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
+        let pattern = match regex.syntax {
+            RegexSyntax::FancyRegex => Cow::Borrowed(regex.pattern.as_str()),
+            RegexSyntax::Oniguruma => {
+                Cow::Owned(oniguruma_compat::rewrite_word_class(&regex.pattern))
             }
-            // A clone can still share the VM scratch pool.
-            match self.builder.build() {
-                Ok(regex) => copy.set(Box::new(regex)).unwrap(),
-                Err(err) => debug_assert!(false, "failed to rebuild regex: {err}"),
-            }
+        };
+        let mut builder = RegexBuilder::new(&pattern);
+        builder.backtrack_limit(BACKTRACK_LIMIT);
+        if regex.syntax == RegexSyntax::Oniguruma {
+            builder.oniguruma_mode(true).multi_line(true);
         }
-        // Never wait for a builder. It may be on a thread that fork left behind.
-        copy.get().map_or(&self.regex, Box::as_ref)
+        let fallback = builder.build()?;
+        Ok(Self {
+            fallback,
+            builder,
+            slots: Box::default(),
+        })
     }
 
     #[inline(always)]
@@ -57,25 +62,30 @@ impl SysRegex {
         }
     }
 
-    pub fn new(regex: &RegexPattern) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
-        let pattern = match regex.syntax {
-            RegexSyntax::FancyRegex => Cow::Borrowed(regex.pattern.as_str()),
-            RegexSyntax::Oniguruma => {
-                Cow::Owned(oniguruma_compat::rewrite_word_class(&regex.pattern))
-            }
-        };
-        let mut builder = RegexBuilder::new(&pattern);
-        builder.backtrack_limit(BACKTRACK_LIMIT);
-        if regex.syntax == RegexSyntax::Oniguruma {
-            builder.oniguruma_mode(true).multi_line(true);
+    fn for_slot(&self, slot: usize) -> &Regex {
+        let slot = &self.slots[slot];
+        if let Some(regex) = slot.regex.get() {
+            return regex;
         }
-        let regex = builder.build()?;
-        Ok(Self {
-            regex,
-            builder,
-            claimed: AtomicU32::new(0),
-            copies: Box::default(),
-        })
+        // Separate `claimed` + `OnceLock::get()` avoids blocking after `fork` (unlike `get_or_init`).
+        if slot.claimed.swap(true, Ordering::Relaxed) {
+            return &self.fallback;
+        }
+        self.build_copy(slot)
+    }
+
+    #[cold]
+    fn build_copy<'a>(&'a self, slot: &'a RegexSlot) -> &'a Regex {
+        // Rebuild via `builder` because cloning can share the VM scratch pool.
+        // `new()` already built this same `builder`, so failure is only expected on OOM or a bug.
+        match self.builder.build() {
+            Ok(regex) => slot
+                .regex
+                .set(regex)
+                .expect("claimed flag selects one writer per slot"),
+            Err(err) => debug_assert!(false, "failed to rebuild regex: {err}"),
+        }
+        slot.regex.get().unwrap_or(&self.fallback)
     }
 }
 
@@ -138,7 +148,7 @@ mod tests {
                 scope.spawn(check);
                 scope.spawn(check);
             });
-            assert!(regex.copies[next].get().is_some());
+            assert!(regex.slots[next].regex.get().is_some());
         }
     }
 
@@ -147,12 +157,12 @@ mod tests {
     fn forked_child_does_not_wait_for_a_regex_copy() {
         let regex = SysRegex::new(&"abc".into()).unwrap();
         let slot = thread_index() % SLOTS;
-        regex.claimed.store(1 << slot, Ordering::Relaxed);
-        regex.copies[slot].get_or_init(|| {
+        regex.slots[slot].claimed.store(true, Ordering::Relaxed);
+        regex.slots[slot].regex.get_or_init(|| {
             assert!(crate::test_utils::in_forked_child(|| {
                 i32::from(!matches!(regex.find_iter("abc").next(), Some(Ok((0, 3)))))
             }));
-            Box::new(regex.builder.build().unwrap())
+            regex.builder.build().unwrap()
         });
     }
 
