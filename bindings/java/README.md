@@ -11,7 +11,7 @@ This directory contains a generated Java binding for the Rust `tokenizers` crate
 - `tools/generator/`: Java generator that emits the Java API and JNI glue from the ABI JSON.
 - `tools/bridge-build.sh`: end-to-end build driver: Rust scanner -> C ABI -> JNI -> Java.
 - `examples/`: stress, training, serialization, and parity examples written against the generated Java API.
-- `pom.xml`, `java/pom.xml`: Maven build for the Java glue artifact `ai.huggingface.bindings:tokenizers`.
+- `pom.xml`, `java/pom.xml`: Maven build for the Java glue artifact `ai.huggingface:tokenizers`.
 
 The generated Java package is `ai.huggingface.tokenizers`. The generated native library is `tokenizers_jni`.
 

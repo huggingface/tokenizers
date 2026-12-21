@@ -5,9 +5,9 @@
   <modelVersion>4.0.0</modelVersion>
 
   <parent>
-    <groupId>ai.huggingface.bindings</groupId>
-    <artifactId>huggingface-tokenizers-java</artifactId>
-    <version>0.22.1-1.5.14</version>
+    <groupId>ai.huggingface</groupId>
+    <artifactId>tokenizers-parent</artifactId>
+    <version>0.22.1</version>
   </parent>
 
   <artifactId>tokenizers</artifactId>
