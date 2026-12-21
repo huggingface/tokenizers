@@ -33,11 +33,20 @@ public final class NativeTokenizers implements AutoCloseable {
         java.util.List<String> candidates = new java.util.ArrayList<>();
         if (resource != null && !resource.isBlank()) candidates.add(resource);
         String base = "tokenizers_jni";
-        String suffix = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win") ? ".dll" : ".so";
-        candidates.add("native/linux-x86_64/lib" + base + suffix);
-        candidates.add("native/macosx-x86_64/lib" + base + suffix);
-        candidates.add("native/macosx-arm64/lib" + base + suffix);
-        candidates.add("native/windows-x86_64/" + base + suffix);
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(java.util.Locale.ROOT);
+        String suffix = os.contains("win") ? ".dll" : os.contains("mac") ? ".dylib" : ".so";
+        String classifier;
+        if (os.contains("win") && (arch.equals("amd64") || arch.equals("x86_64"))) classifier = "windows-x86_64";
+        else if (os.contains("mac") && (arch.equals("x86_64") || arch.equals("amd64"))) classifier = "macosx-x86_64";
+        else if (os.contains("mac") && (arch.equals("aarch64") || arch.equals("arm64"))) classifier = "macosx-arm64";
+        else if (arch.equals("x86_64") || arch.equals("amd64")) classifier = "linux-x86_64";
+        else throw new IllegalStateException("unsupported platform: os=" + os + ", arch=" + arch);
+        candidates.add("native/" + classifier + "/" + (classifier.startsWith("windows-") ? base : "lib" + base) + suffix);
+        candidates.add("native/windows-x86_64/" + base + ".dll");
+        candidates.add("native/macosx-x86_64/lib" + base + ".dylib");
+        candidates.add("native/macosx-arm64/lib" + base + ".dylib");
+        candidates.add("native/linux-x86_64/lib" + base + ".so");
         candidates.add("lib" + base + suffix);
         candidates.add(base + suffix);
         for (String candidate : candidates) {

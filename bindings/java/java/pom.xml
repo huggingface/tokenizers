@@ -16,8 +16,53 @@
 
   <properties>
     <tokenizers.native.classifier>linux-x86_64</tokenizers.native.classifier>
-    <tokenizers.native.resource>native/${tokenizers.native.classifier}/libtokenizers_jni.so</tokenizers.native.resource>
+    <tokenizers.native.file>libtokenizers_jni.so</tokenizers.native.file>
+    <tokenizers.native.resource>native/${tokenizers.native.classifier}/${tokenizers.native.file}</tokenizers.native.resource>
+    <tokenizers.stage.dir>${project.basedir}</tokenizers.stage.dir>
   </properties>
+
+  <profiles>
+    <profile>
+      <id>platform-linux-x86_64</id>
+      <activation>
+        <os><family>unix</family><name>linux</name><arch>amd64</arch></os>
+      </activation>
+      <properties>
+        <tokenizers.native.classifier>linux-x86_64</tokenizers.native.classifier>
+        <tokenizers.native.file>libtokenizers_jni.so</tokenizers.native.file>
+      </properties>
+    </profile>
+    <profile>
+      <id>platform-macos-x86_64</id>
+      <activation>
+        <os><family>mac</family><arch>x86_64</arch></os>
+      </activation>
+      <properties>
+        <tokenizers.native.classifier>macosx-x86_64</tokenizers.native.classifier>
+        <tokenizers.native.file>libtokenizers_jni.dylib</tokenizers.native.file>
+      </properties>
+    </profile>
+    <profile>
+      <id>platform-macos-arm64</id>
+      <activation>
+        <os><family>mac</family><arch>aarch64</arch></os>
+      </activation>
+      <properties>
+        <tokenizers.native.classifier>macosx-arm64</tokenizers.native.classifier>
+        <tokenizers.native.file>libtokenizers_jni.dylib</tokenizers.native.file>
+      </properties>
+    </profile>
+    <profile>
+      <id>platform-windows-x86_64</id>
+      <activation>
+        <os><family>windows</family><arch>amd64</arch></os>
+      </activation>
+      <properties>
+        <tokenizers.native.classifier>windows-x86_64</tokenizers.native.classifier>
+        <tokenizers.native.file>tokenizers_jni.dll</tokenizers.native.file>
+      </properties>
+    </profile>
+  </profiles>
 
   <build>
     <sourceDirectory>../src/main/java</sourceDirectory>
@@ -41,6 +86,10 @@
               <resources>
                 <resource>
                   <directory>${project.basedir}</directory>
+                  <includes><include>${tokenizers.native.resource}</include></includes>
+                </resource>
+                <resource>
+                  <directory>${tokenizers.stage.dir}</directory>
                   <includes><include>${tokenizers.native.resource}</include></includes>
                 </resource>
               </resources>

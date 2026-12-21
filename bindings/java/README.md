@@ -10,26 +10,52 @@ This directory contains a generated Java binding for the Rust `tokenizers` crate
 - `tools/rust-api-scanner/`: Rust API scanner that emits the C ABI and shim from the crate source.
 - `tools/generator/`: Java generator that emits the Java API and JNI glue from the ABI JSON.
 - `tools/bridge-build.sh`: end-to-end build driver: Rust scanner -> C ABI -> JNI -> Java.
+- `tools/build-native-unix.sh`: Linux/macOS JNI shared-library compiler and Maven staging helper.
+- `tools/build-native-windows.ps1`: Windows x86_64 JNI DLL compiler and Maven staging helper.
 - `examples/`: stress, training, serialization, and parity examples written against the generated Java API.
 - `pom.xml`, `java/pom.xml`: Maven build for the Java glue artifact `ai.huggingface:tokenizers`.
 
 The generated Java package is `ai.huggingface.tokenizers`. The generated native library is `tokenizers_jni`.
 
-The Maven artifact is `ai.huggingface:tokenizers:0.22.1`. The main JAR contains only Java classes; each platform-native library is attached to the same coordinates with a classifier, for example `ai.huggingface:tokenizers:0.22.1:linux-x86_64`. The loader extracts `native/<classifier>/libtokenizers_jni.so` from the matching classifier JAR automatically; `java.library.path` can still be used for an unpackaged native library.
+## Maven coordinates and platform classifiers
+
+The Maven artifact is `ai.huggingface:tokenizers:0.22.1`. The main JAR contains only Java classes; each platform-native library is attached to the same coordinates with a classifier:
+
+| Platform | Classifier | Native file |
+|---|---|---|
+| Linux x86_64 | `linux-x86_64` | `libtokenizers_jni.so` |
+| macOS x86_64 | `macosx-x86_64` | `libtokenizers_jni.dylib` |
+| macOS arm64 | `macosx-arm64` | `libtokenizers_jni.dylib` |
+| Windows x86_64 | `windows-x86_64` | `tokenizers_jni.dll` |
+
+For example, the Linux native artifact is `ai.huggingface:tokenizers:0.22.1:linux-x86_64`. The loader extracts `native/<classifier>/<native-file>` from the matching classifier JAR automatically. `java.library.path` and `-Dhuggingface.tokenizers.library.path=...` can still be used for an unpackaged native library.
 
 ## Build
 
-Prerequisites: JDK 22+, Maven, Rust/Cargo, a C++17 compiler, and Gson on the local Maven repository.
+Prerequisites: JDK 22+, Maven, Rust/Cargo, a C++17 compiler, and Gson on the local Maven repository. On macOS install Xcode Command Line Tools; on Windows install Visual Studio Build Tools with the C++ workload.
+
+Build and package the Java binding plus the native library for the current host:
 
 ```bash
-mvn -f bindings/java/pom.xml package
+# Linux and macOS
+bindings/java/tools/bridge-build.sh tokenizers /tmp/hf-tokenizers-java-bridge
 ```
 
-Build the full native bridge from the tokenizers crate:
+```powershell
+# Windows x86_64 (Developer PowerShell or PowerShell with Visual Studio installed)
+bindings/java/tools/build-native-windows.ps1 -Integration tokenizers -OutputDir C:\hf-tokenizers-java-bridge
+```
+
+To build only the Java glue JAR with an already staged native library:
 
 ```bash
-bindings/java/tools/bridge-build.sh tokenizers /tmp/hf-tokenizers-java ai.huggingface.tokenizers tokenizers_jni
+mvn -f bindings/java/pom.xml package \
+  -Dtokenizers.native.classifier=macosx-arm64 \
+  -Dtokenizers.native.file=libtokenizers_jni.dylib \
+  -Dtokenizers.stage.dir=/tmp/hf-tokenizers-java-bridge
 ```
+
+`java/pom.xml` also auto-selects the classifier from `os.name` / `os.arch`. Build scripts write the detected classifier and filename into `<output-dir>/native-classifier.txt` and `<output-dir>/native-file.txt`, then install both JARs into the local Maven repository.
 
 ## Examples
 
