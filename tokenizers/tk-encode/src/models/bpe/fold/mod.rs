@@ -15,7 +15,8 @@ use crate::models::bpe::{At, MergeMap, Vocab};
 // Internal IDs occupy at most 30 bits. The end-of-span permission is
 // always set for a conditional fold, so bit 30 also tags its packed entry.
 const CONDITIONAL: u32 = 1 << 30;
-const SYMBOL_MASK: u32 = (1 << 24) - 1;
+// Bits 22..29 cover eight pairs of three-byte leads. Each pair must be safe.
+const SYMBOL_MASK: u32 = (1 << 22) - 1;
 
 /// A bitmap of which codepoints fold, plus the symbols they fold to.
 ///
@@ -138,11 +139,11 @@ impl SparseFold {
                 if entry == NO_SYMBOL || entry & CONDITIONAL == 0 {
                     return entry;
                 }
-                if start > 0 && (entry >> 31 != 0 || bytes[start - 1] < 0x80) {
+                if start > 0 && bytes[start - 1] < 0x80 {
                     return NO_SYMBOL;
                 }
                 if let Some(&b) = bytes.get(start + 3)
-                    && (!(0xe4..=0xe9).contains(&b) || entry & (1 << (24 + (b - 0xe4))) == 0)
+                    && (b & 0xf0 != 0xe0 || entry & (1 << (22 + (b & 7))) == 0)
                 {
                     return NO_SYMBOL;
                 }
@@ -217,7 +218,7 @@ pub(super) fn build(
                 }
                 Fold::Unsafe => unsafe_chars += 1,
                 Fold::Context(ch, id, mask) => {
-                    let entry = (u32::from(mask) << 24) | id;
+                    let entry = (u32::from(mask) << 22) | id;
                     if complete_alphabet && id <= SYMBOL_MASK && entry != NO_SYMBOL {
                         cp_to_internal_id[ch as usize] = entry;
                     }
