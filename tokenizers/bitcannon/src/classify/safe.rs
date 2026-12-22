@@ -34,6 +34,7 @@ pub(crate) fn classify_ascii_byte(b: u8) -> u8 {
     t = select_u8((b == b'\n') | (b == b'\r'), Atom::Newline as u8, t);
     t = select_u8(b == b' ', Atom::Space as u8, t);
     t = select_u8(b == b'\'', Atom::Apostrophe as u8, t);
+    t = select_u8(b == b'/', Atom::Slash as u8, t);
     t = select_u8(b.wrapping_sub(b'0') <= 9, Atom::NumWord as u8, t);
     // 'A'..='Z' has bit 5 = 0 -> 0x20 (UpperLetter); 'a'..='z' has bit 5 = 1 -> 0x21 (LowerLetter)
     let letter_tag = (Atom::UpperLetter as u8) | ((b & 0x20) >> 5);

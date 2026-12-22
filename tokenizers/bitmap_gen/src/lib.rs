@@ -26,10 +26,11 @@ impl Onig {
 //   bit 6 (0x40): HAN     — Script=Han
 //   bit 5 (0x20): WORD    — `\w`
 //   bit 4 (0x10): NUMERIC — `char::is_numeric()`
-//   bits 0..3 (`lo4 ∈ 0..=11`, `CONT = 0x0F`):
+//   bits 0..3 (`lo4 ∈ 0..=12`, `CONT = 0x0F`):
 //     0=UpperLetter, 1=LowerLetter, 2=CaselessLetter, 3=Mark,
 //     4=Num(\p{N}), 5=Newline, 6=Space, 7=WsOther,
-//     8=Apostrophe, 9=Punct(+Pc), 10=SymOther(+AlphaSymMark), 11=Control(+Zwj,+NumericOther).
+//     8=Apostrophe, 9=Punct(+Pc), 10=SymOther(+AlphaSymMark), 11=Control(+Zwj,+NumericOther),
+//     12=Slash ('/').
 fn atom(c: char, onig: &mut Onig) -> u8 {
     const NUMERIC: u8 = 0x10;
     const WORD: u8 = 0x20;
@@ -84,6 +85,9 @@ fn atom(c: char, onig: &mut Onig) -> u8 {
     }
     if cp == 0x27 {
         return 8; // Apostrophe
+    }
+    if cp == 0x2F {
+        return 12; // Slash ('/')
     }
     if char_matches(r"\p{P}") {
         return han | 9; // \p{P} ∖ Pc

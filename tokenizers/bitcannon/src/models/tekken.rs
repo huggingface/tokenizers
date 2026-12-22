@@ -3,7 +3,7 @@
 //!
 //! The grammar lives in [`super::family_o200k`]; this is o200k's regex at `CONTR = false, DIGITS = 1`.
 
-use crate::{AUX_SLASH, Span};
+use crate::Span;
 
 /// Mistral tekken pre-tokenization.
 #[must_use]
@@ -15,11 +15,11 @@ pub fn bitcannon_tekken(
     later: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    super::family_o200k::run::<{ AUX_SLASH }, false, 1, false>(text, tags, starts, flag, later, out)
+    super::family_o200k::run::<true, false, 1, false>(text, tags, starts, flag, later, out)
 }
 
 /// Fused Mistral tekken pre-tokenization with zero `tags` buffer.
 #[must_use]
 pub fn bitcannon_tekken_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run_fused::<{ AUX_SLASH }, false, 1, false>(text, starts, out)
+    super::family_o200k::run_fused::<true, false, 1, false>(text, starts, out)
 }

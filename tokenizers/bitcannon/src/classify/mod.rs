@@ -1,15 +1,9 @@
-//! SIMD Unicode classification: one pass mapping every codepoint to a tiny "atom" alphabet, which
-//! is what every grammar in `models/` consumes. The per-arch kernels are siblings; `atom_tables.rs`
-//! is generated (`cargo run -p bitmap_gen`) and `tables.rs` is the layout it bakes into.
+//! SIMD-friendly pure safe Rust Unicode classification: one pass mapping every codepoint to a
+//! lossless bit-field "atom" tag consumed by every grammar in `models/` and `classes`.
+//! `atom_tables.rs` is generated (`cargo run -p bitmap_gen`) and `tables.rs` is its layout.
 mod atom_tables;
-#[cfg(target_arch = "x86_64")]
-mod avx;
-#[cfg(target_arch = "aarch64")]
-mod neon;
 pub(crate) mod safe;
 mod tables;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-mod wasm;
 
 pub use safe::classify_safe;
 
@@ -32,10 +26,11 @@ pub const FLAG_HAN: u8 = 0x40;
 /// - Bit 6 (`0x40`): `FLAG_HAN` — `Script=Han`
 /// - Bit 5 (`0x20`): `FLAG_WORD` — `\w`
 /// - Bit 4 (`0x10`): `FLAG_NUMERIC` — `char::is_numeric()`
-/// - Bits 0..3 (`lo4 ∈ 0..=11`, `Cont = 0x0F`):
+/// - Bits 0..3 (`lo4 ∈ 0..=12`, `Cont = 0x0F`):
 ///   `0=UpperLetter`, `1=LowerLetter`, `2=CaselessLetter`, `3=Mark`,
 ///   `4=Num(\p{N})`, `5=Newline`, `6=Space`, `7=WsOther`,
-///   `8=Apostrophe`, `9=Punct(+Pc)`, `10=SymOther(+AlphaSymMark)`, `11=Control(+Zwj,+NumericOther)`.
+///   `8=Apostrophe`, `9=Punct(+Pc)`, `10=SymOther(+AlphaSymMark)`, `11=Control(+Zwj,+NumericOther)`,
+///   `12=Slash ('/')`.
 ///
 /// Every model extracts bit-planes directly from `tags` with ZERO dynamic LUT.
 #[repr(u8)]
@@ -70,6 +65,8 @@ pub enum Atom {
     Control = 0x0B,      // control ∪ unassigned
     NumericOther = 0x1B, // is_numeric ∖ \p{N}
     Zwj = 0x2B,          // U+200C/U+200D (\p{Cf} AND \w)
+    // Slash (lo = 12)
+    Slash = 0x0C,        // 0x2F only — Punct refinement for o200k/tekken `[\r\n/]*` tail
     // Internal / Continuation
     MultiByte = 0x0E,    // transient sentinel during classify, never emitted
     Cont = 0x0F,         // UTF-8 continuation byte — transparent to every FSM
@@ -114,6 +111,7 @@ const fn coarse_bit(tag: u8) -> u16 {
                 11 // Control (none)
             }
         }
+        12 => 9, // Slash (PUNCT only)
         _ => 15, // Cont
     }
 }
@@ -155,52 +153,10 @@ pub(crate) const MB: u8 = Atom::MultiByte as u8;
 
 /// Classify `text` into `tags` (`tags.len() >= text.len()`).
 ///
-/// Uses the pure safe Rust auto-vectorizable kernel by default, or the hand-written per-arch SIMD
-/// kernel when `--features handwritten-simd` is enabled. Both paths are byte-exact with
-/// `classify_scalar`.
+/// Pure safe Rust auto-vectorizable kernel, byte-exact with `classify_scalar`.
 #[inline]
 pub fn classify(text: &[u8], tags: &mut [u8]) {
-    #[cfg(feature = "handwritten-simd")]
-    {
-        classify_handwritten(text, tags);
-    }
-    #[cfg(not(feature = "handwritten-simd"))]
-    {
-        safe::classify_safe(text, tags);
-    }
-}
-
-/// Hand-written per-arch SIMD classifier (NEON / AVX-512 VBMI / SSE4.1 / WASM SIMD128 / scalar).
-/// Kept accessible alongside [`classify_safe`] for apples-to-apples IR/asm diffs, parity tests, and
-/// microbenchmarks.
-#[doc(hidden)]
-#[inline]
-pub fn classify_handwritten(text: &[u8], tags: &mut [u8]) {
-    // Hard assert (not debug): the SIMD kernels do raw 16-byte stores into `tags` for full chunks, so a
-    // short `tags` is out-of-bounds UB in release — reject it here. This is the sole entry point, so the
-    // check guards every arch path below.
-    assert!(
-        tags.len() >= text.len(),
-        "bitcannon::classify: `tags` shorter than `text`"
-    );
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `tags.len() >= text.len()` (asserted above); NEON vld1q/vst1q are alignment-free.
-    unsafe {
-        neon::classify_neon(text, tags)
-    }
-    #[cfg(target_arch = "x86_64")]
-    avx::dispatch(text, tags);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `tags.len() >= text.len()` (asserted above); wasm v128 load/store are alignment-free.
-    unsafe {
-        wasm::classify_wasm(text, tags)
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "x86_64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    classify_scalar(text, tags);
+    safe::classify_safe(text, tags);
 }
 
 /// The shared scalar walk loop. One forward pass; per char-start calls `ATOM_TABLES.classify_char`,

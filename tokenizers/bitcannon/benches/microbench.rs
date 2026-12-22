@@ -10,12 +10,13 @@
 //! Usage:
 //!   cargo bench -p bitcannon --bench microbench -- [--filter <substr>] [--sizes 64,4096,...] [--dists ascii_prose,...] [--csv] [--samples 11]
 
-use bitcannon::classes::class_runs_into;
-use bitcannon::classify::{CONT, classify, classify_scalar, mask};
-use bitcannon::kernels::{self, AUX_CJK, AUX_NONE, AUX_SLASH};
+use bitcannon::classes::{class_runs_into, class_runs_into_fused};
+use bitcannon::classify::{classify, classify_scalar, mask};
 use bitcannon::literal::Literal;
 use bitcannon::{
-    Span, bitcannon_byte_level, bitcannon_cl100k, bitcannon_deepseek, bitcannon_o200k,
+    Span, bitcannon_byte_level, bitcannon_byte_level_fused, bitcannon_cl100k,
+    bitcannon_cl100k_fused, bitcannon_deepseek, bitcannon_deepseek_fused, bitcannon_o200k,
+    bitcannon_o200k_fused,
 };
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -269,16 +270,6 @@ fn main() {
     let lit_space = Literal::new(b" ").unwrap();
     let lit_word = Literal::new(b"function").unwrap();
 
-    // Realistic 64-entry LUT for isolated build64 microbenchmarks (CONT -> 7).
-    let mut bench_lut = [0u8; 64];
-    for i in 0..64 {
-        bench_lut[i] = ((i * 5 + 1) & 15) as u8;
-        if bench_lut[i] == 7 {
-            bench_lut[i] = 6;
-        }
-    }
-    bench_lut[CONT as usize] = 7;
-
     for &dist in &cfg.dists {
         for &(target_size, size_label) in &cfg.sizes {
             let text = make_input(dist, target_size);
@@ -290,16 +281,10 @@ fn main() {
             let mut later = vec![0u64; 2 * nblk];
             let mut out = vec![Span::default(); n];
 
-            // 1. Isolated classify kernels (same-binary comparison)
-            run_case(&cfg, "kern_classify_hw", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                kernels::handwritten::classify(t, &mut tags);
-                black_box(tags.as_slice());
-                tags[n - 1] as usize
-            });
+            // 1. Isolated classify kernels
             run_case(&cfg, "kern_classify_safe", dist, size_label, n, || {
                 let t = black_box(text.as_slice());
-                kernels::safe::classify(t, &mut tags);
+                classify(t, &mut tags);
                 black_box(tags.as_slice());
                 tags[n - 1] as usize
             });
@@ -310,187 +295,10 @@ fn main() {
                 tags[n - 1] as usize
             });
 
-            // Pre-classify once for isolated simd & splitter-only microbenchmarks
+            // Pre-classify once for splitter-only microbenchmarks
             classify(&text, &mut tags);
 
-            // 2. Isolated 64B SIMD kernels (same-binary comparison, swept across all full 64B blocks)
-            let full_bytes = (n / 64) * 64;
-            if full_bytes >= 64 {
-                run_case(&cfg, "kern_eq64_hw", dist, size_label, full_bytes, || {
-                    let t = black_box(text.as_slice());
-                    let b = black_box(b' ');
-                    let mut acc = 0u64;
-                    for base in (0..full_bytes).step_by(64) {
-                        acc ^= kernels::handwritten::eq64(t, base, b);
-                    }
-                    acc as usize
-                });
-                run_case(&cfg, "kern_eq64_safe", dist, size_label, full_bytes, || {
-                    let t = black_box(text.as_slice());
-                    let b = black_box(b' ');
-                    let mut acc = 0u64;
-                    for base in (0..full_bytes).step_by(64) {
-                        acc ^= kernels::safe::eq64(t, base, b);
-                    }
-                    acc as usize
-                });
-                run_case(&cfg, "kern_any64_hw", dist, size_label, full_bytes, || {
-                    let t = black_box(text.as_slice());
-                    let b = black_box(0xFFu8); // miss -> exercises full 64B scan
-                    let mut acc = 0usize;
-                    for base in (0..full_bytes).step_by(64) {
-                        acc += usize::from(kernels::handwritten::any64(t, base, b));
-                    }
-                    acc
-                });
-                run_case(&cfg, "kern_any64_safe", dist, size_label, full_bytes, || {
-                    let t = black_box(text.as_slice());
-                    let b = black_box(0xFFu8);
-                    let mut acc = 0usize;
-                    for base in (0..full_bytes).step_by(64) {
-                        acc += usize::from(kernels::safe::any64(t, base, b));
-                    }
-                    acc
-                });
-                run_case(
-                    &cfg,
-                    "kern_build64_none_hw",
-                    dist,
-                    size_label,
-                    full_bytes,
-                    || {
-                        let t = black_box(text.as_slice());
-                        let g = black_box(tags.as_slice());
-                        let l = black_box(&bench_lut);
-                        let mut acc = 0u64;
-                        let mut code = 0u8;
-                        for base in (0..full_bytes).step_by(64) {
-                            let (blk, next_c) = kernels::handwritten::build64::<{ AUX_NONE }, false>(
-                                t, g, base, l, code, false,
-                            );
-                            code = next_c;
-                            acc ^= blk.cont ^ blk.p0 ^ blk.p1 ^ blk.p2;
-                        }
-                        acc as usize
-                    },
-                );
-                run_case(
-                    &cfg,
-                    "kern_build64_none_safe",
-                    dist,
-                    size_label,
-                    full_bytes,
-                    || {
-                        let t = black_box(text.as_slice());
-                        let g = black_box(tags.as_slice());
-                        let l = black_box(&bench_lut);
-                        let mut acc = 0u64;
-                        let mut code = 0u8;
-                        for base in (0..full_bytes).step_by(64) {
-                            let (blk, next_c) = kernels::safe::build64::<{ AUX_NONE }, false>(
-                                t, g, base, l, code, false,
-                            );
-                            code = next_c;
-                            acc ^= blk.cont ^ blk.p0 ^ blk.p1 ^ blk.p2;
-                        }
-                        acc as usize
-                    },
-                );
-                run_case(
-                    &cfg,
-                    "kern_build64_slash_p3_hw",
-                    dist,
-                    size_label,
-                    full_bytes,
-                    || {
-                        let t = black_box(text.as_slice());
-                        let g = black_box(tags.as_slice());
-                        let l = black_box(&bench_lut);
-                        let mut acc = 0u64;
-                        let mut code = 0u8;
-                        for base in (0..full_bytes).step_by(64) {
-                            let (blk, next_c) = kernels::handwritten::build64::<{ AUX_SLASH }, true>(
-                                t, g, base, l, code, false,
-                            );
-                            code = next_c;
-                            acc ^= blk.cont ^ blk.p0 ^ blk.p1 ^ blk.p2 ^ blk.p3 ^ blk.aux;
-                        }
-                        acc as usize
-                    },
-                );
-                run_case(
-                    &cfg,
-                    "kern_build64_slash_p3_safe",
-                    dist,
-                    size_label,
-                    full_bytes,
-                    || {
-                        let t = black_box(text.as_slice());
-                        let g = black_box(tags.as_slice());
-                        let l = black_box(&bench_lut);
-                        let mut acc = 0u64;
-                        let mut code = 0u8;
-                        for base in (0..full_bytes).step_by(64) {
-                            let (blk, next_c) = kernels::safe::build64::<{ AUX_SLASH }, true>(
-                                t, g, base, l, code, false,
-                            );
-                            code = next_c;
-                            acc ^= blk.cont ^ blk.p0 ^ blk.p1 ^ blk.p2 ^ blk.p3 ^ blk.aux;
-                        }
-                        acc as usize
-                    },
-                );
-                run_case(
-                    &cfg,
-                    "kern_build64_cjk_hw",
-                    dist,
-                    size_label,
-                    full_bytes,
-                    || {
-                        let t = black_box(text.as_slice());
-                        let g = black_box(tags.as_slice());
-                        let l = black_box(&bench_lut);
-                        let mut acc = 0u64;
-                        let mut code = 0u8;
-                        let mut aux = false;
-                        for base in (0..full_bytes).step_by(64) {
-                            let (blk, next_c) = kernels::handwritten::build64::<{ AUX_CJK }, false>(
-                                t, g, base, l, code, aux,
-                            );
-                            code = next_c;
-                            aux = (blk.aux >> 63) != 0;
-                            acc ^= blk.cont ^ blk.p0 ^ blk.p1 ^ blk.p2 ^ blk.aux;
-                        }
-                        acc as usize
-                    },
-                );
-                run_case(
-                    &cfg,
-                    "kern_build64_cjk_safe",
-                    dist,
-                    size_label,
-                    full_bytes,
-                    || {
-                        let t = black_box(text.as_slice());
-                        let g = black_box(tags.as_slice());
-                        let l = black_box(&bench_lut);
-                        let mut acc = 0u64;
-                        let mut code = 0u8;
-                        let mut aux = false;
-                        for base in (0..full_bytes).step_by(64) {
-                            let (blk, next_c) = kernels::safe::build64::<{ AUX_CJK }, false>(
-                                t, g, base, l, code, aux,
-                            );
-                            code = next_c;
-                            aux = (blk.aux >> 63) != 0;
-                            acc ^= blk.cont ^ blk.p0 ^ blk.p1 ^ blk.p2 ^ blk.aux;
-                        }
-                        acc as usize
-                    },
-                );
-            }
-
-            // 3. Literal matchers (exercises simd::any64 / simd::eq64)
+            // 2. Literal matchers (exercises simd::safe::any64 / eq64)
             run_case(&cfg, "literal_space", dist, size_label, n, || {
                 let t = black_box(text.as_slice());
                 lit_space.matches(t).count()
@@ -571,6 +379,43 @@ fn main() {
                 let t = black_box(text.as_slice());
                 classify(t, &mut tags);
                 let k = bitcannon_deepseek(t, &tags, &mut starts, &mut out);
+                black_box(&out[..k]);
+                k
+            });
+
+            // 7. Fused end-to-end (Ablation D: zero `tags` buffer, pure-ASCII 64B fast path)
+            run_case(&cfg, "fused_class_runs_ws", dist, size_label, n, || {
+                let t = black_box(text.as_slice());
+                let k = class_runs_into_fused::<{ mask::WS }, 0, { mask::WORD }>(
+                    t,
+                    &mut starts,
+                    &mut flag,
+                    &mut out,
+                );
+                black_box(&out[..k]);
+                k
+            });
+            run_case(&cfg, "fused_gpt2", dist, size_label, n, || {
+                let t = black_box(text.as_slice());
+                let k = bitcannon_byte_level_fused(t, &mut starts, &mut out);
+                black_box(&out[..k]);
+                k
+            });
+            run_case(&cfg, "fused_cl100k", dist, size_label, n, || {
+                let t = black_box(text.as_slice());
+                let k = bitcannon_cl100k_fused(t, &mut starts, &mut out);
+                black_box(&out[..k]);
+                k
+            });
+            run_case(&cfg, "fused_o200k", dist, size_label, n, || {
+                let t = black_box(text.as_slice());
+                let k = bitcannon_o200k_fused(t, &mut starts, &mut out);
+                black_box(&out[..k]);
+                k
+            });
+            run_case(&cfg, "fused_deepseek", dist, size_label, n, || {
+                let t = black_box(text.as_slice());
+                let k = bitcannon_deepseek_fused(t, &mut starts, &mut out);
                 black_box(&out[..k]);
                 k
             });

@@ -458,7 +458,7 @@ fn classifier_matches_onig_categories() {
         (r"\p{Han}", |t| t & FLAG_HAN != 0),
         (r"\p{N}", |t| t & 0x0F == 4), // NumWord | NumOther | HanNum
         (r"\p{M}", |t| t & 0x0F == 3), // Mark | HanMark
-        (r"[\p{P}\p{S}]", |t| matches!(t & 0x0F, 8..=10)), // Apostrophe | Punct | Connector | SymOther | AlphaSymMark
+        (r"[\p{P}\p{S}]", |t| matches!(t & 0x0F, 8..=10 | 12)), // Apostrophe | Punct | Connector | SymOther | AlphaSymMark | Slash
         (r"\s", |t| matches!(t & 0x0F, 5..=7)), // Newline | Space | WsOther
     ];
     let mut bad = Vec::new();

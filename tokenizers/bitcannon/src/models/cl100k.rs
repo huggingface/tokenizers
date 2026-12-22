@@ -7,11 +7,11 @@
 //!
 //! GPT-2 shares the base atom table and class decoder in [`super::family_gpt`].
 
-use super::family_gpt::{cls, contractions};
+use super::family_gpt::{contractions, planes};
 
 use crate::{
-    Anl, CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, to_lead, was,
-    will,
+    Anl, CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, shl1, shr1,
+    to_lead,
 };
 
 /// cl100k_base / Llama-3 / GLM-4.6 — rule 3 is `\p{N}{1,3}`.
@@ -94,28 +94,47 @@ fn cl100k<const INCLUDE_MARK: bool, const FUSED: bool>(
     let mut anl = Anl::default();
 
     let mut carry = (0u64, 0u64);
+    let (mut pv_l, mut pv_n, mut pv_other, mut pv_ws, mut pv_nl, mut pv_sp) =
+        (false, false, false, false, false, false);
     blocks(
         ntext,
         &mut *starts,
-        None,
         CONT,
-        |base, len, seed| cls::<INCLUDE_MARK, FUSED>(text, tags, base, len, seed),
+        |base, len, seed| planes::<FUSED>(text, tags, base, len, seed),
         |x, starts| {
-            let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
-            let (valid, len, lead) = (x.valid, x.len, x.cur.lead);
+            let (valid, len, lead) = (x.valid, x.len, x.lead);
+            let (p0, p1, p2, p3, cont) = (x.cur.p0, x.cur.p1, x.cur.p2, x.cur.p3, x.cur.cont);
+            let lm = !p3 & !p2 & valid;
+            let mark = lm & p1 & p0;
+            let l = if INCLUDE_MARK { lm } else { lm & !mark };
+            let other = if INCLUDE_MARK { p3 } else { p3 | mark };
+            let w = !p3 & p2;
+            let n = w & !p1 & !p0;
+            let nl = w & !p1 & p0;
+            let sp = w & p1 & !p0;
+            let ws = w & (p1 | p0);
+            let apo = p3 & !p2 & !p1 & !p0;
+
+            let nx_w = (!x.nx.p3 & x.nx.p2) & 1;
+            let nx_n = (nx_w & !x.nx.p1 & !x.nx.p0) != 0;
+            let nx_ws = (nx_w & (x.nx.p1 | x.nx.p0)) != 0;
+
+            let bk_other = shl1(other, pv_other);
+            let bk_ws = shl1(ws, pv_ws);
+            let bk_nl = shl1(nl, pv_nl);
 
             // ── run starts ─────────────────────────────────────────────────────────────────────
-            let o_start = cur.other & lead & !bk.other & !bk.sp; // ` ?[^\s\p{L}\p{N}]+`
-            let ws_start = cur.ws & lead & !bk.ws;
+            let o_start = other & lead & !bk_other & !shl1(sp, pv_sp); // ` ?[^\s\p{L}\p{N}]+`
+            let ws_start = ws & lead & !bk_ws;
             // `\s+(?!\S)`: the run's last char opens a token — but not a newline, which
             // `\s*[\r\n]+` has already swallowed.
             let (steal, steal_patch) =
-                to_lead(cur.ws & !cur.nl & x.lb & !x.eof & !fw.ws, cur.cont, pv.cont);
+                to_lead(ws & !nl & x.lb & !x.eof & !shr1(ws, nx_ws), cont, x.pv_cont);
             // `\s*[\r\n]+` runs through the run's LAST newline, so a token opens right after it
             // unless a further newline still follows inside the run (backward scan → reversal).
-            let anl_cand = bk.nl & cur.ws & lead;
+            let anl_cand = bk_nl & ws & lead;
             let after_nl = if anl_cand != 0 {
-                anl_cand & !later_in_run(cur.nl, cur.ws)
+                anl_cand & !later_in_run(nl, ws)
             } else {
                 0
             };
@@ -124,32 +143,20 @@ fn cl100k<const INCLUDE_MARK: bool, const FUSED: bool>(
             // char, not just a space — so a punctuation char that opens a token is swallowed by a
             // following letter run (`x!abc` → `x`, `!abc`), while one in mid-run is not (`x!!abc`
             // → `x`, `!!`, `abc`), because the greedy other-run already owns it.
-            //
-            // Stated backward ("my predecessor opened a token") rather than forward ("my successor
-            // is a letter"): the forward form needs an `adv`, which silently drops the marker when
-            // the two chars straddle a block edge. Smearing `o_start` across its char's bytes makes
-            // the test a plain shift, and the smear's only cross-block state is a shift carry.
-            // `osf`: each start smeared across its char's continuation bytes, so "my predecessor
-            // opened a token" is a plain shift. That is `MatchStar` over `cont`, seeded at bit 0 as
-            // well when the char's lead sat in the previous block.
-            // A start smeared across its char's continuation bytes, so "my predecessor opened a
-            // token" is a plain shift. `MatchStar` consumes `c` from the marker, and the marker is a
-            // LEAD, so step into the run first; bit 0 is seeded too when the char's lead sat in the
-            // previous block.
             let osf =
-                fill_to_last(((o_start << 1) | u64::from(prev_osf)) & cur.cont, cur.cont) | o_start;
+                fill_to_last(((o_start << 1) | u64::from(prev_osf)) & cont, cont) | o_start;
             let l_start =
-                cur.l & lead & !bk.l & !(bk.ws & !bk.nl) & !((osf << 1) | u64::from(prev_osf));
+                l & lead & !shl1(l, pv_l) & !(bk_ws & !bk_nl) & !((osf << 1) | u64::from(prev_osf));
 
             // ── rule 3 `\p{N}{1,digit_cap}`
-            let groups = dig.starts(digit_cap, cur.n, lead, cur.cont, was(pv.n));
+            let groups = dig.starts(digit_cap, n, lead, cont, pv_n);
 
             // ── the other-run's `[\r\n]*` tail swallows the newlines directly behind it.
-            let nl_m = ((bk.other & cur.nl & lead) as u128) | u128::from(nl_run);
-            let nl_e = scanthru(nl_m, cur.nl as u128);
+            let nl_m = ((bk_other & nl & lead) as u128) | u128::from(nl_run);
+            let nl_e = scanthru(nl_m, nl as u128);
             let nl_span = nl_e.wrapping_sub(nl_m);
 
-            anl.retract(starts, was(pv.ws), cur.ws, cur.nl, valid);
+            anl.retract(starts, pv_ws, ws, nl, valid);
 
             let mut st = groups | l_start | o_start | ws_start | after_nl | steal;
             st &= !(nl_span as u64);
@@ -157,30 +164,35 @@ fn cl100k<const INCLUDE_MARK: bool, const FUSED: bool>(
 
             // ── carries ────────────────────────────────────────────────────────────────────────
             nl_run = nl_e >> 64 != 0;
-            dig.commit(digit_cap, groups, cur.n, lead, valid, len, will(x.nx.n));
+            dig.commit(digit_cap, groups, n, lead, valid, len, nx_n);
             anl.commit(
                 x.base,
                 after_nl,
-                cur.ws,
+                ws,
                 valid,
                 len,
                 nl_e as u64,
-                will(x.nx.ws),
-                was(pv.ws),
+                nx_ws,
+                pv_ws,
             );
             prev_osf = osf >> (len - 1) & 1 != 0;
+            pv_l = l >> 63 != 0;
+            pv_n = n >> 63 != 0;
+            pv_other = other >> 63 != 0;
+            pv_ws = ws >> 63 != 0;
+            pv_nl = nl >> 63 != 0;
+            pv_sp = sp >> 63 != 0;
 
             st &= lead;
             if x.bi == 0 {
                 st |= 1;
             }
             // the contraction alternative: `'s` is its own token, so the char after it opens one
-            let (opens, inner) = contractions(text, st, cur.apo, x.base, ntext, true, &mut carry);
+            let (opens, inner) = contractions(text, st, apo, x.base, ntext, true, &mut carry);
             st = (st & !inner) | opens;
             Out {
                 st,
                 patch: steal_patch,
-                flag: 0,
             }
         },
     );

@@ -2,122 +2,76 @@
 //! the big regex, all `Isolated`, as one bitstream program. Byte-exact with
 //! `bitcannon::bitcannon_deepseek`.
 
-use crate::classify::safe::classify_ascii_byte;
-use crate::simd::safe::{ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr};
 use crate::{
-    AUX_CJK, Anl, CONT, Digits, Out, Span, blocks, build_block_tags, build_block_tags_fused, emit,
-    later_in_run, scanthru, to_lead, was, will,
+    AUX_CJK, Anl, Block, CONT, Digits, Out, Span, blocks, build_block_tags, emit, later_in_run,
+    scanthru, shl1, shr1, to_lead,
 };
 
-streams!(
-    /// deepseek's class streams. `n_raw`/`lm_raw` are pre-CJK-peel: Split-2 outranks the big regex
-    /// and `fsm_deepseek` tests it ahead of the digit arm too, so CJK comes off every other class
-    /// first — but `gap` and the `(?!\S)` give-back still ask about the raw classes.
-    Cls {
-        lead,
-        cont,
-        cjk,
-        cjk_l,
-        cjk_p,
-        num,
-        n_raw,
-        lm,
-        lm_raw,
-        ps,
-        ws,
-        nl,
-        sp,
-        gap,
-        prefix,
-    }
-);
+/// Compact raw bit-planes for one 64-byte block (6 `u64`s instead of 15 derived streams).
+#[derive(Clone, Copy, Default)]
+struct Planes {
+    cont: u64,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+    cjk: u64,
+}
 
-/// Cross-block state that is *not* a stream: the three open-run flags and the retractable `anl`.
-/// Everything a rule asks about a neighbouring byte now rides in the streams themselves.
+impl Block for Planes {
+    #[inline(always)]
+    fn cont(&self) -> u64 {
+        self.cont
+    }
+}
+
+/// Packed previous-block bit-63 carries (10 bits in a single `u16` register instead of 15 `u64`s).
+const PV_LM: u16 = 1 << 0;
+const PV_PREFIX: u16 = 1 << 1;
+const PV_WS: u16 = 1 << 2;
+const PV_GAP: u16 = 1 << 3;
+const PV_PS: u16 = 1 << 4;
+const PV_SP: u16 = 1 << 5;
+const PV_CJK_L: u16 = 1 << 6;
+const PV_CJK_P: u16 = 1 << 7;
+const PV_NL: u16 = 1 << 8;
+const PV_NUM: u16 = 1 << 9;
+
+/// Cross-block state that is not a raw plane.
 #[derive(Default)]
 struct Carry {
     aa_run: bool, // an alt-1 `[A-Za-z]+` run is still open
     nl_run: bool, // a `[\p{P}\p{S}]+[\r\n]*` newline tail is still open
+    pv: u16,      // previous block's bit-63 class flags
     dig: Digits,
     anl: Anl,
 }
 
-/// Build one block's streams directly from bit-field tags (when `!FUSED`) or directly from `text`
-/// (when `FUSED`, using the pure-ASCII 64B range→bitmask fast path).
-fn cls<const FUSED: bool>(
+/// Extract one block's raw bit-planes directly from bit-field tags (or fused from `text`).
+#[inline]
+fn planes<const FUSED: bool>(
     text: &[u8],
     tags: &[u8],
     base: usize,
     len: usize,
     cur_tag: u8,
     cjk_in: bool,
-) -> (Cls, u8, bool) {
-    if FUSED && len == 64 {
-        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
-        if is_all_ascii64(chunk) {
-            let lm_raw = ascii_letter64_arr(chunk);
-            let n_raw = range64_arr(chunk, b'0', 9);
-            let sp = eq64_arr(chunk, b' ');
-            let nl = nl64_arr(chunk);
-            let ws = range64_arr(chunk, 0x09, 4) | sp;
-            let gap = !range64_arr(chunk, 0x20, 0x5E) & !ws;
-            let ps = !(lm_raw | n_raw | ws | gap);
-            let c = Cls {
-                lead: !0u64,
-                cont: 0,
-                cjk: 0,
-                cjk_l: 0,
-                cjk_p: 0,
-                num: n_raw,
-                n_raw,
-                lm: lm_raw,
-                lm_raw,
-                ps,
-                ws,
-                nl,
-                sp,
-                gap,
-                prefix: (ws & !nl) | gap,
-            };
-            return (c, classify_ascii_byte(chunk[63]), false);
-        }
-    }
-    let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_tag) = if FUSED {
-        build_block_tags_fused::<{ AUX_CJK }>(text, base, len, 0x0F, cur_tag, cjk_in)
-    } else {
-        build_block_tags::<{ AUX_CJK }>(text, tags, base, len, 0x0F, cur_tag, cjk_in)
-    };
-    let (p0, p1, p2, p3) = (b.p0, b.p1, b.p2, b.p3);
-    let lm_raw = !p3 & !p2 & valid;
-    let w = !p3 & p2;
-    let n_raw = w & !p1 & !p0;
-    let nl = w & !p1 & p0;
-    let sp = w & p1 & !p0;
-    let ws = w & (p1 | p0);
-    let ps = p3 & !p2 & !(p1 & p0);
+) -> (Planes, u8, bool) {
+    let (b, last_tag) =
+        build_block_tags::<{ AUX_CJK }, FUSED>(text, tags, base, len, 0x0F, cur_tag, cjk_in);
     let cjk = b.aux;
-    let gap = valid & !(n_raw | lm_raw | ps | ws | cjk);
-    let c = Cls {
-        lead: valid & !b.cont,
-        cont: b.cont,
-        cjk,
-        cjk_l: cjk & lm_raw, // Split-3 re-splits the isolated CJK run into same-kind sub-runs
-        cjk_p: cjk & !lm_raw,
-        num: n_raw & !cjk,
-        n_raw,
-        lm: lm_raw & !cjk,
-        lm_raw,
-        ps: ps & !cjk,
-        ws,
-        nl,
-        sp,
-        gap,
-        // `[^\r\n\p{L}\p{P}\p{S}]?` — the letter alternative's optional one-char prefix. Digits and
-        // CJK are already isolated by Split-1/2, so what remains is non-newline ws + gap chars.
-        prefix: (ws & !nl) | gap,
-    };
-    (c, last_tag, cjk >> (len - 1) & 1 != 0)
+    (
+        Planes {
+            cont: b.cont,
+            p0: b.p0,
+            p1: b.p1,
+            p2: b.p2,
+            p3: b.p3,
+            cjk,
+        },
+        last_tag,
+        cjk >> (len - 1) & 1 != 0,
+    )
 }
 
 /// Pre-tokenize `text` (well-formed UTF-8) with the DeepSeek grammar: writes token spans into `out`
@@ -156,69 +110,88 @@ fn deepseek_inner<const FUSED: bool>(
     blocks(
         ntext,
         &mut *starts,
-        None,
         (CONT, false),
         |base, len, (code, cjk_in)| {
-            let (c, last, last_cjk) = cls::<FUSED>(text, tags, base, len, code, cjk_in);
+            let (c, last, last_cjk) = planes::<FUSED>(text, tags, base, len, code, cjk_in);
             (c, (last, last_cjk))
         },
         |x, starts| {
-            let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
-            let (valid, len) = (x.valid, x.len);
+            let (valid, len, lead) = (x.valid, x.len, x.lead);
+            let (p0, p1, p2, p3, cont, cjk) = (
+                x.cur.p0, x.cur.p1, x.cur.p2, x.cur.p3, x.cur.cont, x.cur.cjk,
+            );
+            let lm_raw = !p3 & !p2 & valid;
+            let w = !p3 & p2;
+            let n_raw = w & !p1 & !p0;
+            let nl = w & !p1 & p0;
+            let sp = w & p1 & !p0;
+            let ws = w & (p1 | p0);
+            let ps_raw = p3 & !(p1 & p0);
+            let cjk_l = cjk & lm_raw;
+            let cjk_p = cjk & !lm_raw;
+            let num = n_raw & !cjk;
+            let lm = lm_raw & !cjk;
+            let ps = ps_raw & !cjk;
+            let gap = valid & !(n_raw | lm_raw | ps_raw | ws | cjk);
+            // `[^\r\n\p{L}\p{P}\p{S}]?` — the letter alternative's optional one-char prefix.
+            let prefix = (ws & !nl) | gap;
+
+            let nx_valid = u64::from(!x.last_blk);
+            let nx_w = (!x.nx.p3 & x.nx.p2) & 1;
+            let nx_n_raw = (nx_w & !x.nx.p1 & !x.nx.p0) != 0;
+            let nx_ws = (nx_w & (x.nx.p1 | x.nx.p0)) != 0;
+            let nx_cjk = (x.nx.cjk & 1) != 0;
+            let nx_num = nx_n_raw && !nx_cjk;
+            let nx_lm = ((!x.nx.p3 & !x.nx.p2 & nx_valid) & !x.nx.cjk & 1) != 0;
+
+            let pv = cy.pv;
+            let pv_ws = pv & PV_WS != 0;
+
             // a char that is both its own first and last byte is single-byte, i.e. ASCII; an ASCII
             // char in `\p{L}∪\p{M}` is exactly `[A-Za-z]` (ASCII has no marks).
-            let ascii = cur.lead & x.lb;
-            let aa = cur.lm_raw & ascii;
+            let ascii = lead & x.lb;
+            let aa = lm_raw & ascii;
 
             // ── run starts. All purely backward-looking, so the carry alone makes them exact. ──
-            let lm_start = cur.lm & cur.lead & !bk.lm & !bk.prefix;
-            let ws_start = cur.ws & cur.lead & !bk.ws;
-            let gap_start = cur.gap & cur.lead & !bk.gap;
-            let ps_start = cur.ps & cur.lead & !bk.ps & !bk.sp;
-            let cjk_start = (cur.cjk_l & cur.lead & !bk.cjk_l) | (cur.cjk_p & cur.lead & !bk.cjk_p);
+            let bk_ps = shl1(ps, pv & PV_PS != 0);
+            let lm_start = lm & lead & !shl1(lm, pv & PV_LM != 0) & !shl1(prefix, pv & PV_PREFIX != 0);
+            let ws_start = ws & lead & !shl1(ws, pv_ws);
+            let gap_start = gap & lead & !shl1(gap, pv & PV_GAP != 0);
+            let ps_start = ps & lead & !bk_ps & !shl1(sp, pv & PV_SP != 0);
+            let cjk_start = (cjk_l & lead & !shl1(cjk_l, pv & PV_CJK_L != 0))
+                | (cjk_p & lead & !shl1(cjk_p, pv & PV_CJK_P != 0));
 
-            // ── Split-1 `\p{N}{1,3}` — a group boundary every 3 chars from the run start. This
-            // was `digit_groups` written out by hand, fast path included; it is the shared one now.
-            let groups = cy.dig.starts(3, cur.num, cur.lead, cur.cont, was(pv.num));
+            // ── Split-1 `\p{N}{1,3}`
+            let groups = cy.dig.starts(3, num, lead, cont, pv & PV_NUM != 0);
 
             // ── whitespace: `\s*[\r\n]+ | \s+(?!\S) | \s+`.
-            // (a) the run's first token runs through its LAST newline → a start right after it,
-            //     unless a further newline still follows inside the run (a backward scan, hence
-            //     the reversal).
-            let anl = bk.nl & cur.ws & cur.lead;
+            let anl = shl1(nl, pv & PV_NL != 0) & ws & lead;
             let after_nl = if anl != 0 {
-                anl & !later_in_run(cur.nl, cur.ws)
+                anl & !later_in_run(nl, ws)
             } else {
                 0
             };
-            // (b) the run's last char is handed to whatever follows, as its `[^…]?` / ` ?` prefix
-            //     — unless the run ends the input or the next piece is Split-1/2-isolated (`(?!\S)`).
-            let steal_lb = cur.ws & !cur.nl & x.lb & !x.eof & !fw.ws & !(fw.n_raw | fw.cjk);
-            let (steal, steal_patch) = to_lead(steal_lb, cur.cont, pv.cont);
-            // (c) the same one-char give-back out of a gap run (Control / NumericOther / ZWJ match
-            // no alternative, so the run is one piece minus the char a following letter run claims).
-            let (gap_steal, gap_patch) = to_lead(cur.gap & x.lb & fw.lm, cur.cont, pv.cont);
+            let steal_lb = ws
+                & !nl
+                & x.lb
+                & !x.eof
+                & !shr1(ws, nx_ws)
+                & !(shr1(n_raw, nx_n_raw) | shr1(cjk, nx_cjk));
+            let (steal, steal_patch) = to_lead(steal_lb, cont, x.pv_cont);
+            let (gap_steal, gap_patch) = to_lead(gap & x.lb & shr1(lm, nx_lm), cont, x.pv_cont);
 
-            // ── alt-1 `[ascii_punct][A-Za-z]+`: fires only where the scan is actually positioned,
-            // i.e. at a punct-run start no space swallowed. Its `[A-Za-z]+` run then has no
-            // interior starts and forces one at its end — which the letter rule alone would
-            // suppress (`!c` reads `!ab`, `c` after it is a fresh token even though its
-            // predecessor is a letter).
-            //
-            // The one raw-byte peek left: `aa` needs `lb`, which needs the block *after* next, so
-            // asking "is the next char an ASCII letter?" stays a byte test rather than a third
-            // carry level.
+            // ── alt-1 `[ascii_punct][A-Za-z]+`
             let nb_aa = !x.last_blk && text[x.base + len].is_ascii_alphabetic();
-            let alt1 = ps_start & ascii & ((aa >> 1) | (u64::from(nb_aa) << 63));
+            let alt1 = ps_start & ascii & shr1(aa, nb_aa);
             let aa_m = ((alt1 as u128) << 1) | u128::from(cy.aa_run);
             let aa_e = scanthru(aa_m, aa as u128);
             let aa_span = aa_e.wrapping_sub(aa_m);
             // ── a punct run's `[\r\n]*` tail swallows the newlines directly behind it.
-            let nl_m = ((bk.ps & cur.nl & cur.lead) as u128) | u128::from(cy.nl_run);
-            let nl_e = scanthru(nl_m, cur.nl as u128);
+            let nl_m = ((bk_ps & nl & lead) as u128) | u128::from(cy.nl_run);
+            let nl_e = scanthru(nl_m, nl as u128);
             let nl_span = nl_e.wrapping_sub(nl_m);
 
-            cy.anl.retract(starts, was(pv.ws), cur.ws, cur.nl, valid);
+            cy.anl.retract(starts, pv_ws, ws, nl, valid);
 
             let mut st = groups
                 | lm_start
@@ -235,23 +208,31 @@ fn deepseek_inner<const FUSED: bool>(
             // ── carries ───────────────────────────────────────────────────────────────────────
             cy.aa_run = aa_e >> 64 != 0;
             cy.nl_run = nl_e >> 64 != 0;
-            cy.dig
-                .commit(3, groups, cur.num, cur.lead, valid, len, will(x.nx.num));
+            cy.dig.commit(3, groups, num, lead, valid, len, nx_num);
             cy.anl.commit(
                 x.base,
                 after_nl,
-                cur.ws,
+                ws,
                 valid,
                 len,
                 nl_e as u64,
-                will(x.nx.ws),
-                was(pv.ws),
+                nx_ws,
+                pv_ws,
             );
+            cy.pv = (u16::from(lm >> 63 != 0) * PV_LM)
+                | (u16::from(prefix >> 63 != 0) * PV_PREFIX)
+                | (u16::from(ws >> 63 != 0) * PV_WS)
+                | (u16::from(gap >> 63 != 0) * PV_GAP)
+                | (u16::from(ps >> 63 != 0) * PV_PS)
+                | (u16::from(sp >> 63 != 0) * PV_SP)
+                | (u16::from(cjk_l >> 63 != 0) * PV_CJK_L)
+                | (u16::from(cjk_p >> 63 != 0) * PV_CJK_P)
+                | (u16::from(nl >> 63 != 0) * PV_NL)
+                | (u16::from(num >> 63 != 0) * PV_NUM);
 
             Out {
                 st,
                 patch: steal_patch | gap_patch,
-                flag: 0,
             }
         },
     );

@@ -5,7 +5,7 @@
 //! Same skeleton as cl100k; only the letter half differs. The grammar itself lives in
 //! [`super::family_o200k`] — tekken and kimi are the same one at different knob settings.
 
-use crate::{AUX_SLASH, Span};
+use crate::Span;
 
 /// o200k_base / GPT-4o — and byte-for-byte the same regex Llama-4, gpt-oss and MiniMax-M2 ship.
 #[must_use]
@@ -17,11 +17,11 @@ pub fn bitcannon_o200k(
     later: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    super::family_o200k::run::<{ AUX_SLASH }, true, 3, false>(text, tags, starts, flag, later, out)
+    super::family_o200k::run::<true, true, 3, false>(text, tags, starts, flag, later, out)
 }
 
 /// Fused o200k_base / GPT-4o pre-tokenization with zero `tags` buffer.
 #[must_use]
 pub fn bitcannon_o200k_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run_fused::<{ AUX_SLASH }, true, 3, false>(text, starts, out)
+    super::family_o200k::run_fused::<true, true, 3, false>(text, starts, out)
 }

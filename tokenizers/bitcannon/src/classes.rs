@@ -3,10 +3,8 @@
 //! (`class_runs_into<DROP, ISOLATE, KEEP_A>`) covers all of them. Plus `CharDelimiterSplit`, the
 //! only one that keys on a literal char rather than an atom class.
 
-use crate::classify::safe::classify_ascii_byte;
 use crate::classify::{CONT, mask};
-use crate::simd::safe::{ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
-use crate::{AUX_NONE, Out, Span, TagBlk, blocks, build_block_tags, build_block_tags_fused, emit};
+use crate::{AUX_NONE, Span, TagBlk, build_block_tags, emit, shl1};
 
 /// Which bit-planes of the bit-field tag are needed to evaluate a `u16` class mask.
 const fn plane_mask(m: u16) -> u8 {
@@ -14,7 +12,7 @@ const fn plane_mask(m: u16) -> u8 {
         0 => 0,
         mask::WORD => 0x20,    // bit 5 (FLAG_WORD)
         mask::NUMERIC => 0x10, // bit 4 (FLAG_NUMERIC)
-        mask::PUNCT => 0x0E,   // bits 1, 2, 3 (p3 & !p2 & !p1)
+        mask::PUNCT => 0x0A,   // bits 1, 3 (p3 & !p1 — includes Slash 0x0C)
         mask::WS => 0x0F,      // bits 0..3 (!p3 & p2 & (p1 | p0))
         _ => 0x3F,             // arbitrary custom mask: all lo4 + WORD + NUMERIC
     }
@@ -27,7 +25,7 @@ fn eval_mask<const M: u16>(b: &TagBlk, valid: u64) -> u64 {
         0 => 0,
         mask::WORD => b.p5,
         mask::NUMERIC => b.p4,
-        mask::PUNCT => b.p3 & !b.p2 & !b.p1,
+        mask::PUNCT => b.p3 & !b.p1,
         mask::WS => !b.p3 & b.p2 & (b.p1 | b.p0),
         _ => {
             // General fallback for arbitrary user masks over the 15 coarse bits.
@@ -45,7 +43,7 @@ fn eval_mask<const M: u16>(b: &TagBlk, valid: u64) -> u64 {
             if M & (1 << 7) != 0 { acc |= !p3 & p2 & p1 & p0; }
             if M & (1 << 8) != 0 { acc |= p3 & !p2 & !p1 & !p0; }
             let punct = p3 & !p2 & !p1 & p0;
-            if M & (1 << 9) != 0 { acc |= punct & !p5; }
+            if M & (1 << 9) != 0 { acc |= (punct & !p5) | (p3 & p2); }
             if M & (1 << 10) != 0 { acc |= p3 & !p2 & p1 & !p0 & !p5; }
             let ctrl = p3 & !p2 & p1 & p0;
             if M & (1 << 11) != 0 { acc |= ctrl & !p5 & !p4; }
@@ -54,89 +52,6 @@ fn eval_mask<const M: u16>(b: &TagBlk, valid: u64) -> u64 {
             acc
         }
     }
-}
-
-streams!(
-    /// One block's class streams.
-    Cls {
-        lead,
-        cont,
-        dropped,
-        isolate,
-        keep_a,
-        other
-    }
-);
-
-const fn is_standard_mask(m: u16) -> bool {
-    matches!(m, 0 | mask::WORD | mask::NUMERIC | mask::PUNCT | mask::WS)
-}
-
-#[inline(always)]
-fn eval_mask_ascii<const M: u16>(chunk: &[u8; 64]) -> u64 {
-    match M {
-        0 => 0,
-        mask::WS => range64_arr(chunk, 0x09, 4) | eq64_arr(chunk, b' '),
-        mask::NUMERIC => range64_arr(chunk, b'0', 9),
-        mask::WORD => ascii_letter64_arr(chunk) | range64_arr(chunk, b'0', 9) | eq64_arr(chunk, b'_'),
-        mask::PUNCT => {
-            range64_arr(chunk, 0x21, 0x5D)
-                & !(ascii_letter64_arr(chunk) | range64_arr(chunk, b'0', 9))
-        }
-        _ => unreachable!(),
-    }
-}
-
-/// Decode the class streams directly from bit-field tags (when `!FUSED`) or directly from `text`
-/// (when `FUSED`, using the pure-ASCII 64B range→bitmask fast path).
-fn cls<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16, const FUSED: bool>(
-    text: &[u8],
-    tags: &[u8],
-    base: usize,
-    len: usize,
-    cur_tag: u8,
-) -> (Cls, u8) {
-    if FUSED
-        && len == 64
-        && is_standard_mask(DROP)
-        && is_standard_mask(ISOLATE)
-        && is_standard_mask(KEEP_A)
-    {
-        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
-        if is_all_ascii64(chunk) {
-            let dropped = eval_mask_ascii::<DROP>(chunk);
-            let isolate = eval_mask_ascii::<ISOLATE>(chunk) & !dropped;
-            let keep_a = eval_mask_ascii::<KEEP_A>(chunk) & !(dropped | isolate);
-            let c = Cls {
-                lead: !0u64,
-                cont: 0,
-                dropped,
-                isolate,
-                keep_a,
-                other: !(dropped | isolate | keep_a),
-            };
-            return (c, classify_ascii_byte(chunk[63]));
-        }
-    }
-    let mask = plane_mask(DROP) | plane_mask(ISOLATE) | plane_mask(KEEP_A);
-    let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_tag) = if FUSED {
-        build_block_tags_fused::<{ AUX_NONE }>(text, base, len, mask, cur_tag, false)
-    } else {
-        build_block_tags::<{ AUX_NONE }>(text, tags, base, len, mask, cur_tag, false)
-    };
-    let dropped = eval_mask::<DROP>(&b, valid);
-    let isolate = eval_mask::<ISOLATE>(&b, valid) & !dropped;
-    let keep_a = eval_mask::<KEEP_A>(&b, valid) & !(dropped | isolate);
-    let c = Cls {
-        lead: valid & !b.cont,
-        cont: b.cont,
-        dropped,
-        isolate,
-        keep_a,
-        other: valid & !(dropped | isolate | keep_a),
-    };
-    (c, last_tag)
 }
 
 /// No-`push` class-family pre-tokenizer core: writes spans into the preallocated `out` slice and
@@ -190,27 +105,38 @@ fn class_runs_inner<
             && fake.len() >= nblk
             && out.len() >= ntext
     );
-    blocks(
-        ntext,
-        &mut *starts,
-        Some(fake),
-        CONT,
-        |base, len, seed| cls::<DROP, ISOLATE, KEEP_A, FUSED>(text, tags, base, len, seed),
-        |x, _| {
-            let (cur, bk) = (&x.cur, &x.bk);
-            Out {
-                // a token opens at each run start — and at every ISOLATE char, since there one char
-                // is one token. A dropped run opens one too, so that whatever preceded it closes
-                // there; `flag` marks it as not a token of its own.
-                st: (cur.keep_a & !bk.keep_a)
-                    | (cur.other & !bk.other)
-                    | (cur.dropped & !bk.dropped)
-                    | cur.isolate,
-                patch: 0,
-                flag: cur.dropped,
-            }
-        },
-    );
+    let mask = plane_mask(DROP) | plane_mask(ISOLATE) | plane_mask(KEEP_A);
+    let mut seed = CONT;
+    let (mut pv_keep_a, mut pv_other, mut pv_dropped) = (false, false, false);
+    for bi in 0..nblk {
+        let base = bi * 64;
+        let len = (ntext - base).min(64);
+        let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+        let (b, last_tag) =
+            build_block_tags::<{ AUX_NONE }, FUSED>(text, tags, base, len, mask, seed, false);
+        seed = last_tag;
+        let lead = valid & !b.cont;
+        let dropped = eval_mask::<DROP>(&b, valid);
+        let isolate = eval_mask::<ISOLATE>(&b, valid) & !dropped;
+        let keep_a = eval_mask::<KEEP_A>(&b, valid) & !(dropped | isolate);
+        let other = valid & !(dropped | isolate | keep_a);
+        // a token opens at each run start — and at every ISOLATE char, since there one char is one
+        // token. A dropped run opens one too, so whatever preceded it closes there; `fake` marks it
+        // as not a token of its own.
+        let mut st = ((keep_a & !shl1(keep_a, pv_keep_a))
+            | (other & !shl1(other, pv_other))
+            | (dropped & !shl1(dropped, pv_dropped))
+            | isolate)
+            & lead;
+        if bi == 0 {
+            st |= 1;
+        }
+        starts[bi] = st;
+        fake[bi] = st & dropped;
+        pv_keep_a = keep_a >> 63 != 0;
+        pv_other = other >> 63 != 0;
+        pv_dropped = dropped >> 63 != 0;
+    }
     emit(starts, fake, nblk, ntext, out)
 }
 

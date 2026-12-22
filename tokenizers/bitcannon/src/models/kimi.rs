@@ -6,7 +6,7 @@
 //! The grammar lives in [`super::family_o200k`]; this is o200k's regex with `HAN = true`, which
 //! routes Script=Han (atom refinement 3) to its own LUT codes and drops `/` from the rule-4 tail.
 
-use crate::{AUX_NONE, Span};
+use crate::Span;
 
 /// kimi-k2 pre-tokenization.
 #[must_use]
@@ -18,11 +18,11 @@ pub fn bitcannon_kimi(
     later: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    super::family_o200k::run::<{ AUX_NONE }, true, 3, true>(text, tags, starts, flag, later, out)
+    super::family_o200k::run::<false, true, 3, true>(text, tags, starts, flag, later, out)
 }
 
 /// Fused kimi-k2 pre-tokenization with zero `tags` buffer.
 #[must_use]
 pub fn bitcannon_kimi_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run_fused::<{ AUX_NONE }, true, 3, true>(text, starts, out)
+    super::family_o200k::run_fused::<false, true, 3, true>(text, starts, out)
 }
