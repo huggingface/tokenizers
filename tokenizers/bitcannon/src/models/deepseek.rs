@@ -4,8 +4,7 @@
 
 use crate::classify::safe::classify_ascii_byte;
 use crate::simd::safe::{
-    any_ascii_gap64, ascii_gap64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr,
-    range64_arr,
+    ascii_gap64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr,
 };
 use crate::{
     AUX_CJK, Anl, Block, CONT, Digits, Out, Span, blocks, build_block_tags, emit, later_in_run,
@@ -70,14 +69,9 @@ fn build_ds<const FUSED: bool>(
             let lm_raw = ascii_letter64_arr(chunk);
             let n_raw = range64_arr(chunk, b'0', 9);
             let sp = eq64_arr(chunk, b' ');
-            let ws_ctrl = range64_arr(chunk, 0x09, 4);
-            let ws = sp | ws_ctrl;
-            let nl = if ws_ctrl != 0 { nl64_arr(chunk) } else { 0 };
-            let gap = if any_ascii_gap64(chunk) {
-                ascii_gap64_arr(chunk)
-            } else {
-                0
-            };
+            let ws = sp | range64_arr(chunk, 0x09, 4);
+            let nl = nl64_arr(chunk);
+            let gap = ascii_gap64_arr(chunk);
             return (
                 DsBlk {
                     cont: 0,

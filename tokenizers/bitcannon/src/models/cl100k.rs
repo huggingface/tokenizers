@@ -9,9 +9,7 @@
 
 use super::family_gpt::{contractions, planes};
 use crate::classify::safe::classify_ascii_byte;
-use crate::simd::safe::{
-    any64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr,
-};
+use crate::simd::safe::{ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr};
 use crate::{
     Anl, Block, CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, shl1,
     shr1, to_lead,
@@ -49,14 +47,9 @@ fn build_cl100k<const INCLUDE_MARK: bool, const FUSED: bool>(
             let l = ascii_letter64_arr(chunk);
             let n = range64_arr(chunk, b'0', 9);
             let sp = eq64_arr(chunk, b' ');
-            let ws_ctrl = range64_arr(chunk, 0x09, 4);
-            let ws = sp | ws_ctrl;
-            let nl = if ws_ctrl != 0 { nl64_arr(chunk) } else { 0 };
-            let apo = if any64_arr(chunk, b'\'') {
-                eq64_arr(chunk, b'\'')
-            } else {
-                0
-            };
+            let ws = sp | range64_arr(chunk, 0x09, 4);
+            let nl = nl64_arr(chunk);
+            let apo = eq64_arr(chunk, b'\'');
             return (
                 Cl100kBlk {
                     cont: 0,
@@ -256,10 +249,8 @@ fn cl100k<const INCLUDE_MARK: bool, const FUSED: bool>(
                 st |= 1;
             }
             // the contraction alternative: `'s` is its own token, so the char after it opens one
-            if (st & apo) != 0 || carry.0 != 0 || carry.1 != 0 {
-                let (opens, inner) = contractions(text, st, apo, x.base, ntext, true, &mut carry);
-                st = (st & !inner) | opens;
-            }
+            let (opens, inner) = contractions(text, st, apo, x.base, ntext, true, &mut carry);
+            st = (st & !inner) | opens;
             Out {
                 st,
                 patch: steal_patch,

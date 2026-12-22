@@ -9,7 +9,7 @@
 
 use super::family_gpt::{contractions, planes};
 use crate::classify::safe::classify_ascii_byte;
-use crate::simd::safe::{any64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
+use crate::simd::safe::{ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
 use crate::{Block, CONT, Out, Span, blocks, emit, shl1, shr1, to_lead};
 
 #[derive(Clone, Copy, Default)]
@@ -44,11 +44,7 @@ fn build_gpt<const FUSED: bool>(
             let n = range64_arr(chunk, b'0', 9);
             let sp = eq64_arr(chunk, b' ');
             let ws = sp | range64_arr(chunk, 0x09, 4);
-            let apo = if any64_arr(chunk, b'\'') {
-                eq64_arr(chunk, b'\'')
-            } else {
-                0
-            };
+            let apo = eq64_arr(chunk, b'\'');
             return (
                 GptBlk {
                     cont: 0,
@@ -142,10 +138,8 @@ fn byte_level_inner<const FUSED: bool>(
             if x.bi == 0 {
                 st |= 1;
             }
-            if (st & apo) != 0 || carry.0 != 0 || carry.1 != 0 {
-                let (opens, inner) = contractions(text, st, apo, x.base, ntext, false, &mut carry);
-                st = (st & !inner) | opens;
-            }
+            let (opens, inner) = contractions(text, st, apo, x.base, ntext, false, &mut carry);
+            st = (st & !inner) | opens;
 
             pv_l = l >> 63 != 0;
             pv_n = n >> 63 != 0;

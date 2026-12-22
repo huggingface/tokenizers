@@ -73,17 +73,6 @@ pub(crate) fn nl64_arr(chunk: &[u8; 64]) -> u64 {
     lo_m | (hi_m << 32)
 }
 
-/// Test whether any byte in a pure-ASCII 64-byte block is a non-whitespace control char
-/// (`0x00..=0x08`, `0x0E..=0x1F`, or `0x7F` — DeepSeek's `gap` class on ASCII).
-#[inline(always)]
-pub(crate) fn any_ascii_gap64(chunk: &[u8; 64]) -> bool {
-    let mut found = false;
-    for &b in chunk {
-        found |= (b.wrapping_sub(0x20) >= 0x5F) & !(b.wrapping_sub(0x09) <= 4);
-    }
-    found
-}
-
 /// Non-whitespace ASCII control predicate (`0x00..=0x08`, `0x0E..=0x1F`, `0x7F`).
 #[inline(never)]
 pub(crate) fn ascii_gap64_arr(chunk: &[u8; 64]) -> u64 {

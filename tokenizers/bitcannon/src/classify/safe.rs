@@ -43,38 +43,11 @@ pub(crate) fn classify_ascii_byte(b: u8) -> u8 {
     t
 }
 
-/// Faster printable-ASCII + `\n` classifier: skips Control, WsOther (`\t`/`\x0B`/`\x0C`), and `\r`
-/// when a 64B block contains only `0x20..=0x7E` and `\n` (>95% of prose and Unix source code).
-#[inline(always)]
-fn classify_printable_nl_byte(b: u8) -> u8 {
-    let mut t = Atom::Punct as u8;
-    t = select_u8(b == b'\n', Atom::Newline as u8, t);
-    t = select_u8(b == b' ', Atom::Space as u8, t);
-    t = select_u8(b == b'\'', Atom::Apostrophe as u8, t);
-    t = select_u8(b == b'/', Atom::Slash as u8, t);
-    t = select_u8(b.wrapping_sub(b'0') <= 9, Atom::NumWord as u8, t);
-    let letter_tag = (Atom::UpperLetter as u8) | ((b & 0x20) >> 5);
-    t = select_u8((b | 0x20).wrapping_sub(b'a') <= 25, letter_tag, t);
-    t = select_u8(b == b'_', Atom::Connector as u8, t);
-    t
-}
-
-/// Classify a known pure-ASCII 64-byte block into `out`, using the printable+`\n` fast path when
-/// no other control bytes (`0x00..=0x1F \ {\n}`, `0x7F`) are present.
+/// Classify a known pure-ASCII 64-byte block into `out` (branchless SIMD).
 #[inline(always)]
 pub(crate) fn classify_ascii64(blk: &[u8; 64], out: &mut [u8; 64]) {
-    let mut has_ctrl = false;
-    for &b in blk {
-        has_ctrl |= ((b < 0x20) & (b != b'\n')) | (b >= 0x7F);
-    }
-    if !has_ctrl {
-        for j in 0..64 {
-            out[j] = classify_printable_nl_byte(blk[j]);
-        }
-    } else {
-        for j in 0..64 {
-            out[j] = classify_ascii_byte(blk[j]);
-        }
+    for j in 0..64 {
+        out[j] = classify_ascii_byte(blk[j]);
     }
 }
 
@@ -225,7 +198,7 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
     let b2: &[u8; N] = text[i + 2..i + 2 + N].try_into().unwrap();
 
     let mut out = [0u8; N];
-    let mut resolved = [false; N];
+    let mut resolved = [0u8; N];
 
     // Base pass: ASCII tags only when at least one ASCII byte is present (skips wasted work on
     // dense CJK/emoji chunks).
@@ -281,7 +254,7 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
             t = select_u8(cjk_punct, Atom::Punct as u8, t);
             t = select_u8(cjk_space, Atom::WsOther as u8, t);
             out[j] = t;
-            resolved[j] |= is_letter | cjk_punct | cjk_space;
+            resolved[j] |= u8::from(is_letter | cjk_punct | cjk_space);
         }
     }
 
@@ -301,27 +274,40 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
             let is_fast4 = is_emoji | is_ext_b;
             let tag4 = select_u8(is_ext_b, HAN_TAG, Atom::SymOther as u8);
             out[j] = select_u8(is_fast4, tag4, out[j]);
-            resolved[j] |= is_fast4;
+            resolved[j] |= u8::from(is_fast4);
         }
     }
 
     // ── Continuations -> CONT; ASCII & continuations (< 0xC0) are already resolved ──
-    let mut any_unresolved = false;
     for j in 0..N {
         let b = b0[j];
         let is_cont = (b & 0xC0) == 0x80;
         out[j] = select_u8(is_cont, CONT, out[j]);
-        resolved[j] |= b < 0xC0;
-        any_unresolved |= !resolved[j];
+        resolved[j] |= u8::from(b < 0xC0);
     }
 
     *dst = out;
 
-    // Single exact fallback for any remaining 2B / non-CJK 3B / astral 4B leads.
-    if any_unresolved {
-        for j in 0..N {
-            if !resolved[j] {
-                dst[j] = ATOM_TABLES.classify_char(text, i + j);
+    // Sparse exact fallback: for N == 64 pack unresolved lanes into a `u64` bitmask and iterate
+    // ONLY the set bits (avoids scanning all 64 lanes when only a few 2B/astral leads exist).
+    if N == 64 {
+        let res64: &[u8; 64] = (&resolved[..]).try_into().unwrap();
+        let mut m = crate::simd::safe::eq64_arr(res64, 0);
+        while m != 0 {
+            let j = m.trailing_zeros() as usize;
+            m &= m - 1;
+            dst[j] = ATOM_TABLES.classify_char(text, i + j);
+        }
+    } else {
+        let mut any_unresolved = false;
+        for &r in &resolved {
+            any_unresolved |= r == 0;
+        }
+        if any_unresolved {
+            for j in 0..N {
+                if resolved[j] == 0 {
+                    dst[j] = ATOM_TABLES.classify_char(text, i + j);
+                }
             }
         }
     }
