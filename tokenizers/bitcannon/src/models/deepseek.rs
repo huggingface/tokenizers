@@ -2,9 +2,11 @@
 //! the big regex, all `Isolated`, as one bitstream program. Byte-exact with
 //! `bitcannon::bitcannon_deepseek`.
 
+use crate::classify::safe::classify_ascii_byte;
+use crate::simd::safe::{ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr};
 use crate::{
-    AUX_CJK, Anl, CONT, Digits, Out, Span, blocks, build_block_tags, emit, later_in_run, scanthru,
-    to_lead, was, will,
+    AUX_CJK, Anl, CONT, Digits, Out, Span, blocks, build_block_tags, build_block_tags_fused, emit,
+    later_in_run, scanthru, to_lead, was, will,
 };
 
 streams!(
@@ -40,9 +42,9 @@ struct Carry {
     anl: Anl,
 }
 
-/// Build one block's streams directly from bit-field tags (zero LUT). `cur_tag`/`cjk_in` describe
-/// the byte just before it, so a block opening mid-char keeps inheriting its lead's class.
-fn cls(
+/// Build one block's streams directly from bit-field tags (when `!FUSED`) or directly from `text`
+/// (when `FUSED`, using the pure-ASCII 64B range→bitmask fast path).
+fn cls<const FUSED: bool>(
     text: &[u8],
     tags: &[u8],
     base: usize,
@@ -50,8 +52,42 @@ fn cls(
     cur_tag: u8,
     cjk_in: bool,
 ) -> (Cls, u8, bool) {
+    if FUSED && len == 64 {
+        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+        if is_all_ascii64(chunk) {
+            let lm_raw = ascii_letter64_arr(chunk);
+            let n_raw = range64_arr(chunk, b'0', 9);
+            let sp = eq64_arr(chunk, b' ');
+            let nl = nl64_arr(chunk);
+            let ws = range64_arr(chunk, 0x09, 4) | sp;
+            let gap = !range64_arr(chunk, 0x20, 0x5E) & !ws;
+            let ps = !(lm_raw | n_raw | ws | gap);
+            let c = Cls {
+                lead: !0u64,
+                cont: 0,
+                cjk: 0,
+                cjk_l: 0,
+                cjk_p: 0,
+                num: n_raw,
+                n_raw,
+                lm: lm_raw,
+                lm_raw,
+                ps,
+                ws,
+                nl,
+                sp,
+                gap,
+                prefix: (ws & !nl) | gap,
+            };
+            return (c, classify_ascii_byte(chunk[63]), false);
+        }
+    }
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_tag) = build_block_tags::<{ AUX_CJK }>(text, tags, base, len, 0x0F, cur_tag, cjk_in);
+    let (b, last_tag) = if FUSED {
+        build_block_tags_fused::<{ AUX_CJK }>(text, base, len, 0x0F, cur_tag, cjk_in)
+    } else {
+        build_block_tags::<{ AUX_CJK }>(text, tags, base, len, 0x0F, cur_tag, cjk_in)
+    };
     let (p0, p1, p2, p3) = (b.p0, b.p1, b.p2, b.p3);
     let lm_raw = !p3 & !p2 & valid;
     let w = !p3 & p2;
@@ -85,15 +121,35 @@ fn cls(
 }
 
 /// Pre-tokenize `text` (well-formed UTF-8) with the DeepSeek grammar: writes token spans into `out`
-/// and returns the count. `tags` is `bitcannon::classify`'s output (len ≥ `text.len()`), `starts`
-/// is scratch for the token-start bitmap (len ≥ `text.len().div_ceil(64)`).
+/// and returns the count. Pass `tags = &[]` (or call [`bitcannon_deepseek_fused`]) to skip `classify`.
 #[must_use]
 pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    if tags.is_empty() {
+        deepseek_inner::<true>(text, tags, starts, out)
+    } else {
+        deepseek_inner::<false>(text, tags, starts, out)
+    }
+}
+
+/// Fused DeepSeek-V3/V4 pre-tokenization with zero `tags` buffer.
+#[must_use]
+pub fn bitcannon_deepseek_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    deepseek_inner::<true>(text, &[], starts, out)
+}
+
+fn deepseek_inner<const FUSED: bool>(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    out: &mut [Span],
+) -> usize {
     let ntext = text.len();
     if ntext == 0 {
         return 0;
     }
-    assert!(tags.len() >= ntext && starts.len() >= ntext.div_ceil(64) && out.len() >= ntext);
+    assert!(
+        (FUSED || tags.len() >= ntext) && starts.len() >= ntext.div_ceil(64) && out.len() >= ntext
+    );
     let nblk = ntext.div_ceil(64);
     let mut cy = Carry::default();
 
@@ -103,7 +159,7 @@ pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mu
         None,
         (CONT, false),
         |base, len, (code, cjk_in)| {
-            let (c, last, last_cjk) = cls(text, tags, base, len, code, cjk_in);
+            let (c, last, last_cjk) = cls::<FUSED>(text, tags, base, len, code, cjk_in);
             (c, (last, last_cjk))
         },
         |x, starts| {

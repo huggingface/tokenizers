@@ -10,8 +10,8 @@
 use super::family_gpt::{cls, contractions};
 use crate::{CONT, Out, Span, blocks, emit, to_lead};
 
-/// GPT-2 / byte-level pre-tokenization. `starts` and `flag` are scratch bitmaps
-/// (len ≥ `text.len().div_ceil(64)`); byte-exact with `bitcannon::fsm_byte_level`.
+/// GPT-2 / byte-level pre-tokenization. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`).
+/// Pass `tags = &[]` (or call [`bitcannon_byte_level_fused`]) to skip the separate `classify` pass.
 #[must_use]
 pub fn bitcannon_byte_level(
     text: &[u8],
@@ -20,19 +20,38 @@ pub fn bitcannon_byte_level(
     _flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
+    if tags.is_empty() {
+        byte_level_inner::<true>(text, tags, starts, out)
+    } else {
+        byte_level_inner::<false>(text, tags, starts, out)
+    }
+}
+
+/// Fused GPT-2 / byte-level pre-tokenization with zero `tags` buffer.
+#[must_use]
+pub fn bitcannon_byte_level_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    byte_level_inner::<true>(text, &[], starts, out)
+}
+
+fn byte_level_inner<const FUSED: bool>(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    out: &mut [Span],
+) -> usize {
     let ntext = text.len();
     if ntext == 0 {
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!(tags.len() >= ntext && starts.len() >= nblk && out.len() >= ntext);
+    assert!((FUSED || tags.len() >= ntext) && starts.len() >= nblk && out.len() >= ntext);
     let mut carry = (0u64, 0u64);
     blocks(
         ntext,
         &mut *starts,
         None,
         CONT,
-        |base, len, seed| cls::<false>(text, tags, base, len, seed),
+        |base, len, seed| cls::<false, FUSED>(text, tags, base, len, seed),
         |x, _| {
             let (cur, bk) = (&x.cur, &x.bk);
             // `\s+(?!\S)` hands the run's LAST whitespace char to whatever follows: as a ` ?`

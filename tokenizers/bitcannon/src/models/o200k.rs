@@ -19,3 +19,9 @@ pub fn bitcannon_o200k(
 ) -> usize {
     super::family_o200k::run::<{ AUX_SLASH }, true, 3, false>(text, tags, starts, flag, later, out)
 }
+
+/// Fused o200k_base / GPT-4o pre-tokenization with zero `tags` buffer.
+#[must_use]
+pub fn bitcannon_o200k_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    super::family_o200k::run_fused::<{ AUX_SLASH }, true, 3, false>(text, starts, out)
+}

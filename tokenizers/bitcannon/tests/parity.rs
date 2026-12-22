@@ -124,6 +124,11 @@ fn spans(f: Split, s: &str) -> Vec<Span> {
     let mut out = vec![Span::default(); b.len() + 1];
     let k = f(b, &tags, &mut starts, &mut flag, &mut later, &mut out);
     out.truncate(k);
+    // Also verify the fused zero-tags path (`tags = &[]`) matches byte-for-byte.
+    let mut out_fused = vec![Span::default(); b.len() + 1];
+    let kf = f(b, &[], &mut starts, &mut flag, &mut later, &mut out_fused);
+    out_fused.truncate(kf);
+    assert_eq!(out_fused, out, "fused != unfused on {s:?}");
     out
 }
 

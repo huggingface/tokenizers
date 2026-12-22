@@ -205,12 +205,15 @@ mod models;
 pub mod regexes;
 mod simd;
 
-pub use models::cl100k::{bitcannon_cl100k, bitcannon_qwen, bitcannon_qwen35};
-pub use models::deepseek::bitcannon_deepseek;
-pub use models::gpt2::bitcannon_byte_level;
-pub use models::kimi::bitcannon_kimi;
-pub use models::o200k::bitcannon_o200k;
-pub use models::tekken::bitcannon_tekken;
+pub use models::cl100k::{
+    bitcannon_cl100k, bitcannon_cl100k_fused, bitcannon_qwen, bitcannon_qwen_fused,
+    bitcannon_qwen35, bitcannon_qwen35_fused,
+};
+pub use models::deepseek::{bitcannon_deepseek, bitcannon_deepseek_fused};
+pub use models::gpt2::{bitcannon_byte_level, bitcannon_byte_level_fused};
+pub use models::kimi::{bitcannon_kimi, bitcannon_kimi_fused};
+pub use models::o200k::{bitcannon_o200k, bitcannon_o200k_fused};
+pub use models::tekken::{bitcannon_tekken, bitcannon_tekken_fused};
 
 /// A token span: byte offsets `[start, end)` into the input. `#[repr(C)]` so the output buffer has a
 /// stable `[start, end]` layout — the pipeline reuses it with zero conversion, and it can be
@@ -334,8 +337,9 @@ pub(crate) struct TagBlk {
     pub aux: u64,
 }
 
-/// LUT-free block builder: full 64-byte blocks go through `simd::safe::build64_tags`, ragged tails
-/// through the portable byte loop. `MASK` selects which tag bits (0..7) to extract.
+/// LUT-free block builder over pre-classified `tags[base..base+len]` (when `FUSED = false`) or
+/// classifying `text[base..base+len]` into a stack `[u8; 64]` on the fly (when `FUSED = true`,
+/// used for non-ASCII blocks and ragged `< 64B` tails).
 #[inline]
 pub(crate) fn build_block_tags<const AUX: u8>(
     text: &[u8],
@@ -349,16 +353,55 @@ pub(crate) fn build_block_tags<const AUX: u8>(
     if len == 64 {
         return crate::simd::safe::build64_tags::<AUX>(text, tags, base, mask, cur_tag, cur_aux);
     }
+    build_block_tags_slice::<AUX>(text, &tags[base..base + len], base, len, mask, cur_tag, cur_aux)
+}
+
+/// Fused non-ASCII / ragged-tail block builder: classifies `text[base..base+len]` into a stack
+/// `[u8; 64]` (zero heap scratch) and immediately extracts the requested bit-planes.
+#[inline]
+pub(crate) fn build_block_tags_fused<const AUX: u8>(
+    text: &[u8],
+    base: usize,
+    len: usize,
+    mask: u8,
+    cur_tag: u8,
+    cur_aux: bool,
+) -> (TagBlk, u8) {
+    let mut local_tags = [0u8; 64];
+    crate::classify::safe::classify_block_into(text, base, len, &mut local_tags);
+    if len == 64 {
+        return crate::simd::safe::build64_tags_arr::<AUX>(
+            text,
+            base,
+            &local_tags,
+            mask,
+            cur_tag,
+            cur_aux,
+        );
+    }
+    build_block_tags_slice::<AUX>(text, &local_tags[..len], base, len, mask, cur_tag, cur_aux)
+}
+
+#[inline]
+fn build_block_tags_slice<const AUX: u8>(
+    text: &[u8],
+    tag_slice: &[u8],
+    base: usize,
+    len: usize,
+    mask: u8,
+    cur_tag: u8,
+    cur_aux: bool,
+) -> (TagBlk, u8) {
     let mut b = TagBlk::default();
     let mut tag = cur_tag;
     let mut aux = cur_aux;
     for i in 0..len {
         let p = base + i;
         let bit = 1u64 << i;
-        if tags[p] == CONT {
+        if tag_slice[i] == CONT {
             b.cont |= bit;
         } else {
-            tag = tags[p];
+            tag = tag_slice[i];
             aux = AUX != AUX_NONE && aux_at::<AUX>(text, p);
         }
         if mask & 0x01 != 0 {

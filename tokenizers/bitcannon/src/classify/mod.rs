@@ -6,7 +6,7 @@ mod atom_tables;
 mod avx;
 #[cfg(target_arch = "aarch64")]
 mod neon;
-mod safe;
+pub(crate) mod safe;
 mod tables;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
@@ -14,6 +14,12 @@ mod wasm;
 pub use safe::classify_safe;
 
 use atom_tables::ATOM_TABLES;
+
+/// Classify a single UTF-8 character starting at `text[i]` (used by fused lazy lookahead).
+#[inline]
+pub(crate) fn classify_char_at(text: &[u8], i: usize) -> u8 {
+    ATOM_TABLES.classify_char(text, i)
+}
 
 /// Orthogonal flag bits in the lossless `0 | HAN | WORD | NUMERIC | lo4` tag encoding.
 pub const FLAG_NUMERIC: u8 = 0x10;

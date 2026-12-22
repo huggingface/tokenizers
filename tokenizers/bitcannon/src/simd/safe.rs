@@ -19,9 +19,9 @@ use crate::{AUX_NONE, AUX_SLASH, Blk, CONT, TagBlk, lead_run};
 ///
 /// Splitting into a 32-byte `&[u8; 32]` helper prevents LLVM's `opt-level=3` FullLoopUnroll from
 /// scalarizing `for i in 0..32` into 64 `ldrb+cmp+csel` ops, and `#[inline(never)]` prevents
-/// caller-side SROA when called from `build64` or `literal::Matches::next`.
+/// caller-side SROA when called from `build64`, fused ASCII fast-paths, or `literal::Matches::next`.
 #[inline(never)]
-fn eq64_arr(chunk: &[u8; 64], b: u8) -> u64 {
+pub(crate) fn eq64_arr(chunk: &[u8; 64], b: u8) -> u64 {
     fn half(g: &[u8; 32], b: u8) -> u32 {
         let mut m = 0u32;
         for i in 0..32 {
@@ -32,6 +32,62 @@ fn eq64_arr(chunk: &[u8; 64], b: u8) -> u64 {
     let lo = half(chunk[0..32].try_into().unwrap(), b) as u64;
     let hi = half(chunk[32..64].try_into().unwrap(), b) as u64;
     lo | (hi << 32)
+}
+
+/// Range predicate `(chunk[i].wrapping_sub(lo) <= span)` packed into a `u64` bitmask.
+/// Kept `#[inline(never)]` so fused ASCII block builders do not trigger LLVM SROA scalarization.
+#[inline(never)]
+pub(crate) fn range64_arr(chunk: &[u8; 64], lo: u8, span: u8) -> u64 {
+    fn half(g: &[u8; 32], lo: u8, span: u8) -> u32 {
+        let mut m = 0u32;
+        for i in 0..32 {
+            m |= u32::from(g[i].wrapping_sub(lo) <= span) << i;
+        }
+        m
+    }
+    let l = half(chunk[0..32].try_into().unwrap(), lo, span) as u64;
+    let h = half(chunk[32..64].try_into().unwrap(), lo, span) as u64;
+    l | (h << 32)
+}
+
+/// ASCII letter predicate `[A-Za-z]` packed into a `u64` bitmask. Kept `#[inline(never)]`.
+#[inline(never)]
+pub(crate) fn ascii_letter64_arr(chunk: &[u8; 64]) -> u64 {
+    fn half(g: &[u8; 32]) -> u32 {
+        let mut m = 0u32;
+        for i in 0..32 {
+            m |= u32::from((g[i] | 0x20).wrapping_sub(b'a') <= 25) << i;
+        }
+        m
+    }
+    let l = half(chunk[0..32].try_into().unwrap()) as u64;
+    let h = half(chunk[32..64].try_into().unwrap()) as u64;
+    l | (h << 32)
+}
+
+/// ASCII newline predicate `b'\n' | b'\r'` packed into a `u64` bitmask. Kept `#[inline(never)]`.
+#[inline(never)]
+pub(crate) fn nl64_arr(chunk: &[u8; 64]) -> u64 {
+    fn half(g: &[u8; 32]) -> u32 {
+        let mut m = 0u32;
+        for i in 0..32 {
+            m |= u32::from((g[i] == b'\n') | (g[i] == b'\r')) << i;
+        }
+        m
+    }
+    let l = half(chunk[0..32].try_into().unwrap()) as u64;
+    let h = half(chunk[32..64].try_into().unwrap()) as u64;
+    l | (h << 32)
+}
+
+/// Check if all 64 bytes are ASCII (`< 0x80`). Non-short-circuiting SIMD reduction.
+#[inline(always)]
+pub(crate) fn is_all_ascii64(chunk: &[u8; 64]) -> bool {
+    let mut non_ascii = false;
+    for &b in chunk {
+        non_ascii |= b >= 0x80;
+    }
+    !non_ascii
 }
 
 /// Compare 64 bytes of `text[base..base + 64]` against `b`, returning one bit per byte.
@@ -176,6 +232,18 @@ pub(crate) fn build64_tags<const AUX: u8>(
     cur_aux: bool,
 ) -> (TagBlk, u8) {
     let tag_chunk: &[u8; 64] = tags[base..base + 64].try_into().unwrap();
+    build64_tags_arr::<AUX>(text, base, tag_chunk, mask, cur_tag, cur_aux)
+}
+
+#[inline]
+pub(crate) fn build64_tags_arr<const AUX: u8>(
+    text: &[u8],
+    base: usize,
+    tag_chunk: &[u8; 64],
+    mask: u8,
+    cur_tag: u8,
+    cur_aux: bool,
+) -> (TagBlk, u8) {
 
     let (cont, p0, p1, p2, p3, p4, p5, p6, last_tag) = if !any64_arr(tag_chunk, CONT) {
         (

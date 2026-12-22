@@ -3,8 +3,10 @@
 //! (`class_runs_into<DROP, ISOLATE, KEEP_A>`) covers all of them. Plus `CharDelimiterSplit`, the
 //! only one that keys on a literal char rather than an atom class.
 
+use crate::classify::safe::classify_ascii_byte;
 use crate::classify::{CONT, mask};
-use crate::{AUX_NONE, Out, Span, TagBlk, blocks, build_block_tags, emit};
+use crate::simd::safe::{ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
+use crate::{AUX_NONE, Out, Span, TagBlk, blocks, build_block_tags, build_block_tags_fused, emit};
 
 /// Which bit-planes of the bit-field tag are needed to evaluate a `u16` class mask.
 const fn plane_mask(m: u16) -> u8 {
@@ -66,17 +68,63 @@ streams!(
     }
 );
 
-/// Decode the class streams directly from bit-field tags (zero LUT); returns the fill seed.
-fn cls<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
+const fn is_standard_mask(m: u16) -> bool {
+    matches!(m, 0 | mask::WORD | mask::NUMERIC | mask::PUNCT | mask::WS)
+}
+
+#[inline(always)]
+fn eval_mask_ascii<const M: u16>(chunk: &[u8; 64]) -> u64 {
+    match M {
+        0 => 0,
+        mask::WS => range64_arr(chunk, 0x09, 4) | eq64_arr(chunk, b' '),
+        mask::NUMERIC => range64_arr(chunk, b'0', 9),
+        mask::WORD => ascii_letter64_arr(chunk) | range64_arr(chunk, b'0', 9) | eq64_arr(chunk, b'_'),
+        mask::PUNCT => {
+            range64_arr(chunk, 0x21, 0x5D)
+                & !(ascii_letter64_arr(chunk) | range64_arr(chunk, b'0', 9))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Decode the class streams directly from bit-field tags (when `!FUSED`) or directly from `text`
+/// (when `FUSED`, using the pure-ASCII 64B range→bitmask fast path).
+fn cls<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16, const FUSED: bool>(
     text: &[u8],
     tags: &[u8],
     base: usize,
     len: usize,
     cur_tag: u8,
 ) -> (Cls, u8) {
+    if FUSED
+        && len == 64
+        && is_standard_mask(DROP)
+        && is_standard_mask(ISOLATE)
+        && is_standard_mask(KEEP_A)
+    {
+        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+        if is_all_ascii64(chunk) {
+            let dropped = eval_mask_ascii::<DROP>(chunk);
+            let isolate = eval_mask_ascii::<ISOLATE>(chunk) & !dropped;
+            let keep_a = eval_mask_ascii::<KEEP_A>(chunk) & !(dropped | isolate);
+            let c = Cls {
+                lead: !0u64,
+                cont: 0,
+                dropped,
+                isolate,
+                keep_a,
+                other: !(dropped | isolate | keep_a),
+            };
+            return (c, classify_ascii_byte(chunk[63]));
+        }
+    }
     let mask = plane_mask(DROP) | plane_mask(ISOLATE) | plane_mask(KEEP_A);
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_tag) = build_block_tags::<{ AUX_NONE }>(text, tags, base, len, mask, cur_tag, false);
+    let (b, last_tag) = if FUSED {
+        build_block_tags_fused::<{ AUX_NONE }>(text, base, len, mask, cur_tag, false)
+    } else {
+        build_block_tags::<{ AUX_NONE }>(text, tags, base, len, mask, cur_tag, false)
+    };
     let dropped = eval_mask::<DROP>(&b, valid);
     let isolate = eval_mask::<ISOLATE>(&b, valid) & !dropped;
     let keep_a = eval_mask::<KEEP_A>(&b, valid) & !(dropped | isolate);
@@ -92,13 +140,39 @@ fn cls<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
 }
 
 /// No-`push` class-family pre-tokenizer core: writes spans into the preallocated `out` slice and
-/// returns the count. ONE shape covers the whole class family via `<DROP, ISOLATE, KEEP_A>`:
-/// `WhitespaceSplit <{WS},0,0>` · `Punctuation <0,{PUNCT},0>` · `Digits <0,0,{NUMERIC}>` ·
-/// `Whitespace <{WS},0,{WORD}>` · `Bert <{WS},{PUNCT},0>`.
-/// Class of a char: `DROP`->dropped, `ISOLATE`->own token, `KEEP_A`->run "A", else->run "B"
-/// (A/B cut apart). `starts` and `fake` are scratch bitmaps (len >= `text.len().div_ceil(64)`).
+/// returns the count. Pass `tags = &[]` (or call [`class_runs_into_fused`]) to skip `classify`.
 #[must_use]
 pub fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    fake: &mut [u64],
+    out: &mut [Span],
+) -> usize {
+    if tags.is_empty() {
+        class_runs_inner::<DROP, ISOLATE, KEEP_A, true>(text, tags, starts, fake, out)
+    } else {
+        class_runs_inner::<DROP, ISOLATE, KEEP_A, false>(text, tags, starts, fake, out)
+    }
+}
+
+/// Fused class-family pre-tokenizer core with zero `tags` buffer.
+#[must_use]
+pub fn class_runs_into_fused<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
+    text: &[u8],
+    starts: &mut [u64],
+    fake: &mut [u64],
+    out: &mut [Span],
+) -> usize {
+    class_runs_inner::<DROP, ISOLATE, KEEP_A, true>(text, &[], starts, fake, out)
+}
+
+fn class_runs_inner<
+    const DROP: u16,
+    const ISOLATE: u16,
+    const KEEP_A: u16,
+    const FUSED: bool,
+>(
     text: &[u8],
     tags: &[u8],
     starts: &mut [u64],
@@ -111,14 +185,17 @@ pub fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
     }
     let nblk = ntext.div_ceil(64);
     assert!(
-        tags.len() >= ntext && starts.len() >= nblk && fake.len() >= nblk && out.len() >= ntext
+        (FUSED || tags.len() >= ntext)
+            && starts.len() >= nblk
+            && fake.len() >= nblk
+            && out.len() >= ntext
     );
     blocks(
         ntext,
         &mut *starts,
         Some(fake),
         CONT,
-        |base, len, seed| cls::<DROP, ISOLATE, KEEP_A>(text, tags, base, len, seed),
+        |base, len, seed| cls::<DROP, ISOLATE, KEEP_A, FUSED>(text, tags, base, len, seed),
         |x, _| {
             let (cur, bk) = (&x.cur, &x.bk);
             Out {

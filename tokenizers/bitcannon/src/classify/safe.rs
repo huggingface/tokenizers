@@ -27,7 +27,7 @@ fn select_u8(cond: bool, then_val: u8, else_val: u8) -> u8 {
 /// Uses only bitwise `&`/`|` on `bool`s and `select_u8` so LLVM lowers the whole 16B/32B loop to
 /// straight-line vector compares + blends with zero branches.
 #[inline(always)]
-fn classify_ascii_byte(b: u8) -> u8 {
+pub(crate) fn classify_ascii_byte(b: u8) -> u8 {
     let mut t = Atom::Punct as u8; // 8 (default)
     t = select_u8((b <= 0x1F) | (b == 0x7F), Atom::Control as u8, t);
     t = select_u8(b.wrapping_sub(0x09) <= 4, Atom::WsOther as u8, t);
@@ -147,15 +147,52 @@ pub fn classify_safe(text: &[u8], tags: &mut [u8]) {
     }
 }
 
+/// Classify `text[base..base+len]` (`len <= 64`) into a stack `[u8; 64]` buffer for fused
+/// block-at-a-time pre-tokenization. Byte-exact with `classify_safe(text, tags)[base..base+len]`.
+#[inline]
+pub(crate) fn classify_block_into(text: &[u8], base: usize, len: usize, out: &mut [u8; 64]) {
+    let n = text.len();
+    let end = base + len;
+    let mut i = base;
+    let mut o = 0usize;
+    while i + 18 <= n && o + 16 <= len {
+        classify_chunk16_into(text, i, (&mut out[o..o + 16]).try_into().unwrap());
+        i += 16;
+        o += 16;
+    }
+    while i < end {
+        let b = text[i];
+        if b & 0xC0 == 0x80 {
+            out[o] = CONT;
+            i += 1;
+            o += 1;
+            continue;
+        }
+        out[o] = ATOM_TABLES.classify_char(text, i);
+        let w = char_len(b);
+        let mut j = 1;
+        while j < w && i + j < end {
+            out[o + j] = CONT;
+            j += 1;
+        }
+        i += j;
+        o += j;
+    }
+}
+
 /// Classify 16 bytes at `text[i..i+16]` when `i + 18 <= text.len()` (so `b1` and `b2` are in-bounds).
 #[inline(always)]
 fn classify_chunk16(text: &[u8], tags: &mut [u8], i: usize) {
+    classify_chunk16_into(text, i, (&mut tags[i..i + 16]).try_into().unwrap());
+}
+
+#[inline(always)]
+fn classify_chunk16_into(text: &[u8], i: usize, dst: &mut [u8; 16]) {
     let b0: &[u8; 16] = text[i..i + 16].try_into().unwrap();
 
     if is_all_ascii(b0) {
-        let out16: &mut [u8; 16] = (&mut tags[i..i + 16]).try_into().unwrap();
         for j in 0..16 {
-            out16[j] = classify_ascii_byte(b0[j]);
+            dst[j] = classify_ascii_byte(b0[j]);
         }
         return;
     }
@@ -287,14 +324,13 @@ fn classify_chunk16(text: &[u8], tags: &mut [u8], i: usize) {
         any_mb |= out[j] == MB;
     }
 
-    let out16: &mut [u8; 16] = (&mut tags[i..i + 16]).try_into().unwrap();
-    *out16 = out;
+    *dst = out;
 
     // Per-chunk MB fixup (4-byte astral, CJK holes).
     if any_mb {
         for j in 0..16 {
-            if tags[i + j] == MB {
-                tags[i + j] = ATOM_TABLES.classify_char(text, i + j);
+            if dst[j] == MB {
+                dst[j] = ATOM_TABLES.classify_char(text, i + j);
             }
         }
     }

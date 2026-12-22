@@ -25,10 +25,12 @@
 //!     o200k glues it onto the letter token before it. So this uses `emit_contr_suffix`, which
 //!     *extends* the open token instead of opening one — the mirror image of `emit_contr`.
 
-use crate::classify::FLAG_HAN;
+use crate::classify::safe::classify_ascii_byte;
+use crate::classify::{FLAG_HAN, char_len, classify_char_at};
+use crate::simd::safe::{eq64_arr, is_all_ascii64, nl64_arr, range64_arr};
 use crate::{
-    AUX_SLASH, Anl, CONT, Digits, Out, Span, blocks, build_block_tags, contr_len, fill_to_last,
-    later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
+    AUX_SLASH, Anl, CONT, Digits, Out, Span, blocks, build_block_tags, build_block_tags_fused,
+    contr_len, fill_to_last, later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
 };
 
 streams!(
@@ -76,17 +78,59 @@ struct Carry {
     n_edge: bool,   // the previous block's last byte was in a digit group (not a Han token)
 }
 
-/// Build one block's streams directly from bit-field tags (zero LUT); returns the fill seed.
-fn cls<const AUX: u8, const HAN: bool>(
+/// Build one block's streams directly from bit-field tags (when `!FUSED`) or directly from `text`
+/// (when `FUSED`, using the pure-ASCII 64B range→bitmask fast path).
+fn cls<const AUX: u8, const CONTR: bool, const HAN: bool, const FUSED: bool>(
     text: &[u8],
     tags: &[u8],
     base: usize,
     len: usize,
     cur_tag: u8,
 ) -> (Cls, u8) {
+    if FUSED && len == 64 {
+        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+        if is_all_ascii64(chunk) {
+            let u = range64_arr(chunk, b'A', 25);
+            let l = range64_arr(chunk, b'a', 25);
+            let n = range64_arr(chunk, b'0', 9);
+            let sp = eq64_arr(chunk, b' ');
+            let nl = nl64_arr(chunk);
+            let ws = range64_arr(chunk, 0x09, 4) | sp;
+            let apo = if CONTR { eq64_arr(chunk, b'\'') } else { 0 };
+            let slash = if AUX == AUX_SLASH {
+                eq64_arr(chunk, b'/')
+            } else {
+                0
+            };
+            let letter = u | l;
+            let cls = Cls {
+                lead: !0u64,
+                cont: 0,
+                u,
+                l,
+                c: 0,
+                mark: 0,
+                n,
+                nl,
+                sp,
+                ws,
+                oth: !(letter | n | ws),
+                apo,
+                letter,
+                slash,
+                han: 0,
+                dual: 0,
+            };
+            return (cls, classify_ascii_byte(chunk[63]));
+        }
+    }
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let mask = if HAN { 0x4F } else { 0x0F };
-    let (b, last_tag) = build_block_tags::<AUX>(text, tags, base, len, mask, cur_tag, false);
+    let (b, last_tag) = if FUSED {
+        build_block_tags_fused::<AUX>(text, base, len, mask, cur_tag, false)
+    } else {
+        build_block_tags::<AUX>(text, tags, base, len, mask, cur_tag, false)
+    };
     let (p0, p1, p2, p3) = (b.p0, b.p1, b.p2, b.p3);
     let lm = !p3 & !p2 & valid;
     let u = lm & !p1 & !p0;
@@ -130,7 +174,33 @@ fn cls<const AUX: u8, const HAN: bool>(
 
 /// Forward scan from `start` when a candidate `lt_cut` sits in the trailing letter run of a block.
 /// Returns `true` if `l`, `c`, or `mark` appears before the letter run ends (suppressing the cut).
-fn has_later_l_or_cm<const HAN: bool>(tags: &[u8], start: usize) -> bool {
+fn has_later_l_or_cm<const HAN: bool, const FUSED: bool>(
+    text: &[u8],
+    tags: &[u8],
+    start: usize,
+) -> bool {
+    if FUSED {
+        let n = text.len();
+        let mut i = start;
+        while i < n {
+            let b = text[i];
+            if b & 0xC0 == 0x80 {
+                i += 1;
+                continue;
+            }
+            let t = classify_char_at(text, i);
+            let lo = t & 0x0F;
+            if lo == 0 {
+                i += char_len(b);
+                continue; // U: keep scanning
+            }
+            if lo <= 3 && (!HAN || (t & FLAG_HAN) == 0) {
+                return true; // L, C, or Mark (non-Han when HAN): suppresses cut
+            }
+            return false;
+        }
+        return false;
+    }
     for &t in &tags[start..] {
         if t == CONT {
             continue;
@@ -147,8 +217,7 @@ fn has_later_l_or_cm<const HAN: bool>(tags: &[u8], start: usize) -> bool {
     false
 }
 
-/// Run the family grammar. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`); `_flag` and
-/// `_later` are kept unused so the public signature stays compatible with existing callers.
+/// Run the family grammar. Pass `tags = &[]` (or call `run_fused`) to skip the separate `classify`.
 #[must_use]
 pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
     text: &[u8],
@@ -158,12 +227,40 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
     _later: &mut [u64],
     out: &mut [Span],
 ) -> usize {
+    if tags.is_empty() {
+        run_inner::<AUX, CONTR, DIGITS, HAN, true>(text, tags, starts, out)
+    } else {
+        run_inner::<AUX, CONTR, DIGITS, HAN, false>(text, tags, starts, out)
+    }
+}
+
+#[must_use]
+pub(crate) fn run_fused<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
+    text: &[u8],
+    starts: &mut [u64],
+    out: &mut [Span],
+) -> usize {
+    run_inner::<AUX, CONTR, DIGITS, HAN, true>(text, &[], starts, out)
+}
+
+fn run_inner<
+    const AUX: u8,
+    const CONTR: bool,
+    const DIGITS: usize,
+    const HAN: bool,
+    const FUSED: bool,
+>(
+    text: &[u8],
+    tags: &[u8],
+    starts: &mut [u64],
+    out: &mut [Span],
+) -> usize {
     let ntext = text.len();
     if ntext == 0 {
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!(tags.len() >= ntext && starts.len() >= nblk && out.len() >= ntext);
+    assert!((FUSED || tags.len() >= ntext) && starts.len() >= nblk && out.len() >= ntext);
     let mut cy = Carry::default();
 
     blocks(
@@ -171,7 +268,7 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         &mut *starts,
         None,
         CONT,
-        |base, len, seed| cls::<AUX, HAN>(text, tags, base, len, seed),
+        |base, len, seed| cls::<AUX, CONTR, HAN, FUSED>(text, tags, base, len, seed),
         |x, starts| {
             let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
             let (valid, len, lead) = (x.valid, x.len, x.cur.lead);
@@ -369,7 +466,9 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
                     let mut cut = cand & !ca & !la;
                     if cut != 0 && !x.last_blk {
                         let t_let = trail_run(cur.letter, valid, len);
-                        if cut & t_let != 0 && has_later_l_or_cm::<HAN>(tags, x.base + len) {
+                        if cut & t_let != 0
+                            && has_later_l_or_cm::<HAN, FUSED>(text, tags, x.base + len)
+                        {
                             cut &= !t_let;
                         }
                     }

@@ -20,3 +20,9 @@ pub fn bitcannon_kimi(
 ) -> usize {
     super::family_o200k::run::<{ AUX_NONE }, true, 3, true>(text, tags, starts, flag, later, out)
 }
+
+/// Fused kimi-k2 pre-tokenization with zero `tags` buffer.
+#[must_use]
+pub fn bitcannon_kimi_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    super::family_o200k::run_fused::<{ AUX_NONE }, true, 3, true>(text, starts, out)
+}

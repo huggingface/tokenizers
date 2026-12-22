@@ -54,6 +54,14 @@ fn check<const D: u16, const I: u16, const K: u16>(name: &str, text: &[u8]) {
         "{name} D={D:#06x} I={I:#06x} K={K:#06x} len={}",
         text.len()
     );
+    let kf =
+        bitcannon::classes::class_runs_into_fused::<D, I, K>(text, &mut st, &mut fk, &mut got);
+    assert_eq!(
+        &got[..kf],
+        &want[..],
+        "{name} (fused) D={D:#06x} I={I:#06x} K={K:#06x} len={}",
+        text.len()
+    );
 }
 
 /// Every live instantiation across `tk-encode`'s pre-tokenizers.
