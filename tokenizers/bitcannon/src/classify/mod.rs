@@ -149,7 +149,6 @@ pub mod mask {
 }
 
 pub const CONT: u8 = Atom::Cont as u8;
-pub(crate) const MB: u8 = Atom::MultiByte as u8;
 
 /// Classify `text` into `tags` (`tags.len() >= text.len()`).
 ///

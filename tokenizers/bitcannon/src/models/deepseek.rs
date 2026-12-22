@@ -2,23 +2,30 @@
 //! the big regex, all `Isolated`, as one bitstream program. Byte-exact with
 //! `bitcannon::bitcannon_deepseek`.
 
+use crate::classify::safe::classify_ascii_byte;
+use crate::simd::safe::{
+    any_ascii_gap64, ascii_gap64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr,
+    range64_arr,
+};
 use crate::{
     AUX_CJK, Anl, Block, CONT, Digits, Out, Span, blocks, build_block_tags, emit, later_in_run,
     scanthru, shl1, shr1, to_lead,
 };
 
-/// Compact raw bit-planes for one 64-byte block (6 `u64`s instead of 15 derived streams).
+/// Compact per-block class streams for DeepSeek (8 `u64`s; `ps = valid & !(lm_raw|n_raw|ws|gap|cjk)`).
 #[derive(Clone, Copy, Default)]
-struct Planes {
+struct DsBlk {
     cont: u64,
-    p0: u64,
-    p1: u64,
-    p2: u64,
-    p3: u64,
+    lm_raw: u64,
+    n_raw: u64,
+    nl: u64,
+    sp: u64,
+    ws: u64,
+    gap: u64,
     cjk: u64,
 }
 
-impl Block for Planes {
+impl Block for DsBlk {
     #[inline(always)]
     fn cont(&self) -> u64 {
         self.cont
@@ -47,26 +54,67 @@ struct Carry {
     anl: Anl,
 }
 
-/// Extract one block's raw bit-planes directly from bit-field tags (or fused from `text`).
+/// Extract one block's streams directly from `text` on pure-ASCII fused blocks, or from bit-field tags.
 #[inline]
-fn planes<const FUSED: bool>(
+fn build_ds<const FUSED: bool>(
     text: &[u8],
     tags: &[u8],
     base: usize,
     len: usize,
     cur_tag: u8,
     cjk_in: bool,
-) -> (Planes, u8, bool) {
+) -> (DsBlk, u8, bool) {
+    if FUSED && len == 64 {
+        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+        if is_all_ascii64(chunk) {
+            let lm_raw = ascii_letter64_arr(chunk);
+            let n_raw = range64_arr(chunk, b'0', 9);
+            let sp = eq64_arr(chunk, b' ');
+            let ws_ctrl = range64_arr(chunk, 0x09, 4);
+            let ws = sp | ws_ctrl;
+            let nl = if ws_ctrl != 0 { nl64_arr(chunk) } else { 0 };
+            let gap = if any_ascii_gap64(chunk) {
+                ascii_gap64_arr(chunk)
+            } else {
+                0
+            };
+            return (
+                DsBlk {
+                    cont: 0,
+                    lm_raw,
+                    n_raw,
+                    nl,
+                    sp,
+                    ws,
+                    gap,
+                    cjk: 0,
+                },
+                classify_ascii_byte(chunk[63]),
+                false,
+            );
+        }
+    }
+    let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (b, last_tag) =
         build_block_tags::<{ AUX_CJK }, FUSED>(text, tags, base, len, 0x0F, cur_tag, cjk_in);
-    let cjk = b.aux;
+    let (p0, p1, p2, p3, cjk) = (b.p0, b.p1, b.p2, b.p3, b.aux);
+    let lm_raw = !p3 & !p2 & valid;
+    let w = !p3 & p2;
+    let n_raw = w & !p1 & !p0;
+    let nl = w & !p1 & p0;
+    let sp = w & p1 & !p0;
+    let ws = w & (p1 | p0);
+    let ps_raw = p3 & !(p1 & p0);
+    let gap = valid & !(n_raw | lm_raw | ps_raw | ws | cjk);
     (
-        Planes {
+        DsBlk {
             cont: b.cont,
-            p0: b.p0,
-            p1: b.p1,
-            p2: b.p2,
-            p3: b.p3,
+            lm_raw,
+            n_raw,
+            nl,
+            sp,
+            ws,
+            gap,
             cjk,
         },
         last_tag,
@@ -112,37 +160,34 @@ fn deepseek_inner<const FUSED: bool>(
         &mut *starts,
         (CONT, false),
         |base, len, (code, cjk_in)| {
-            let (c, last, last_cjk) = planes::<FUSED>(text, tags, base, len, code, cjk_in);
+            let (c, last, last_cjk) = build_ds::<FUSED>(text, tags, base, len, code, cjk_in);
             (c, (last, last_cjk))
         },
         |x, starts| {
             let (valid, len, lead) = (x.valid, x.len, x.lead);
-            let (p0, p1, p2, p3, cont, cjk) = (
-                x.cur.p0, x.cur.p1, x.cur.p2, x.cur.p3, x.cur.cont, x.cur.cjk,
+            let (cont, lm_raw, n_raw, nl, sp, ws, gap, cjk) = (
+                x.cur.cont,
+                x.cur.lm_raw,
+                x.cur.n_raw,
+                x.cur.nl,
+                x.cur.sp,
+                x.cur.ws,
+                x.cur.gap,
+                x.cur.cjk,
             );
-            let lm_raw = !p3 & !p2 & valid;
-            let w = !p3 & p2;
-            let n_raw = w & !p1 & !p0;
-            let nl = w & !p1 & p0;
-            let sp = w & p1 & !p0;
-            let ws = w & (p1 | p0);
-            let ps_raw = p3 & !(p1 & p0);
             let cjk_l = cjk & lm_raw;
             let cjk_p = cjk & !lm_raw;
             let num = n_raw & !cjk;
             let lm = lm_raw & !cjk;
-            let ps = ps_raw & !cjk;
-            let gap = valid & !(n_raw | lm_raw | ps_raw | ws | cjk);
+            let ps = valid & !(n_raw | lm_raw | ws | gap | cjk);
             // `[^\r\n\p{L}\p{P}\p{S}]?` — the letter alternative's optional one-char prefix.
             let prefix = (ws & !nl) | gap;
 
-            let nx_valid = u64::from(!x.last_blk);
-            let nx_w = (!x.nx.p3 & x.nx.p2) & 1;
-            let nx_n_raw = (nx_w & !x.nx.p1 & !x.nx.p0) != 0;
-            let nx_ws = (nx_w & (x.nx.p1 | x.nx.p0)) != 0;
+            let nx_n_raw = (x.nx.n_raw & 1) != 0;
+            let nx_ws = (x.nx.ws & 1) != 0;
             let nx_cjk = (x.nx.cjk & 1) != 0;
             let nx_num = nx_n_raw && !nx_cjk;
-            let nx_lm = ((!x.nx.p3 & !x.nx.p2 & nx_valid) & !x.nx.cjk & 1) != 0;
+            let nx_lm = ((x.nx.lm_raw & !x.nx.cjk) & 1) != 0;
 
             let pv = cy.pv;
             let pv_ws = pv & PV_WS != 0;

@@ -14,7 +14,6 @@ use crate::pre_tokenizers::{
 };
 use crate::tokenizer::{Result, SplitDelimiterBehavior};
 use bitcannon::Span;
-use bitcannon::classify::classify;
 
 /// Range-based pre-tokenization: yields spans into the input rather than owned
 /// substrings, so the pipeline can pre-tokenize without allocating.
@@ -86,16 +85,12 @@ impl<'a> PreTokens<'a> {
 /// The working buffers a [`PreTokenize`] impl needs to split a text into pre-tokens.
 #[derive(Default)]
 pub struct PreTokenizerScratch {
-    /// One [`bitcannon`] atom tag per input byte, what [`bitcannon::classify::classify`] writes
-    /// and the grammars read.
-    tags: Vec<u8>,
     /// An intermediate buffer in which the FSM writes the Span before they get appended to the output
     spans: Vec<Span>,
-    /// The `u64` bitmaps a bitstream grammar works in: the token starts, the flags its operators
-    /// key on, and the scratch the multi-pass folds carry between blocks. One bit per input byte.
+    /// The `u64` bitmaps a bitstream grammar works in: the token starts and the flags its operators
+    /// key on. One bit per input byte.
     starts: Vec<u64>,
     flags: Vec<u64>,
-    later: Vec<u64>,
     /// The two buffers a [`Sequence`] reads and writes as each of its children subdivides
     /// the spans the child before it produced. Handed out by [`Self::take_pair`] rather than
     /// borrowed, so the sequence can pass the rest of the scratch to its children while it holds
@@ -121,9 +116,8 @@ impl PreTokenizerScratch {
         out.extend_from_slice(&spans[..k]);
     }
 
-    /// Tag every byte of `bytes` with its [`bitcannon`] atom class, run `split` over the tags, and
-    /// append the spans to `out`. `split` works off bitstreams, so it also gets three `u64` bitmaps:
-    /// token starts, the flags its operators key on, and the fold scratch.
+    /// Run a fused [`bitcannon`] bitstream splitter over `bytes` (zero `tags` buffer) and append
+    /// the spans to `out`.
     pub(crate) fn split_on_bits(
         &mut self,
         bytes: &[u8],
@@ -134,23 +128,12 @@ impl PreTokenizerScratch {
         if n == 0 {
             return;
         }
-        let Self {
-            tags,
-            starts,
-            flags,
-            later,
-            ..
-        } = self;
-        if tags.len() < n {
-            tags.resize(n, 0);
-        }
+        let Self { starts, flags, .. } = self;
         let words = n.div_ceil(64) + 1;
         if starts.len() < words {
             starts.resize(words, 0);
             flags.resize(words, 0);
-            later.resize(2 * words, 0);
         }
-        classify(bytes, &mut tags[..n]);
         let base = out.len();
         out.reserve(n + 1);
         // SAFETY: `reserve` covers the splitter's worst case of one
@@ -158,10 +141,10 @@ impl PreTokenizerScratch {
         let k = unsafe {
             split(
                 bytes,
-                &tags[..n],
+                &[],
                 &mut starts[..words],
                 &mut flags[..words],
-                &mut later[..2 * words],
+                &mut [],
                 std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), n + 1),
             )
         };

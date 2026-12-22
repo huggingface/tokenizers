@@ -3,8 +3,33 @@
 //! (`class_runs_into<DROP, ISOLATE, KEEP_A>`) covers all of them. Plus `CharDelimiterSplit`, the
 //! only one that keys on a literal char rather than an atom class.
 
+use crate::classify::safe::classify_ascii_byte;
 use crate::classify::{CONT, mask};
+use crate::simd::safe::{ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
 use crate::{AUX_NONE, Span, TagBlk, build_block_tags, emit, shl1};
+
+const fn is_standard_mask(m: u16) -> bool {
+    matches!(m, 0 | mask::WORD | mask::NUMERIC | mask::PUNCT | mask::WS)
+}
+
+/// Evaluate a standard `const` class mask directly from a pure-ASCII 64-byte chunk (1–3 packs,
+/// zero `classify_ascii_byte`, zero `local_tags`, zero `plane64`).
+#[inline(always)]
+fn eval_mask_ascii<const M: u16>(chunk: &[u8; 64]) -> u64 {
+    match M {
+        0 => 0,
+        mask::WS => eq64_arr(chunk, b' ') | range64_arr(chunk, 0x09, 4),
+        mask::NUMERIC => range64_arr(chunk, b'0', 9),
+        mask::WORD => {
+            ascii_letter64_arr(chunk) | range64_arr(chunk, b'0', 9) | eq64_arr(chunk, b'_')
+        }
+        mask::PUNCT => {
+            range64_arr(chunk, 0x21, 0x5D)
+                & !(ascii_letter64_arr(chunk) | range64_arr(chunk, b'0', 9))
+        }
+        _ => unreachable!(),
+    }
+}
 
 /// Which bit-planes of the bit-field tag are needed to evaluate a `u16` class mask.
 const fn plane_mask(m: u16) -> u8 {
@@ -105,6 +130,8 @@ fn class_runs_inner<
             && fake.len() >= nblk
             && out.len() >= ntext
     );
+    let direct_ascii =
+        FUSED && is_standard_mask(DROP) && is_standard_mask(ISOLATE) && is_standard_mask(KEEP_A);
     let mask = plane_mask(DROP) | plane_mask(ISOLATE) | plane_mask(KEEP_A);
     let mut seed = CONT;
     let (mut pv_keep_a, mut pv_other, mut pv_dropped) = (false, false, false);
@@ -112,13 +139,33 @@ fn class_runs_inner<
         let base = bi * 64;
         let len = (ntext - base).min(64);
         let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-        let (b, last_tag) =
-            build_block_tags::<{ AUX_NONE }, FUSED>(text, tags, base, len, mask, seed, false);
-        seed = last_tag;
-        let lead = valid & !b.cont;
-        let dropped = eval_mask::<DROP>(&b, valid);
-        let isolate = eval_mask::<ISOLATE>(&b, valid) & !dropped;
-        let keep_a = eval_mask::<KEEP_A>(&b, valid) & !(dropped | isolate);
+        let (lead, dropped, isolate, keep_a) = if direct_ascii && len == 64 {
+            let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+            if is_all_ascii64(chunk) {
+                seed = classify_ascii_byte(chunk[63]);
+                let dropped = eval_mask_ascii::<DROP>(chunk);
+                let isolate = eval_mask_ascii::<ISOLATE>(chunk) & !dropped;
+                let keep_a = eval_mask_ascii::<KEEP_A>(chunk) & !(dropped | isolate);
+                (!0u64, dropped, isolate, keep_a)
+            } else {
+                let (b, last_tag) = build_block_tags::<{ AUX_NONE }, FUSED>(
+                    text, tags, base, len, mask, seed, false,
+                );
+                seed = last_tag;
+                let dropped = eval_mask::<DROP>(&b, valid);
+                let isolate = eval_mask::<ISOLATE>(&b, valid) & !dropped;
+                let keep_a = eval_mask::<KEEP_A>(&b, valid) & !(dropped | isolate);
+                (valid & !b.cont, dropped, isolate, keep_a)
+            }
+        } else {
+            let (b, last_tag) =
+                build_block_tags::<{ AUX_NONE }, FUSED>(text, tags, base, len, mask, seed, false);
+            seed = last_tag;
+            let dropped = eval_mask::<DROP>(&b, valid);
+            let isolate = eval_mask::<ISOLATE>(&b, valid) & !dropped;
+            let keep_a = eval_mask::<KEEP_A>(&b, valid) & !(dropped | isolate);
+            (valid & !b.cont, dropped, isolate, keep_a)
+        };
         let other = valid & !(dropped | isolate | keep_a);
         // a token opens at each run start — and at every ISOLATE char, since there one char is one
         // token. A dropped run opens one too, so whatever preceded it closes there; `fake` marks it

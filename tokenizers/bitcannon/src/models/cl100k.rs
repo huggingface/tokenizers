@@ -8,11 +8,87 @@
 //! GPT-2 shares the base atom table and class decoder in [`super::family_gpt`].
 
 use super::family_gpt::{contractions, planes};
-
-use crate::{
-    Anl, CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, shl1, shr1,
-    to_lead,
+use crate::classify::safe::classify_ascii_byte;
+use crate::simd::safe::{
+    any64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr,
 };
+use crate::{
+    Anl, Block, CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, shl1,
+    shr1, to_lead,
+};
+
+#[derive(Clone, Copy, Default)]
+struct Cl100kBlk {
+    cont: u64,
+    l: u64,
+    n: u64,
+    nl: u64,
+    sp: u64,
+    ws: u64,
+    apo: u64,
+}
+
+impl Block for Cl100kBlk {
+    #[inline(always)]
+    fn cont(&self) -> u64 {
+        self.cont
+    }
+}
+
+#[inline]
+fn build_cl100k<const INCLUDE_MARK: bool, const FUSED: bool>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    cur_tag: u8,
+) -> (Cl100kBlk, u8) {
+    if FUSED && len == 64 {
+        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+        if is_all_ascii64(chunk) {
+            let l = ascii_letter64_arr(chunk);
+            let n = range64_arr(chunk, b'0', 9);
+            let sp = eq64_arr(chunk, b' ');
+            let ws_ctrl = range64_arr(chunk, 0x09, 4);
+            let ws = sp | ws_ctrl;
+            let nl = if ws_ctrl != 0 { nl64_arr(chunk) } else { 0 };
+            let apo = if any64_arr(chunk, b'\'') {
+                eq64_arr(chunk, b'\'')
+            } else {
+                0
+            };
+            return (
+                Cl100kBlk {
+                    cont: 0,
+                    l,
+                    n,
+                    nl,
+                    sp,
+                    ws,
+                    apo,
+                },
+                classify_ascii_byte(chunk[63]),
+            );
+        }
+    }
+    let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+    let (p, last_tag) = planes::<FUSED>(text, tags, base, len, cur_tag);
+    let lm = !p.p3 & !p.p2 & valid;
+    let mark = lm & p.p1 & p.p0;
+    let w = !p.p3 & p.p2;
+    (
+        Cl100kBlk {
+            cont: p.cont,
+            l: if INCLUDE_MARK { lm } else { lm & !mark },
+            n: w & !p.p1 & !p.p0,
+            nl: w & !p.p1 & p.p0,
+            sp: w & p.p1 & !p.p0,
+            ws: w & (p.p1 | p.p0),
+            apo: p.p3 & !p.p2 & !p.p1 & !p.p0,
+        },
+        last_tag,
+    )
+}
 
 /// cl100k_base / Llama-3 / GLM-4.6 — rule 3 is `\p{N}{1,3}`.
 /// Pass `tags = &[]` (or call [`bitcannon_cl100k_fused`]) to skip the separate `classify` pass.
@@ -100,24 +176,16 @@ fn cl100k<const INCLUDE_MARK: bool, const FUSED: bool>(
         ntext,
         &mut *starts,
         CONT,
-        |base, len, seed| planes::<FUSED>(text, tags, base, len, seed),
+        |base, len, seed| build_cl100k::<INCLUDE_MARK, FUSED>(text, tags, base, len, seed),
         |x, starts| {
             let (valid, len, lead) = (x.valid, x.len, x.lead);
-            let (p0, p1, p2, p3, cont) = (x.cur.p0, x.cur.p1, x.cur.p2, x.cur.p3, x.cur.cont);
-            let lm = !p3 & !p2 & valid;
-            let mark = lm & p1 & p0;
-            let l = if INCLUDE_MARK { lm } else { lm & !mark };
-            let other = if INCLUDE_MARK { p3 } else { p3 | mark };
-            let w = !p3 & p2;
-            let n = w & !p1 & !p0;
-            let nl = w & !p1 & p0;
-            let sp = w & p1 & !p0;
-            let ws = w & (p1 | p0);
-            let apo = p3 & !p2 & !p1 & !p0;
+            let (l, n, nl, sp, ws, apo, cont) = (
+                x.cur.l, x.cur.n, x.cur.nl, x.cur.sp, x.cur.ws, x.cur.apo, x.cur.cont,
+            );
+            let other = valid & !(l | n | ws);
 
-            let nx_w = (!x.nx.p3 & x.nx.p2) & 1;
-            let nx_n = (nx_w & !x.nx.p1 & !x.nx.p0) != 0;
-            let nx_ws = (nx_w & (x.nx.p1 | x.nx.p0)) != 0;
+            let nx_n = (x.nx.n & 1) != 0;
+            let nx_ws = (x.nx.ws & 1) != 0;
 
             let bk_other = shl1(other, pv_other);
             let bk_ws = shl1(ws, pv_ws);
@@ -188,8 +256,10 @@ fn cl100k<const INCLUDE_MARK: bool, const FUSED: bool>(
                 st |= 1;
             }
             // the contraction alternative: `'s` is its own token, so the char after it opens one
-            let (opens, inner) = contractions(text, st, apo, x.base, ntext, true, &mut carry);
-            st = (st & !inner) | opens;
+            if (st & apo) != 0 || carry.0 != 0 || carry.1 != 0 {
+                let (opens, inner) = contractions(text, st, apo, x.base, ntext, true, &mut carry);
+                st = (st & !inner) | opens;
+            }
             Out {
                 st,
                 patch: steal_patch,

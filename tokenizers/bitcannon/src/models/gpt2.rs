@@ -8,7 +8,77 @@
 //! The atom table and the class decode are shared with cl100k in [`super::family_gpt`].
 
 use super::family_gpt::{contractions, planes};
-use crate::{CONT, Out, Span, blocks, emit, shl1, shr1, to_lead};
+use crate::classify::safe::classify_ascii_byte;
+use crate::simd::safe::{any64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
+use crate::{Block, CONT, Out, Span, blocks, emit, shl1, shr1, to_lead};
+
+#[derive(Clone, Copy, Default)]
+struct GptBlk {
+    cont: u64,
+    l: u64,
+    n: u64,
+    sp: u64,
+    ws: u64,
+    apo: u64,
+}
+
+impl Block for GptBlk {
+    #[inline(always)]
+    fn cont(&self) -> u64 {
+        self.cont
+    }
+}
+
+#[inline]
+fn build_gpt<const FUSED: bool>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    cur_tag: u8,
+) -> (GptBlk, u8) {
+    if FUSED && len == 64 {
+        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+        if is_all_ascii64(chunk) {
+            let l = ascii_letter64_arr(chunk);
+            let n = range64_arr(chunk, b'0', 9);
+            let sp = eq64_arr(chunk, b' ');
+            let ws = sp | range64_arr(chunk, 0x09, 4);
+            let apo = if any64_arr(chunk, b'\'') {
+                eq64_arr(chunk, b'\'')
+            } else {
+                0
+            };
+            return (
+                GptBlk {
+                    cont: 0,
+                    l,
+                    n,
+                    sp,
+                    ws,
+                    apo,
+                },
+                classify_ascii_byte(chunk[63]),
+            );
+        }
+    }
+    let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+    let (p, last_tag) = planes::<FUSED>(text, tags, base, len, cur_tag);
+    let lm = !p.p3 & !p.p2 & valid;
+    let mark = lm & p.p1 & p.p0;
+    let w = !p.p3 & p.p2;
+    (
+        GptBlk {
+            cont: p.cont,
+            l: lm & !mark,
+            n: w & !p.p1 & !p.p0,
+            sp: w & p.p1 & !p.p0,
+            ws: w & (p.p1 | p.p0),
+            apo: p.p3 & !p.p2 & !p.p1 & !p.p0,
+        },
+        last_tag,
+    )
+}
 
 /// GPT-2 / byte-level pre-tokenization. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`).
 /// Pass `tags = &[]` (or call [`bitcannon_byte_level_fused`]) to skip the separate `classify` pass.
@@ -52,30 +122,17 @@ fn byte_level_inner<const FUSED: bool>(
         ntext,
         &mut *starts,
         CONT,
-        |base, len, seed| planes::<FUSED>(text, tags, base, len, seed),
+        |base, len, seed| build_gpt::<FUSED>(text, tags, base, len, seed),
         |x, _| {
-            let (p0, p1, p2, p3, cont) = (x.cur.p0, x.cur.p1, x.cur.p2, x.cur.p3, x.cur.cont);
-            let lm = !p3 & !p2 & x.valid;
-            let mark = lm & p1 & p0;
-            let l = lm & !mark;
-            let other = p3 | mark;
-            let w = !p3 & p2;
-            let n = w & !p1 & !p0;
-            let sp = w & p1 & !p0;
-            let ws = w & (p1 | p0);
-            let apo = p3 & !p2 & !p1 & !p0;
+            let (l, n, sp, ws, apo, cont) = (
+                x.cur.l, x.cur.n, x.cur.sp, x.cur.ws, x.cur.apo, x.cur.cont,
+            );
+            let other = x.valid & !(l | n | ws);
 
-            let nx_ws = ((!x.nx.p3 & x.nx.p2 & (x.nx.p1 | x.nx.p0)) & 1) != 0;
+            let nx_ws = (x.nx.ws & 1) != 0;
             let bk_sp = shl1(sp, pv_sp);
-            // `\s+(?!\S)` hands the run's LAST whitespace char to whatever follows: as a ` ?`
-            // prefix if it is a space, else as a token of its own. Either way it opens a token —
-            // unless the run ends the input, where plain `\s+` takes the lot. GPT-2 has no
-            // `[\r\n]` rule, so unlike cl100k a newline is ordinary whitespace here and can be
-            // the stolen char.
             let (steal, patch) =
                 to_lead(ws & x.lb & !x.eof & !shr1(ws, nx_ws), cont, x.pv_cont);
-            // every alternative but the contraction is ` ?X+` over a class run, so a token opens
-            // at each run start — pushed back one char when a literal space sits in front of it.
             let mut st = ((l & !shl1(l, pv_l) & !bk_sp)
                 | (n & !shl1(n, pv_n) & !bk_sp)
                 | (other & !shl1(other, pv_other) & !bk_sp)
@@ -85,9 +142,10 @@ fn byte_level_inner<const FUSED: bool>(
             if x.bi == 0 {
                 st |= 1;
             }
-            // the contraction alternative: `'s` is its own token, so the char after it opens one
-            let (opens, inner) = contractions(text, st, apo, x.base, ntext, false, &mut carry);
-            st = (st & !inner) | opens;
+            if (st & apo) != 0 || carry.0 != 0 || carry.1 != 0 {
+                let (opens, inner) = contractions(text, st, apo, x.base, ntext, false, &mut carry);
+                st = (st & !inner) | opens;
+            }
 
             pv_l = l >> 63 != 0;
             pv_n = n >> 63 != 0;

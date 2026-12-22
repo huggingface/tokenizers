@@ -25,6 +25,82 @@ pub(crate) fn eq64_arr(chunk: &[u8; 64], b: u8) -> u64 {
     lo | (hi << 32)
 }
 
+/// Range-compare 64 bytes (`b.wrapping_sub(lo) <= span`), returning one bit per byte.
+#[inline(never)]
+pub(crate) fn range64_arr(chunk: &[u8; 64], lo: u8, span: u8) -> u64 {
+    #[inline(always)]
+    fn half(g: &[u8; 32], lo: u8, span: u8) -> u32 {
+        let mut m = 0u32;
+        for i in 0..32 {
+            m |= u32::from(g[i].wrapping_sub(lo) <= span) << i;
+        }
+        m
+    }
+    let lo_m = half(chunk[0..32].try_into().unwrap(), lo, span) as u64;
+    let hi_m = half(chunk[32..64].try_into().unwrap(), lo, span) as u64;
+    lo_m | (hi_m << 32)
+}
+
+/// ASCII letter predicate (`(b | 0x20).wrapping_sub(b'a') <= 25`), returning one bit per byte.
+#[inline(never)]
+pub(crate) fn ascii_letter64_arr(chunk: &[u8; 64]) -> u64 {
+    #[inline(always)]
+    fn half(g: &[u8; 32]) -> u32 {
+        let mut m = 0u32;
+        for i in 0..32 {
+            m |= u32::from((g[i] | 0x20).wrapping_sub(b'a') <= 25) << i;
+        }
+        m
+    }
+    let lo_m = half(chunk[0..32].try_into().unwrap()) as u64;
+    let hi_m = half(chunk[32..64].try_into().unwrap()) as u64;
+    lo_m | (hi_m << 32)
+}
+
+/// Newline predicate (`b == b'\n' || b == b'\r'`), returning one bit per byte.
+#[inline(never)]
+pub(crate) fn nl64_arr(chunk: &[u8; 64]) -> u64 {
+    #[inline(always)]
+    fn half(g: &[u8; 32]) -> u32 {
+        let mut m = 0u32;
+        for i in 0..32 {
+            m |= u32::from((g[i] == b'\n') | (g[i] == b'\r')) << i;
+        }
+        m
+    }
+    let lo_m = half(chunk[0..32].try_into().unwrap()) as u64;
+    let hi_m = half(chunk[32..64].try_into().unwrap()) as u64;
+    lo_m | (hi_m << 32)
+}
+
+/// Test whether any byte in a pure-ASCII 64-byte block is a non-whitespace control char
+/// (`0x00..=0x08`, `0x0E..=0x1F`, or `0x7F` — DeepSeek's `gap` class on ASCII).
+#[inline(always)]
+pub(crate) fn any_ascii_gap64(chunk: &[u8; 64]) -> bool {
+    let mut found = false;
+    for &b in chunk {
+        found |= (b.wrapping_sub(0x20) >= 0x5F) & !(b.wrapping_sub(0x09) <= 4);
+    }
+    found
+}
+
+/// Non-whitespace ASCII control predicate (`0x00..=0x08`, `0x0E..=0x1F`, `0x7F`).
+#[inline(never)]
+pub(crate) fn ascii_gap64_arr(chunk: &[u8; 64]) -> u64 {
+    #[inline(always)]
+    fn half(g: &[u8; 32]) -> u32 {
+        let mut m = 0u32;
+        for i in 0..32 {
+            let b = g[i];
+            m |= u32::from((b.wrapping_sub(0x20) >= 0x5F) & !(b.wrapping_sub(0x09) <= 4)) << i;
+        }
+        m
+    }
+    let lo_m = half(chunk[0..32].try_into().unwrap()) as u64;
+    let hi_m = half(chunk[32..64].try_into().unwrap()) as u64;
+    lo_m | (hi_m << 32)
+}
+
 /// Compare 64 bytes of `text[base..base + 64]` against `b`, returning one bit per byte.
 #[inline]
 pub fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
@@ -34,7 +110,7 @@ pub fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
 
 /// Test whether any byte in a 64-byte array equals `b` (non-short-circuiting SIMD reduction).
 #[inline(always)]
-fn any64_arr(chunk: &[u8; 64], b: u8) -> bool {
+pub(crate) fn any64_arr(chunk: &[u8; 64], b: u8) -> bool {
     let mut found = 0u8;
     for &x in chunk {
         found |= u8::from(x == b);
@@ -142,20 +218,74 @@ fn build_aux64<const AUX: u8>(text: &[u8], base: usize, cont: u64, cur_aux: bool
     aux
 }
 
+/// Extract the low 4 bit-planes (`p0..p3`) in a single pass over 64 bytes using `u64` SWAR
+/// multiply-pack on `aarch64` (eliminates 16× NEON→GPR `umov.h` crossings, +20% on Apple M3).
+/// On other targets (`x86_64` SSE2/AVX2/AVX-512), `plane64` emits native `pmovmskb`/`vpmovmskb`.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn planes4_lo(cd: &[u8; 64]) -> (u64, u64, u64, u64) {
+    const MUL: u64 = 0x0102_0408_1020_4080;
+    const M0: u64 = 0x0101_0101_0101_0101;
+    let (mut p0, mut p1, mut p2, mut p3) = (0u64, 0u64, 0u64, 0u64);
+    for g in 0..8 {
+        let w = u64::from_le_bytes(cd[g * 8..g * 8 + 8].try_into().unwrap());
+        let s = g * 8;
+        p0 |= ((w & M0).wrapping_mul(MUL) >> 56) << s;
+        p1 |= (((w >> 1) & M0).wrapping_mul(MUL) >> 56) << s;
+        p2 |= (((w >> 2) & M0).wrapping_mul(MUL) >> 56) << s;
+        p3 |= (((w >> 3) & M0).wrapping_mul(MUL) >> 56) << s;
+    }
+    (p0, p1, p2, p3)
+}
+
+#[inline(always)]
+fn extract_planes(cd: &[u8; 64], mask: u8) -> (u64, u64, u64, u64, u64, u64, u64) {
+    let (p0, p1, p2, p3) = {
+        #[cfg(target_arch = "aarch64")]
+        if mask & 0x0F == 0x0F {
+            planes4_lo(cd)
+        } else {
+            (
+                if mask & 0x01 != 0 { plane64(cd, 0x01) } else { 0 },
+                if mask & 0x02 != 0 { plane64(cd, 0x02) } else { 0 },
+                if mask & 0x04 != 0 { plane64(cd, 0x04) } else { 0 },
+                if mask & 0x08 != 0 { plane64(cd, 0x08) } else { 0 },
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        (
+            if mask & 0x01 != 0 { plane64(cd, 0x01) } else { 0 },
+            if mask & 0x02 != 0 { plane64(cd, 0x02) } else { 0 },
+            if mask & 0x04 != 0 { plane64(cd, 0x04) } else { 0 },
+            if mask & 0x08 != 0 { plane64(cd, 0x08) } else { 0 },
+        )
+    };
+    (
+        p0,
+        p1,
+        p2,
+        p3,
+        if mask & 0x10 != 0 { plane64(cd, 0x10) } else { 0 },
+        if mask & 0x20 != 0 { plane64(cd, 0x20) } else { 0 },
+        if mask & 0x40 != 0 { plane64(cd, 0x40) } else { 0 },
+    )
+}
+
 /// Extract requested bit-planes from a known all-ASCII 64-byte tag array (zero continuations,
 /// zero `AUX_CJK` bytes, skips `any64_arr(CONT)` and `fill_cont16` completely).
 #[inline]
 pub(crate) fn build64_tags_ascii(tag_chunk: &[u8; 64], mask: u8) -> (TagBlk, u8) {
+    let (p0, p1, p2, p3, p4, p5, p6) = extract_planes(tag_chunk, mask);
     (
         TagBlk {
             cont: 0,
-            p0: if mask & 0x01 != 0 { plane64(tag_chunk, 0x01) } else { 0 },
-            p1: if mask & 0x02 != 0 { plane64(tag_chunk, 0x02) } else { 0 },
-            p2: if mask & 0x04 != 0 { plane64(tag_chunk, 0x04) } else { 0 },
-            p3: if mask & 0x08 != 0 { plane64(tag_chunk, 0x08) } else { 0 },
-            p4: if mask & 0x10 != 0 { plane64(tag_chunk, 0x10) } else { 0 },
-            p5: if mask & 0x20 != 0 { plane64(tag_chunk, 0x20) } else { 0 },
-            p6: if mask & 0x40 != 0 { plane64(tag_chunk, 0x40) } else { 0 },
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
             aux: 0,
         },
         tag_chunk[63],
@@ -187,17 +317,8 @@ pub(crate) fn build64_tags_arr<const AUX: u8>(
     cur_aux: bool,
 ) -> (TagBlk, u8) {
     let (cont, p0, p1, p2, p3, p4, p5, p6, last_tag) = if !any64_arr(tag_chunk, CONT) {
-        (
-            0u64,
-            if mask & 0x01 != 0 { plane64(tag_chunk, 0x01) } else { 0 },
-            if mask & 0x02 != 0 { plane64(tag_chunk, 0x02) } else { 0 },
-            if mask & 0x04 != 0 { plane64(tag_chunk, 0x04) } else { 0 },
-            if mask & 0x08 != 0 { plane64(tag_chunk, 0x08) } else { 0 },
-            if mask & 0x10 != 0 { plane64(tag_chunk, 0x10) } else { 0 },
-            if mask & 0x20 != 0 { plane64(tag_chunk, 0x20) } else { 0 },
-            if mask & 0x40 != 0 { plane64(tag_chunk, 0x40) } else { 0 },
-            tag_chunk[63],
-        )
+        let (p0, p1, p2, p3, p4, p5, p6) = extract_planes(tag_chunk, mask);
+        (0u64, p0, p1, p2, p3, p4, p5, p6, tag_chunk[63])
     } else {
         let mut cd = [0u8; 64];
         let mut prev_1 = cur_tag;
@@ -210,17 +331,8 @@ pub(crate) fn build64_tags_arr<const AUX: u8>(
             prev_1 = filled[15];
             cd[off..off + 16].copy_from_slice(&filled);
         }
-        (
-            eq64_arr(tag_chunk, CONT),
-            if mask & 0x01 != 0 { plane64(&cd, 0x01) } else { 0 },
-            if mask & 0x02 != 0 { plane64(&cd, 0x02) } else { 0 },
-            if mask & 0x04 != 0 { plane64(&cd, 0x04) } else { 0 },
-            if mask & 0x08 != 0 { plane64(&cd, 0x08) } else { 0 },
-            if mask & 0x10 != 0 { plane64(&cd, 0x10) } else { 0 },
-            if mask & 0x20 != 0 { plane64(&cd, 0x20) } else { 0 },
-            if mask & 0x40 != 0 { plane64(&cd, 0x40) } else { 0 },
-            prev_1,
-        )
+        let (p0, p1, p2, p3, p4, p5, p6) = extract_planes(&cd, mask);
+        (eq64_arr(tag_chunk, CONT), p0, p1, p2, p3, p4, p5, p6, prev_1)
     };
 
     let aux = build_aux64::<AUX>(text, base, cont, cur_aux);

@@ -8,7 +8,7 @@
 //! x86_64 SSE2/AVX2/AVX-512, wasm32 simd128, and riscv64 RVV.
 
 use super::atom_tables::ATOM_TABLES;
-use super::{Atom, CONT, MB, char_len};
+use super::{Atom, CONT, char_len};
 
 const CJK_TAG: u8 = Atom::Letter as u8;
 const HAN_TAG: u8 = Atom::HanLetter as u8;
@@ -28,7 +28,7 @@ fn select_u8(cond: bool, then_val: u8, else_val: u8) -> u8 {
 /// straight-line vector compares + blends with zero branches.
 #[inline(always)]
 pub(crate) fn classify_ascii_byte(b: u8) -> u8 {
-    let mut t = Atom::Punct as u8; // 8 (default)
+    let mut t = Atom::Punct as u8; // 9 (default)
     t = select_u8((b <= 0x1F) | (b == 0x7F), Atom::Control as u8, t);
     t = select_u8(b.wrapping_sub(0x09) <= 4, Atom::WsOther as u8, t);
     t = select_u8((b == b'\n') | (b == b'\r'), Atom::Newline as u8, t);
@@ -41,6 +41,41 @@ pub(crate) fn classify_ascii_byte(b: u8) -> u8 {
     t = select_u8((b | 0x20).wrapping_sub(b'a') <= 25, letter_tag, t);
     t = select_u8(b == b'_', Atom::Connector as u8, t);
     t
+}
+
+/// Faster printable-ASCII + `\n` classifier: skips Control, WsOther (`\t`/`\x0B`/`\x0C`), and `\r`
+/// when a 64B block contains only `0x20..=0x7E` and `\n` (>95% of prose and Unix source code).
+#[inline(always)]
+fn classify_printable_nl_byte(b: u8) -> u8 {
+    let mut t = Atom::Punct as u8;
+    t = select_u8(b == b'\n', Atom::Newline as u8, t);
+    t = select_u8(b == b' ', Atom::Space as u8, t);
+    t = select_u8(b == b'\'', Atom::Apostrophe as u8, t);
+    t = select_u8(b == b'/', Atom::Slash as u8, t);
+    t = select_u8(b.wrapping_sub(b'0') <= 9, Atom::NumWord as u8, t);
+    let letter_tag = (Atom::UpperLetter as u8) | ((b & 0x20) >> 5);
+    t = select_u8((b | 0x20).wrapping_sub(b'a') <= 25, letter_tag, t);
+    t = select_u8(b == b'_', Atom::Connector as u8, t);
+    t
+}
+
+/// Classify a known pure-ASCII 64-byte block into `out`, using the printable+`\n` fast path when
+/// no other control bytes (`0x00..=0x1F \ {\n}`, `0x7F`) are present.
+#[inline(always)]
+pub(crate) fn classify_ascii64(blk: &[u8; 64], out: &mut [u8; 64]) {
+    let mut has_ctrl = false;
+    for &b in blk {
+        has_ctrl |= ((b < 0x20) & (b != b'\n')) | (b >= 0x7F);
+    }
+    if !has_ctrl {
+        for j in 0..64 {
+            out[j] = classify_printable_nl_byte(blk[j]);
+        }
+    } else {
+        for j in 0..64 {
+            out[j] = classify_ascii_byte(blk[j]);
+        }
+    }
 }
 
 /// Check if all bytes in a fixed-size chunk are ASCII (`< 0x80`).
@@ -66,29 +101,23 @@ pub fn classify_safe(text: &[u8], tags: &mut [u8]) {
     let tags = &mut tags[..n];
     let mut i = 0usize;
 
-    // ── 64-byte pure-ASCII fast path ──
-    // Amortizes constant splats across 4×16B NEON / 2×32B AVX2 / 1×64B AVX-512 registers
-    // (~2.3× fewer insns/byte on aarch64 and single-ZMM pass on AVX-512 vs 32B chunks).
+    // ── 64-byte fast path (both pure-ASCII and full-width 64B multibyte/CJK) ──
     while i + 64 <= n {
         let blk64: &[u8; 64] = text[i..i + 64].try_into().unwrap();
+        let out64: &mut [u8; 64] = (&mut tags[i..i + 64]).try_into().unwrap();
         if is_all_ascii(blk64) {
-            let out64: &mut [u8; 64] = (&mut tags[i..i + 64]).try_into().unwrap();
-            for j in 0..64 {
-                out64[j] = classify_ascii_byte(blk64[j]);
-            }
+            classify_ascii64(blk64, out64);
             i += 64;
             continue;
         }
-
-        // Mixed 64-byte block: process up to four 16-byte chunks (each needs `i + 18 <= n`).
-        classify_chunk16(text, tags, i);
-        i += 16;
-        classify_chunk16(text, tags, i);
-        i += 16;
-        classify_chunk16(text, tags, i);
-        i += 16;
-        if i + 18 <= n {
-            classify_chunk16(text, tags, i);
+        if i + 66 <= n {
+            classify_chunk_into::<64>(text, i, out64);
+            i += 64;
+            continue;
+        }
+        // Final 64–65 byte mixed block: process three 16B chunks and let the tail loop handle the rest.
+        for _ in 0..3 {
+            classify_chunk_into::<16>(text, i, (&mut tags[i..i + 16]).try_into().unwrap());
             i += 16;
         }
     }
@@ -106,11 +135,11 @@ pub fn classify_safe(text: &[u8], tags: &mut [u8]) {
         }
 
         // First 16-byte half: `i + 18 <= i + 32 <= n` always holds.
-        classify_chunk16(text, tags, i);
+        classify_chunk_into::<16>(text, i, (&mut tags[i..i + 16]).try_into().unwrap());
         i += 16;
         // Second 16-byte half: needs `i + 18 <= n` for b1/b2 lookahead.
         if i + 18 <= n {
-            classify_chunk16(text, tags, i);
+            classify_chunk_into::<16>(text, i, (&mut tags[i..i + 16]).try_into().unwrap());
             i += 16;
         }
     }
@@ -118,13 +147,13 @@ pub fn classify_safe(text: &[u8], tags: &mut [u8]) {
     // One more 16-byte chunk if `18 <= n - i < 32`.
     if i + 18 <= n {
         let blk16: &[u8; 16] = text[i..i + 16].try_into().unwrap();
+        let out16: &mut [u8; 16] = (&mut tags[i..i + 16]).try_into().unwrap();
         if is_all_ascii(blk16) {
-            let out16: &mut [u8; 16] = (&mut tags[i..i + 16]).try_into().unwrap();
             for j in 0..16 {
                 out16[j] = classify_ascii_byte(blk16[j]);
             }
         } else {
-            classify_chunk16(text, tags, i);
+            classify_chunk_into::<16>(text, i, out16);
         }
         i += 16;
     }
@@ -153,11 +182,15 @@ pub fn classify_safe(text: &[u8], tags: &mut [u8]) {
 #[inline]
 pub(crate) fn classify_block_into(text: &[u8], base: usize, len: usize, out: &mut [u8; 64]) {
     let n = text.len();
+    if len == 64 && base + 66 <= n {
+        classify_chunk_into::<64>(text, base, out);
+        return;
+    }
     let end = base + len;
     let mut i = base;
     let mut o = 0usize;
     while i + 18 <= n && o + 16 <= len {
-        classify_chunk16_into(text, i, (&mut out[o..o + 16]).try_into().unwrap());
+        classify_chunk_into::<16>(text, i, (&mut out[o..o + 16]).try_into().unwrap());
         i += 16;
         o += 16;
     }
@@ -181,64 +214,38 @@ pub(crate) fn classify_block_into(text: &[u8], base: usize, len: usize, out: &mu
     }
 }
 
-/// Classify 16 bytes at `text[i..i+16]` when `i + 18 <= text.len()` (so `b1` and `b2` are in-bounds).
+/// Classify `N` bytes (16 or 64) at `text[i..i+N]` when `i + N + 2 <= text.len()` (so `b1` and
+/// `b2` are in-bounds). Uses 4 horizontal reductions per chunk (`any_ascii`, `any_cjk`, `any_f0`,
+/// `any_unresolved`) and covers Han, Hangul, Kana, `E3 80` CJK punct/space, and 4B emoji/Ext-B
+/// in straight-line SIMD before a single exact `ATOM_TABLES.classify_char` fallback.
 #[inline(always)]
-fn classify_chunk16(text: &[u8], tags: &mut [u8], i: usize) {
-    classify_chunk16_into(text, i, (&mut tags[i..i + 16]).try_into().unwrap());
-}
+fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N]) {
+    let b0: &[u8; N] = text[i..i + N].try_into().unwrap();
+    let b1: &[u8; N] = text[i + 1..i + 1 + N].try_into().unwrap();
+    let b2: &[u8; N] = text[i + 2..i + 2 + N].try_into().unwrap();
 
-#[inline(always)]
-fn classify_chunk16_into(text: &[u8], i: usize, dst: &mut [u8; 16]) {
-    let b0: &[u8; 16] = text[i..i + 16].try_into().unwrap();
-
-    if is_all_ascii(b0) {
-        for j in 0..16 {
-            dst[j] = classify_ascii_byte(b0[j]);
-        }
-        return;
-    }
-
-    let b1: &[u8; 16] = text[i + 1..i + 17].try_into().unwrap();
-    let b2: &[u8; 16] = text[i + 2..i + 18].try_into().unwrap();
+    let mut out = [0u8; N];
+    let mut resolved = [false; N];
 
     // Base pass: ASCII tags only when at least one ASCII byte is present (skips wasted work on
     // dense CJK/emoji chunks).
-    let mut out = [0u8; 16];
-    let mut resolved = [false; 16];
     let mut any_ascii = false;
     for &b in b0 {
         any_ascii |= b < 0x80;
     }
     if any_ascii {
-        for j in 0..16 {
+        for j in 0..N {
             out[j] = classify_ascii_byte(b0[j]);
         }
     }
 
-    // ── 2-byte leads (0xC2..=0xDF, i.e. b0 & 0xE0 == 0xC0) ──
-    let mut any_lead2 = false;
-    for j in 0..16 {
-        any_lead2 |= (b0[j] & 0xE0) == 0xC0;
-    }
-    if any_lead2 {
-        for j in 0..16 {
-            if (b0[j] & 0xE0) == 0xC0 {
-                let grp = ((b0[j] >> 2) & 7) as usize;
-                let sub = (b0[j] & 3) as usize;
-                let idx = (b1[j] & 0x3F) as usize;
-                out[j] = ATOM_TABLES.group_tables[grp][sub][idx];
-                resolved[j] = true;
-            }
-        }
-    }
-
-    // ── CJK fast path (leads 0xE3..=0xED): non-short-circuiting bitwise `&`/`|` for SIMD ──
+    // ── CJK fast path (leads 0xE3..=0xED): Han, Hangul, Kana, and E3 80 CJK punct/space ──
     let mut any_cjk = false;
-    for j in 0..16 {
-        any_cjk |= b0[j].wrapping_sub(0xE3) <= (0xED - 0xE3);
+    for &b in b0 {
+        any_cjk |= b.wrapping_sub(0xE3) <= (0xED - 0xE3);
     }
     if any_cjk {
-        for j in 0..16 {
+        for j in 0..N {
             let c0 = b0[j];
             let c1 = b1[j];
             let c2 = b2[j];
@@ -248,60 +255,43 @@ fn classify_chunk16_into(text: &[u8], i: usize, dst: &mut [u8; 16]) {
                 (c0.wrapping_sub(0xE4) <= (0xE9 - 0xE4)) & !((c0 == 0xE4) & (c1 == 0xB7));
 
             // Hangul Syllables: EB..=EC, or (EA && c1 >= B0), or (ED && c1 <= 9D)
-            let hangul = ((c0 == 0xEB) | (c0 == 0xEC))
+            let hangul = (c0.wrapping_sub(0xEB) <= 1)
                 | ((c0 == 0xEA) & (c1 >= 0xB0))
                 | ((c0 == 0xED) & (c1 <= 0x9D));
 
             // Kana: E3 [81..=83] xx minus non-letter holes
+            let is_e3 = c0 == 0xE3;
             let hole_3040 = (c1 == 0x81) & (c2 == 0x80);
             let hole_309x =
                 (c1 == 0x82) & ((c2.wrapping_sub(0x97) <= (0x9C - 0x97)) | (c2 == 0xA0));
             let hole_30fb = (c1 == 0x83) & (c2 == 0xBB);
-            let kana = (c0 == 0xE3)
-                & (c1.wrapping_sub(0x81) <= 2)
-                & !(hole_3040 | hole_309x | hole_30fb);
+            let kana = is_e3 & (c1.wrapping_sub(0x81) <= 2) & !(hole_3040 | hole_309x | hole_30fb);
 
-            let is_cjk = han | hangul | kana;
-            let cjk_tag = select_u8(han, HAN_TAG, CJK_TAG);
-            out[j] = select_u8(is_cjk, cjk_tag, out[j]);
-            resolved[j] |= is_cjk;
-        }
-    }
+            // E3 80 xx CJK punctuation (、。「」『』…) & U+3000 ideographic space
+            let is_e380 = is_e3 & (c1 == 0x80);
+            let cjk_punct = is_e380
+                & ((c2.wrapping_sub(0x81) <= 2)
+                    | (c2.wrapping_sub(0x88) <= 9)
+                    | (c2.wrapping_sub(0x94) <= 11));
+            let cjk_space = is_e380 & (c2 == 0x80);
 
-    // ── 3-byte non-CJK (0xE0..=0xEF and not yet resolved) ──
-    let mut any_lead3 = false;
-    for j in 0..16 {
-        any_lead3 |= (!resolved[j]) & (b0[j].wrapping_sub(0xE0) <= 0x0F);
-    }
-    if any_lead3 {
-        for j in 0..16 {
-            if (!resolved[j]) & (b0[j].wrapping_sub(0xE0) <= 0x0F) {
-                let block = (b0[j] - 0xE0) as usize * 32 + ((b1[j] >> 1) & 0x1F) as usize;
-                let entry = ATOM_TABLES.fast3_idx[block];
-                let tag = if entry < 0x80 {
-                    entry
-                } else {
-                    let (lo, hi) = &ATOM_TABLES.fast3_mixed[(entry & 0x7F) as usize];
-                    let idx = (b2[j] & 0x3F) as usize;
-                    if b1[j] & 1 == 0 { lo[idx] } else { hi[idx] }
-                };
-                out[j] = tag;
-                resolved[j] |= tag != MB;
-            }
+            let is_letter = han | hangul | kana;
+            let letter_tag = select_u8(han, HAN_TAG, CJK_TAG);
+            let mut t = select_u8(is_letter, letter_tag, out[j]);
+            t = select_u8(cjk_punct, Atom::Punct as u8, t);
+            t = select_u8(cjk_space, Atom::WsOther as u8, t);
+            out[j] = t;
+            resolved[j] |= is_letter | cjk_punct | cjk_space;
         }
     }
 
     // ── 4-byte emoji & CJK Ext-B fast path (lead 0xF0): decidable from already-loaded (b0,b1,b2) ──
-    // Eliminates `any_mb` + `decode()` + 11-step `ASTRAL` binary search on ~95% of 4-byte UTF-8:
-    //   U+1F300..=U+1F6BF (F0 9F [8C..=9A] xx, 960 emoji)      -> 100% SymOther
-    //   U+1F900..=U+1FA3F (F0 9F [A4..=A8] xx, 320 emoji)      -> 100% SymOther
-    //   U+20000..=U+29FFF (F0 [A0..=A9] xx xx, 40,960 Ext-B)   -> 100% HanLetter
     let mut any_f0 = false;
     for &b in b0 {
         any_f0 |= b == 0xF0;
     }
     if any_f0 {
-        for j in 0..16 {
+        for j in 0..N {
             let is_f0 = b0[j] == 0xF0;
             let is_emoji = is_f0
                 & (b1[j] == 0x9F)
@@ -315,22 +305,22 @@ fn classify_chunk16_into(text: &[u8], i: usize, dst: &mut [u8; 16]) {
         }
     }
 
-    // ── Residual multibyte leads -> MB, continuation bytes -> CONT ──
-    let mut any_mb = false;
-    for j in 0..16 {
-        let stray = (b0[j] >= 0xC0) & !resolved[j];
-        out[j] = select_u8(stray, MB, out[j]);
-        let is_cont = (b0[j] & 0xC0) == 0x80;
+    // ── Continuations -> CONT; ASCII & continuations (< 0xC0) are already resolved ──
+    let mut any_unresolved = false;
+    for j in 0..N {
+        let b = b0[j];
+        let is_cont = (b & 0xC0) == 0x80;
         out[j] = select_u8(is_cont, CONT, out[j]);
-        any_mb |= out[j] == MB;
+        resolved[j] |= b < 0xC0;
+        any_unresolved |= !resolved[j];
     }
 
     *dst = out;
 
-    // Per-chunk MB fixup (4-byte astral, CJK holes).
-    if any_mb {
-        for j in 0..16 {
-            if dst[j] == MB {
+    // Single exact fallback for any remaining 2B / non-CJK 3B / astral 4B leads.
+    if any_unresolved {
+        for j in 0..N {
+            if !resolved[j] {
                 dst[j] = ATOM_TABLES.classify_char(text, i + j);
             }
         }

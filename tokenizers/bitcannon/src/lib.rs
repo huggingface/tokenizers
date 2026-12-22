@@ -244,9 +244,7 @@ pub(crate) fn build_block_tags<const AUX: u8, const FUSED: bool>(
         if len == 64 {
             let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
             if crate::simd::safe::is_all_ascii64(chunk) {
-                for j in 0..64 {
-                    local_tags[j] = crate::classify::safe::classify_ascii_byte(chunk[j]);
-                }
+                crate::classify::safe::classify_ascii64(chunk, &mut local_tags);
                 return crate::simd::safe::build64_tags_ascii(&local_tags, mask);
             }
             crate::classify::safe::classify_block_into(text, base, 64, &mut local_tags);
@@ -652,14 +650,57 @@ pub(crate) fn emit(starts: &[u64], fake: &[u64], nblk: usize, n: usize, out: &mu
         let (mut w, mut open) = (0usize, 0u32);
         for (bi, &word) in starts.iter().enumerate().take(nblk) {
             let mut m = if bi == 0 { word & !1 } else { word };
-            while m != 0 {
-                let t = m.trailing_zeros() as usize;
-                let pos = (bi * 64 + t) as u32;
-                out[w] = Span::new(open, pos);
-                w += 1;
-                open = pos;
-                m &= m - 1;
+            if m == 0 {
+                continue;
             }
+            let cnt = m.count_ones() as usize;
+            let base = (bi * 64) as u32;
+            let dst = &mut out[w..w + cnt];
+            let mut chunks = dst.chunks_exact_mut(4);
+            for c in &mut chunks {
+                let m0 = m;
+                let m1 = m0 & (m0 - 1);
+                let m2 = m1 & (m1 - 1);
+                let m3 = m2 & (m2 - 1);
+                m = m3 & (m3 - 1);
+                let p0 = base + m0.trailing_zeros();
+                let p1 = base + m1.trailing_zeros();
+                let p2 = base + m2.trailing_zeros();
+                let p3 = base + m3.trailing_zeros();
+                c[0] = Span::new(open, p0);
+                c[1] = Span::new(p0, p1);
+                c[2] = Span::new(p1, p2);
+                c[3] = Span::new(p2, p3);
+                open = p3;
+            }
+            match chunks.into_remainder() {
+                [r0] => {
+                    let p0 = base + m.trailing_zeros();
+                    *r0 = Span::new(open, p0);
+                    open = p0;
+                }
+                [r0, r1] => {
+                    let m1 = m & (m - 1);
+                    let p0 = base + m.trailing_zeros();
+                    let p1 = base + m1.trailing_zeros();
+                    *r0 = Span::new(open, p0);
+                    *r1 = Span::new(p0, p1);
+                    open = p1;
+                }
+                [r0, r1, r2] => {
+                    let m1 = m & (m - 1);
+                    let m2 = m1 & (m1 - 1);
+                    let p0 = base + m.trailing_zeros();
+                    let p1 = base + m1.trailing_zeros();
+                    let p2 = base + m2.trailing_zeros();
+                    *r0 = Span::new(open, p0);
+                    *r1 = Span::new(p0, p1);
+                    *r2 = Span::new(p1, p2);
+                    open = p2;
+                }
+                _ => {}
+            }
+            w += cnt;
         }
         out[w] = Span::new(open, n as u32);
         return w + 1;
@@ -667,18 +708,16 @@ pub(crate) fn emit(starts: &[u64], fake: &[u64], nblk: usize, n: usize, out: &mu
     let (mut w, mut open) = (0usize, u32::MAX);
     for (bi, &word) in starts.iter().enumerate().take(nblk) {
         let mut m = word;
+        let fw = fake.get(bi).copied().unwrap_or(0);
+        let base = (bi * 64) as u32;
         while m != 0 {
-            let t = m.trailing_zeros() as usize;
-            let pos = (bi * 64 + t) as u32;
+            let t = m.trailing_zeros();
+            let pos = base + t;
             if open != u32::MAX {
                 out[w] = Span::new(open, pos);
                 w += 1;
             }
-            open = if fake.get(bi).is_some_and(|f| f >> t & 1 != 0) {
-                u32::MAX
-            } else {
-                pos
-            };
+            open = if (fw >> t) & 1 != 0 { u32::MAX } else { pos };
             m &= m - 1;
         }
     }
