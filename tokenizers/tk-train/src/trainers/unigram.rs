@@ -231,7 +231,7 @@ impl UnigramTrainer {
             }
         }
 
-        let piece_limit = self.vocab_size as usize - reserved.len();
+        let piece_limit = (self.vocab_size as usize).saturating_sub(reserved.len());
         for (token, score) in model.vocab().iter() {
             if pieces.len() == piece_limit {
                 break;
