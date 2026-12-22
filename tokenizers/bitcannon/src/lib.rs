@@ -198,6 +198,8 @@ pub(crate) fn blocks<C, S, B, R>(
 
 pub mod classes;
 pub mod classify;
+#[doc(hidden)]
+pub mod kernels;
 pub mod literal;
 mod models;
 pub mod regexes;
@@ -296,9 +298,9 @@ pub(crate) const CODE_CONT: u8 = 7; // every grammar's dense code for a continua
 
 /// What a grammar wants in the text-derived `Blk::aux` stream. Tag-derived classes go through the
 /// LUT; these three need the raw bytes, so they are the one thing the builder reads `text` for.
-pub(crate) const AUX_NONE: u8 = 0;
-pub(crate) const AUX_CJK: u8 = 1; // deepseek Split-2: Han U+4E00..9FA5 ∪ kana U+3040..30FF
-pub(crate) const AUX_SLASH: u8 = 2; // o200k rule 4's `[\r\n/]*` tail
+pub const AUX_NONE: u8 = 0;
+pub const AUX_CJK: u8 = 1; // deepseek Split-2: Han U+4E00..9FA5 ∪ kana U+3040..30FF
+pub const AUX_SLASH: u8 = 2; // o200k rule 4's `[\r\n/]*` tail
 
 /// The bitstreams for one 64-byte block. `p0`..`p3` are the bit-planes of the **filled** dense
 /// code — filled meaning a multi-byte char sets its bits on *all* of its bytes, so "previous char's
@@ -308,8 +310,8 @@ pub(crate) const AUX_SLASH: u8 = 2; // o200k rule 4's `[\r\n/]*` tail
 /// `p3` exists because o200k needs 9 tag classes (U/L/C/N/NL/SP/WSO/OTHER + cont) and code 7 is
 /// reserved — the SIMD kernels find continuation lanes by testing `lut[tag] == 7`, so "other"
 /// cannot be the leftover code. It is const-gated off for the 3-plane grammars.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct Blk {
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blk {
     pub cont: u64,
     pub p0: u64,
     pub p1: u64,
@@ -342,8 +344,9 @@ pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
     }
 }
 
-/// Build one block. Full blocks go through the NEON kernel; the ragged tail (and every other
-/// target) uses the portable byte-at-a-time reference. Both produce the identical `Blk`.
+/// Build one block. Full 64-byte blocks go through the pure safe Rust kernel by default (or the
+/// hand-written SIMD kernel under `--features handwritten-simd`); the ragged tail uses the portable
+/// byte-at-a-time reference. Both produce the identical `Blk`.
 /// `lut` is the grammar's tag → dense code table.
 #[inline]
 pub(crate) fn build_block<const AUX: u8, const P3: bool>(
@@ -355,19 +358,28 @@ pub(crate) fn build_block<const AUX: u8, const P3: bool>(
     cur_code: u8,
     cur_aux: bool,
 ) -> (Blk, u8) {
-    #[cfg(target_arch = "aarch64")]
     if len == 64 {
-        // SAFETY: `len == 64` means `base + 64 <= text.len() == tags.len()`.
-        return unsafe {
-            crate::simd::neon::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
-        };
-    }
-    #[cfg(target_arch = "x86_64")]
-    if len == 64 && has_ssse3() {
-        // SAFETY: `len == 64` bounds both reads, and SSSE3 is checked above.
-        return unsafe {
-            crate::simd::x86::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
-        };
+        #[cfg(feature = "handwritten-simd")]
+        {
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: `len == 64` means `base + 64 <= text.len() == tags.len()`.
+            return unsafe {
+                crate::simd::neon::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
+            };
+            #[cfg(target_arch = "x86_64")]
+            if has_ssse3() {
+                // SAFETY: `len == 64` bounds both reads, and SSSE3 is checked above.
+                return unsafe {
+                    crate::simd::x86::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
+                };
+            }
+        }
+        #[cfg(not(feature = "handwritten-simd"))]
+        {
+            return crate::simd::safe::build64::<AUX, P3>(
+                text, tags, base, lut, cur_code, cur_aux,
+            );
+        }
     }
     build_block_scalar::<AUX, P3>(text, tags, base, len, lut, cur_code, cur_aux)
 }

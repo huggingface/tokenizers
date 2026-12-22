@@ -19,9 +19,17 @@ exclude = ["benches/data/"]
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+default = []
+handwritten-simd = []
+
 [lib]
 name = "bitcannon"
 path = "src/lib.rs"
+
+[[bench]]
+name = "microbench"
+harness = false
 
 # NOTE: classify tables live in src/classify/atom_tables.rs (committed, generated). Regenerate after any atom
 # scheme change with `cargo run -p bitmap_gen`. No build script / build-dep — bitcannon builds clean.

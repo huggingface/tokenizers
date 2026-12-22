@@ -5,6 +5,7 @@
 //! (`classify` has its own kernels, next to the tables they index.)
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon;
+pub(crate) mod safe;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86;
 

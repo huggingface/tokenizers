@@ -6,9 +6,12 @@ mod atom_tables;
 mod avx;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+mod safe;
 mod tables;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
+
+pub use safe::classify_safe;
 
 use atom_tables::ATOM_TABLES;
 
@@ -111,20 +114,31 @@ pub mod mask {
 }
 
 pub const CONT: u8 = Atom::Cont as u8;
-// Only the SIMD kernels read it.
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
 pub(crate) const MB: u8 = Atom::MultiByte as u8;
 
-/// Classify `text` under scheme `S` into `tags` (`tags.len() == text.len()`) — the single arch
-/// dispatcher. aarch64: NEON at compile time (baseline). x86_64: AVX-512 VBMI → SSE4.1 → scalar,
-/// runtime-detected. wasm32 with `simd128`: SIMD128. Everything else: the portable scalar walk. All
-/// paths produce the identical stream.
+/// Classify `text` into `tags` (`tags.len() >= text.len()`).
+///
+/// Uses the pure safe Rust auto-vectorizable kernel by default, or the hand-written per-arch SIMD
+/// kernel when `--features handwritten-simd` is enabled. Both paths are byte-exact with
+/// `classify_scalar`.
 #[inline]
 pub fn classify(text: &[u8], tags: &mut [u8]) {
+    #[cfg(feature = "handwritten-simd")]
+    {
+        classify_handwritten(text, tags);
+    }
+    #[cfg(not(feature = "handwritten-simd"))]
+    {
+        safe::classify_safe(text, tags);
+    }
+}
+
+/// Hand-written per-arch SIMD classifier (NEON / AVX-512 VBMI / SSE4.1 / WASM SIMD128 / scalar).
+/// Kept accessible alongside [`classify_safe`] for apples-to-apples IR/asm diffs, parity tests, and
+/// microbenchmarks.
+#[doc(hidden)]
+#[inline]
+pub fn classify_handwritten(text: &[u8], tags: &mut [u8]) {
     // Hard assert (not debug): the SIMD kernels do raw 16-byte stores into `tags` for full chunks, so a
     // short `tags` is out-of-bounds UB in release — reject it here. This is the sole entry point, so the
     // check guards every arch path below.

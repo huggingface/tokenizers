@@ -92,22 +92,29 @@ fn match_bits(text: &[u8], needle: &[u8], base: usize) -> u64 {
 /// ragged tail and on targets with no kernel -- it may only ever be pessimistic, never miss.
 #[inline]
 fn any_bits(text: &[u8], base: usize, b: u8) -> bool {
-    let _ = b;
     if base + 64 <= text.len() {
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: bounds checked directly above.
-        return unsafe { crate::simd::neon::any64(text, base, b) };
-        #[cfg(target_arch = "x86_64")]
-        if crate::has_ssse3() {
-            // SAFETY: bounds checked above, SSSE3 checked here.
-            return unsafe { crate::simd::x86::any64(text, base, b) };
+        #[cfg(feature = "handwritten-simd")]
+        {
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: bounds checked directly above.
+            return unsafe { crate::simd::neon::any64(text, base, b) };
+            #[cfg(target_arch = "x86_64")]
+            if crate::has_ssse3() {
+                // SAFETY: bounds checked above, SSSE3 checked here.
+                return unsafe { crate::simd::x86::any64(text, base, b) };
+            }
+            #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+            if crate::has_rvv() {
+                // SAFETY: a full block is available and RVV was detected above.
+                return unsafe { crate::simd::rvv::any64(text, base, b) };
+            }
         }
-        #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
-        if crate::has_rvv() {
-            // SAFETY: a full block is available and RVV was detected above.
-            return unsafe { crate::simd::rvv::any64(text, base, b) };
+        #[cfg(not(feature = "handwritten-simd"))]
+        {
+            return crate::simd::safe::any64(text, base, b);
         }
     }
+    let _ = b;
     true
 }
 
@@ -116,18 +123,25 @@ fn any_bits(text: &[u8], base: usize, b: u8) -> bool {
 #[inline]
 fn eq_bits(text: &[u8], base: usize, b: u8) -> u64 {
     if base + 64 <= text.len() {
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: bounds checked directly above.
-        return unsafe { crate::simd::neon::eq64(text, base, b) };
-        #[cfg(target_arch = "x86_64")]
-        if crate::has_ssse3() {
-            // SAFETY: bounds checked above, SSSE3 checked here.
-            return unsafe { crate::simd::x86::eq64(text, base, b) };
+        #[cfg(feature = "handwritten-simd")]
+        {
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: bounds checked directly above.
+            return unsafe { crate::simd::neon::eq64(text, base, b) };
+            #[cfg(target_arch = "x86_64")]
+            if crate::has_ssse3() {
+                // SAFETY: bounds checked above, SSSE3 checked here.
+                return unsafe { crate::simd::x86::eq64(text, base, b) };
+            }
+            #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+            if crate::has_rvv() {
+                // SAFETY: a full block is available and RVV was detected above.
+                return unsafe { crate::simd::rvv::eq64(text, base, b) };
+            }
         }
-        #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
-        if crate::has_rvv() {
-            // SAFETY: a full block is available and RVV was detected above.
-            return unsafe { crate::simd::rvv::eq64(text, base, b) };
+        #[cfg(not(feature = "handwritten-simd"))]
+        {
+            return crate::simd::safe::eq64(text, base, b);
         }
     }
     let mut m = 0u64;
@@ -152,6 +166,7 @@ pub struct Matches<'t> {
 impl Iterator for Matches<'_> {
     type Item = usize;
 
+    #[inline]
     fn next(&mut self) -> Option<usize> {
         loop {
             while self.word != 0 {
