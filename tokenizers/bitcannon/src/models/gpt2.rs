@@ -8,7 +8,7 @@
 //! The atom table and the class decode are shared with cl100k in [`super::family_gpt`].
 
 use super::family_gpt::{cls, contractions};
-use crate::{CODE_CONT, Out, Span, blocks, emit, to_lead};
+use crate::{CONT, Out, Span, blocks, emit, to_lead};
 
 /// GPT-2 / byte-level pre-tokenization. `starts` and `flag` are scratch bitmaps
 /// (len ≥ `text.len().div_ceil(64)`); byte-exact with `bitcannon::fsm_byte_level`.
@@ -31,8 +31,8 @@ pub fn bitcannon_byte_level(
         ntext,
         &mut *starts,
         None,
-        CODE_CONT,
-        |base, len, seed| cls(text, tags, base, len, seed, &super::family_gpt::LUT),
+        CONT,
+        |base, len, seed| cls::<false>(text, tags, base, len, seed),
         |x, _| {
             let (cur, bk) = (&x.cur, &x.bk);
             // `\s+(?!\S)` hands the run's LAST whitespace char to whatever follows: as a ` ?`

@@ -107,10 +107,11 @@ pub(crate) unsafe fn build64<const AUX: u8, const P3: bool>(
         let mut cd = [_mm_setzero_si128(); 4];
         let mut isc = [_mm_setzero_si128(); 4];
         let mut prev = _mm_set1_epi8(cur_code as i8);
+        let hi_mask = _mm_set1_epi8(0x03);
         for k in 0..4 {
             let t = _mm_loadu_si128(tags.as_ptr().add(base + k * 16).cast());
             let lo = _mm_and_si128(t, low_nibble);
-            let hi = _mm_and_si128(_mm_srli_epi16(t, 4), low_nibble);
+            let hi = _mm_and_si128(_mm_srli_epi16(t, 4), hi_mask);
             let raw = sel(
                 _mm_cmpeq_epi8(hi, _mm_set1_epi8(3)),
                 _mm_shuffle_epi8(t3, lo),

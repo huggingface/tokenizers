@@ -36,16 +36,13 @@ pub struct Tables {
     // - Pure symbol / unassigned regions → uniform SymOther.
     // 425 of 512 blocks are uniform (~83%); only 87 are mixed.
     // The rest need mixed slot and a similar trick than what we used above.
-    pub fast3_uni: [u8; 512], // per block: the tag if uniform, or 0xFF ("mixed, look deeper")
-    pub fast3_slot: [u16; 512], // per block: WHERE this block's 128-table lives in fast3_mixed (only if mixed)
-    pub fast3_mixed: &'static [([u8; 64], [u8; 64])], // the sparse list of 128-tables — one per MIXED block (~87), lo/hi halves
+    // 3-byte blocks (512 blocks of 128 codepoints):
+    // bit 7 = 0 -> uniform tag (< 0x80); bit 7 = 1 -> mixed slot index `(entry & 0x7F)` in `fast3_mixed`.
+    pub fast3_idx: [u8; 512],
+    pub fast3_mixed: &'static [([u8; 64], [u8; 64])],
 
-    // ── Cold fallback (astral 4-byte, CJK-letter holes): run-length-encoded BMP tag table,
-    //    (run_start_cp, tag), binary-searched. ~1-3 KB vs a dense 64 KB LUT.
-    pub bmp_rle: &'static [(u16, u8)],
-
-    // 4-byte astral (cp ≥ 0x10000): run-length-encoded (start_cp, atom), binary-searched.
-    pub astral: &'static [(u32, u8)],
+    // 4-byte astral (cp ≥ 0x10000): run-length encoded and packed as `(start_cp << 8) | tag`, binary-searched.
+    pub astral: &'static [u32],
 }
 
 impl Tables {
@@ -81,11 +78,11 @@ impl Tables {
             let b1 = text[i + 1];
             let c = (text[i + 2] & 0x3F) as usize;
             let block = (b0 - 0xE0) as usize * 32 + ((b1 >> 1) & 0x1F) as usize;
-            let uni = self.fast3_uni[block];
-            if uni != 0xFF {
-                return uni;
+            let entry = self.fast3_idx[block];
+            if entry < 0x80 {
+                return entry;
             }
-            let (lo, hi) = &self.fast3_mixed[self.fast3_slot[block] as usize];
+            let (lo, hi) = &self.fast3_mixed[(entry & 0x7F) as usize];
             return if b1 & 1 == 0 { lo[c] } else { hi[c] };
         }
         // 4-byte astral
@@ -93,12 +90,7 @@ impl Tables {
             | ((text[i + 1] as u32 & 0x3F) << 12)
             | ((text[i + 2] as u32 & 0x3F) << 6)
             | (text[i + 3] as u32 & 0x3F);
-        self.astral[self.astral.partition_point(|&(s, _)| s <= cp) - 1].1
-    }
-
-    /// Cold-path BMP fallback: last run whose start ≤ cp (`bmp_rle[0].0 == 0`, so the index ≥ 1).
-    #[inline]
-    pub fn bmp_tag(&self, cp: u16) -> u8 {
-        self.bmp_rle[self.bmp_rle.partition_point(|&(s, _)| s <= cp) - 1].1
+        let key = (cp << 8) | 0xFF;
+        (self.astral[self.astral.partition_point(|&e| e <= key) - 1] & 0xFF) as u8
     }
 }

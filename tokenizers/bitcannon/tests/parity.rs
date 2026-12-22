@@ -430,6 +430,7 @@ fn harness_discriminates() {
 #[test]
 fn classifier_matches_onig_categories() {
     use bitcannon::classify::Atom::*;
+    use bitcannon::classify::FLAG_HAN;
 
     let chars: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
     let text: String = chars.iter().collect();
@@ -441,7 +442,7 @@ fn classifier_matches_onig_categories() {
     let classes: [(&str, Tagged); 10] = [
         // `NumericOther` too: a digit newer than onig's Unicode is still `char::is_numeric`.
         (r"\p{Cn}", |t| t == Control as u8 || t == NumericOther as u8),
-        (r"\p{L}", |t| t & 0x0F == Letter as u8),
+        (r"\p{L}", |t| matches!(t & 0x0F, 0..=2)),
         // o200k / tekken / kimi read the case refinement of `Letter`
         (r"[\p{Lu}\p{Lt}]", |t| t == UpperLetter as u8),
         (r"\p{Ll}", |t| t == LowerLetter as u8),
@@ -449,13 +450,11 @@ fn classifier_matches_onig_categories() {
             t == Letter as u8 || t == HanLetter as u8
         }),
         // kimi's `[\p{Han}]+`
-        (r"\p{Han}", |t| t & 0xF0 == 0x30),
-        (r"\p{N}", |t| matches!(t & 0x0F, 1 | 2)), // NumWord | NumOther
-        (r"\p{M}", |t| t == Mark as u8 || t == HanMark as u8),
-        (r"[\p{P}\p{S}]", |t| {
-            t == AlphaSymMark as u8 || matches!(t & 0x0F, 7..=10) // Connector..=SymOther
-        }),
-        (r"\s", |t| matches!(t & 0x0F, 3..=5)), // Newline | Space | WsOther
+        (r"\p{Han}", |t| t & FLAG_HAN != 0),
+        (r"\p{N}", |t| t & 0x0F == 4), // NumWord | NumOther | HanNum
+        (r"\p{M}", |t| t & 0x0F == 3), // Mark | HanMark
+        (r"[\p{P}\p{S}]", |t| matches!(t & 0x0F, 8..=10)), // Apostrophe | Punct | Connector | SymOther | AlphaSymMark
+        (r"\s", |t| matches!(t & 0x0F, 5..=7)), // Newline | Space | WsOther
     ];
     let mut bad = Vec::new();
     for (prop, tagged) in classes {

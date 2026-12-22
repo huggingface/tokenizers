@@ -7,21 +7,11 @@
 //!
 //! GPT-2 shares the base atom table and class decoder in [`super::family_gpt`].
 
-use super::family_gpt::{LUT, cls, contractions};
-use crate::classify::Atom;
+use super::family_gpt::{cls, contractions};
 
 use crate::{
-    Anl, CODE_CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, to_lead,
-    was, will,
-};
-
-// In Qwen3.5 a mark can also match the optional prefix. In either case the
-// greedy letter run consumes the same span. Joiners and symbols stay separate.
-const QWEN35_LUT: [u8; 64] = {
-    let mut lut = LUT;
-    lut[Atom::Mark as usize] = lut[Atom::Letter as usize];
-    lut[Atom::HanMark as usize] = lut[Atom::Letter as usize];
-    lut
+    Anl, CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, to_lead, was,
+    will,
 };
 
 /// cl100k_base / Llama-3 / GLM-4.6 — rule 3 is `\p{N}{1,3}`.
@@ -33,7 +23,7 @@ pub fn bitcannon_cl100k(
     _flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    cl100k(text, tags, starts, &LUT, out, 3)
+    cl100k::<false>(text, tags, starts, out, 3)
 }
 
 /// Qwen2 / Qwen3 — cl100k character-for-character except rule 3 is a bare `\p{N}`.
@@ -45,20 +35,19 @@ pub fn bitcannon_qwen(
     _flag: &mut [u64],
     out: &mut [Span],
 ) -> usize {
-    cl100k(text, tags, starts, &LUT, out, 1)
+    cl100k::<false>(text, tags, starts, out, 1)
 }
 
 /// Qwen3.5 and Qwen3.8 use the Qwen digit rule and include marks in letter runs.
 #[must_use]
 pub fn bitcannon_qwen35(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    cl100k(text, tags, starts, &QWEN35_LUT, out, 1)
+    cl100k::<true>(text, tags, starts, out, 1)
 }
 
-fn cl100k(
+fn cl100k<const INCLUDE_MARK: bool>(
     text: &[u8],
     tags: &[u8],
     starts: &mut [u64],
-    lut: &[u8; 64],
     out: &mut [Span],
     digit_cap: usize,
 ) -> usize {
@@ -78,8 +67,8 @@ fn cl100k(
         ntext,
         &mut *starts,
         None,
-        CODE_CONT,
-        |base, len, seed| cls(text, tags, base, len, seed, lut),
+        CONT,
+        |base, len, seed| cls::<INCLUDE_MARK>(text, tags, base, len, seed),
         |x, starts| {
             let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);
             let (valid, len, lead) = (x.valid, x.len, x.cur.lead);

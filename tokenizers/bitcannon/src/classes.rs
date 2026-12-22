@@ -3,33 +3,59 @@
 //! (`class_runs_into<DROP, ISOLATE, KEEP_A>`) covers all of them. Plus `CharDelimiterSplit`, the
 //! only one that keys on a literal char rather than an atom class.
 
-use crate::classify::{CONT, in_mask};
-use crate::{AUX_NONE, Blk, CODE_CONT, Out, Span, blocks, build_block_p, emit};
+use crate::classify::{CONT, mask};
+use crate::{AUX_NONE, Out, Span, TagBlk, blocks, build_block_tags, emit};
 
-/// Atom tag -> dense 2-bit code, the whole grammar: `3` DROP, `2` ISOLATE, `1` KEEP_A, `0` other.
-/// The if-chain order is the precedence when the masks overlap.
-const fn lut<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>() -> [u8; 64] {
-    let mut t = [0u8; 64];
-    let mut i = 0;
-    while i < 64 {
-        t[i] = if in_mask(i as u8, DROP) {
-            3
-        } else if in_mask(i as u8, ISOLATE) {
-            2
-        } else if in_mask(i as u8, KEEP_A) {
-            1
-        } else {
-            0
-        };
-        i += 1;
+/// Which bit-planes of the bit-field tag are needed to evaluate a `u16` class mask.
+const fn plane_mask(m: u16) -> u8 {
+    match m {
+        0 => 0,
+        mask::WORD => 0x20,    // bit 5 (FLAG_WORD)
+        mask::NUMERIC => 0x10, // bit 4 (FLAG_NUMERIC)
+        mask::PUNCT => 0x0E,   // bits 1, 2, 3 (p3 & !p2 & !p1)
+        mask::WS => 0x0F,      // bits 0..3 (!p3 & p2 & (p1 | p0))
+        _ => 0x3F,             // arbitrary custom mask: all lo4 + WORD + NUMERIC
     }
-    t[CONT as usize] = CODE_CONT;
-    t
+}
+
+/// Evaluate a `const` class mask directly from the extracted tag bit-planes (zero LUT).
+#[inline(always)]
+fn eval_mask<const M: u16>(b: &TagBlk, valid: u64) -> u64 {
+    match M {
+        0 => 0,
+        mask::WORD => b.p5,
+        mask::NUMERIC => b.p4,
+        mask::PUNCT => b.p3 & !b.p2 & !b.p1,
+        mask::WS => !b.p3 & b.p2 & (b.p1 | b.p0),
+        _ => {
+            // General fallback for arbitrary user masks over the 15 coarse bits.
+            let (p0, p1, p2, p3, p4, p5) = (b.p0, b.p1, b.p2, b.p3, b.p4, b.p5);
+            let mut acc = 0u64;
+            let lm = !p3 & !p2 & valid;
+            if M & (1 << 0) != 0 { acc |= lm & !p1 & !p0; }
+            if M & (1 << 1) != 0 { acc |= lm & !p1 & p0; }
+            if M & (1 << 2) != 0 { acc |= lm & p1 & !p0; }
+            if M & (1 << 3) != 0 { acc |= (lm & p1 & p0) | (p3 & !p2 & p1 & p5); }
+            let num = !p3 & p2 & !p1 & !p0;
+            if M & (1 << 4) != 0 { acc |= num & p5; }
+            if M & (1 << 5) != 0 { acc |= !p3 & p2 & !p1 & p0; }
+            if M & (1 << 6) != 0 { acc |= !p3 & p2 & p1 & !p0; }
+            if M & (1 << 7) != 0 { acc |= !p3 & p2 & p1 & p0; }
+            if M & (1 << 8) != 0 { acc |= p3 & !p2 & !p1 & !p0; }
+            let punct = p3 & !p2 & !p1 & p0;
+            if M & (1 << 9) != 0 { acc |= punct & !p5; }
+            if M & (1 << 10) != 0 { acc |= p3 & !p2 & p1 & !p0 & !p5; }
+            let ctrl = p3 & !p2 & p1 & p0;
+            if M & (1 << 11) != 0 { acc |= ctrl & !p5 & !p4; }
+            if M & (1 << 12) != 0 { acc |= (num & !p5) | (ctrl & p4); }
+            if M & (1 << 13) != 0 { acc |= punct & p5; }
+            acc
+        }
+    }
 }
 
 streams!(
-    /// One block's class streams — one per dense code. Only `other` needs the `valid` mask, since
-    /// past the block end every plane reads 0, i.e. code 0.
+    /// One block's class streams.
     Cls {
         lead,
         cont,
@@ -40,20 +66,29 @@ streams!(
     }
 );
 
-/// Decode the two planes; returns the fill seed for the block after.
-fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, lut: &[u8; 64], code: u8) -> (Cls, u8) {
+/// Decode the class streams directly from bit-field tags (zero LUT); returns the fill seed.
+fn cls<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    cur_tag: u8,
+) -> (Cls, u8) {
+    let mask = plane_mask(DROP) | plane_mask(ISOLATE) | plane_mask(KEEP_A);
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (Blk { p0, p1, cont, .. }, last) =
-        build_block_p::<{ AUX_NONE }, false, false>(text, tags, base, len, lut, code, false);
+    let (b, last_tag) = build_block_tags::<{ AUX_NONE }>(text, tags, base, len, mask, cur_tag, false);
+    let dropped = eval_mask::<DROP>(&b, valid);
+    let isolate = eval_mask::<ISOLATE>(&b, valid) & !dropped;
+    let keep_a = eval_mask::<KEEP_A>(&b, valid) & !(dropped | isolate);
     let c = Cls {
-        lead: valid & !cont,
-        cont,
-        dropped: p1 & p0,
-        isolate: p1 & !p0,
-        keep_a: !p1 & p0,
-        other: !p1 & !p0 & valid,
+        lead: valid & !b.cont,
+        cont: b.cont,
+        dropped,
+        isolate,
+        keep_a,
+        other: valid & !(dropped | isolate | keep_a),
     };
-    (c, last)
+    (c, last_tag)
 }
 
 /// No-`push` class-family pre-tokenizer core: writes spans into the preallocated `out` slice and
@@ -78,13 +113,12 @@ pub fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
     assert!(
         tags.len() >= ntext && starts.len() >= nblk && fake.len() >= nblk && out.len() >= ntext
     );
-    let l = lut::<DROP, ISOLATE, KEEP_A>();
     blocks(
         ntext,
         &mut *starts,
         Some(fake),
-        CODE_CONT,
-        |base, len, seed| cls(text, tags, base, len, &l, seed),
+        CONT,
+        |base, len, seed| cls::<DROP, ISOLATE, KEEP_A>(text, tags, base, len, seed),
         |x, _| {
             let (cur, bk) = (&x.cur, &x.bk);
             Out {

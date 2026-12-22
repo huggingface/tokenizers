@@ -294,7 +294,6 @@ pub(crate) fn has_rvv() -> bool {
 }
 
 pub(crate) const CONT: u8 = 15; // Atom::Cont
-pub(crate) const CODE_CONT: u8 = 7; // every grammar's dense code for a continuation byte
 
 /// What a grammar wants in the text-derived `Blk::aux` stream. Tag-derived classes go through the
 /// LUT; these three need the raw bytes, so they are the one thing the builder reads `text` for.
@@ -318,6 +317,76 @@ pub struct Blk {
     pub p2: u64,
     pub p3: u64,
     pub aux: u64,
+}
+
+/// Bit-planes extracted directly from filled bit-field tags (zero dynamic LUT).
+/// `p0..p3` = bits 0..3 (`lo4`), `p4` = `FLAG_NUMERIC`, `p5` = `FLAG_WORD`, `p6` = `FLAG_HAN`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TagBlk {
+    pub cont: u64,
+    pub p0: u64,
+    pub p1: u64,
+    pub p2: u64,
+    pub p3: u64,
+    pub p4: u64,
+    pub p5: u64,
+    pub p6: u64,
+    pub aux: u64,
+}
+
+/// LUT-free block builder: full 64-byte blocks go through `simd::safe::build64_tags`, ragged tails
+/// through the portable byte loop. `MASK` selects which tag bits (0..7) to extract.
+#[inline]
+pub(crate) fn build_block_tags<const AUX: u8>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    mask: u8,
+    cur_tag: u8,
+    cur_aux: bool,
+) -> (TagBlk, u8) {
+    if len == 64 {
+        return crate::simd::safe::build64_tags::<AUX>(text, tags, base, mask, cur_tag, cur_aux);
+    }
+    let mut b = TagBlk::default();
+    let mut tag = cur_tag;
+    let mut aux = cur_aux;
+    for i in 0..len {
+        let p = base + i;
+        let bit = 1u64 << i;
+        if tags[p] == CONT {
+            b.cont |= bit;
+        } else {
+            tag = tags[p];
+            aux = AUX != AUX_NONE && aux_at::<AUX>(text, p);
+        }
+        if mask & 0x01 != 0 {
+            b.p0 |= bit * u64::from(tag & 0x01 != 0);
+        }
+        if mask & 0x02 != 0 {
+            b.p1 |= bit * u64::from(tag & 0x02 != 0);
+        }
+        if mask & 0x04 != 0 {
+            b.p2 |= bit * u64::from(tag & 0x04 != 0);
+        }
+        if mask & 0x08 != 0 {
+            b.p3 |= bit * u64::from(tag & 0x08 != 0);
+        }
+        if mask & 0x10 != 0 {
+            b.p4 |= bit * u64::from(tag & 0x10 != 0);
+        }
+        if mask & 0x20 != 0 {
+            b.p5 |= bit * u64::from(tag & 0x20 != 0);
+        }
+        if mask & 0x40 != 0 {
+            b.p6 |= bit * u64::from(tag & 0x40 != 0);
+        }
+        if AUX != AUX_NONE {
+            b.aux |= bit * u64::from(aux);
+        }
+    }
+    (b, tag)
 }
 
 /// deepseek Split-2's isolated range: Han U+4E00..9FA5 ∪ Hiragana/Katakana U+3040..30FF (all
@@ -344,59 +413,6 @@ pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
     }
 }
 
-/// Build one block. Full 64-byte blocks go through the pure safe Rust kernel by default (or the
-/// hand-written SIMD kernel under `--features handwritten-simd`); the ragged tail uses the portable
-/// byte-at-a-time reference. Both produce the identical `Blk`.
-/// `lut` is the grammar's tag → dense code table.
-#[inline]
-pub(crate) fn build_block<const AUX: u8, const P3: bool>(
-    text: &[u8],
-    tags: &[u8],
-    base: usize,
-    len: usize,
-    lut: &[u8; 64],
-    cur_code: u8,
-    cur_aux: bool,
-) -> (Blk, u8) {
-    build_block_p::<AUX, true, P3>(text, tags, base, len, lut, cur_code, cur_aux)
-}
-
-#[inline]
-pub(crate) fn build_block_p<const AUX: u8, const P2: bool, const P3: bool>(
-    text: &[u8],
-    tags: &[u8],
-    base: usize,
-    len: usize,
-    lut: &[u8; 64],
-    cur_code: u8,
-    cur_aux: bool,
-) -> (Blk, u8) {
-    if len == 64 {
-        #[cfg(feature = "handwritten-simd")]
-        {
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: `len == 64` means `base + 64 <= text.len() == tags.len()`.
-            return unsafe {
-                crate::simd::neon::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
-            };
-            #[cfg(target_arch = "x86_64")]
-            if has_ssse3() {
-                // SAFETY: `len == 64` bounds both reads, and SSSE3 is checked above.
-                return unsafe {
-                    crate::simd::x86::build64::<AUX, P3>(text, tags, base, lut, cur_code, cur_aux)
-                };
-            }
-        }
-        #[cfg(not(feature = "handwritten-simd"))]
-        {
-            return crate::simd::safe::build64_p::<AUX, P2, P3>(
-                text, tags, base, lut, cur_code, cur_aux,
-            );
-        }
-    }
-    build_block_scalar::<AUX, P3>(text, tags, base, len, lut, cur_code, cur_aux)
-}
-
 /// Portable reference builder: one byte at a time.
 pub(crate) fn build_block_scalar<const AUX: u8, const P3: bool>(
     text: &[u8],
@@ -414,7 +430,7 @@ pub(crate) fn build_block_scalar<const AUX: u8, const P3: bool>(
         if tags[p] == CONT {
             b.cont |= bit;
         } else {
-            cur_code = lut[tags[p] as usize];
+            cur_code = lut[(tags[p] & 63) as usize];
             cur_aux = AUX != AUX_NONE && aux_at::<AUX>(text, p);
         }
         b.p0 |= bit * u64::from(cur_code & 1 != 0);

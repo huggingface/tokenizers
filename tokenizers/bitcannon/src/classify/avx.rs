@@ -37,22 +37,6 @@ pub fn dispatch(text: &[u8], tags: &mut [u8]) {
     }
 }
 
-#[inline]
-fn decode(t: &[u8], i: usize) -> u32 {
-    let b = t[i] as u32;
-    match char_len(t[i]) {
-        1 => b,
-        2 => ((b & 0x1F) << 6) | (t[i + 1] as u32 & 0x3F),
-        3 => ((b & 0x0F) << 12) | ((t[i + 1] as u32 & 0x3F) << 6) | (t[i + 2] as u32 & 0x3F),
-        _ => {
-            ((b & 0x07) << 18)
-                | ((t[i + 1] as u32 & 0x3F) << 12)
-                | ((t[i + 2] as u32 & 0x3F) << 6)
-                | (t[i + 3] as u32 & 0x3F)
-        }
-    }
-}
-
 // ── shared 128-bit primitives (SSE has only signed cmpgt, no byte shift, no 64-entry shuffle) ──
 #[target_feature(enable = "ssse3,sse4.1")]
 #[inline]
@@ -263,11 +247,11 @@ macro_rules! x86_body {
                     let pr = hmin(_mm_blendv_epi8(ff, vp, ll));
                     let gp = _mm_and_si128(ll, _mm_cmpeq_epi8(vp, _mm_set1_epi8(pr as i8)));
                     let idx = (lead - 0xE0) as usize * 32 + (pr & 0x1F) as usize;
-                    let k = tb.fast3_uni[idx];
-                    let cl = if k != 0xFF {
-                        _mm_set1_epi8(k as i8)
+                    let entry = tb.fast3_idx[idx];
+                    let cl = if entry < 0x80 {
+                        _mm_set1_epi8(entry as i8)
                     } else {
-                        let (lo, hi) = &tb.fast3_mixed[tb.fast3_slot[idx] as usize];
+                        let (lo, hi) = &tb.fast3_mixed[(entry & 0x7F) as usize];
                         $lut128(lo, hi, sel)
                     };
                     c3 = _mm_blendv_epi8(c3, cl, gp);
@@ -310,12 +294,7 @@ macro_rules! x86_body {
             let mut k = 0;
             while k < n {
                 if tags[k] == MB {
-                    let cp = decode(text, k);
-                    tags[k] = if cp < 0x10000 {
-                        tb.bmp_tag(cp as u16)
-                    } else {
-                        ATOM_TABLES.classify_char(text, k)
-                    };
+                    tags[k] = ATOM_TABLES.classify_char(text, k);
                 }
                 k += 1;
             }

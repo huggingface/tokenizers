@@ -25,39 +25,11 @@
 //!     o200k glues it onto the letter token before it. So this uses `emit_contr_suffix`, which
 //!     *extends* the open token instead of opening one — the mirror image of `emit_contr`.
 
+use crate::classify::FLAG_HAN;
 use crate::{
-    AUX_SLASH, Anl, CODE_CONT, CONT, Digits, Out, Span, blocks, build_block, contr_len,
-    fill_to_last, later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
+    AUX_SLASH, Anl, CONT, Digits, Out, Span, blocks, build_block_tags, contr_len, fill_to_last,
+    later_in_run, lead_run, scanthru, to_lead, trail_run, was, will,
 };
-
-/// Atom tag → dense 4-bit code. Unlike cl100k, `\p{M}` IS a letter here (both alt classes list
-/// `\p{M}`) — but only a true mark: `AlphaSymMark` (0x16, categorically `\p{S}`) and `Zwj` (0x26,
-/// `\p{Cf}`) stay "other", which is what keeps `[\p{L}\p{M}]+` off them.
-/// `HAN` routes Script=Han to kimi's leading `[\p{Han}]+`: 11 for a Han letter (in no other kimi
-/// class). A Han `\p{P}`/`\p{S}`/`\p{M}` (12) is still "other" and a Han `\p{N}` (15) still a digit
-/// — Han wins at a token START, but a punct run or digit group already open keeps eating them
-/// (`!⺀`, ` ⺀`, `1〇`) — so both decode as their class with a `dual` flag on top (`p3 & p2`).
-/// Without `HAN`, each refined tag keeps its ordinary category for o200k and tekken.
-const fn lut<const HAN: bool>() -> [u8; 64] {
-    let mut t = [8u8; 64]; // other = [^\s\p{L}\p{N}] (incl. Connector/Punct/Sym/Control/ASM/ZWJ)
-    t[0x10] = 0; // \p{Lu} ∪ \p{Lt}
-    t[0x20] = 1; // \p{Ll}
-    t[0x00] = 2; // caseless letter (\p{Lm}\p{Lo}) — in BOTH alt classes
-    t[0x06] = 10; // true \p{M}: a letter for the alts, but ALSO in rule 4's class (see `mark_adj`)
-    t[0x01] = 3;
-    t[0x02] = 3; // \p{N}
-    t[0x03] = 4; // Newline
-    t[0x04] = 5; // Space
-    t[0x05] = 6; // WsOther
-    t[0x09] = 9; // Apostrophe — "other" for every run rule, split out for the contraction flag
-    t[0x30] = if HAN { 11 } else { 2 }; // Script=Han letter
-    t[0x31] = if HAN { 15 } else { 3 }; // Script=Han \p{N} (Nl)
-    t[0x36] = if HAN { 12 } else { 10 }; // Script=Han \p{M}
-    t[0x38] = if HAN { 12 } else { 8 }; // Script=Han \p{P}
-    t[0x3A] = if HAN { 12 } else { 8 }; // Script=Han \p{S} (So)
-    t[0x0F] = CODE_CONT;
-    t
-}
 
 streams!(
     /// `letter` is the union of the alt classes. Han needs no subtracting: with `HAN` it has its
@@ -104,26 +76,37 @@ struct Carry {
     n_edge: bool,   // the previous block's last byte was in a digit group (not a Han token)
 }
 
-/// Build one block's streams; returns the fill seed and the Han carry for the block after.
+/// Build one block's streams directly from bit-field tags (zero LUT); returns the fill seed.
 fn cls<const AUX: u8, const HAN: bool>(
     text: &[u8],
     tags: &[u8],
     base: usize,
     len: usize,
-    code: u8,
+    cur_tag: u8,
 ) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_code) =
-        build_block::<AUX, true>(text, tags, base, len, &lut::<HAN>(), code, false);
+    let mask = if HAN { 0x4F } else { 0x0F };
+    let (b, last_tag) = build_block_tags::<AUX>(text, tags, base, len, mask, cur_tag, false);
     let (p0, p1, p2, p3) = (b.p0, b.p1, b.p2, b.p3);
-    let low = !p3;
-    let a = low & !p2;
-    let w = low & p2;
-    let u = a & !p1 & !p0 & valid; // code 0 — past the block end every plane reads 0, hence `valid`
-    let l = a & !p1 & p0;
-    let c = a & p1 & !p0;
-    let mark = p3 & p1 & !p0; // code 10
-    let dual = if HAN { p3 & p2 } else { 0 }; // codes 12, 15 — kimi only
+    let lm = !p3 & !p2 & valid;
+    let u = lm & !p1 & !p0;
+    let l = lm & !p1 & p0;
+    let c_raw = lm & p1 & !p0;
+    let mark_raw = lm & p1 & p0;
+    let w = !p3 & p2;
+    let oth_raw = p3 & !p2;
+    let (c, mark, oth, han, dual) = if HAN {
+        let han = b.p6;
+        (
+            c_raw & !han,
+            mark_raw & !han,
+            oth_raw | (han & mark_raw),
+            han,
+            han & !c_raw,
+        )
+    } else {
+        (c_raw, mark_raw, oth_raw, 0, 0)
+    };
     let cls = Cls {
         lead: valid & !b.cont,
         cont: b.cont,
@@ -131,33 +114,35 @@ fn cls<const AUX: u8, const HAN: bool>(
         l,
         c,
         mark,
-        n: a & p1 & p0 | dual & p1,
-        nl: w & !p1 & !p0,
-        sp: w & !p1 & p0,
-        ws: w & !(p1 & p0), // codes 4,5,6 — cont (7) excluded
-        oth: p3 & !p1,      // codes 8,9,12 — the apostrophe is "other" for run purposes
-        apo: p3 & p0 & !p1, // code 9
+        n: w & !p1 & !p0,
+        nl: w & !p1 & p0,
+        sp: w & p1 & !p0,
+        ws: w & (p1 | p0),
+        oth,
+        apo: oth_raw & !p1 & !p0,
         letter: u | l | c | mark,
         slash: if AUX == AUX_SLASH { b.aux } else { 0 },
-        han: p3 & p1 & p0 & valid | dual, // codes 11, 12, 15 — kimi only
+        han,
         dual,
     };
-    (cls, last_code)
+    (cls, last_tag)
 }
 
 /// Forward scan from `start` when a candidate `lt_cut` sits in the trailing letter run of a block.
 /// Returns `true` if `l`, `c`, or `mark` appears before the letter run ends (suppressing the cut).
 fn has_later_l_or_cm<const HAN: bool>(tags: &[u8], start: usize) -> bool {
-    let tbl = lut::<HAN>();
     for &t in &tags[start..] {
         if t == CONT {
             continue;
         }
-        match tbl[t as usize] {
-            0 => continue,             // U: keep scanning
-            1 | 2 | 10 => return true, // L, C, or Mark: suppresses cut
-            _ => return false,         // non-letter: run ended as pure U
+        let lo = t & 0x0F;
+        if lo == 0 {
+            continue; // U: keep scanning
         }
+        if lo <= 3 && (!HAN || (t & FLAG_HAN) == 0) {
+            return true; // L, C, or Mark (non-Han when HAN): suppresses cut
+        }
+        return false; // non-letter: run ended as pure U
     }
     false
 }
@@ -185,7 +170,7 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         ntext,
         &mut *starts,
         None,
-        CODE_CONT,
+        CONT,
         |base, len, seed| cls::<AUX, HAN>(text, tags, base, len, seed),
         |x, starts| {
             let (pv, cur, bk, fw) = (&x.pv, &x.cur, &x.bk, &x.fw);

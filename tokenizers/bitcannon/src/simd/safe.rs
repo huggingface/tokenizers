@@ -13,7 +13,7 @@
 //!   (>95% of ASCII/Latin/code blocks).
 //! - Non-short-circuiting bitwise `&`/`|` on `bool`s for CJK range predicates.
 
-use crate::{AUX_NONE, AUX_SLASH, Blk, lead_run};
+use crate::{AUX_NONE, AUX_SLASH, Blk, CONT, TagBlk, lead_run};
 
 /// Compare 64 bytes against `b`, returning one bit per byte via two 32-byte `u32` helpers.
 ///
@@ -84,19 +84,151 @@ fn plane64(cd: &[u8; 64], bit: u8) -> u64 {
 /// (the previous chunk's final 2 bytes, or `[cur_code; 2]`). Auto-vectorizes to `vext`+`vbsl` on
 /// NEON and `vpslldq`+`vpblendvb` on x86.
 #[inline(always)]
-fn fill_cont16(raw: &[u8; 16], prev_1: u8, prev_2: u8) -> [u8; 16] {
+fn fill_cont16_val<const SENTINEL: u8>(raw: &[u8; 16], prev_1: u8, prev_2: u8) -> [u8; 16] {
     let mut s1 = [0u8; 16];
-    s1[0] = if raw[0] == 7 { prev_1 } else { raw[0] };
+    s1[0] = if raw[0] == SENTINEL { prev_1 } else { raw[0] };
     for i in 1..16 {
-        s1[i] = if raw[i] == 7 { raw[i - 1] } else { raw[i] };
+        s1[i] = if raw[i] == SENTINEL {
+            raw[i - 1]
+        } else {
+            raw[i]
+        };
     }
     let mut s2 = [0u8; 16];
-    s2[0] = if s1[0] == 7 { prev_2 } else { s1[0] };
-    s2[1] = if s1[1] == 7 { prev_1 } else { s1[1] };
+    s2[0] = if s1[0] == SENTINEL { prev_2 } else { s1[0] };
+    s2[1] = if s1[1] == SENTINEL { prev_1 } else { s1[1] };
     for i in 2..16 {
-        s2[i] = if s1[i] == 7 { s1[i - 2] } else { s1[i] };
+        s2[i] = if s1[i] == SENTINEL { s1[i - 2] } else { s1[i] };
     }
     s2
+}
+
+#[inline(always)]
+fn fill_cont16(raw: &[u8; 16], prev_1: u8, prev_2: u8) -> [u8; 16] {
+    fill_cont16_val::<7>(raw, prev_1, prev_2)
+}
+
+/// Compute optional `aux` bitstream for a 64-byte block (`AUX_SLASH` or `AUX_CJK`).
+#[inline(always)]
+fn build_aux64<const AUX: u8>(text: &[u8], base: usize, cont: u64, cur_aux: bool) -> u64 {
+    if AUX == AUX_NONE {
+        return 0;
+    }
+    let text_chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+    if AUX == AUX_SLASH {
+        return eq64_arr(text_chunk, b'/');
+    }
+    // AUX == AUX_CJK: Hiragana/Katakana U+3040..30FF (E3 [81-83] xx) and
+    // Han U+4E00..9FA5 (E4 [B8-BF] xx / E5-E8 xx xx / E9 [80-BD] xx / E9 BE [80-A5]).
+    let mut aux = 0u64;
+    let mut any_e3e9 = false;
+    for &x in text_chunk {
+        any_e3e9 |= x.wrapping_sub(0xE3) <= 6;
+    }
+    if any_e3e9 {
+        let mut ext = [0u8; 66];
+        ext[..64].copy_from_slice(text_chunk);
+        let ntext = text.len();
+        let off = base + 64;
+        if off < ntext {
+            ext[64] = text[off];
+            if off + 1 < ntext {
+                ext[65] = text[off + 1];
+            }
+        }
+        let mut cjk_flags = [0u8; 64];
+        for i in 0..64 {
+            let c0 = ext[i];
+            let c1 = ext[i + 1];
+            let c2 = ext[i + 2];
+            let e3 = (c0 == 0xE3) & (c1.wrapping_sub(0x81) <= 2);
+            let e4 = (c0 == 0xE4) & (c1 >= 0xB8);
+            let e5e8 = c0.wrapping_sub(0xE5) <= 3;
+            let e9 = (c0 == 0xE9) & ((c1 < 0xBE) | ((c1 == 0xBE) & (c2 <= 0xA5)));
+            cjk_flags[i] = u8::from(e3 | e4 | e5e8 | e9);
+        }
+        let mut leads = eq64_arr(&cjk_flags, 1);
+        let lim = ntext.saturating_sub(base + 2);
+        if lim < 64 {
+            leads &= (1u64 << lim) - 1;
+        }
+        aux = leads | (leads << 1) | (leads << 2);
+    }
+    if cur_aux {
+        aux |= lead_run(cont, !0);
+    }
+    aux
+}
+
+/// LUT-free 64-byte block builder: reads bit-planes directly from `tags[base..base+64]` using the
+/// lossless `0 | HAN | WORD | NUMERIC | lo4` tag encoding.
+///
+/// `MASK` selects which bit-planes to extract (bit `k` enables `plane64(src, 1 << k)`), so unused
+/// planes constant-fold away completely. On pure-ASCII / no-continuation blocks (`!any64_arr(CONT)`),
+/// `fill_cont16` and `cont` extraction are skipped completely and `plane64` reads directly from `tags`.
+#[inline]
+pub(crate) fn build64_tags<const AUX: u8>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    mask: u8,
+    cur_tag: u8,
+    cur_aux: bool,
+) -> (TagBlk, u8) {
+    let tag_chunk: &[u8; 64] = tags[base..base + 64].try_into().unwrap();
+
+    let (cont, p0, p1, p2, p3, p4, p5, p6, last_tag) = if !any64_arr(tag_chunk, CONT) {
+        (
+            0u64,
+            if mask & 0x01 != 0 { plane64(tag_chunk, 0x01) } else { 0 },
+            if mask & 0x02 != 0 { plane64(tag_chunk, 0x02) } else { 0 },
+            if mask & 0x04 != 0 { plane64(tag_chunk, 0x04) } else { 0 },
+            if mask & 0x08 != 0 { plane64(tag_chunk, 0x08) } else { 0 },
+            if mask & 0x10 != 0 { plane64(tag_chunk, 0x10) } else { 0 },
+            if mask & 0x20 != 0 { plane64(tag_chunk, 0x20) } else { 0 },
+            if mask & 0x40 != 0 { plane64(tag_chunk, 0x40) } else { 0 },
+            tag_chunk[63],
+        )
+    } else {
+        let mut cd = [0u8; 64];
+        let mut prev_1 = cur_tag;
+        let mut prev_2 = cur_tag;
+        for k in 0..4 {
+            let off = k * 16;
+            let raw16: &[u8; 16] = tag_chunk[off..off + 16].try_into().unwrap();
+            let filled = fill_cont16_val::<CONT>(raw16, prev_1, prev_2);
+            prev_2 = filled[14];
+            prev_1 = filled[15];
+            cd[off..off + 16].copy_from_slice(&filled);
+        }
+        (
+            eq64_arr(tag_chunk, CONT),
+            if mask & 0x01 != 0 { plane64(&cd, 0x01) } else { 0 },
+            if mask & 0x02 != 0 { plane64(&cd, 0x02) } else { 0 },
+            if mask & 0x04 != 0 { plane64(&cd, 0x04) } else { 0 },
+            if mask & 0x08 != 0 { plane64(&cd, 0x08) } else { 0 },
+            if mask & 0x10 != 0 { plane64(&cd, 0x10) } else { 0 },
+            if mask & 0x20 != 0 { plane64(&cd, 0x20) } else { 0 },
+            if mask & 0x40 != 0 { plane64(&cd, 0x40) } else { 0 },
+            prev_1,
+        )
+    };
+
+    let aux = build_aux64::<AUX>(text, base, cont, cur_aux);
+    (
+        TagBlk {
+            cont,
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            aux,
+        },
+        last_tag,
+    )
 }
 
 /// Build one full 64-byte block: map tags through `lut`, parallel-prefix-fill continuation lanes

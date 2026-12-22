@@ -26,22 +26,6 @@ use core::arch::wasm32::*;
 const CJK_TAG: u8 = Atom::Letter as u8;
 const HAN_TAG: u8 = Atom::HanLetter as u8;
 
-#[inline]
-fn decode(t: &[u8], i: usize) -> u32 {
-    let b = t[i] as u32;
-    match char_len(t[i]) {
-        1 => b,
-        2 => ((b & 0x1F) << 6) | (t[i + 1] as u32 & 0x3F),
-        3 => ((b & 0x0F) << 12) | ((t[i + 1] as u32 & 0x3F) << 6) | (t[i + 2] as u32 & 0x3F),
-        _ => {
-            ((b & 0x07) << 18)
-                | ((t[i + 1] as u32 & 0x3F) << 12)
-                | ((t[i + 2] as u32 & 0x3F) << 6)
-                | (t[i + 3] as u32 & 0x3F)
-        }
-    }
-}
-
 // ── lane predicates (each returns an all-ones / all-zeros mask per lane) ──
 /// Lanes equal to `byte`.
 #[inline(always)]
@@ -260,11 +244,11 @@ pub unsafe fn classify_wasm(text: &[u8], tags: &mut [u8]) {
                 let min_pair = hmin(v128_bitselect(pair, ones, lead_lanes)); // smallest pair within it
                 let block_lanes = v128_and(lead_lanes, u8x16_eq(pair, u8x16_splat(min_pair)));
                 let block = (lead - 0xE0) as usize * 32 + (min_pair & 0x1F) as usize;
-                let uniform_tag = ATOM_TABLES.fast3_uni[block];
-                let block_tags = if uniform_tag != 0xFF {
-                    u8x16_splat(uniform_tag) // whole block is one tag
+                let entry = ATOM_TABLES.fast3_idx[block];
+                let block_tags = if entry < 0x80 {
+                    u8x16_splat(entry) // whole block is one tag
                 } else {
-                    let (lo, hi) = &ATOM_TABLES.fast3_mixed[ATOM_TABLES.fast3_slot[block] as usize];
+                    let (lo, hi) = &ATOM_TABLES.fast3_mixed[(entry & 0x7F) as usize];
                     lookup128(lo, hi, block_index)
                 };
                 tags3 = v128_bitselect(block_tags, tags3, block_lanes);
@@ -310,12 +294,7 @@ pub unsafe fn classify_wasm(text: &[u8], tags: &mut [u8]) {
         let mut pos = 0;
         while pos < n {
             if tags[pos] == MB {
-                let cp = decode(text, pos);
-                tags[pos] = if cp < 0x10000 {
-                    ATOM_TABLES.bmp_tag(cp as u16)
-                } else {
-                    ATOM_TABLES.classify_char(text, pos)
-                };
+                tags[pos] = ATOM_TABLES.classify_char(text, pos);
             }
             pos += 1;
         }

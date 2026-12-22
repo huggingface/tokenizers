@@ -93,25 +93,6 @@ unsafe fn any(mask: core::arch::aarch64::uint8x16_t) -> bool {
     vmaxvq_u8(mask) != 0
 }
 
-#[cfg(target_arch = "aarch64")] // only `classify_neon`'s MB-fixup calls this; dead on other arches
-#[inline]
-/// This is just for any char lenght, decode a utf8 to its actual value.
-/// TLDR removing the utf8 headers to get the unicode.
-fn decode(t: &[u8], i: usize) -> u32 {
-    let b = t[i] as u32;
-    match super::char_len(t[i]) {
-        1 => b,
-        2 => ((b & 0x1F) << 6) | (t[i + 1] as u32 & 0x3F),
-        3 => ((b & 0x0F) << 12) | ((t[i + 1] as u32 & 0x3F) << 6) | (t[i + 2] as u32 & 0x3F),
-        _ => {
-            ((b & 0x07) << 18)
-                | ((t[i + 1] as u32 & 0x3F) << 12)
-                | ((t[i + 2] as u32 & 0x3F) << 6)
-                | (t[i + 3] as u32 & 0x3F)
-        }
-    }
-}
-
 /// This is the key classification function. We built the ATOM_TABLES, and here we leverage them.
 /// The core idea is to assume 16 bytes are gonna be on average all from the same script. This
 /// means that the same classification rule can be applied for all of them. Otherwise, we run all
@@ -292,11 +273,11 @@ pub unsafe fn classify_neon(text: &[u8], tags: &mut [u8]) {
                 let min_pair = vminvq_u8(vbslq_u8(lead_lanes, pair, vdupq_n_u8(0xFF))); // min b1-pair within it
                 let block_lanes = vandq_u8(lead_lanes, eq(pair, min_pair)); // lanes of exactly this block
                 let block = (lead - 0xE0) as usize * 32 + (min_pair & 0x1F) as usize;
-                let uniform_tag = ATOM_TABLES.fast3_uni[block];
-                let block_tags = if uniform_tag != 0xFF {
-                    vdupq_n_u8(uniform_tag) // whole block is one tag
+                let entry = ATOM_TABLES.fast3_idx[block];
+                let block_tags = if entry < 0x80 {
+                    vdupq_n_u8(entry) // whole block is one tag
                 } else {
-                    let (lo, hi) = &ATOM_TABLES.fast3_mixed[ATOM_TABLES.fast3_slot[block] as usize];
+                    let (lo, hi) = &ATOM_TABLES.fast3_mixed[(entry & 0x7F) as usize];
                     vorrq_u8(
                         vqtbl4q_u8(vld1q_u8_x4(lo.as_ptr()), block_index),
                         vqtbl4q_u8(
@@ -325,12 +306,7 @@ pub unsafe fn classify_neon(text: &[u8], tags: &mut [u8]) {
         if any(eq(out, MB)) {
             for j in 0..16 {
                 if tags[i + j] == MB {
-                    let cp = decode(text, i + j);
-                    tags[i + j] = if cp < 0x10000 {
-                        ATOM_TABLES.bmp_tag(cp as u16)
-                    } else {
-                        ATOM_TABLES.classify_char(text, i + j)
-                    };
+                    tags[i + j] = ATOM_TABLES.classify_char(text, i + j);
                 }
             }
         }

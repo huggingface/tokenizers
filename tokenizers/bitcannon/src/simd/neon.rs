@@ -100,8 +100,12 @@ pub(crate) unsafe fn build64<const AUX: u8, const P3: bool>(
         let mut isc = [vdupq_n_u8(0); 4];
         let mut cd = [vdupq_n_u8(0); 4];
         let mut prev = vdupq_n_u8(cur_code);
+        let mask63 = vdupq_n_u8(63);
         for k in 0..4 {
-            let raw = vqtbl4q_u8(tbl, vld1q_u8(tags.as_ptr().add(base + k * 16)));
+            let raw = vqtbl4q_u8(
+                tbl,
+                vandq_u8(vld1q_u8(tags.as_ptr().add(base + k * 16)), mask63),
+            );
             isc[k] = vceqq_u8(raw, seven);
             let c = vbslq_u8(isc[k], vextq_u8::<15>(prev, raw), raw);
             let c = vbslq_u8(vceqq_u8(c, seven), vextq_u8::<14>(prev, c), c);

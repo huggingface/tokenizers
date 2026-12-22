@@ -3,36 +3,8 @@
 //! `bitcannon::bitcannon_deepseek`.
 
 use crate::{
-    AUX_CJK, Anl, CODE_CONT, Digits, Out, Span, blocks, build_block, emit, later_in_run, scanthru,
+    AUX_CJK, Anl, CONT, Digits, Out, Span, blocks, build_block_tags, emit, later_in_run, scanthru,
     to_lead, was, will,
-};
-
-/// Atom tag → dense 3-bit code. Letter and Mark share a code because deepseek's letter run is
-/// `[\p{L}\p{M}]+`; `AlphaSymMark` (0x16) is categorically `\p{S}` so it takes the punct path, and
-/// `Zwj` (0x26) matches no alternative at all so it is a gap char.
-pub(crate) const LUT: [u8; 64] = {
-    let mut t = [6u8; 64]; // gap
-    t[0x00] = 0;
-    t[0x10] = 0;
-    t[0x20] = 0;
-    t[0x06] = 0; // Letter (+case) | Mark
-    t[0x30] = 0; // Script=Han letter — an ordinary letter to deepseek (its CJK arm is a range)
-    t[0x01] = 1;
-    t[0x02] = 1;
-    t[0x31] = 1; // \p{N} (Han Nl included)
-    t[0x07] = 2;
-    t[0x08] = 2;
-    t[0x09] = 2;
-    t[0x0A] = 2;
-    t[0x16] = 2;
-    t[0x36] = 0; // Han marks remain in the letter/mark class.
-    t[0x38] = 2; // Han punctuation
-    t[0x3A] = 2; // \p{P} ∪ \p{S} (Han So included)
-    t[0x03] = 3;
-    t[0x04] = 4;
-    t[0x05] = 5; // Newline | Space | WsOther
-    t[0x0F] = CODE_CONT;
-    t
 };
 
 streams!(
@@ -68,25 +40,26 @@ struct Carry {
     anl: Anl,
 }
 
-/// Build one block's streams. `code`/`cjk_in` describe the byte just before it, so a block opening
-/// mid-char keeps inheriting its lead's class; returns the same pair for the block after.
+/// Build one block's streams directly from bit-field tags (zero LUT). `cur_tag`/`cjk_in` describe
+/// the byte just before it, so a block opening mid-char keeps inheriting its lead's class.
 fn cls(
     text: &[u8],
     tags: &[u8],
     base: usize,
     len: usize,
-    code: u8,
+    cur_tag: u8,
     cjk_in: bool,
 ) -> (Cls, u8, bool) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_code) =
-        build_block::<{ AUX_CJK }, false>(text, tags, base, len, &LUT, code, cjk_in);
-    // planes → classes: 3 extractions instead of 7 one-hot masks (see `LUT`). Only `lm`
-    // needs the `valid` mask — past the block end every plane reads 0, i.e. code 0.
-    let (pa, pc, pd) = (!b.p2 & !b.p1, !b.p2 & b.p1, b.p2 & !b.p1);
-    let (lm_raw, n_raw) = (pa & !b.p0 & valid, pa & b.p0);
-    let (ps, nl) = (pc & !b.p0, pc & b.p0);
-    let (sp, ws) = (pd & !b.p0, pd | (pc & b.p0));
+    let (b, last_tag) = build_block_tags::<{ AUX_CJK }>(text, tags, base, len, 0x0F, cur_tag, cjk_in);
+    let (p0, p1, p2, p3) = (b.p0, b.p1, b.p2, b.p3);
+    let lm_raw = !p3 & !p2 & valid;
+    let w = !p3 & p2;
+    let n_raw = w & !p1 & !p0;
+    let nl = w & !p1 & p0;
+    let sp = w & p1 & !p0;
+    let ws = w & (p1 | p0);
+    let ps = p3 & !p2 & !(p1 & p0);
     let cjk = b.aux;
     let gap = valid & !(n_raw | lm_raw | ps | ws | cjk);
     let c = Cls {
@@ -108,7 +81,7 @@ fn cls(
         // CJK are already isolated by Split-1/2, so what remains is non-newline ws + gap chars.
         prefix: (ws & !nl) | gap,
     };
-    (c, last_code, cjk >> (len - 1) & 1 != 0)
+    (c, last_tag, cjk >> (len - 1) & 1 != 0)
 }
 
 /// Pre-tokenize `text` (well-formed UTF-8) with the DeepSeek grammar: writes token spans into `out`
@@ -128,7 +101,7 @@ pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mu
         ntext,
         &mut *starts,
         None,
-        (CODE_CONT, false),
+        (CONT, false),
         |base, len, (code, cjk_in)| {
             let (c, last, last_cjk) = cls(text, tags, base, len, code, cjk_in);
             (c, (last, last_cjk))

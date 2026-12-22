@@ -35,8 +35,8 @@ fn classify_ascii_byte(b: u8) -> u8 {
     t = select_u8(b == b' ', Atom::Space as u8, t);
     t = select_u8(b == b'\'', Atom::Apostrophe as u8, t);
     t = select_u8(b.wrapping_sub(b'0') <= 9, Atom::NumWord as u8, t);
-    // 'A'..='Z' has bit 5 = 0 -> 16 (UpperLetter); 'a'..='z' has bit 5 = 1 -> 32 (LowerLetter)
-    let letter_tag = 16u8 + ((b & 0x20) >> 1);
+    // 'A'..='Z' has bit 5 = 0 -> 0x20 (UpperLetter); 'a'..='z' has bit 5 = 1 -> 0x21 (LowerLetter)
+    let letter_tag = (Atom::UpperLetter as u8) | ((b & 0x20) >> 5);
     t = select_u8((b | 0x20).wrapping_sub(b'a') <= 25, letter_tag, t);
     t = select_u8(b == b'_', Atom::Connector as u8, t);
     t
@@ -52,22 +52,6 @@ fn is_all_ascii<const N: usize>(chunk: &[u8; N]) -> bool {
         non_ascii |= b >= 0x80;
     }
     !non_ascii
-}
-
-#[inline(always)]
-fn decode(t: &[u8], i: usize) -> u32 {
-    let b = t[i] as u32;
-    match char_len(t[i]) {
-        1 => b,
-        2 => ((b & 0x1F) << 6) | (t[i + 1] as u32 & 0x3F),
-        3 => ((b & 0x0F) << 12) | ((t[i + 1] as u32 & 0x3F) << 6) | (t[i + 2] as u32 & 0x3F),
-        _ => {
-            ((b & 0x07) << 18)
-                | ((t[i + 1] as u32 & 0x3F) << 12)
-                | ((t[i + 2] as u32 & 0x3F) << 6)
-                | (t[i + 3] as u32 & 0x3F)
-        }
-    }
 }
 
 /// Pure safe Rust whole-buffer classifier. Byte-exact with `classify_scalar`.
@@ -255,11 +239,11 @@ fn classify_chunk16(text: &[u8], tags: &mut [u8], i: usize) {
         for j in 0..16 {
             if (!resolved[j]) & (b0[j].wrapping_sub(0xE0) <= 0x0F) {
                 let block = (b0[j] - 0xE0) as usize * 32 + ((b1[j] >> 1) & 0x1F) as usize;
-                let uni = ATOM_TABLES.fast3_uni[block];
-                let tag = if uni != 0xFF {
-                    uni
+                let entry = ATOM_TABLES.fast3_idx[block];
+                let tag = if entry < 0x80 {
+                    entry
                 } else {
-                    let (lo, hi) = &ATOM_TABLES.fast3_mixed[ATOM_TABLES.fast3_slot[block] as usize];
+                    let (lo, hi) = &ATOM_TABLES.fast3_mixed[(entry & 0x7F) as usize];
                     let idx = (b2[j] & 0x3F) as usize;
                     if b1[j] & 1 == 0 { lo[idx] } else { hi[idx] }
                 };
@@ -310,12 +294,7 @@ fn classify_chunk16(text: &[u8], tags: &mut [u8], i: usize) {
     if any_mb {
         for j in 0..16 {
             if tags[i + j] == MB {
-                let cp = decode(text, i + j);
-                tags[i + j] = if cp < 0x10000 {
-                    ATOM_TABLES.bmp_tag(cp as u16)
-                } else {
-                    ATOM_TABLES.classify_char(text, i + j)
-                };
+                tags[i + j] = ATOM_TABLES.classify_char(text, i + j);
             }
         }
     }

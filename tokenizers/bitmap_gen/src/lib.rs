@@ -21,78 +21,84 @@ impl Onig {
 }
 
 // Produce the atom tag from the character.
+//
+// Lossless 8-bit bit-field encoding (`0 | HAN | WORD | NUMERIC | lo4`):
+//   bit 6 (0x40): HAN     — Script=Han
+//   bit 5 (0x20): WORD    — `\w`
+//   bit 4 (0x10): NUMERIC — `char::is_numeric()`
+//   bits 0..3 (`lo4 ∈ 0..=11`, `CONT = 0x0F`):
+//     0=UpperLetter, 1=LowerLetter, 2=CaselessLetter, 3=Mark,
+//     4=Num(\p{N}), 5=Newline, 6=Space, 7=WsOther,
+//     8=Apostrophe, 9=Punct(+Pc), 10=SymOther(+AlphaSymMark), 11=Control(+Zwj,+NumericOther).
 fn atom(c: char, onig: &mut Onig) -> u8 {
+    const NUMERIC: u8 = 0x10;
+    const WORD: u8 = 0x20;
+    const HAN: u8 = 0x40;
+
     let cp = c as u32;
     let mut char_matches = |prop| onig.matches(prop, c);
-    // Script=Han takes refinement 3 wherever it lands, so kimi's `[\p{Han}]+` arm is a LUT row
-    // instead of a per-byte range test. Han is orthogonal to general category,
-    // so preserve each letter, number, symbol, mark, or punctuation coarse class.
-    let han = char_matches(r"\p{Han}");
+    let han = if char_matches(r"\p{Han}") { HAN } else { 0 };
 
-    // \p{L}: low nibble Letter(0); high nibble = o200k case refinement (Lu∪Lt=1, Ll=2, Lm∪Lo=0).
-    // Coarse consumers mask it off (`in_mask` / SIMD `& 0x0F`); only `fsm_o200k` reads the nibble.
+    // \p{L}: lo = 0 (Lu∪Lt), 1 (Ll), 2 (Lm∪Lo); all have WORD.
     if char_matches(r"[\p{Lu}\p{Lt}]") {
-        return 0x10;
+        return WORD | 0;
     }
     if char_matches(r"\p{Ll}") {
-        return 0x20;
+        return WORD | 1;
     }
     if char_matches(r"[\p{Lm}\p{Lo}]") {
-        return if han { 0x30 } else { 0 };
+        return han | WORD | 2;
     }
-    // \p{N}: Nd∪Nl are numeric AND `\w` (NumWord); No is numeric-only (NumOther).
+    // \p{N}: lo = 4, NUMERIC; Nd∪Nl also have WORD (and Nl may have HAN).
     if char_matches(r"\p{Nd}") {
-        return 1;
+        return WORD | NUMERIC | 4;
     }
     if char_matches(r"\p{Nl}") {
-        return if han { 0x31 } else { 1 };
+        return han | WORD | NUMERIC | 4;
     }
     if char_matches(r"\p{No}") {
-        return 2;
+        return NUMERIC | 4;
     }
     if cp == 0x0A || cp == 0x0D {
-        return 3;
+        return 5; // Newline
     }
     if cp == 0x20 {
-        return 4;
+        return 6; // Space
     }
     if char_matches(r"\s") {
-        return 5; // \s ∖ {\r\n, 0x20}
+        return 7; // WsOther: \s ∖ {\r\n, 0x20}
     }
     if cp == 0x200C || cp == 0x200D {
-        // ZWJ/ZWNJ (`\p{Cf}`): coarse Mark (∈ `\w`) but NOT `[\p{L}\p{M}]`. High nibble 2 (0x26) lets the
-        // deepseek/o200k FSMs end a letter run on the tag alone, no `text` peek. Coarse consumers mask it.
-        return 6 | (2 << 4); // 0x26
+        // ZWJ/ZWNJ (`\p{Cf}`): ∈ `\w` (WORD) but gap in deepseek/o200k (lo = 11).
+        return WORD | 11;
     }
     if char_matches(r"\p{M}") {
-        return if han { 0x36 } else { 6 }; // \p{M}: real marks — ∈ deepseek/o200k `[\p{L}\p{M}]` and ∈ `\w`
+        return han | WORD | 3; // \p{M}: real marks — ∈ `[\p{L}\p{M}]` and ∈ `\w`
     }
     if char_matches(r"\p{Alphabetic}") {
-        // Other_Alphabetic non-mark (circled letters Ⓘ …, category So): a `\w` word char (coarse Mark →
-        // WORD mask sees it) but NOT `[\p{L}\p{M}]`. High nibble = refine::ALPHA_SYM(1) tells deepseek /
-        // o200k to treat it as the `\p{S}` symbol it categorically is, not a letter/mark.
-        return 6 | (1 << 4); // 0x16: coarse Mark, refine ALPHA_SYM
+        // Other_Alphabetic non-mark (circled letters Ⓘ …, category So): ∈ `\w` (WORD), `\p{S}` (lo = 10).
+        return WORD | 10;
     }
     if char_matches(r"\p{Pc}") {
-        return 7; // \p{Pc}
+        return WORD | 9; // \p{Pc}: Connector — ∈ `\w` and ∈ PUNCT
     }
     if cp == 0x27 {
-        return 9; // apostrophe
+        return 8; // Apostrophe
     }
     if char_matches(r"\p{P}") {
-        return if han { 0x38 } else { 8 }; // \p{P} ∖ Pc
+        return han | 9; // \p{P} ∖ Pc
     }
     if cp < 0x80 && c.is_ascii_punctuation() {
-        return 8; // ASCII symbols ($ + < = > ^ ` | ~) that `[^\s\p{L}\p{N}]` / is_punc treats as punct
+        return 9; // ASCII symbols ($ + < = > ^ ` | ~) that `[^\s\p{L}\p{N}]` / is_punc treats as punct
     }
     if c.is_numeric() {
         // NumericOther: digits newer than onig's Unicode (U+11DE0)
-        return 11;
+        return NUMERIC | 11;
     }
     if char_matches(r"\p{S}") {
-        return if han { 0x3A } else { 10 }; // non-ASCII \p{S}
+        return han | 10; // non-ASCII \p{S}
     }
-    12 // control ∪ unassigned
+    11 // Control ∪ unassigned
 }
 
 // extracts the codepoint encoded by `bytes`. It removes the UTF-8 headers
@@ -138,47 +144,46 @@ fn generate_tables(struct_name: &str, kind: &str, classify: &dyn Fn(u32) -> u8) 
         }
     }
     // Finally 3-byte.
-    let mut fast3_uni = [0u8; 512];
-    let mut fast3_slot = [0u16; 512];
+    // Single 512-byte index: bit 7 = 0 -> uniform tag (< 0x80); bit 7 = 1 -> mixed slot (0..127).
+    // Blocks 0..16 (E0 80..9F xx = U+0000..U+07FF) are illegal overlong 3-byte UTF-8 and never
+    // appear in valid UTF-8, so mark them uniform Control (11) to drop 16 dead mixed blocks.
+    let mut fast3_idx = [0u8; 512];
     let mut fast3_mixed: Vec<([u8; 64], [u8; 64])> = Vec::new();
     for lead in 0xE0u8..=0xEF {
         for p in 0..32u8 {
+            let idx = (lead - 0xE0) as usize * 32 + p as usize;
+            if lead == 0xE0 && p < 16 {
+                fast3_idx[idx] = 11; // overlong 3-byte UTF-8 — unreachable in valid UTF-8
+                continue;
+            }
             let (b2e, b2o) = (0x80 + 2 * p, 0x80 + 2 * p + 1);
             let (mut lo, mut hi) = ([0u8; 64], [0u8; 64]);
             for c in 0..64u8 {
                 lo[c as usize] = tag(&[lead, b2e, 0x80 | c]);
                 hi[c as usize] = tag(&[lead, b2o, 0x80 | c]);
             }
-            let idx = (lead - 0xE0) as usize * 32 + p as usize;
             if lo.iter().chain(hi.iter()).all(|&x| x == lo[0]) {
-                fast3_uni[idx] = lo[0];
+                assert!(lo[0] < 0x80, "uniform tag must have bit 7 clear");
+                fast3_idx[idx] = lo[0];
             } else {
-                fast3_uni[idx] = 0xFF;
-                fast3_slot[idx] = fast3_mixed.len() as u16;
+                let slot = fast3_mixed.len();
+                assert!(slot < 128, "fast3_mixed exceeds 128-slot limit: {slot}");
+                fast3_idx[idx] = 0x80 | (slot as u8);
                 fast3_mixed.push((lo, hi));
             }
         }
     }
 
-    // Cold fallback: dense BMP tag → run-length encode (emit only on tag change)
-    let mut bmp_rle: Vec<(u16, u8)> = Vec::new();
-    for cp in 0..0x10000u32 {
-        let a = classify(cp);
-        if bmp_rle.last().is_none_or(|&(_, la)| la != a) {
-            bmp_rle.push((cp as u16, a));
-        }
-    }
-
-    // astral (cp >= 0x10000), run-length encoded (start_cp, tag).
-    let mut astral: Vec<(u32, u8)> = Vec::new();
+    // astral (cp >= 0x10000), run-length encoded and packed as `(start_cp << 8) | tag`.
+    let mut astral: Vec<u32> = Vec::new();
     for cp in 0x10000u32..=0x10FFFF {
         let a = classify(cp);
-        if astral.last().is_none_or(|&(_, la)| la != a) {
-            astral.push((cp, a));
+        if astral.last().is_none_or(|&last| (last & 0xFF) as u8 != a) {
+            astral.push((cp << 8) | (a as u32));
         }
     }
 
-    //self-validation func: the scalar reader (as `Tables::classify_char` indexes these) == classify(cp) ──
+    // self-validation func: the scalar reader (as `Tables::classify_char` indexes these) == classify(cp) ──
     let read = |cp: u32| -> u8 {
         if cp < 0x80 {
             return if cp < 64 {
@@ -195,18 +200,19 @@ fn generate_tables(struct_name: &str, kind: &str, classify: &dyn Fn(u32) -> u8) 
             let b0 = 0xE0 | (cp >> 12) as u8;
             let b1 = ((cp >> 6) & 0x3F) as u8;
             let block = (b0 - 0xE0) as usize * 32 + ((b1 >> 1) & 0x1F) as usize;
-            let uni = fast3_uni[block];
-            if uni != 0xFF {
-                return uni;
+            let entry = fast3_idx[block];
+            if entry < 0x80 {
+                return entry;
             }
-            let (lo, hi) = &fast3_mixed[fast3_slot[block] as usize];
+            let (lo, hi) = &fast3_mixed[(entry & 0x7F) as usize];
             return if b1 & 1 == 0 {
                 lo[(cp & 0x3F) as usize]
             } else {
                 hi[(cp & 0x3F) as usize]
             };
         }
-        astral[astral.partition_point(|&(s, _)| s <= cp) - 1].1
+        let key = (cp << 8) | 0xFF;
+        (astral[astral.partition_point(|&e| e <= key) - 1] & 0xFF) as u8
     };
     for cp in 0..=0x10FFFFu32 {
         if (0xD800..=0xDFFF).contains(&cp) {
@@ -268,16 +274,7 @@ fn generate_tables(struct_name: &str, kind: &str, classify: &dyn Fn(u32) -> u8) 
 
     emit_u8(&mut o, "ASCII_LO", &ascii_lo);
     emit_u8(&mut o, "ASCII_HI", &ascii_hi);
-    emit_u8(&mut o, "FAST3_UNI", &fast3_uni);
-
-    o.push_str("#[rustfmt::skip]\nstatic FAST3_SLOT: [u16; 512] = [");
-    for (i, v) in fast3_slot.iter().enumerate() {
-        if i > 0 {
-            o.push(',');
-        }
-        write!(o, "{v}").unwrap();
-    }
-    o.push_str("];\n");
+    emit_u8(&mut o, "FAST3_IDX", &fast3_idx);
 
     write!(
         o,
@@ -309,48 +306,31 @@ fn generate_tables(struct_name: &str, kind: &str, classify: &dyn Fn(u32) -> u8) 
 
     write!(
         o,
-        "#[rustfmt::skip]\nstatic BMP_RLE: [(u16, u8); {}] = [",
-        bmp_rle.len()
-    )
-    .unwrap();
-    for (i, (s, a)) in bmp_rle.iter().enumerate() {
-        if i > 0 {
-            o.push(',');
-        }
-        write!(o, "(0x{s:X},{a})").unwrap();
-    }
-    o.push_str("];\n");
-
-    write!(
-        o,
-        "#[rustfmt::skip]\nstatic ASTRAL: [(u32, u8); {}] = [",
+        "#[rustfmt::skip]\nstatic ASTRAL: [u32; {}] = [",
         astral.len()
     )
     .unwrap();
-    for (i, (s, a)) in astral.iter().enumerate() {
+    for (i, &e) in astral.iter().enumerate() {
         if i > 0 {
             o.push(',');
         }
-        write!(o, "(0x{s:X},{a})").unwrap();
+        write!(o, "0x{e:X}").unwrap();
     }
     o.push_str("];\n\n");
 
     writeln!(o, "pub static {struct_name}: Tables = Tables {{").unwrap();
     o.push_str("    ascii_lo: ASCII_LO,\n    ascii_hi: ASCII_HI,\n    group_tables: GROUP,\n");
-    o.push_str("    fast3_uni: FAST3_UNI,\n    fast3_slot: FAST3_SLOT,\n");
-    o.push_str(
-        "    fast3_mixed: &FAST3_MIXED,\n    bmp_rle: &BMP_RLE,\n    astral: &ASTRAL,\n};\n",
-    );
+    o.push_str("    fast3_idx: FAST3_IDX,\n");
+    o.push_str("    fast3_mixed: &FAST3_MIXED,\n    astral: &ASTRAL,\n};\n");
     o
 }
 
-/// Atom tables — the 12-way category alphabet (`ATOM_TABLES`), with the `Letter` coarse class carrying an
-/// o200k case refinement in its high nibble (see [`atom`]).
+/// Atom tables — the lossless bit-field tag alphabet (`ATOM_TABLES`, see [`atom`]).
 pub fn generate_atom_tables() -> String {
     // Classify the code space once: `generate_tables` asks about every code point several times.
     let mut onig = Onig::default();
     let tags: Vec<u8> = (0..=0x10FFFFu32)
-        .map(|cp| char::from_u32(cp).map_or(10, |c| atom(c, &mut onig)))
+        .map(|cp| char::from_u32(cp).map_or(11, |c| atom(c, &mut onig)))
         .collect();
     generate_tables("ATOM_TABLES", "atom", &|cp| tags[cp as usize])
 }
