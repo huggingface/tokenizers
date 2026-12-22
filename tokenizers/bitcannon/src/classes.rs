@@ -4,7 +4,7 @@
 //! only one that keys on a literal char rather than an atom class.
 
 use crate::classify::{CONT, in_mask};
-use crate::{AUX_NONE, Blk, CODE_CONT, Out, Span, blocks, build_block, emit};
+use crate::{AUX_NONE, Blk, CODE_CONT, Out, Span, blocks, build_block_p, emit};
 
 /// Atom tag -> dense 2-bit code, the whole grammar: `3` DROP, `2` ISOLATE, `1` KEEP_A, `0` other.
 /// The if-chain order is the precedence when the masks overlap.
@@ -44,7 +44,7 @@ streams!(
 fn cls(text: &[u8], tags: &[u8], base: usize, len: usize, lut: &[u8; 64], code: u8) -> (Cls, u8) {
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
     let (Blk { p0, p1, cont, .. }, last) =
-        build_block::<{ AUX_NONE }, false>(text, tags, base, len, lut, code, false);
+        build_block_p::<{ AUX_NONE }, false, false>(text, tags, base, len, lut, code, false);
     let c = Cls {
         lead: valid & !cont,
         cont,

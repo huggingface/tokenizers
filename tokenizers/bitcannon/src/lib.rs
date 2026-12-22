@@ -358,6 +358,19 @@ pub(crate) fn build_block<const AUX: u8, const P3: bool>(
     cur_code: u8,
     cur_aux: bool,
 ) -> (Blk, u8) {
+    build_block_p::<AUX, true, P3>(text, tags, base, len, lut, cur_code, cur_aux)
+}
+
+#[inline]
+pub(crate) fn build_block_p<const AUX: u8, const P2: bool, const P3: bool>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    len: usize,
+    lut: &[u8; 64],
+    cur_code: u8,
+    cur_aux: bool,
+) -> (Blk, u8) {
     if len == 64 {
         #[cfg(feature = "handwritten-simd")]
         {
@@ -376,7 +389,7 @@ pub(crate) fn build_block<const AUX: u8, const P3: bool>(
         }
         #[cfg(not(feature = "handwritten-simd"))]
         {
-            return crate::simd::safe::build64::<AUX, P3>(
+            return crate::simd::safe::build64_p::<AUX, P2, P3>(
                 text, tags, base, lut, cur_code, cur_aux,
             );
         }
@@ -439,6 +452,9 @@ pub(crate) const fn adv(m: u64, cont: u64) -> u64 {
 /// its lead in the word we already wrote.
 #[inline]
 pub(crate) fn to_lead(x: u64, cont: u64, prev_cont: u64) -> (u64, u64) {
+    if x & cont == 0 {
+        return (x, 0);
+    }
     let c = ((cont as u128) << 64) | prev_cont as u128;
     let mut y = (x as u128) << 64;
     for _ in 0..3 {
@@ -477,6 +493,9 @@ pub(crate) fn fill_to_last(m: u64, c: u64) -> u64 {
 /// grammars spelled it out as a `reverse_bits` triple.
 #[inline]
 pub(crate) fn later_in_run(m: u64, c: u64) -> u64 {
+    if m == 0 {
+        return 0;
+    }
     fill_to_last(m.reverse_bits(), c.reverse_bits()).reverse_bits()
 }
 
@@ -540,8 +559,13 @@ impl Digits {
         len: usize,
         next_is_digit: bool,
     ) {
+        if !next_is_digit || cap <= 1 || cap >= 64 {
+            self.open = false;
+            self.since = 0;
+            return;
+        }
         let tn = trail_run(n, valid, len);
-        self.open = tn != 0 && next_is_digit;
+        self.open = tn != 0;
         self.since = if self.open {
             digits_since(groups, tn, n, lead, self.since, cap)
         } else {
@@ -581,16 +605,24 @@ impl Anl {
     /// Bottom of a block: remember the start a later newline could still retract. `absorbed` is what
     /// a punct run's `[\r\n]*` tail already claimed — a bit that tail made a run start cannot be
     /// reached back past, because the absorption cut the whitespace run.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit(
         &mut self,
         base: usize,
         after_nl: u64,
-        tws: u64,
+        ws: u64,
+        valid: u64,
+        len: usize,
         absorbed: u64,
         ws_next: bool,
         prev_ws: bool,
     ) {
-        if tws != 0 && ws_next {
+        if !ws_next {
+            self.0 = None;
+            return;
+        }
+        let tws = trail_run(ws, valid, len);
+        if tws != 0 {
             let a = after_nl & tws & !absorbed;
             if a != 0 {
                 self.0 = Some(last_pos(base, a));
@@ -645,6 +677,12 @@ fn digit_groups(
     dig_run: bool,
     dig_since: u32,
 ) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    if cap == 1 {
+        return n & lead;
+    }
     let mut m = n & lead & !((n << 1) | u64::from(prev_is_digit));
     if cap == 0 || cap >= 64 {
         return m; // an unbounded `\p{N}+`: the run is one token
@@ -694,6 +732,22 @@ fn digit_groups(
 /// the class-run family expresses a *dropped* run: it is a boundary, not a token. Pass `&[]` when
 /// every start is a real one.
 pub(crate) fn emit(starts: &[u64], fake: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
+    if fake.is_empty() {
+        let (mut w, mut open) = (0usize, 0u32);
+        for (bi, &word) in starts.iter().enumerate().take(nblk) {
+            let mut m = if bi == 0 { word & !1 } else { word };
+            while m != 0 {
+                let t = m.trailing_zeros() as usize;
+                let pos = (bi * 64 + t) as u32;
+                out[w] = Span::new(open, pos);
+                w += 1;
+                open = pos;
+                m &= m - 1;
+            }
+        }
+        out[w] = Span::new(open, n as u32);
+        return w + 1;
+    }
     let (mut w, mut open) = (0usize, u32::MAX);
     for (bi, &word) in starts.iter().enumerate().take(nblk) {
         let mut m = word;

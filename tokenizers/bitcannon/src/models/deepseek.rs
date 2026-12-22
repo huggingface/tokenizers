@@ -4,7 +4,7 @@
 
 use crate::{
     AUX_CJK, Anl, CODE_CONT, Digits, Out, Span, blocks, build_block, emit, later_in_run, scanthru,
-    to_lead, trail_run, was, will,
+    to_lead, was, will,
 };
 
 /// Atom tag → dense 3-bit code. Letter and Mark share a code because deepseek's letter run is
@@ -157,8 +157,11 @@ pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mu
             //     unless a further newline still follows inside the run (a backward scan, hence
             //     the reversal).
             let anl = bk.nl & cur.ws & cur.lead;
-            let later_nl = later_in_run(cur.nl, cur.ws);
-            let after_nl = anl & !later_nl;
+            let after_nl = if anl != 0 {
+                anl & !later_in_run(cur.nl, cur.ws)
+            } else {
+                0
+            };
             // (b) the run's last char is handed to whatever follows, as its `[^…]?` / ` ?` prefix
             //     — unless the run ends the input or the next piece is Split-1/2-isolated (`(?!\S)`).
             let steal_lb = cur.ws & !cur.nl & x.lb & !x.eof & !fw.ws & !(fw.n_raw | fw.cjk);
@@ -205,11 +208,12 @@ pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mu
             cy.nl_run = nl_e >> 64 != 0;
             cy.dig
                 .commit(3, groups, cur.num, cur.lead, valid, len, will(x.nx.num));
-            let tws = trail_run(cur.ws, valid, len);
             cy.anl.commit(
                 x.base,
                 after_nl,
-                tws,
+                cur.ws,
+                valid,
+                len,
                 nl_e as u64,
                 will(x.nx.ws),
                 was(pv.ws),

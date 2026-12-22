@@ -111,6 +111,18 @@ pub fn build64<const AUX: u8, const P3: bool>(
     cur_code: u8,
     cur_aux: bool,
 ) -> (Blk, u8) {
+    build64_p::<AUX, true, P3>(text, tags, base, lut, cur_code, cur_aux)
+}
+
+#[inline]
+pub(crate) fn build64_p<const AUX: u8, const P2: bool, const P3: bool>(
+    text: &[u8],
+    tags: &[u8],
+    base: usize,
+    lut: &[u8; 64],
+    cur_code: u8,
+    cur_aux: bool,
+) -> (Blk, u8) {
     let tag_chunk: &[u8; 64] = tags[base..base + 64].try_into().unwrap();
 
     // 1. LUT lookup: map tag -> dense code (`& 63` eliminates bounds checks; `from_fn` avoids
@@ -125,7 +137,7 @@ pub fn build64<const AUX: u8, const P3: bool>(
             0u64,
             plane64(&raw, 1),
             plane64(&raw, 2),
-            plane64(&raw, 4),
+            if P2 { plane64(&raw, 4) } else { 0 },
             if P3 { plane64(&raw, 8) } else { 0 },
             raw[63],
         )
@@ -145,7 +157,7 @@ pub fn build64<const AUX: u8, const P3: bool>(
             eq64_arr(&raw, 7),
             plane64(&cd, 1),
             plane64(&cd, 2),
-            plane64(&cd, 4),
+            if P2 { plane64(&cd, 4) } else { 0 },
             if P3 { plane64(&cd, 8) } else { 0 },
             prev_1,
         )

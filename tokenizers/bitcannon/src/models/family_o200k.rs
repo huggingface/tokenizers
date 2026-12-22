@@ -145,70 +145,32 @@ fn cls<const AUX: u8, const HAN: bool>(
     (cls, last_code)
 }
 
-/// The fill seed for a block, recovered locally: only a block that opens mid-char needs one, and
-/// then the char's lead is at most three bytes back. That is what lets the backward pass below
-/// build each block on its own, with no forward dependency.
-fn seed_at<const HAN: bool>(tags: &[u8], base: usize) -> u8 {
-    if base == 0 {
-        return CODE_CONT;
+/// Forward scan from `start` when a candidate `lt_cut` sits in the trailing letter run of a block.
+/// Returns `true` if `l`, `c`, or `mark` appears before the letter run ends (suppressing the cut).
+fn has_later_l_or_cm<const HAN: bool>(tags: &[u8], start: usize) -> bool {
+    let tbl = lut::<HAN>();
+    for &t in &tags[start..] {
+        if t == CONT {
+            continue;
+        }
+        match tbl[t as usize] {
+            0 => continue,             // U: keep scanning
+            1 | 2 | 10 => return true, // L, C, or Mark: suppresses cut
+            _ => return false,         // non-letter: run ended as pure U
+        }
     }
-    let mut p = base - 1;
-    while p > 0 && tags[p] == CONT {
-        p -= 1;
-    }
-    lut::<HAN>()[tags[p] as usize]
+    false
 }
 
-/// `later_streams`: for every position, does an `l` occur at or after it inside the same letter run
-/// (`later[..nblk]`), and does a `cm` occur at or after it inside the same `uc`-run
-/// (`later[nblk..]`)?
-///
-/// These are the only questions in the family that look forward past one block: a letter run can
-/// span any number of blocks, so the answer cannot be produced by the forward pass's one-block
-/// lookahead. Resolved here once, right to left, as their own streams -- a self-contained kernel
-/// with no scalar walk in it, which is what lets the grammar stay pure bit algebra.
-pub(crate) fn later_streams<const AUX: u8, const HAN: bool>(
-    text: &[u8],
-    tags: &[u8],
-    later: &mut [u64],
-) {
-    let ntext = text.len();
-    let nblk = ntext.div_ceil(64);
-    let (mut l_carry, mut cm_carry) = (false, false);
-    for bi in (0..nblk).rev() {
-        let base = bi * 64;
-        let len = (ntext - base).min(64);
-        let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-        let (c, _) = cls::<AUX, HAN>(text, tags, base, len, seed_at::<HAN>(tags, base));
-        let (letter, l) = (c.letter, c.l);
-        let uc = letter & !l;
-        let cm = (c.c | c.mark) & letter;
-        let mut la = later_in_run(l, letter);
-        let mut ca = later_in_run(cm, uc);
-        // a run leaving this block to the right inherits the answer from the block after it
-        if l_carry && letter >> (len - 1) & 1 != 0 {
-            la |= trail_run(letter, valid, len);
-        }
-        if cm_carry && uc >> (len - 1) & 1 != 0 {
-            ca |= trail_run(uc, valid, len);
-        }
-        later[bi] = la;
-        later[nblk + bi] = ca;
-        l_carry = letter & 1 != 0 && la & 1 != 0;
-        cm_carry = uc & 1 != 0 && ca & 1 != 0;
-    }
-}
-
-/// Run the family grammar. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`), `later` twice
-/// that; `_flag` is unused here — the scalar escape it fed is gone — and kept only so the family
-/// keeps one shape with its siblings.
+/// Run the family grammar. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`); `_flag` and
+/// `_later` are kept unused so the public signature stays compatible with existing callers.
 #[must_use]
 pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
     text: &[u8],
     tags: &[u8],
     starts: &mut [u64],
     _flag: &mut [u64],
-    later: &mut [u64],
+    _later: &mut [u64],
     out: &mut [Span],
 ) -> usize {
     let ntext = text.len();
@@ -216,13 +178,7 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!(
-        tags.len() >= ntext
-            && starts.len() >= nblk
-            && later.len() >= 2 * nblk
-            && out.len() >= ntext
-    );
-    later_streams::<AUX, HAN>(text, tags, later);
+    assert!(tags.len() >= ntext && starts.len() >= nblk && out.len() >= ntext);
     let mut cy = Carry::default();
 
     blocks(
@@ -291,20 +247,27 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
                 //  * alt-1 takes at most ONE char as its `[^\r\n\p{L}\p{N}]?` prefix, so it can only
                 //    claim a stretch sitting immediately after the run's FIRST char: `!\u{301}a` is
                 //    one token, `!!\u{301}a` is `!!\u{301}` then `a`.
-                let contested = fill_to_last(
-                    ((o_prev << 1) | u64::from(cy.oth_edge && !cy.prev_absorbed)) & cur.mark & lead,
-                    cur.mark,
-                );
-                let claimed = fill_to_last(
-                    ((osf << 1) | u64::from(cy.prev_osf)) & cur.mark & lead,
-                    cur.mark,
-                );
-                mark_oth = contested & !claimed;
-                if cy.mark_oth_open {
-                    // a stretch rule 4 already took, still running at the last edge: its lead is in
-                    // the previous block, so `contested`'s `& lead` cannot see it
-                    mark_oth |= lead_run(cur.mark, valid);
-                }
+                mark_oth = if cur.mark != 0 || cy.mark_oth_open {
+                    let contested = fill_to_last(
+                        ((o_prev << 1) | u64::from(cy.oth_edge && !cy.prev_absorbed))
+                            & cur.mark
+                            & lead,
+                        cur.mark,
+                    );
+                    let claimed = fill_to_last(
+                        ((osf << 1) | u64::from(cy.prev_osf)) & cur.mark & lead,
+                        cur.mark,
+                    );
+                    let mut m = contested & !claimed;
+                    if cy.mark_oth_open {
+                        // a stretch rule 4 already took, still running at the last edge: its lead is in
+                        // the previous block, so `contested`'s `& lead` cannot see it
+                        m |= lead_run(cur.mark, valid);
+                    }
+                    m
+                } else {
+                    0
+                };
                 if HAN {
                     // Han wins at a token start, so a Han "other" joins rule 4 only when the run is
                     // already open (`!⺀`) or took the space before it (` ⺀`). Monotone like
@@ -325,7 +288,12 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
             let ws_start = cur.ws & lead & !bk.ws;
             let (steal, steal_patch) =
                 to_lead(cur.ws & !cur.nl & x.lb & !x.eof & !fw.ws, cur.cont, pv.cont);
-            let after_nl = bk.nl & cur.ws & lead & !later_in_run(cur.nl, cur.ws);
+            let anl = bk.nl & cur.ws & lead;
+            let after_nl = if anl != 0 {
+                anl & !later_in_run(cur.nl, cur.ws)
+            } else {
+                0
+            };
 
             let l_start = letter
                 & lead
@@ -401,16 +369,27 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
 
             // The one backtrack: alt-1 needs an `lc` AFTER `uc*`, so a `uc`-run that ENDS the letter
             // run cuts after its last `cm` (`ʰABC` -> `ʰ`,`ABC`). `中Qz` is untouched because an `l`
-            // follows. "is there an X later in this run" is `fill_to_last` on reversed streams.
-            // `later_in_run` answered both "is there an X at or after me in this run?" questions
-            // for the whole text, so the cut is exact even where the run spans blocks.
+            // follows. Computed lazily only when a `cm -> u` candidate exists (identically 0 on ASCII).
             let lt_cut = if case_gate == 0 {
                 0
             } else {
-                uc & lead
-                    & ((cm << 1) | u64::from(was(pv.c) || was(pv.mark)))
-                    & !later[nblk + x.bi]
-                    & !later[x.bi]
+                let cand = uc & lead & ((cm << 1) | u64::from(was(pv.c) || was(pv.mark)));
+                if cand == 0 {
+                    0
+                } else {
+                    let uc_raw = cur.letter & !cur.l;
+                    let cm_raw = (cur.c | cur.mark) & cur.letter;
+                    let la = later_in_run(cur.l, cur.letter);
+                    let ca = later_in_run(cm_raw, uc_raw);
+                    let mut cut = cand & !ca & !la;
+                    if cut != 0 && !x.last_blk {
+                        let t_let = trail_run(cur.letter, valid, len);
+                        if cut & t_let != 0 && has_later_l_or_cm::<HAN>(tags, x.base + len) {
+                            cut &= !t_let;
+                        }
+                    }
+                    cut
+                }
             };
 
             // ── kimi's `[\p{Han}]+`, ahead of everything else. Zero for the other two.
@@ -475,11 +454,12 @@ pub(crate) fn run<const AUX: u8, const CONTR: bool, const DIGITS: usize, const H
                 .commit(DIGITS, groups, n_eff, lead, valid, len, will(x.nx.n));
             cy.n_edge = n_eff >> (len - 1) & 1 != 0;
             cy.han_open = han_tok >> (len - 1) & 1 != 0;
-            let tws = trail_run(cur.ws, valid, len);
             cy.anl.commit(
                 x.base,
                 after_nl,
-                tws,
+                cur.ws,
+                valid,
+                len,
                 nl_e as u64,
                 will(x.nx.ws),
                 was(pv.ws),

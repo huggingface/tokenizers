@@ -12,7 +12,7 @@ use crate::classify::Atom;
 
 use crate::{
     Anl, CODE_CONT, Digits, Out, Span, blocks, emit, fill_to_last, later_in_run, scanthru, to_lead,
-    trail_run, was, will,
+    was, will,
 };
 
 // In Qwen3.5 a mark can also match the optional prefix. In either case the
@@ -93,7 +93,12 @@ fn cl100k(
                 to_lead(cur.ws & !cur.nl & x.lb & !x.eof & !fw.ws, cur.cont, pv.cont);
             // `\s*[\r\n]+` runs through the run's LAST newline, so a token opens right after it
             // unless a further newline still follows inside the run (backward scan → reversal).
-            let after_nl = bk.nl & cur.ws & lead & !later_in_run(cur.nl, cur.ws);
+            let anl_cand = bk.nl & cur.ws & lead;
+            let after_nl = if anl_cand != 0 {
+                anl_cand & !later_in_run(cur.nl, cur.ws)
+            } else {
+                0
+            };
 
             // ── `[^\r\n\p{L}\p{N}]?\p{L}+`: the prefix is ANY non-newline non-letter non-digit
             // char, not just a space — so a punctuation char that opens a token is swallowed by a
@@ -133,11 +138,12 @@ fn cl100k(
             // ── carries ────────────────────────────────────────────────────────────────────────
             nl_run = nl_e >> 64 != 0;
             dig.commit(digit_cap, groups, cur.n, lead, valid, len, will(x.nx.n));
-            let tws = trail_run(cur.ws, valid, len);
             anl.commit(
                 x.base,
                 after_nl,
-                tws,
+                cur.ws,
+                valid,
+                len,
                 nl_e as u64,
                 will(x.nx.ws),
                 was(pv.ws),

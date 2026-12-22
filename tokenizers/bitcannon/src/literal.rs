@@ -184,7 +184,8 @@ impl Iterator for Matches<'_> {
             self.base = self.next_block;
             self.next_block += 64;
             // A match can only start where `needle[0]` is, so a block without it needs no bitmap.
-            if any_bits(self.text, self.base, self.needle[0]) {
+            // For 1-byte needles, skip the redundant `any_bits` scan and build the bitmap directly.
+            if self.needle.len() == 1 || any_bits(self.text, self.base, self.needle[0]) {
                 self.word = match_bits(self.text, self.needle, self.base);
             }
         }
