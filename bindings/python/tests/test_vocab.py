@@ -1,5 +1,7 @@
 import pytest
 
+from tokenizers import Tokenizer, models, normalizers
+
 TEXT = "Hello there, how are you today?"
 BEGIN_OF_TEXT = "<|begin_of_text|>"
 
@@ -27,3 +29,13 @@ def test_vocab_includes_added_tokens_by_default(llama3):
     assert BEGIN_OF_TEXT not in without_added
     assert llama3.get_vocab_size() == len(with_added)
     assert llama3.get_vocab_size(False) == len(without_added)
+
+
+def test_normalized_added_token_lookup_by_its_vocab_key():
+    # The lowercasing normalizer changes "COVID", yet `get_vocab()` lists it under the declared content.
+    spec = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    spec.normalizer = normalizers.Lowercase()
+    spec.add_tokens(["COVID"])
+    compiled = spec.compile()
+
+    assert compiled.token_to_id("COVID") == compiled.get_vocab()["COVID"] == 1
