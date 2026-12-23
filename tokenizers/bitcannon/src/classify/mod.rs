@@ -15,9 +15,11 @@ pub(crate) fn classify_char_at(text: &[u8], i: usize) -> u8 {
     ATOM_TABLES.classify_char(text, i)
 }
 
-/// Orthogonal flag bits in the lossless `0 | HAN | WORD | NUMERIC | lo4` tag encoding.
+/// Tag flag bit 4: `char::is_numeric()`.
 pub const FLAG_NUMERIC: u8 = 0x10;
+/// Tag flag bit 5: Unicode word character (`\w`).
 pub const FLAG_WORD: u8 = 0x20;
+/// Tag flag bit 6: `Script=Han`.
 pub const FLAG_HAN: u8 = 0x40;
 
 /// The per-codepoint "atom" categories or "tags" consumed by every grammar in `models/` and `classes`.
@@ -34,41 +36,57 @@ pub const FLAG_HAN: u8 = 0x40;
 ///
 /// Every model extracts bit-planes directly from `tags` with ZERO dynamic LUT.
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[non_exhaustive]
 pub enum Atom {
-    // Letters (lo = 0..=2), all have FLAG_WORD
-    UpperLetter = 0x20,  // \p{Lu} ∪ \p{Lt}
-    LowerLetter = 0x21,  // \p{Ll}
-    Letter = 0x22,       // caseless \p{Lm} ∪ \p{Lo}
-    HanLetter = 0x62,    // Script=Han \p{Lm} ∪ \p{Lo}
-    // Marks (lo = 3), all have FLAG_WORD
-    Mark = 0x23,         // \p{M}
-    HanMark = 0x63,      // Script=Han \p{M}
-    // Numbers \p{N} (lo = 4), all have FLAG_NUMERIC
-    NumOther = 0x14,     // \p{No} (numeric, not \w)
-    NumWord = 0x34,      // \p{Nd} ∪ \p{Nl} (numeric AND \w)
-    HanNum = 0x74,       // Script=Han \p{Nl}
-    // Whitespace (lo = 5..=7)
-    Newline = 0x05,      // \r \n
-    Space = 0x06,        // 0x20 only
-    WsOther = 0x07,      // \s ∖ {\r\n, 0x20}
-    // Punctuation & Symbols (lo = 8..=10)
-    Apostrophe = 0x08,   // 0x27 only
-    Punct = 0x09,        // (\p{P} ∖ Pc) ∪ ASCII-symbols, minus 0x27
-    Connector = 0x29,    // \p{Pc} (PUNCT AND \w)
-    HanPunct = 0x49,     // Script=Han \p{P}
-    SymOther = 0x0A,     // non-ASCII \p{S}
-    AlphaSymMark = 0x2A, // Other_Alphabetic non-mark (\p{S} AND \w)
-    HanSym = 0x4A,       // Script=Han \p{S}
-    // Control / Gap (lo = 11)
-    Control = 0x0B,      // control ∪ unassigned
-    NumericOther = 0x1B, // is_numeric ∖ \p{N}
-    Zwj = 0x2B,          // U+200C/U+200D (\p{Cf} AND \w)
-    // Slash (lo = 12)
-    Slash = 0x0C,        // 0x2F only — Punct refinement for o200k/tekken `[\r\n/]*` tail
-    // Continuation
-    Cont = 0x0F,         // UTF-8 continuation byte — transparent to every FSM
+    /// Uppercase or titlecase letter (`\p{Lu} ∪ \p{Lt}`).
+    UpperLetter = 0x20,
+    /// Lowercase letter (`\p{Ll}`).
+    LowerLetter = 0x21,
+    /// Caseless non-Han letter (`\p{Lm} ∪ \p{Lo}`).
+    Letter = 0x22,
+    /// `Script=Han` letter (`\p{Lm} ∪ \p{Lo}`).
+    HanLetter = 0x62,
+    /// Non-Han combining mark (`\p{M}`).
+    Mark = 0x23,
+    /// `Script=Han` combining mark (`\p{M}`).
+    HanMark = 0x63,
+    /// Non-word Unicode number (`\p{No}`, numeric but not `\w`).
+    NumOther = 0x14,
+    /// Word Unicode number (`\p{Nd} ∪ \p{Nl}`, numeric and `\w`).
+    NumWord = 0x34,
+    /// `Script=Han` letter-number (`\p{Nl}`).
+    HanNum = 0x74,
+    /// Line break (`\r` or `\n`).
+    Newline = 0x05,
+    /// ASCII space (`0x20`).
+    Space = 0x06,
+    /// Any other Unicode whitespace (`\s ∖ {\r, \n, 0x20}`).
+    WsOther = 0x07,
+    /// ASCII apostrophe (`0x27`).
+    Apostrophe = 0x08,
+    /// Punctuation and ASCII symbols (`(\p{P} ∖ Pc) ∪ ASCII-symbols`, excluding `'`, `/`).
+    Punct = 0x09,
+    /// Connector punctuation (`\p{Pc}`, both punctuation and `\w`).
+    Connector = 0x29,
+    /// `Script=Han` punctuation (`\p{P}`).
+    HanPunct = 0x49,
+    /// Non-ASCII symbol (`\p{S}`).
+    SymOther = 0x0A,
+    /// Alphabetic non-mark symbol (`Other_Alphabetic`, both `\p{S}` and `\w`).
+    AlphaSymMark = 0x2A,
+    /// `Script=Han` symbol (`\p{S}`).
+    HanSym = 0x4A,
+    /// Control, format, or unassigned codepoint.
+    Control = 0x0B,
+    /// `char::is_numeric()` codepoint outside `\p{N}`.
+    NumericOther = 0x1B,
+    /// Zero-width joiner / non-joiner (`U+200C`, `U+200D`: `\p{Cf}` and `\w`).
+    Zwj = 0x2B,
+    /// ASCII slash (`0x2F`), refined from `Punct` for o200k/tekken `[\r\n/]*` tails.
+    Slash = 0x0C,
+    /// UTF-8 continuation byte (`0x80..=0xBF`), transparent to every grammar.
+    Cont = 0x0F,
 }
 
 /// Map a bit-field tag to a unique coarse bit `0..16` for [`in_mask`] and [`mask`].
@@ -135,7 +153,7 @@ pub const fn char_len(b: u8) -> usize {
     }
 }
 
-/// Class masks: unions of coarse bits used by [`crate::classes::class_runs_into`] and [`in_mask`].
+/// Class masks: unions of coarse bits used by [`crate::ClassSplit`] and [`in_mask`].
 pub mod mask {
     /// `\w` used in Whitespace pretokenizer: letter | Nd∪Nl | mark | connector | AlphaSymMark | Zwj.
     pub const WORD: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 13);
@@ -147,6 +165,7 @@ pub mod mask {
     pub const PUNCT: u16 = (1 << 8) | (1 << 9) | (1 << 13);
 }
 
+/// Tag value for UTF-8 continuation bytes (`Atom::Cont as u8`).
 pub const CONT: u8 = Atom::Cont as u8;
 
 /// Classify `text` into `tags` (`tags.len() >= text.len()`).

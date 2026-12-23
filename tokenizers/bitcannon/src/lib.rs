@@ -1,6 +1,27 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 //! `bitcannon` — GPT-family pre-tokenization as a **bitstream program**, replacing the scalar FSMs.
+//!
+//! # Quickstart
+//!
+//! Every pre-tokenizer ([`Grammar`], [`ClassSplit`], [`CharDelimiterSplit`], [`Literal`])
+//! implements [`Splitter`] and reuses a single workspace [`Scratch`] buffer across calls:
+//!
+//! ```
+//! use bitcannon::{Grammar, Scratch, Splitter};
+//!
+//! let mut scratch = Scratch::new();
+//! let text = "Hello, world! Don't stop.";
+//! let tokens: Vec<&str> = Grammar::O200k
+//!     .split_str(text, &mut scratch)
+//!     .iter()
+//!     .map(|span| span.as_str(text))
+//!     .collect();
+//! assert_eq!(tokens, ["Hello", ",", " world", "!", " Don't", " stop", "."]);
+//! ```
+//!
+//! # Architecture
 //!
 //! Follows *Interleaved Bitstream Execution for Multi-Pattern Regex Matching on GPUs*
 //! (MICRO'25, doi 10.1145/3725843.3756052). The paper's two ideas that carry over to a CPU:
@@ -156,7 +177,7 @@ pub mod regexes;
 mod simd;
 
 pub use classes::{CharDelimiterSplit, ClassSplit};
-pub use literal::Literal;
+pub use literal::{EmptyPattern, Literal};
 
 /// Reusable scratch buffers for [`Splitter::split`] and [`Splitter::split_into`].
 ///
@@ -168,8 +189,8 @@ pub use literal::Literal;
 /// ```
 /// use bitcannon::{Grammar, Scratch, Splitter};
 ///
-/// let mut scratch = Scratch::new();
-/// let spans = Grammar::O200k.split(b"Hello, world!", &mut scratch);
+/// let mut scratch = Scratch::with_capacity(64);
+/// let spans = Grammar::O200k.split_str("Hello, world!", &mut scratch);
 /// assert_eq!(spans.len(), 4);
 /// ```
 #[derive(Default, Debug)]
@@ -185,6 +206,26 @@ impl Scratch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a scratch buffer pre-sized for inputs up to `bytes` bytes without reallocating.
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(bytes: usize) -> Self {
+        let words = bytes.div_ceil(64) + 1;
+        Self {
+            starts: Vec::with_capacity(words),
+            fake: Vec::new(),
+            spans: Vec::with_capacity(bytes + 1),
+        }
+    }
+
+    /// Reset logical lengths to zero while retaining allocated capacity for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.starts.clear();
+        self.fake.clear();
+        self.spans.clear();
     }
 
     #[inline]
@@ -241,6 +282,13 @@ pub trait Splitter {
         let k = self.split_into(text, scratch, &mut spans);
         scratch.spans = spans;
         &scratch.spans[..k]
+    }
+
+    /// Convenience wrapper over [`Splitter::split`] for `&str` inputs.
+    #[inline]
+    #[must_use]
+    fn split_str<'s>(&self, text: &str, scratch: &'s mut Scratch) -> &'s [Span] {
+        self.split(text.as_bytes(), scratch)
     }
 }
 
@@ -305,22 +353,67 @@ impl Splitter for Grammar {
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, PartialOrd, Ord)]
 pub struct Span {
+    /// Inclusive start byte offset into the input.
     pub start: u32,
+    /// Exclusive end byte offset into the input.
     pub end: u32,
 }
 
 impl Span {
+    /// Construct a span covering byte offsets `[start, end)`.
     #[inline]
     #[must_use]
     pub const fn new(start: u32, end: u32) -> Self {
         Self { start, end }
     }
 
+    /// Byte length of the span (`end - start`).
+    #[inline]
+    #[must_use]
+    pub const fn len(self) -> usize {
+        (self.end - self.start) as usize
+    }
+
+    /// `true` iff the span covers zero bytes (`start == end`).
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+
     /// `[start, end)` as a `usize` range — for slicing the input text.
     #[inline]
     #[must_use]
-    pub fn range(self) -> core::ops::Range<usize> {
+    pub const fn range(self) -> core::ops::Range<usize> {
         self.start as usize..self.end as usize
+    }
+
+    /// Slice `text` using this span's byte offsets.
+    #[inline]
+    #[must_use]
+    pub fn slice(self, text: &[u8]) -> &[u8] {
+        &text[self.range()]
+    }
+
+    /// Slice `text` as a `&str` using this span's UTF-8 char-boundary offsets.
+    #[inline]
+    #[must_use]
+    pub fn as_str(self, text: &str) -> &str {
+        &text[self.range()]
+    }
+}
+
+impl From<Span> for core::ops::Range<usize> {
+    #[inline]
+    fn from(span: Span) -> Self {
+        span.range()
+    }
+}
+
+impl From<(u32, u32)> for Span {
+    #[inline]
+    fn from((start, end): (u32, u32)) -> Self {
+        Self { start, end }
     }
 }
 
@@ -334,8 +427,8 @@ pub(crate) const CONT: u8 = 15; // Atom::Cont
 
 /// What a grammar wants in the text-derived `TagBlk::aux` stream. Tag-derived classes come directly
 /// from bit-field tags; `AUX_CJK` is the only remaining raw-byte predicate.
-pub const AUX_NONE: u8 = 0;
-pub const AUX_CJK: u8 = 1; // deepseek Split-2: Han U+4E00..9FA5 ∪ kana U+3040..30FF
+pub(crate) const AUX_NONE: u8 = 0;
+pub(crate) const AUX_CJK: u8 = 1; // deepseek Split-2: Han U+4E00..9FA5 ∪ kana U+3040..30FF
 
 /// Bit-planes extracted directly from filled bit-field tags (zero dynamic LUT).
 /// `p0..p3` = bits 0..3 (`lo4`), `p4` = `FLAG_NUMERIC`, `p5` = `FLAG_WORD`, `p6` = `FLAG_HAN`.

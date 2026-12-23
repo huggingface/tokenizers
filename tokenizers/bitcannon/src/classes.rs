@@ -31,9 +31,15 @@ pub enum ClassSplit {
     /// BERT basic split: drop whitespace and isolate each punctuation char.
     Bert,
     /// Split on punctuation: isolate each punctuation char (`isolated: true`) or drop them (`false`).
-    Punctuation { isolated: bool },
+    Punctuation {
+        /// When `true`, emit each punctuation char as its own span; when `false`, drop punctuation.
+        isolated: bool,
+    },
     /// Split on numeric chars: isolate each digit (`individual: true`) or group digit runs (`false`).
-    Digits { individual: bool },
+    Digits {
+        /// When `true`, emit each numeric char as its own span; when `false`, keep contiguous runs.
+        individual: bool,
+    },
 }
 
 impl Splitter for ClassSplit {
@@ -203,7 +209,8 @@ fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
 }
 
 /// `Split(char, Removed)` — splits on a single literal `char` (`Removed`), scanning bytes directly
-/// without atom classification. UTF-8 is self-synchronizing, so matches only land on char boundaries.
+/// without atom classification or heap allocation. UTF-8 is self-synchronizing, so matches only
+/// land on char boundaries.
 ///
 /// # Example
 /// ```
@@ -212,24 +219,23 @@ fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
 /// let mut scratch = Scratch::new();
 /// let text = "a-b--c";
 /// let tokens: Vec<&str> = CharDelimiterSplit('-')
-///     .split(text.as_bytes(), &mut scratch)
+///     .split_str(text, &mut scratch)
 ///     .iter()
-///     .map(|s| &text[s.range()])
+///     .map(|s| s.as_str(text))
 ///     .collect();
 /// assert_eq!(tokens, ["a", "b", "c"]);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CharDelimiterSplit(pub char);
+pub struct CharDelimiterSplit(
+    /// The delimiter character to split on and remove.
+    pub char,
+);
 
 impl Splitter for CharDelimiterSplit {
     #[inline]
     fn split_into(&self, text: &[u8], _scratch: &mut Scratch, out: &mut [Span]) -> usize {
-        debug_assert!(out.len() >= text.len());
         let mut buf = [0u8; 4];
         let delim = self.0.encode_utf8(&mut buf).as_bytes();
-        let Ok(lit) = crate::literal::Literal::new(delim) else {
-            return 0;
-        };
-        lit.split_into(text, _scratch, out)
+        crate::literal::split_bytes(delim, text, out)
     }
 }

@@ -13,7 +13,7 @@ use std::fmt;
 use crate::{Scratch, Span, Splitter};
 
 /// The pattern handed to [`Literal::new`] was empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EmptyPattern;
 
 impl fmt::Display for EmptyPattern {
@@ -29,21 +29,24 @@ impl std::error::Error for EmptyPattern {}
 /// ```
 /// use bitcannon::{Literal, Scratch, Splitter};
 ///
-/// let lit = Literal::new(b"--").unwrap();
+/// let lit = Literal::new("--").unwrap();
 /// let mut scratch = Scratch::new();
-/// let text = b"a--b----c";
-/// let pieces: Vec<_> = lit.split(text, &mut scratch).iter().map(|s| &text[s.range()]).collect();
-/// assert_eq!(pieces, vec![&b"a"[..], b"b", b"c"]);
+/// let text = "a--b----c";
+/// let pieces: Vec<_> = lit.split_str(text, &mut scratch).iter().map(|s| s.as_str(text)).collect();
+/// assert_eq!(pieces, ["a", "b", "c"]);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Literal {
     needle: Vec<u8>,
 }
 
 impl Literal {
+    /// Compile a non-empty literal pattern (`&str`, `&[u8]`, `&[u8; N]`, etc.).
+    ///
     /// # Errors
-    /// If `pattern` is empty, which would match everywhere.
-    pub fn new(pattern: &[u8]) -> Result<Self, EmptyPattern> {
+    /// Returns [`EmptyPattern`] if `pattern` is empty, which would match everywhere.
+    pub fn new<P: AsRef<[u8]> + ?Sized>(pattern: &P) -> Result<Self, EmptyPattern> {
+        let pattern = pattern.as_ref();
         if pattern.is_empty() {
             return Err(EmptyPattern);
         }
@@ -52,23 +55,49 @@ impl Literal {
         })
     }
 
-    /// The string being searched for.
+    /// The byte pattern being searched for.
     #[must_use]
     pub fn pattern(&self) -> &[u8] {
         &self.needle
     }
 
     /// Byte offset of every match, left to right, non-overlapping.
+    #[must_use]
     pub fn matches<'t>(&'t self, text: &'t [u8]) -> Matches<'t> {
-        Matches {
-            needle: &self.needle,
-            text,
-            base: 0,
-            word: 0,
-            next_block: 0,
-            min: 0,
-        }
+        matches_bytes(&self.needle, text)
     }
+}
+
+#[inline]
+fn matches_bytes<'t>(needle: &'t [u8], text: &'t [u8]) -> Matches<'t> {
+    Matches {
+        needle,
+        text,
+        base: 0,
+        word: 0,
+        next_block: 0,
+        min: 0,
+    }
+}
+
+/// Zero-allocation literal split on a borrowed non-empty `needle` (`Removed` behavior).
+#[inline]
+pub(crate) fn split_bytes(needle: &[u8], text: &[u8], out: &mut [Span]) -> usize {
+    debug_assert!(!needle.is_empty() && out.len() >= text.len());
+    let (n, dl) = (text.len(), needle.len());
+    let (mut start, mut w) = (0usize, 0usize);
+    for m in matches_bytes(needle, text) {
+        if m > start {
+            out[w] = Span::new(start as u32, m as u32);
+            w += 1;
+        }
+        start = m + dl;
+    }
+    if start < n {
+        out[w] = Span::new(start as u32, n as u32);
+        w += 1;
+    }
+    w
 }
 
 impl Splitter for Literal {
@@ -76,21 +105,7 @@ impl Splitter for Literal {
     /// emits non-empty runs between them).
     #[inline]
     fn split_into(&self, text: &[u8], _scratch: &mut Scratch, out: &mut [Span]) -> usize {
-        debug_assert!(out.len() >= text.len());
-        let (n, dl) = (text.len(), self.needle.len());
-        let (mut start, mut w) = (0usize, 0usize);
-        for m in self.matches(text) {
-            if m > start {
-                out[w] = Span::new(start as u32, m as u32);
-                w += 1;
-            }
-            start = m + dl;
-        }
-        if start < n {
-            out[w] = Span::new(start as u32, n as u32);
-            w += 1;
-        }
-        w
+        split_bytes(&self.needle, text, out)
     }
 }
 
@@ -150,6 +165,7 @@ fn eq_bits(text: &[u8], base: usize, b: u8) -> u64 {
 }
 
 /// Iterator over non-overlapping match offsets.
+#[derive(Debug, Clone)]
 pub struct Matches<'t> {
     needle: &'t [u8],
     text: &'t [u8],
@@ -158,6 +174,8 @@ pub struct Matches<'t> {
     next_block: usize,
     min: usize, // matches before this would overlap the one just returned
 }
+
+impl core::iter::FusedIterator for Matches<'_> {}
 
 impl Iterator for Matches<'_> {
     type Item = usize;
