@@ -155,20 +155,32 @@ mod models;
 pub mod regexes;
 mod simd;
 
-pub use classes::ClassSplit;
+pub use classes::{CharDelimiterSplit, ClassSplit};
+pub use literal::Literal;
 
-/// Reusable scratch bitmaps for [`Grammar::split`] and [`ClassSplit::split`].
+/// Reusable scratch buffers for [`Splitter::split`] and [`Splitter::split_into`].
 ///
-/// Holds only `starts` (`n/8` bytes) and `fake` (`n/8` bytes, grown lazily only by class-run
-/// splitters). Reusing one `Scratch` across calls avoids all per-call heap allocations.
+/// Holds the internal `starts` (`n/8` bytes), lazy `fake` (`n/8` bytes, only grown by
+/// [`ClassSplit`]), and `spans` (only grown by [`Splitter::split`]). Reusing one `Scratch` across
+/// calls avoids all per-call heap allocations in steady state.
+///
+/// # Example
+/// ```
+/// use bitcannon::{Grammar, Scratch, Splitter};
+///
+/// let mut scratch = Scratch::new();
+/// let spans = Grammar::O200k.split(b"Hello, world!", &mut scratch);
+/// assert_eq!(spans.len(), 4);
+/// ```
 #[derive(Default, Debug)]
 pub struct Scratch {
     starts: Vec<u64>,
     fake: Vec<u64>,
+    spans: Vec<Span>,
 }
 
 impl Scratch {
-    /// Create an empty scratch buffer (grows on first use).
+    /// Create an empty scratch buffer (grows lazily on first use).
     #[inline]
     #[must_use]
     pub fn new() -> Self {
@@ -195,9 +207,58 @@ impl Scratch {
         }
         (&mut self.starts[..words], &mut self.fake[..words])
     }
+
+    #[inline]
+    fn ensure_spans(&mut self, ntext: usize) {
+        let needed = ntext + 1;
+        if self.spans.len() < needed {
+            self.spans.resize(needed, Span::default());
+        }
+    }
+}
+
+/// Uniform splitting interface implemented by every `bitcannon` pre-tokenizer:
+/// [`Grammar`], [`ClassSplit`], [`CharDelimiterSplit`], and [`Literal`].
+///
+/// Call [`Splitter::split`] for zero-boilerplate splitting into reusable [`Scratch`] storage, or
+/// [`Splitter::split_into`] to write directly into a caller-supplied `&mut [Span]` slice.
+pub trait Splitter {
+    /// Split `text` (well-formed UTF-8) into token spans written into `out`
+    /// (`out.len() >= text.len()`), returning the number of spans written.
+    #[must_use]
+    fn split_into(&self, text: &[u8], scratch: &mut Scratch, out: &mut [Span]) -> usize;
+
+    /// Split `text` (well-formed UTF-8) into reusable [`Scratch`] storage and return the resulting
+    /// slice of [`Span`]s (zero heap allocations in steady state).
+    #[inline]
+    #[must_use]
+    fn split<'s>(&self, text: &[u8], scratch: &'s mut Scratch) -> &'s [Span] {
+        if text.is_empty() {
+            return &[];
+        }
+        scratch.ensure_spans(text.len());
+        let mut spans = core::mem::take(&mut scratch.spans);
+        let k = self.split_into(text, scratch, &mut spans);
+        scratch.spans = spans;
+        &scratch.spans[..k]
+    }
 }
 
 /// A built-in GPT-family pre-tokenization grammar, byte-exact with its Oniguruma regex.
+///
+/// # Example
+/// ```
+/// use bitcannon::{Grammar, Scratch, Splitter};
+///
+/// let mut scratch = Scratch::new();
+/// let text = "Don't stop!";
+/// let tokens: Vec<&str> = Grammar::ByteLevel
+///     .split(text.as_bytes(), &mut scratch)
+///     .iter()
+///     .map(|s| &text[s.range()])
+///     .collect();
+/// assert_eq!(tokens, ["Don", "'t", " stop", "!"]);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Grammar {
     /// GPT-2 / ByteLevel.
@@ -218,12 +279,9 @@ pub enum Grammar {
     DeepSeek,
 }
 
-impl Grammar {
-    /// Split `text` (well-formed UTF-8) into token spans written into `out`
-    /// (`out.len() >= text.len()`), returning the number of spans written.
+impl Splitter for Grammar {
     #[inline]
-    #[must_use]
-    pub fn split(self, text: &[u8], scratch: &mut Scratch, out: &mut [Span]) -> usize {
+    fn split_into(&self, text: &[u8], scratch: &mut Scratch, out: &mut [Span]) -> usize {
         if text.is_empty() {
             return 0;
         }

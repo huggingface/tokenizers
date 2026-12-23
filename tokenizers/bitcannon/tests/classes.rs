@@ -3,7 +3,7 @@
 //! every block phase, which is the only thing that exercises the cross-block carries.
 
 use bitcannon::classify::{CONT, char_len, classify, in_mask, mask};
-use bitcannon::{ClassSplit, Scratch, Span};
+use bitcannon::{ClassSplit, Scratch, Span, Splitter};
 
 /// The scalar class-run FSM, verbatim from `classes.rs` before the bitstream port.
 fn reference(text: &[u8], tags: &[u8], dropm: u16, isolatem: u16, keepa: u16) -> Vec<Span> {
@@ -45,14 +45,8 @@ fn check(name: &str, mode: ClassSplit, dropm: u16, isolatem: u16, keepa: u16, te
     classify(text, &mut tags);
     let want = reference(text, &tags, dropm, isolatem, keepa);
     let mut scratch = Scratch::new();
-    let mut got = vec![Span::default(); text.len() + 1];
-    let k = mode.split(text, &mut scratch, &mut got);
-    assert_eq!(
-        &got[..k],
-        &want[..],
-        "{name} {mode:?} len={}",
-        text.len()
-    );
+    let got = mode.split(text, &mut scratch);
+    assert_eq!(got, &want[..], "{name} {mode:?} len={}", text.len());
 }
 
 /// Every live instantiation across `tk-encode`'s pre-tokenizers.

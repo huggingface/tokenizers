@@ -55,7 +55,7 @@ pub use pre_tokenizer::PreTokenizer;
 // Public for tk-serialize's encode bench. `PreTokens` is also in the `Tokenize` signature.
 #[doc(hidden)]
 pub use pre_tokenizer::{PreTokenize, PreTokenizerScratch, PreTokens};
-pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
+pub(crate) use pre_tokenizer::{split_delimiter, split_matches, split_with};
 
 /// An output token. Carries only the vocabulary `id`, since offsets and the token
 /// string are dropped, which is all an encode-only caller needs.

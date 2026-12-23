@@ -40,10 +40,12 @@ unsafe impl pipeline::PreTokenize for Punctuation {
         // atom `PUNCT` == `is_punc` (ASCII-punct ∪ \p{P}), so Isolated/Removed map to the class-runs FSM
         // byte-exactly. The merge/contiguous behaviors aren't a class-runs shape → keep the scalar split.
         if matches!(self.behavior, Isolated | Removed) {
-            let isolated = self.behavior == Isolated;
-            scratch.split_on_bits(
-                text.as_bytes(),
-                |b, sc, s| ClassSplit::Punctuation { isolated }.split(b, sc, s),
+            pipeline::split_with(
+                &ClassSplit::Punctuation {
+                    isolated: self.behavior == Isolated,
+                },
+                text,
+                scratch,
                 out,
             );
         } else {

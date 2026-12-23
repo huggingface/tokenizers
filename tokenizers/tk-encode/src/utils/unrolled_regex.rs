@@ -1,75 +1,34 @@
-//! Recognize a known GPT pre-tokenization regex and route it to the byte-exact native `bitcannon`
-//! grammar, so those pre-tokenizers need no system-regex backend. An unrecognized pattern returns
-//! `None` and falls back to `SysRegex` (the optional fancy-regex backend).
+//! Recognize a known GPT pre-tokenization regex and route it to the byte-exact native
+//! [`bitcannon::Grammar`], so those pre-tokenizers need no system-regex backend. An unrecognized
+//! pattern returns `None` and falls back to `SysRegex` (the optional fancy-regex backend).
 
-// The canonical regexes are the recognition keys; the single source of truth is `bitcannon::regexes`.
-use bitcannon::Span;
-use bitcannon::regexes::{GPT2, KIMI_K2, O200K, QWEN35, TEKKEN};
-// cl100k is recognized structurally (see `cl100k_digit_cap`), so the exact pattern is only a test key.
-#[cfg(test)]
-use bitcannon::regexes::CL100K;
+use bitcannon::Grammar;
+use bitcannon::regexes::{CL100K, GPT2, KIMI_K2, O200K, QWEN35, TEKKEN};
 
-/// A recognized GPT pre-tokenization regex and the `bitcannon` grammar that reproduces its
-/// `Isolated` split byte-for-byte. One variant per distinct regex; models sharing a regex share a
-/// variant (o200k covers Llama-4, gpt-oss and MiniMax-M2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Grammar {
-    /// GPT-2 / ByteLevel.
-    Gpt2,
-    /// cl100k family. `digit_cap` is rule 3's `\p{N}{1,cap}` bound: 3 = cl100k / Llama-3 / GLM-4.6,
-    /// 1 = Qwen (`\p{N}`), `usize::MAX` = an unbounded `\p{N}+`.
-    Cl100k { digit_cap: usize },
-    /// Qwen3.5 and Qwen3.8 include marks in letter runs.
-    Qwen35,
-    /// o200k / GPT-4o — and byte-for-byte the regex Llama-4, gpt-oss and MiniMax-M2 ship.
-    O200k,
-    /// Mistral tekken: o200k with no contraction suffix and one token per digit.
-    Tekken,
-    /// kimi-k2 / k3: o200k plus a leading `[\p{Han}]+` arm and a plain `[\r\n]*` rule-4 tail.
-    Kimi,
-}
-
-impl Grammar {
-    /// Write the token spans into `out`, returning the count.
-    pub fn split(self, text: &[u8], scratch: &mut bitcannon::Scratch, out: &mut [Span]) -> usize {
-        let g = match self {
-            Grammar::Gpt2 => bitcannon::Grammar::ByteLevel,
-            Grammar::Cl100k { digit_cap: 1 } => bitcannon::Grammar::Qwen,
-            Grammar::Cl100k { .. } => bitcannon::Grammar::Cl100k,
-            Grammar::Qwen35 => bitcannon::Grammar::Qwen35,
-            Grammar::O200k => bitcannon::Grammar::O200k,
-            Grammar::Tekken => bitcannon::Grammar::Tekken,
-            Grammar::Kimi => bitcannon::Grammar::Kimi,
-        };
-        g.split(text, scratch, out)
+/// Recognize cl100k-family regexes (`\p{N}{1,3}` → [`Grammar::Cl100k`], `\p{N}` → [`Grammar::Qwen`]).
+fn recognize_cl100k(pattern: &str) -> Option<Grammar> {
+    if pattern == CL100K {
+        return Some(Grammar::Cl100k);
     }
-}
-
-/// The cl100k-family template is fixed except rule 3's digit rule. If `pattern` is that template,
-/// return the `\p{N}{1,cap}` bound; else `None`. This is what makes Qwen (cl100k with `\p{N}`) and
-/// GLM-4.6 (cl100k verbatim) route without a per-model entry.
-fn cl100k_digit_cap(pattern: &str) -> Option<usize> {
     const PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|";
     const SUF: &str = r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
     match pattern.strip_prefix(PRE)?.strip_suffix(SUF)? {
-        r"\p{N}{1,3}" => Some(3),
-        r"\p{N}{1,2}" => Some(2),
-        r"\p{N}" => Some(1),
-        r"\p{N}+" => Some(usize::MAX),
+        r"\p{N}" => Some(Grammar::Qwen),
         _ => None,
     }
 }
 
-/// If `pattern` is a recognized GPT pre-tokenization regex, name the grammar that reproduces its
-/// `Isolated` split byte-for-byte. An unrecognized pattern -> `None` (the SysRegex path handles it).
+/// If `pattern` is a recognized GPT pre-tokenization regex, return the [`bitcannon::Grammar`] that
+/// reproduces its `Isolated` split byte-for-byte. An unrecognized pattern returns `None` (the
+/// `SysRegex` path handles it).
 pub fn recognize(pattern: &str) -> Option<Grammar> {
     match pattern {
-        GPT2 => Some(Grammar::Gpt2),
+        GPT2 => Some(Grammar::ByteLevel),
         QWEN35 => Some(Grammar::Qwen35),
         O200K => Some(Grammar::O200k),
         TEKKEN => Some(Grammar::Tekken),
         KIMI_K2 => Some(Grammar::Kimi),
-        _ => cl100k_digit_cap(pattern).map(|digit_cap| Grammar::Cl100k { digit_cap }),
+        _ => recognize_cl100k(pattern),
     }
 }
 
@@ -126,27 +85,22 @@ mod tests {
     }
 
     #[test]
-    fn gpt_fsm_recognizes_family_and_extracts_digit_cap() {
-        // Exact matches for gpt2 / o200k, structural (any digit cap) for the cl100k family.
-        assert_eq!(recognize(GPT2), Some(Grammar::Gpt2));
+    fn recognizes_shipped_grammars() {
+        assert_eq!(recognize(GPT2), Some(Grammar::ByteLevel));
+        assert_eq!(recognize(CL100K), Some(Grammar::Cl100k));
         assert_eq!(recognize(QWEN35), Some(Grammar::Qwen35));
         assert_eq!(recognize(O200K), Some(Grammar::O200k));
         assert_eq!(recognize(TEKKEN), Some(Grammar::Tekken));
-        assert_eq!(recognize(CL100K), Some(Grammar::Cl100k { digit_cap: 3 }));
-        // Qwen2: cl100k with rule 3 = `\p{N}` → cap 1.
+        assert_eq!(recognize(KIMI_K2), Some(Grammar::Kimi));
+        // Qwen2: cl100k with rule 3 = `\p{N}` → Grammar::Qwen.
         let qwen2 = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-        assert_eq!(recognize(qwen2), Some(Grammar::Cl100k { digit_cap: 1 }));
-        // Other in-family digit caps.
-        let cap2 = CL100K.replace(r"\p{N}{1,3}", r"\p{N}{1,2}");
-        assert_eq!(recognize(&cap2), Some(Grammar::Cl100k { digit_cap: 2 }));
-        let unbounded = CL100K.replace(r"\p{N}{1,3}", r"\p{N}+");
+        assert_eq!(recognize(qwen2), Some(Grammar::Qwen));
+        // Non-shipped digit caps and unrelated regexes fall back to the regex engine.
         assert_eq!(
-            recognize(&unbounded),
-            Some(Grammar::Cl100k {
-                digit_cap: usize::MAX
-            })
+            recognize(&CL100K.replace(r"\p{N}{1,3}", r"\p{N}{1,2}")),
+            None
         );
-        // Out of family → None (fancy-regex fallback): a foreign digit rule, and a totally unrelated regex.
+        assert_eq!(recognize(&CL100K.replace(r"\p{N}{1,3}", r"\p{N}+")), None);
         assert_eq!(
             recognize(&CL100K.replace(r"\p{N}{1,3}", r"\p{N}{2,4}")),
             None

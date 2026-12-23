@@ -176,11 +176,7 @@ unsafe impl pipeline::PreTokenize for Split {
             .fsm
             .filter(|_| !self.invert && self.behavior == SplitDelimiterBehavior::Isolated)
         {
-            scratch.split_on_bits(
-                text.as_bytes(),
-                |t, sc, out| grammar.split(t, sc, out),
-                out,
-            );
+            pipeline::split_with(&grammar, text, scratch, out);
             return Ok(());
         }
         // Not a natively-routed GPT regex: fall-back to Literal or Regex search
@@ -247,7 +243,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(gpt2.fsm, Some(Grammar::Gpt2));
+        assert_eq!(gpt2.fsm, Some(Grammar::ByteLevel));
     }
 
     use SplitDelimiterBehavior::*;

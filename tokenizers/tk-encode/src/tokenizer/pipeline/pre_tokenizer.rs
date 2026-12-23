@@ -85,8 +85,6 @@ impl<'a> PreTokens<'a> {
 /// The working buffers a [`PreTokenize`] impl needs to split a text into pre-tokens.
 #[derive(Default)]
 pub struct PreTokenizerScratch {
-    /// An intermediate buffer in which the FSM writes the Span before they get appended to the output
-    spans: Vec<Span>,
     /// Reusable `bitcannon` scratch bitmaps (`starts` + lazy `fake`).
     bitcannon: bitcannon::Scratch,
     /// The two buffers a [`Sequence`] reads and writes as each of its children subdivides
@@ -97,50 +95,6 @@ pub struct PreTokenizerScratch {
 }
 
 impl PreTokenizerScratch {
-    /// Run `fsm` over `bytes` and append the spans it cut to `out`, for an FSM that scans the bytes
-    /// itself and so has no use for the atom tags. Skips the [`classify`]
-    pub(crate) fn split_on_bytes(
-        &mut self,
-        bytes: &[u8],
-        fsm: impl FnOnce(&[u8], &mut [Span]) -> usize,
-        out: &mut Vec<Span>,
-    ) {
-        let n = bytes.len();
-        let spans = &mut self.spans;
-        if spans.len() < n + 1 {
-            spans.resize(n + 1, Span::default());
-        }
-        let k = fsm(bytes, &mut spans[..n + 1]);
-        out.extend_from_slice(&spans[..k]);
-    }
-
-    /// Run a fused [`bitcannon`] bitstream splitter over `bytes` and append the spans to `out`.
-    pub(crate) fn split_on_bits(
-        &mut self,
-        bytes: &[u8],
-        split: impl FnOnce(&[u8], &mut bitcannon::Scratch, &mut [Span]) -> usize,
-        out: &mut Vec<Span>,
-    ) {
-        let n = bytes.len();
-        if n == 0 {
-            return;
-        }
-        let base = out.len();
-        out.reserve(n + 1);
-        // SAFETY: `reserve` covers the splitter's worst case of one
-        // span per byte plus one, `Span` has no drop glue, and `set_len` counts only what was written.
-        let k = unsafe {
-            split(
-                bytes,
-                &mut self.bitcannon,
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), n + 1),
-            )
-        };
-        debug_assert!(k <= n + 1);
-        // SAFETY: the splitter wrote `k <= n + 1` spans from `base`.
-        unsafe { out.set_len(base + k) };
-    }
-
     /// Take the sequence's two buffers, leaving empty ones behind.
     pub(crate) fn take_pair(&mut self) -> [Vec<Span>; 2] {
         std::mem::take(&mut self.pair)
@@ -150,6 +104,35 @@ impl PreTokenizerScratch {
     pub(crate) fn put_pair(&mut self, pair: [Vec<Span>; 2]) {
         self.pair = pair;
     }
+}
+
+/// Run any [`bitcannon::Splitter`] (`Grammar`, `ClassSplit`, `CharDelimiterSplit`, `Literal`)
+/// over `text`, appending the resulting spans directly to `out` (zero intermediate copy).
+#[inline]
+pub(crate) fn split_with(
+    splitter: &impl bitcannon::Splitter,
+    text: &str,
+    scratch: &mut PreTokenizerScratch,
+    out: &mut Vec<Span>,
+) {
+    let n = text.len();
+    if n == 0 {
+        return;
+    }
+    let base = out.len();
+    out.reserve(n + 1);
+    // SAFETY: `reserve` covers the splitter's worst case of one span per byte plus one,
+    // `Span` has no drop glue, and `set_len` counts only the `k` spans written.
+    let k = unsafe {
+        splitter.split_into(
+            text.as_bytes(),
+            &mut scratch.bitcannon,
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), n + 1),
+        )
+    };
+    debug_assert!(k <= n + 1);
+    // SAFETY: `split_into` initialized `k <= n + 1` spans from `base`.
+    unsafe { out.set_len(base + k) };
 }
 
 /// The pre-tokenizers a [`Tokenizer`](super::Tokenizer) can run.

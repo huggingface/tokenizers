@@ -64,11 +64,7 @@ unsafe impl pipeline::PreTokenize for Sequence {
         // deepseek's 3-Split composition → one native FSM pass (also lets the Sequence handle the
         // trailing byte-map ByteLevel, which the generic child loop can't range-split).
         if self.is_deepseek() {
-            scratch.split_on_bits(
-                text.as_bytes(),
-                |t, sc, out| bitcannon::Grammar::DeepSeek.split(t, sc, out),
-                out,
-            );
+            pipeline::split_with(&bitcannon::Grammar::DeepSeek, text, scratch, out);
             return Ok(());
         }
 

@@ -10,6 +10,8 @@
 
 use std::fmt;
 
+use crate::{Scratch, Span, Splitter};
+
 /// The pattern handed to [`Literal::new`] was empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmptyPattern;
@@ -22,7 +24,17 @@ impl fmt::Display for EmptyPattern {
 
 impl std::error::Error for EmptyPattern {}
 
-/// A literal string to split on.
+/// A literal byte pattern to split on (implements [`Splitter`], dropping non-overlapping matches).
+///
+/// ```
+/// use bitcannon::{Literal, Scratch, Splitter};
+///
+/// let lit = Literal::new(b"--").unwrap();
+/// let mut scratch = Scratch::new();
+/// let text = b"a--b----c";
+/// let pieces: Vec<_> = lit.split(text, &mut scratch).iter().map(|s| &text[s.range()]).collect();
+/// assert_eq!(pieces, vec![&b"a"[..], b"b", b"c"]);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Literal {
     needle: Vec<u8>,
@@ -56,6 +68,29 @@ impl Literal {
             next_block: 0,
             min: 0,
         }
+    }
+}
+
+impl Splitter for Literal {
+    /// Split on non-overlapping occurrences of `self` (`Removed` behavior: drops delimiters,
+    /// emits non-empty runs between them).
+    #[inline]
+    fn split_into(&self, text: &[u8], _scratch: &mut Scratch, out: &mut [Span]) -> usize {
+        debug_assert!(out.len() >= text.len());
+        let (n, dl) = (text.len(), self.needle.len());
+        let (mut start, mut w) = (0usize, 0usize);
+        for m in self.matches(text) {
+            if m > start {
+                out[w] = Span::new(start as u32, m as u32);
+                w += 1;
+            }
+            start = m + dl;
+        }
+        if start < n {
+            out[w] = Span::new(start as u32, n as u32);
+            w += 1;
+        }
+        w
     }
 }
 

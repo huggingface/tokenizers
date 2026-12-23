@@ -19,11 +19,7 @@ unsafe impl pipeline::PreTokenize for BertPreTokenizer {
         // Bert pre-tokenization = drop whitespace runs, isolate each punctuation char, keep every other
         // run. One `bitcannon` SIMD classify (bytes → atom tags) + the class-runs FSM, byte-exact with
         // the legacy `char::is_whitespace` / `is_punc` split above (see the tests).
-        scratch.split_on_bits(
-            text.as_bytes(),
-            |b, sc, s| ClassSplit::Bert.split(b, sc, s),
-            out,
-        );
+        pipeline::split_with(&ClassSplit::Bert, text, scratch, out);
         Ok(())
     }
 }

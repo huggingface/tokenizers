@@ -5,9 +5,23 @@
 
 use crate::classify::{CONT, classify_ascii_byte, mask};
 use crate::simd::safe::{ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
-use crate::{AUX_NONE, Scratch, Span, TagBlk, build_block_tags, emit_spans_masked, shl1};
+use crate::{AUX_NONE, Scratch, Span, Splitter, TagBlk, build_block_tags, emit_spans_masked, shl1};
 
 /// Class-run pre-tokenization modes, dispatching to monomorphized zero-overhead bitstream loops.
+///
+/// # Example
+/// ```
+/// use bitcannon::{ClassSplit, Scratch, Splitter};
+///
+/// let mut scratch = Scratch::new();
+/// let text = "Hey, friend!";
+/// let tokens: Vec<&str> = ClassSplit::Bert
+///     .split(text.as_bytes(), &mut scratch)
+///     .iter()
+///     .map(|s| &text[s.range()])
+///     .collect();
+/// assert_eq!(tokens, ["Hey", ",", "friend", "!"]);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClassSplit {
     /// Drop Unicode whitespace runs (`\S+`).
@@ -22,12 +36,9 @@ pub enum ClassSplit {
     Digits { individual: bool },
 }
 
-impl ClassSplit {
-    /// Split `text` into token spans written into `out` (`out.len() >= text.len()`), returning the
-    /// number of spans written.
+impl Splitter for ClassSplit {
     #[inline]
-    #[must_use]
-    pub fn split(self, text: &[u8], scratch: &mut Scratch, out: &mut [Span]) -> usize {
+    fn split_into(&self, text: &[u8], scratch: &mut Scratch, out: &mut [Span]) -> usize {
         if text.is_empty() {
             return 0;
         }
@@ -191,36 +202,34 @@ fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
     emit_spans_masked(starts, fake, nblk, ntext, out)
 }
 
-/// `Split(char, Removed)` — the only pre-tokenizer that keys on a *literal char* rather than an atom
-/// class, so it scans bytes directly (no classify pass). UTF-8 is self-synchronizing, so the
-/// delimiter's byte pattern only matches on char boundaries.
+/// `Split(char, Removed)` — splits on a single literal `char` (`Removed`), scanning bytes directly
+/// without atom classification. UTF-8 is self-synchronizing, so matches only land on char boundaries.
+///
+/// # Example
+/// ```
+/// use bitcannon::{CharDelimiterSplit, Scratch, Splitter};
+///
+/// let mut scratch = Scratch::new();
+/// let text = "a-b--c";
+/// let tokens: Vec<&str> = CharDelimiterSplit('-')
+///     .split(text.as_bytes(), &mut scratch)
+///     .iter()
+///     .map(|s| &text[s.range()])
+///     .collect();
+/// assert_eq!(tokens, ["a", "b", "c"]);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CharDelimiterSplit(pub char);
-impl CharDelimiterSplit {
-    /// Split on the literal char (`Removed`): writes the gaps between delimiters into `out`
-    /// (len >= `text.len()`) and returns the count. Straight off [`crate::literal`] — no atom
-    /// classification, UTF-8 is self-synchronising so the char's bytes only match on boundaries.
+
+impl Splitter for CharDelimiterSplit {
     #[inline]
-    #[must_use]
-    pub fn pre_tokenize(&self, text: &[u8], out: &mut [Span]) -> usize {
+    fn split_into(&self, text: &[u8], _scratch: &mut Scratch, out: &mut [Span]) -> usize {
         debug_assert!(out.len() >= text.len());
         let mut buf = [0u8; 4];
         let delim = self.0.encode_utf8(&mut buf).as_bytes();
         let Ok(lit) = crate::literal::Literal::new(delim) else {
             return 0;
         };
-        let (n, dl) = (text.len(), delim.len());
-        let (mut start, mut w) = (0usize, 0usize);
-        for m in lit.matches(text) {
-            if m > start {
-                out[w] = Span::new(start as u32, m as u32);
-                w += 1;
-            }
-            start = m + dl;
-        }
-        if start < n {
-            out[w] = Span::new(start as u32, n as u32);
-            w += 1;
-        }
-        w
+        lit.split_into(text, _scratch, out)
     }
 }

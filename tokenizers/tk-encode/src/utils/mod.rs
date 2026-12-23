@@ -8,7 +8,8 @@ pub use regex::SysRegex;
 mod unrolled_regex;
 #[cfg(test)]
 pub(crate) use unrolled_regex::DEEPSEEK_PATTERNS;
-pub(crate) use unrolled_regex::{Grammar, is_deepseek, recognize};
+pub(crate) use bitcannon::Grammar;
+pub(crate) use unrolled_regex::{is_deepseek, recognize};
 
 pub(crate) mod byte_level;
 pub(crate) mod padding;

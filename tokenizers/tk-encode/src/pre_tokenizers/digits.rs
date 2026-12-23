@@ -33,10 +33,12 @@ unsafe impl pipeline::PreTokenize for Digits {
     ) -> Result<()> {
         // isolate each numeric char (`individual_digits`) or keep numeric runs — bitcannon classify +
         // class-runs FSM. atom `NUMERIC` == `char::is_numeric`, so byte-exact with the scalar path.
-        let individual = self.individual_digits;
-        scratch.split_on_bits(
-            text.as_bytes(),
-            |b, sc, s| ClassSplit::Digits { individual }.split(b, sc, s),
+        pipeline::split_with(
+            &ClassSplit::Digits {
+                individual: self.individual_digits,
+            },
+            text,
+            scratch,
             out,
         );
         Ok(())

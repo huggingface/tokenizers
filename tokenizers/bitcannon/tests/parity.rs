@@ -14,7 +14,7 @@ use bitcannon::regexes::{
     CL100K, DEEPSEEK_BIG as DS_BIG, DEEPSEEK_CJK as DS_CJK, DEEPSEEK_NUM as DS_NUM, GPT2, KIMI_K2,
     O200K, QWEN35, TEKKEN,
 };
-use bitcannon::{Grammar, Scratch, Span};
+use bitcannon::{Grammar, Scratch, Span, Splitter};
 use onig::Regex;
 
 const CORPUS: &str = "The quick brown fox. Don't 12345 numbers, \u{00BD}\u{00B2}\u{00BC} \u{2168}! \
@@ -37,15 +37,8 @@ const UNICODE_17: &str = " \u{1FAEA} \u{1FAEA}\u{1FAEA}a \u{088F}a\u{088F}1 x\u{
      \u{1FAEA}\n \u{088F}  \u{1ACF}";
 
 fn spans(grammar: Grammar, s: &str) -> Vec<Span> {
-    if s.is_empty() {
-        return Vec::new();
-    }
-    let b = s.as_bytes();
     let mut scratch = Scratch::new();
-    let mut out = vec![Span::default(); b.len() + 1];
-    let k = grammar.split(b, &mut scratch, &mut out);
-    out.truncate(k);
-    out
+    grammar.split(s.as_bytes(), &mut scratch).to_vec()
 }
 
 fn onig_spans(re: &Regex, s: &str) -> Vec<Span> {

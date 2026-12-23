@@ -118,11 +118,7 @@ impl Metaspace {
             WhitespaceMatch::AnyUnicode => {
                 words.clear();
                 // bitcannon split
-                scratch.split_on_bits(
-                    piece.as_bytes(),
-                    |text, sc, out| ClassSplit::WhitespaceSplit.split(text, sc, out),
-                    words,
-                );
+                crate::pipeline::split_with(&ClassSplit::WhitespaceSplit, piece, scratch, words);
                 for (index, word) in words.iter().enumerate() {
                     let word = &piece[word.range()];
                     let should_prefix = index > 0 || add_prefix;
