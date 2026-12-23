@@ -1,6 +1,8 @@
 //! SIMD-friendly pure safe Rust Unicode classification: one pass mapping every codepoint to a
-//! lossless bit-field "atom" tag consumed by every grammar in `models/` and `classes`.
-//! `atom_tables.rs` is generated (`cargo run -p bitmap_gen`) and `tables.rs` is its layout.
+//! lossless bit-field [`Tag`] (backed by [`Atom`]) consumed by every grammar in `models/` and
+//! `classes`. `atom_tables.rs` is generated (`cargo run -p bitmap_gen`) and `tables.rs` is its
+//! layout.
+
 mod atom_tables;
 mod scan;
 mod tables;
@@ -11,23 +13,25 @@ use atom_tables::ATOM_TABLES;
 
 /// Classify a single UTF-8 character starting at `text[i]` (used by fused lazy lookahead).
 #[inline]
-pub(crate) fn classify_char_at(text: &[u8], i: usize) -> u8 {
+pub(crate) fn classify_char_at(text: &[u8], i: usize) -> Tag {
     ATOM_TABLES.classify_char(text, i)
 }
 
 /// Tag flag bit 4: `char::is_numeric()`.
-pub const FLAG_NUMERIC: u8 = 0x10;
+pub(crate) const FLAG_NUMERIC: u8 = 0x10;
 /// Tag flag bit 5: Unicode word character (`\w`).
-pub const FLAG_WORD: u8 = 0x20;
+pub(crate) const FLAG_WORD: u8 = 0x20;
 /// Tag flag bit 6: `Script=Han`.
-pub const FLAG_HAN: u8 = 0x40;
+pub(crate) const FLAG_HAN: u8 = 0x40;
+/// Raw byte value for UTF-8 continuation bytes (`Atom::Cont as u8`).
+pub(crate) const CONT: u8 = Atom::Cont as u8;
 
-/// The per-codepoint "atom" categories or "tags" consumed by every grammar in `models/` and `classes`.
+/// The per-codepoint "atom" categories encoded inside a [`Tag`] and consumed by every grammar.
 ///
 /// Lossless 8-bit bit-field encoding (`0 | HAN | WORD | NUMERIC | lo4`):
-/// - Bit 6 (`0x40`): `FLAG_HAN` — `Script=Han`
-/// - Bit 5 (`0x20`): `FLAG_WORD` — `\w`
-/// - Bit 4 (`0x10`): `FLAG_NUMERIC` — `char::is_numeric()`
+/// - Bit 6 (`0x40`): `Script=Han`
+/// - Bit 5 (`0x20`): `\w`
+/// - Bit 4 (`0x10`): `char::is_numeric()`
 /// - Bits 0..3 (`lo4 ∈ 0..=12`, `Cont = 0x0F`):
 ///   `0=UpperLetter`, `1=LowerLetter`, `2=CaselessLetter`, `3=Mark`,
 ///   `4=Num(\p{N})`, `5=Newline`, `6=Space`, `7=WsOther`,
@@ -89,7 +93,160 @@ pub enum Atom {
     Cont = 0x0F,
 }
 
-/// Map a bit-field tag to a unique coarse bit `0..16` for [`in_mask`] and [`mask`].
+/// Lossless 8-bit bit-field classification tag for one UTF-8 byte (zero-cost newtype over `u8`).
+///
+/// Lead bytes carry the [`Atom`] for their codepoint; UTF-8 continuation bytes carry [`Tag::CONT`].
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Tag(u8);
+
+impl Tag {
+    /// Continuation byte tag (`Atom::Cont`).
+    pub const CONT: Self = Self(Atom::Cont as u8);
+
+    /// Construct a `Tag` from an [`Atom`] variant.
+    #[inline]
+    #[must_use]
+    pub const fn from_atom(atom: Atom) -> Self {
+        Self(atom as u8)
+    }
+
+    /// Construct a `Tag` from a raw bit-field byte produced by the internal tables/SIMD scanner.
+    #[inline]
+    pub(crate) const fn from_raw(raw: u8) -> Self {
+        Self(raw)
+    }
+
+    /// Return the underlying bit-field byte (`0 | HAN | WORD | NUMERIC | lo4`).
+    #[inline]
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        self.0
+    }
+
+    /// Decode this tag into its [`Atom`] variant.
+    #[inline]
+    #[must_use]
+    pub const fn atom(self) -> Atom {
+        match self.0 {
+            0x20 => Atom::UpperLetter,
+            0x21 => Atom::LowerLetter,
+            0x22 => Atom::Letter,
+            0x62 => Atom::HanLetter,
+            0x23 => Atom::Mark,
+            0x63 => Atom::HanMark,
+            0x14 => Atom::NumOther,
+            0x34 => Atom::NumWord,
+            0x74 => Atom::HanNum,
+            0x05 => Atom::Newline,
+            0x06 => Atom::Space,
+            0x07 => Atom::WsOther,
+            0x08 => Atom::Apostrophe,
+            0x09 => Atom::Punct,
+            0x29 => Atom::Connector,
+            0x49 => Atom::HanPunct,
+            0x0A => Atom::SymOther,
+            0x2A => Atom::AlphaSymMark,
+            0x4A => Atom::HanSym,
+            0x0B => Atom::Control,
+            0x1B => Atom::NumericOther,
+            0x2B => Atom::Zwj,
+            0x0C => Atom::Slash,
+            0x0F => Atom::Cont,
+            _ => Atom::Control,
+        }
+    }
+
+    /// `true` iff this byte is a UTF-8 continuation byte ([`Tag::CONT`]).
+    #[inline]
+    #[must_use]
+    pub const fn is_cont(self) -> bool {
+        self.0 == Self::CONT.0
+    }
+
+    /// `true` iff this tag has the Unicode word flag (`\w`).
+    #[inline]
+    #[must_use]
+    pub const fn is_word(self) -> bool {
+        self.0 & FLAG_WORD != 0
+    }
+
+    /// `true` iff this tag has the numeric flag (`char::is_numeric()`).
+    #[inline]
+    #[must_use]
+    pub const fn is_numeric(self) -> bool {
+        self.0 & FLAG_NUMERIC != 0
+    }
+
+    /// `true` iff this tag has the `Script=Han` flag.
+    #[inline]
+    #[must_use]
+    pub const fn is_han(self) -> bool {
+        self.0 & FLAG_HAN != 0
+    }
+
+    /// `true` iff this tag belongs to the coarse character class `mask`.
+    #[inline]
+    #[must_use]
+    pub const fn in_mask(self, mask: ClassMask) -> bool {
+        mask.0 & (1u16 << coarse_bit(self.0)) != 0
+    }
+
+    /// Low 4-bit primary category (`0..=12`, or `15` for `CONT`).
+    #[inline]
+    pub(crate) const fn lo4(self) -> u8 {
+        self.0 & 0x0F
+    }
+}
+
+impl From<Atom> for Tag {
+    #[inline]
+    fn from(atom: Atom) -> Self {
+        Self::from_atom(atom)
+    }
+}
+
+/// Bitmask over coarse Unicode character classes used by [`Tag::in_mask`] and [`crate::ClassSplit`].
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ClassMask(u16);
+
+impl ClassMask {
+    /// Empty class mask (matches no tags).
+    pub const NONE: Self = Self(0);
+    /// `\w` used in Whitespace pretokenizer: letter | Nd∪Nl | mark | connector | AlphaSymMark | Zwj.
+    pub const WORD: Self = Self((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 13));
+    /// `\s`: newline + ASCII space (`0x20`) + other Unicode whitespace.
+    pub const WS: Self = Self((1 << 5) | (1 << 6) | (1 << 7));
+    /// `char::is_numeric()` (Digits pretokenizer): `NumWord | NumOther | NumericOther`.
+    pub const NUMERIC: Self = Self((1 << 4) | (1 << 12));
+    /// `is_ascii_punctuation | is_punctuation` (Punctuation / Bert): `Apostrophe | Punct | Connector`.
+    pub const PUNCT: Self = Self((1 << 8) | (1 << 9) | (1 << 13));
+
+    /// Combine two class masks (`self | other`) in `const` contexts.
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Underlying coarse-bit representation (for internal `const` generic dispatch in `classes.rs`).
+    #[inline]
+    pub(crate) const fn bits(self) -> u16 {
+        self.0
+    }
+}
+
+impl core::ops::BitOr for ClassMask {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+
+/// Map a raw bit-field tag to a unique coarse bit `0..16` for [`Tag::in_mask`] and [`ClassMask`].
 /// Every combination of `(WORD, WS, NUMERIC, PUNCT, CONT)` lands on its own bit so
 /// `in_mask(t, !m) == !in_mask(t, m)` holds identically.
 #[inline]
@@ -133,15 +290,9 @@ const fn coarse_bit(tag: u8) -> u16 {
     }
 }
 
-/// `true` iff `tag` belongs to the coarse class `mask`.
-#[inline]
-pub const fn in_mask(tag: u8, mask: u16) -> bool {
-    mask & (1u16 << coarse_bit(tag)) != 0
-}
-
 /// UTF-8 char length from the lead byte. Width is a pure function of the lead — no classification.
 #[inline(always)]
-pub const fn char_len(b: u8) -> usize {
+pub(crate) const fn char_len(b: u8) -> usize {
     if b < 0x80 {
         1
     } else if b < 0xE0 {
@@ -153,41 +304,26 @@ pub const fn char_len(b: u8) -> usize {
     }
 }
 
-/// Class masks: unions of coarse bits used by [`crate::ClassSplit`] and [`in_mask`].
-pub mod mask {
-    /// `\w` used in Whitespace pretokenizer: letter | Nd∪Nl | mark | connector | AlphaSymMark | Zwj.
-    pub const WORD: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 13);
-    /// `\s`: newline + 0x20 + other whitespace.
-    pub const WS: u16 = (1 << 5) | (1 << 6) | (1 << 7);
-    /// `is_numeric` (Digits pretokenizer): NumWord | NumOther | NumericOther.
-    pub const NUMERIC: u16 = (1 << 4) | (1 << 12);
-    /// `is_ascii_punctuation | is_punctuation` (Punctuation / Bert): Apostrophe | Punct | Connector.
-    pub const PUNCT: u16 = (1 << 8) | (1 << 9) | (1 << 13);
-}
-
-/// Tag value for UTF-8 continuation bytes (`Atom::Cont as u8`).
-pub const CONT: u8 = Atom::Cont as u8;
-
 /// Classify `text` into `tags` (`tags.len() >= text.len()`).
 ///
 /// Pure safe Rust auto-vectorizable kernel, byte-exact with `classify_scalar`.
 #[inline]
-pub fn classify(text: &[u8], tags: &mut [u8]) {
+pub fn classify(text: &[u8], tags: &mut [Tag]) {
     scan::classify(text, tags);
 }
 
 /// The shared scalar walk loop. One forward pass; per char-start calls `ATOM_TABLES.classify_char`,
-/// fills continuation bytes with `CONT`. The non-SIMD fallback and the byte-exact test oracle for the
-/// SIMD kernels — not part of the supported public surface.
+/// fills continuation bytes with [`Tag::CONT`]. The non-SIMD fallback and the byte-exact test
+/// oracle for the SIMD kernels — not part of the supported public surface.
 #[doc(hidden)]
-pub fn classify_scalar(text: &[u8], tags: &mut [u8]) {
+pub fn classify_scalar(text: &[u8], tags: &mut [Tag]) {
     let n = text.len();
     let mut i = 0;
     while i < n {
         let b = text[i];
         // 0xC0 is 0b1100 0000, the utf8 continuation header byte.
         if b & 0xC0 == 0x80 {
-            tags[i] = CONT; // stray continuation byte
+            tags[i] = Tag::CONT; // stray continuation byte
             i += 1;
             continue;
         }
@@ -195,7 +331,7 @@ pub fn classify_scalar(text: &[u8], tags: &mut [u8]) {
         let w = char_len(b);
         let mut j = 1;
         while j < w && i + j < n {
-            tags[i + j] = CONT;
+            tags[i + j] = Tag::CONT;
             j += 1;
         }
         i += w;

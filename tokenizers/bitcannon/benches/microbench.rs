@@ -10,7 +10,7 @@
 //! Usage:
 //!   cargo bench -p bitcannon --bench microbench -- [--filter <substr>] [--sizes 64,4096,...] [--dists ascii_prose,...] [--csv] [--samples 11]
 
-use bitcannon::classify::{classify, classify_scalar};
+use bitcannon::classify::{Tag, classify, classify_scalar};
 use bitcannon::{ClassSplit, Grammar, Literal, Scratch, Span, Splitter};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -81,7 +81,7 @@ impl Dist {
 
 /// Generate a valid UTF-8 input of at most `target_bytes` (exact for ASCII, nearest char boundary
 /// for multi-byte distributions).
-fn make_input(dist: Dist, target_bytes: usize) -> Vec<u8> {
+fn make_input(dist: Dist, target_bytes: usize) -> String {
     let seed = dist.seed();
     let mut out = String::with_capacity(target_bytes + seed.len());
     while out.len() < target_bytes {
@@ -92,7 +92,7 @@ fn make_input(dist: Dist, target_bytes: usize) -> Vec<u8> {
         cut -= 1;
     }
     out.truncate(cut);
-    out.into_bytes()
+    out
 }
 
 struct BenchStats {
@@ -268,61 +268,61 @@ fn main() {
         for &(target_size, size_label) in &cfg.sizes {
             let text = make_input(dist, target_size);
             let n = text.len();
-            let mut tags = vec![0u8; n];
+            let mut tags = vec![Tag::CONT; n];
             let mut scratch = Scratch::new();
             let mut out = vec![Span::default(); n];
 
             // 1. Isolated classify kernels
             run_case(&cfg, "kern_classify_safe", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_bytes());
                 classify(t, &mut tags);
                 black_box(tags.as_slice());
-                tags[n - 1] as usize
+                tags[n - 1].to_u8() as usize
             });
             run_case(&cfg, "kern_classify_scalar", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_bytes());
                 classify_scalar(t, &mut tags);
                 black_box(tags.as_slice());
-                tags[n - 1] as usize
+                tags[n - 1].to_u8() as usize
             });
 
-            // 2. Literal matchers (exercises simd::safe::any64 / eq64)
+            // 2. Literal matchers (exercises simd::any64 / eq64)
             run_case(&cfg, "literal_space", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_bytes());
                 lit_space.matches(t).count()
             });
             run_case(&cfg, "literal_rare_word", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_bytes());
                 lit_word.matches(t).count()
             });
 
             // 3. Fused end-to-end splitters (unified Splitter API, zero `tags` buffer)
             run_case(&cfg, "fused_class_runs_ws", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_str());
                 let k = ClassSplit::Whitespace.split_into(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });
             run_case(&cfg, "fused_gpt2", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_str());
                 let k = Grammar::ByteLevel.split_into(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });
             run_case(&cfg, "fused_cl100k", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_str());
                 let k = Grammar::Cl100k.split_into(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });
             run_case(&cfg, "fused_o200k", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_str());
                 let k = Grammar::O200k.split_into(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });
             run_case(&cfg, "fused_deepseek", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
+                let t = black_box(text.as_str());
                 let k = Grammar::DeepSeek.split_into(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k

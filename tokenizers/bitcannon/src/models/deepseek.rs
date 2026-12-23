@@ -1,13 +1,13 @@
 //! DeepSeek-V3/V4 pre-tokenization: the `Sequence` of `\p{N}{1,3}` → `[一-龥぀-ゟ゠-ヿ]+` →
 //! the big regex, all `Isolated`, as one bitstream program.
 
-use crate::classify::classify_ascii_byte;
-use crate::simd::safe::{
+use crate::classify::{Tag, classify_ascii_byte};
+use crate::simd::{
     ascii_gap64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr,
 };
 use crate::{
-    AUX_CJK, Block, CONT, DigitRun, Out, Span, TrailingNewline, blocks, build_block_tags,
-    emit_spans, later_in_run, scanthru, shl1, shr1, to_lead,
+    Block, DigitRun, Out, Span, TrailingNewline, after_last_nl, bit63, blocks, build_block_tags,
+    emit_spans, plane, scanthru, shl1, shr1, to_lead,
 };
 
 /// Compact per-block class streams for DeepSeek (`ps = valid & !(lm_raw|n_raw|ws|gap|cjk)`).
@@ -30,26 +30,19 @@ impl Block for DsBlk {
     }
 }
 
-/// Packed previous-block bit-63 carries (10 flags in one `u16` register so they never spill).
+/// Previous block's bit-63 class flags.
 #[derive(Clone, Copy, Default)]
-struct PrevEdge(u16);
-
-impl PrevEdge {
-    const LM: u16 = 1 << 0;
-    const PREFIX: u16 = 1 << 1;
-    const WS: u16 = 1 << 2;
-    const GAP: u16 = 1 << 3;
-    const PS: u16 = 1 << 4;
-    const SP: u16 = 1 << 5;
-    const CJK_L: u16 = 1 << 6;
-    const CJK_P: u16 = 1 << 7;
-    const NL: u16 = 1 << 8;
-    const NUM: u16 = 1 << 9;
-
-    #[inline(always)]
-    fn has(self, flag: u16) -> bool {
-        self.0 & flag != 0
-    }
+struct PrevEdge {
+    lm: bool,
+    prefix: bool,
+    ws: bool,
+    gap: bool,
+    ps: bool,
+    sp: bool,
+    cjk_l: bool,
+    cjk_p: bool,
+    nl: bool,
+    num: bool,
 }
 
 /// Cross-block state that is not a raw plane.
@@ -68,9 +61,9 @@ fn build_block(
     text: &[u8],
     base: usize,
     len: usize,
-    cur_tag: u8,
+    cur_tag: Tag,
     cjk_in: bool,
-) -> (DsBlk, u8, bool) {
+) -> (DsBlk, Tag, bool) {
     if len == 64 {
         let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
         if is_all_ascii64(chunk) {
@@ -99,7 +92,7 @@ fn build_block(
         }
     }
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_tag) = build_block_tags::<{ AUX_CJK }>(text, base, len, 0x0F, cur_tag, cjk_in);
+    let (b, last_tag) = build_block_tags::<true>(text, base, len, plane::LO4, cur_tag, cjk_in);
     let (p0, p1, p2, p3, cjk) = (b.p0, b.p1, b.p2, b.p3, b.aux);
     let lm_raw = !p3 & !p2 & valid;
     let w = !p3 & p2;
@@ -138,7 +131,7 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
     blocks(
         ntext,
         starts,
-        (CONT, false),
+        (Tag::CONT, false),
         |base, len, (code, cjk_in)| {
             let (c, last, last_cjk) = build_block(text, base, len, code, cjk_in);
             (c, (last, last_cjk))
@@ -170,7 +163,6 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
             let nx_lm = ((x.nx.lm_raw & !x.nx.cjk) & 1) != 0;
 
             let pv = cy.pv;
-            let pv_ws = pv.has(PrevEdge::WS);
 
             // a char that is both its own first and last byte is single-byte, i.e. ASCII; an ASCII
             // char in `\p{L}∪\p{M}` is exactly `[A-Za-z]` (ASCII has no marks).
@@ -178,27 +170,19 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
             let aa = lm_raw & ascii;
 
             // ── run starts. All purely backward-looking, so the carry alone makes them exact. ──
-            let bk_ps = shl1(ps, pv.has(PrevEdge::PS));
-            let lm_start = lm
-                & lead
-                & !shl1(lm, pv.has(PrevEdge::LM))
-                & !shl1(prefix, pv.has(PrevEdge::PREFIX));
-            let ws_start = ws & lead & !shl1(ws, pv_ws);
-            let gap_start = gap & lead & !shl1(gap, pv.has(PrevEdge::GAP));
-            let ps_start = ps & lead & !bk_ps & !shl1(sp, pv.has(PrevEdge::SP));
-            let cjk_start = (cjk_l & lead & !shl1(cjk_l, pv.has(PrevEdge::CJK_L)))
-                | (cjk_p & lead & !shl1(cjk_p, pv.has(PrevEdge::CJK_P)));
+            let bk_ps = shl1(ps, pv.ps);
+            let lm_start = lm & lead & !shl1(lm, pv.lm) & !shl1(prefix, pv.prefix);
+            let ws_start = ws & lead & !shl1(ws, pv.ws);
+            let gap_start = gap & lead & !shl1(gap, pv.gap);
+            let ps_start = ps & lead & !bk_ps & !shl1(sp, pv.sp);
+            let cjk_start = (cjk_l & lead & !shl1(cjk_l, pv.cjk_l))
+                | (cjk_p & lead & !shl1(cjk_p, pv.cjk_p));
 
             // ── Split-1 `\p{N}{1,3}`
-            let groups = cy.dig.starts(3, num, lead, cont, pv.has(PrevEdge::NUM));
+            let groups = cy.dig.starts(3, num, lead, cont, pv.num);
 
             // ── whitespace: `\s*[\r\n]+ | \s+(?!\S) | \s+`.
-            let anl = shl1(nl, pv.has(PrevEdge::NL)) & ws & lead;
-            let after_nl = if anl != 0 {
-                anl & !later_in_run(nl, ws)
-            } else {
-                0
-            };
+            let after_nl = after_last_nl(shl1(nl, pv.nl), nl, ws, lead);
             let steal_lb = ws
                 & !nl
                 & x.lb
@@ -219,7 +203,7 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
             let nl_e = scanthru(nl_m, nl as u128);
             let nl_span = nl_e.wrapping_sub(nl_m);
 
-            cy.anl.retract(starts, pv_ws, ws, nl, valid);
+            cy.anl.retract(starts, pv.ws, ws, nl, valid);
 
             let mut st = groups
                 | lm_start
@@ -245,20 +229,20 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
                 len,
                 nl_e as u64,
                 nx_ws,
-                pv_ws,
+                pv.ws,
             );
-            cy.pv = PrevEdge(
-                (u16::from(lm >> 63 != 0) * PrevEdge::LM)
-                    | (u16::from(prefix >> 63 != 0) * PrevEdge::PREFIX)
-                    | (u16::from(ws >> 63 != 0) * PrevEdge::WS)
-                    | (u16::from(gap >> 63 != 0) * PrevEdge::GAP)
-                    | (u16::from(ps >> 63 != 0) * PrevEdge::PS)
-                    | (u16::from(sp >> 63 != 0) * PrevEdge::SP)
-                    | (u16::from(cjk_l >> 63 != 0) * PrevEdge::CJK_L)
-                    | (u16::from(cjk_p >> 63 != 0) * PrevEdge::CJK_P)
-                    | (u16::from(nl >> 63 != 0) * PrevEdge::NL)
-                    | (u16::from(num >> 63 != 0) * PrevEdge::NUM),
-            );
+            cy.pv = PrevEdge {
+                lm: bit63(lm),
+                prefix: bit63(prefix),
+                ws: bit63(ws),
+                gap: bit63(gap),
+                ps: bit63(ps),
+                sp: bit63(sp),
+                cjk_l: bit63(cjk_l),
+                cjk_p: bit63(cjk_p),
+                nl: bit63(nl),
+                num: bit63(num),
+            };
 
             Out {
                 st,

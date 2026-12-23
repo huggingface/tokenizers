@@ -7,7 +7,8 @@
 //! The block builder and contraction state machine are shared with cl100k in [`super::family_gpt`].
 
 use super::family_gpt::{ContractionCarry, build_block};
-use crate::{CONT, Out, Span, blocks, emit_spans, shl1, shr1, to_lead};
+use crate::classify::Tag;
+use crate::{Out, Span, bit63, blocks, emit_spans, shl1, shr1, to_lead};
 
 #[derive(Clone, Copy, Default)]
 struct PrevEdge {
@@ -32,7 +33,7 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
     blocks(
         ntext,
         starts,
-        CONT,
+        Tag::CONT,
         |base, len, seed| build_block::<false, false>(text, base, len, seed),
         |x, _| {
             let (l, n, sp, ws, apo, cont) = (
@@ -56,11 +57,11 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
             st = contr.apply(text, st, apo, x.base, ntext, false);
 
             pv = PrevEdge {
-                l: l >> 63 != 0,
-                n: n >> 63 != 0,
-                other: other >> 63 != 0,
-                ws: ws >> 63 != 0,
-                sp: sp >> 63 != 0,
+                l: bit63(l),
+                n: bit63(n),
+                other: bit63(other),
+                ws: bit63(ws),
+                sp: bit63(sp),
             };
             Out { st, patch }
         },

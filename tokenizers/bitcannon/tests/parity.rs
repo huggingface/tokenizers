@@ -38,7 +38,7 @@ const UNICODE_17: &str = " \u{1FAEA} \u{1FAEA}\u{1FAEA}a \u{088F}a\u{088F}1 x\u{
 
 fn spans(grammar: Grammar, s: &str) -> Vec<Span> {
     let mut scratch = Scratch::new();
-    grammar.split(s.as_bytes(), &mut scratch).to_vec()
+    grammar.split(s, &mut scratch).to_vec()
 }
 
 fn onig_spans(re: &Regex, s: &str) -> Vec<Span> {
@@ -342,32 +342,43 @@ fn harness_discriminates() {
 /// Every tag agrees with onig on the Unicode property it stands for, over the whole code space.
 #[test]
 fn classifier_matches_onig_categories() {
-    use bitcannon::classify::Atom::*;
-    use bitcannon::classify::FLAG_HAN;
+    use bitcannon::classify::{Atom::*, Tag};
 
     let chars: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
     let text: String = chars.iter().collect();
-    let mut tags = vec![0u8; text.len()];
+    let mut tags = vec![Tag::CONT; text.len()];
     classify(text.as_bytes(), &mut tags);
 
     // (oracle property, "is this tag in it?")
-    type Tagged = fn(u8) -> bool;
+    type Tagged = fn(Tag) -> bool;
     let classes: [(&str, Tagged); 10] = [
         // `NumericOther` too: a digit newer than onig's Unicode is still `char::is_numeric`.
-        (r"\p{Cn}", |t| t == Control as u8 || t == NumericOther as u8),
-        (r"\p{L}", |t| matches!(t & 0x0F, 0..=2)),
-        // o200k / tekken / kimi read the case refinement of `Letter`
-        (r"[\p{Lu}\p{Lt}]", |t| t == UpperLetter as u8),
-        (r"\p{Ll}", |t| t == LowerLetter as u8),
-        (r"[\p{Lm}\p{Lo}]", |t| {
-            t == Letter as u8 || t == HanLetter as u8
+        (r"\p{Cn}", |t| matches!(t.atom(), Control | NumericOther)),
+        (r"\p{L}", |t| {
+            matches!(t.atom(), UpperLetter | LowerLetter | Letter | HanLetter)
         }),
+        // o200k / tekken / kimi read the case refinement of `Letter`
+        (r"[\p{Lu}\p{Lt}]", |t| t.atom() == UpperLetter),
+        (r"\p{Ll}", |t| t.atom() == LowerLetter),
+        (r"[\p{Lm}\p{Lo}]", |t| matches!(t.atom(), Letter | HanLetter)),
         // kimi's `[\p{Han}]+`
-        (r"\p{Han}", |t| t & FLAG_HAN != 0),
-        (r"\p{N}", |t| t & 0x0F == 4), // NumWord | NumOther | HanNum
-        (r"\p{M}", |t| t & 0x0F == 3), // Mark | HanMark
-        (r"[\p{P}\p{S}]", |t| matches!(t & 0x0F, 8..=10 | 12)), // Apostrophe | Punct | Connector | SymOther | AlphaSymMark | Slash
-        (r"\s", |t| matches!(t & 0x0F, 5..=7)), // Newline | Space | WsOther
+        (r"\p{Han}", |t| t.is_han()),
+        (r"\p{N}", |t| matches!(t.atom(), NumWord | NumOther | HanNum)),
+        (r"\p{M}", |t| matches!(t.atom(), Mark | HanMark)),
+        (r"[\p{P}\p{S}]", |t| {
+            matches!(
+                t.atom(),
+                Apostrophe
+                    | Punct
+                    | Connector
+                    | HanPunct
+                    | SymOther
+                    | AlphaSymMark
+                    | HanSym
+                    | Slash
+            )
+        }),
+        (r"\s", |t| matches!(t.atom(), Newline | Space | WsOther)),
     ];
     let mut bad = Vec::new();
     for (prop, tagged) in classes {
@@ -383,7 +394,7 @@ fn classifier_matches_onig_categories() {
             };
             if !ok {
                 bad.push(format!(
-                    "U+{:04X} {prop} oracle={oracle} tag={:#04x}",
+                    "U+{:04X} {prop} oracle={oracle} tag={:?}",
                     c as u32, tags[i]
                 ));
             }
@@ -397,21 +408,21 @@ fn classifier_matches_onig_categories() {
     );
 }
 
-/// The Digits pre-tokenizer splits on `mask::NUMERIC`, which stands for `char::is_numeric`.
+/// The Digits pre-tokenizer splits on `ClassMask::NUMERIC`, which stands for `char::is_numeric`.
 /// `char::is_numeric` follows the Unicode version of the toolchain, so a new rustc can leave the tables stale.
 #[test]
 fn numeric_mask_matches_std_is_numeric() {
-    use bitcannon::classify::{in_mask, mask};
+    use bitcannon::classify::{ClassMask, Tag};
 
     let chars: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
     let text: String = chars.iter().collect();
-    let mut tags = vec![0u8; text.len()];
+    let mut tags = vec![Tag::CONT; text.len()];
     classify(text.as_bytes(), &mut tags);
 
     let mut bad = Vec::new();
     for (&c, (i, _)) in chars.iter().zip(text.char_indices()) {
-        if in_mask(tags[i], mask::NUMERIC) != c.is_numeric() {
-            bad.push(format!("U+{:04X} tag={:#04x}", c as u32, tags[i]));
+        if tags[i].in_mask(ClassMask::NUMERIC) != c.is_numeric() {
+            bad.push(format!("U+{:04X} tag={:?}", c as u32, tags[i]));
         }
     }
     assert!(

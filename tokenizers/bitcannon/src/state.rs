@@ -3,8 +3,7 @@
 use crate::bitops::{adv, last_pos, lead_run, trail_run};
 
 /// `\p{N}{1,cap}` across a block edge: how many digits of the current group the run has consumed by
-/// the time it leaves this block. `groups` are this block's group starts, `tn` its trailing digit
-/// run. Identical in cl100k and the o200k family, so it lives here.
+/// the time it leaves this block (`cap` is always in `2..64`, enforced by `DigitRun::commit`).
 #[inline]
 fn digits_since(groups: u64, tn: u64, n: u64, lead: u64, since: u32, cap: usize) -> u32 {
     let g = groups & tn;
@@ -13,76 +12,7 @@ fn digits_since(groups: u64, tn: u64, n: u64, lead: u64, since: u32, cap: usize)
     } else {
         (n & lead & tn & !((1u64 << (63 - g.leading_zeros())) - 1)).count_ones()
     };
-    if cap == 0 || cap >= 64 {
-        counted
-    } else {
-        counted % cap as u32
-    }
-}
-
-/// `\p{N}{1,cap}` — a group boundary every `cap` chars from the run start. The one non-local rule
-/// in every tiktoken-family grammar, so it lives here rather than three times over.
-///
-/// `cap == 0` or `>= 64` means an unbounded `\p{N}+`: the run is one token and there is nothing to
-/// do (and the shifts below would be UB). `dig_since` resumes a run that crossed the block edge —
-/// re-masking with `n` at every hop matters, because the carry only says the byte *at* the edge was
-/// a digit, not that the run survived it.
-#[inline]
-fn digit_groups(
-    cap: usize,
-    n: u64,
-    lead: u64,
-    cont: u64,
-    prev_is_digit: bool,
-    dig_run: bool,
-    dig_since: u32,
-) -> u64 {
-    if n == 0 {
-        return 0;
-    }
-    if cap == 1 {
-        return n & lead;
-    }
-    let mut m = n & lead & !((n << 1) | u64::from(prev_is_digit));
-    if cap == 0 || cap >= 64 {
-        return m; // an unbounded `\p{N}+`: the run is one token
-    }
-    let capu = cap as u32;
-    if dig_run && prev_is_digit {
-        let mut s = lead & lead.wrapping_neg() & n; // first lead of the block
-        for _ in 0..((capu - dig_since % capu) % capu) {
-            s = adv(s, cont) & n & lead;
-        }
-        m |= s;
-    }
-    let mut groups = m;
-    if n & cont == 0 {
-        // Fast path: every digit here is single-byte, so "CAP chars on" is a plain shift against a
-        // mask asking that the skipped positions were digits too — what the `adv` chain checks.
-        let mut nk = n;
-        let mut k = 1;
-        while k < cap {
-            nk &= n << k;
-            k += 1;
-        }
-        while m != 0 {
-            m = (m << cap) & nk;
-            groups |= m;
-        }
-    } else {
-        while m != 0 {
-            let mut e = m;
-            for _ in 0..cap {
-                e = adv(e, cont) & n & lead;
-            }
-            if e == 0 {
-                break;
-            }
-            groups |= e;
-            m = e;
-        }
-    }
-    groups
+    counted % cap as u32
 }
 
 /// Cross-block state machine for `\p{N}{1,cap}` digit-group boundaries.
@@ -100,6 +30,9 @@ pub(crate) enum DigitRun {
 
 impl DigitRun {
     /// This block's group starts: a boundary every `cap` chars from the run start.
+    ///
+    /// `cap == 0` or `>= 64` means an unbounded `\p{N}+`: the run is one token.
+    #[inline]
     pub(crate) fn starts(
         self,
         cap: usize,
@@ -108,11 +41,54 @@ impl DigitRun {
         cont: u64,
         prev_is_digit: bool,
     ) -> u64 {
-        let (open, consumed) = match self {
-            Self::Idle => (false, 0),
-            Self::Open { consumed } => (true, consumed),
-        };
-        digit_groups(cap, n, lead, cont, prev_is_digit, open, consumed)
+        if n == 0 {
+            return 0;
+        }
+        if cap == 1 {
+            return n & lead;
+        }
+        let mut m = n & lead & !((n << 1) | u64::from(prev_is_digit));
+        if cap == 0 || cap >= 64 {
+            return m; // an unbounded `\p{N}+`: the run is one token
+        }
+        let capu = cap as u32;
+        if let Self::Open { consumed } = self
+            && prev_is_digit
+        {
+            let mut s = lead & lead.wrapping_neg() & n; // first lead of the block
+            for _ in 0..((capu - consumed % capu) % capu) {
+                s = adv(s, cont) & n & lead;
+            }
+            m |= s;
+        }
+        let mut groups = m;
+        if n & cont == 0 {
+            // Fast path: every digit here is single-byte, so "CAP chars on" is a plain shift
+            // against a mask asking that the skipped positions were digits too.
+            let mut nk = n;
+            let mut k = 1;
+            while k < cap {
+                nk &= n << k;
+                k += 1;
+            }
+            while m != 0 {
+                m = (m << cap) & nk;
+                groups |= m;
+            }
+        } else {
+            while m != 0 {
+                let mut e = m;
+                for _ in 0..cap {
+                    e = adv(e, cont) & n & lead;
+                }
+                if e == 0 {
+                    break;
+                }
+                groups |= e;
+                m = e;
+            }
+        }
+        groups
     }
 
     /// Carry the run into the next block. `next_is_digit` is that block's first byte.

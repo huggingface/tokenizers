@@ -107,7 +107,7 @@ impl PreTokenizerScratch {
 }
 
 /// Run any [`bitcannon::Splitter`] (`Grammar`, `ClassSplit`, `CharDelimiterSplit`, `Literal`)
-/// over `text`, appending the resulting spans directly to `out` (zero intermediate copy).
+/// over `text`, appending the resulting spans to `out` (100% safe, reusing `scratch.bitcannon`).
 #[inline]
 pub(crate) fn split_with(
     splitter: &impl bitcannon::Splitter,
@@ -115,24 +115,7 @@ pub(crate) fn split_with(
     scratch: &mut PreTokenizerScratch,
     out: &mut Vec<Span>,
 ) {
-    let n = text.len();
-    if n == 0 {
-        return;
-    }
-    let base = out.len();
-    out.reserve(n + 1);
-    // SAFETY: `reserve` covers the splitter's worst case of one span per byte plus one,
-    // `Span` has no drop glue, and `set_len` counts only the `k` spans written.
-    let k = unsafe {
-        splitter.split_into(
-            text.as_bytes(),
-            &mut scratch.bitcannon,
-            std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), n + 1),
-        )
-    };
-    debug_assert!(k <= n + 1);
-    // SAFETY: `split_into` initialized `k <= n + 1` spans from `base`.
-    unsafe { out.set_len(base + k) };
+    out.extend_from_slice(splitter.split(text, &mut scratch.bitcannon));
 }
 
 /// The pre-tokenizers a [`Tokenizer`](super::Tokenizer) can run.

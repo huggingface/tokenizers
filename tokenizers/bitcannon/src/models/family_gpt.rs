@@ -5,11 +5,9 @@
 //! prefix; GPT-2 has neither and treats newlines as ordinary whitespace), so they stay in their own
 //! modules while sharing [`build_block`] and [`ContractionCarry`].
 
-use crate::classify::classify_ascii_byte;
-use crate::simd::safe::{
-    ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr,
-};
-use crate::{AUX_NONE, Block, build_block_tags, contr_len};
+use crate::classify::{Tag, classify_ascii_byte};
+use crate::simd::{ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr};
+use crate::{Block, build_block_tags, contr_len, plane};
 
 /// Compact per-block class streams for GPT-2 / cl100k (`other = valid & !(l | n | ws)`).
 #[derive(Clone, Copy, Default)]
@@ -40,8 +38,8 @@ pub(crate) fn build_block<const INCLUDE_MARK: bool, const NEED_NL: bool>(
     text: &[u8],
     base: usize,
     len: usize,
-    cur_tag: u8,
-) -> (GptBlk, u8) {
+    cur_tag: Tag,
+) -> (GptBlk, Tag) {
     if len == 64 {
         let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
         if is_all_ascii64(chunk) {
@@ -69,7 +67,7 @@ pub(crate) fn build_block<const INCLUDE_MARK: bool, const NEED_NL: bool>(
         }
     }
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_tag) = build_block_tags::<{ AUX_NONE }>(text, base, len, 0x0F, cur_tag, false);
+    let (b, last_tag) = build_block_tags::<false>(text, base, len, plane::LO4, cur_tag, false);
     let lm = !b.p3 & !b.p2 & valid;
     let mark = lm & b.p1 & b.p0;
     let w = !b.p3 & b.p2;

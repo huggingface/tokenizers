@@ -8,107 +8,72 @@
 //!   loads/extractions into byte-by-byte scalar chains (4×–5.4× instruction blowup).
 //! - Non-short-circuiting bitwise reductions and `aarch64` `u64` SWAR 4-plane multiply-pack.
 
-use crate::{AUX_NONE, CONT, TagBlk, lead_run};
+use crate::classify::{CONT, Tag};
+use crate::{TagBlk, lead_run};
 
-/// Compare 64 bytes against `b`, returning one bit per byte.
-// Why: `#[inline(never)]` prevents LLVM SROA from scalarizing `[u8; 64]` bit-packers into
-// byte-by-byte `umov`/`vpextrb` chains (4×–5.4× instruction blowup). Splitting into two 32-byte
-// `u32` loops (`half`) triggers native `vpmovmskb`/`kmovd` (x86_64) and NEON `addp.16b` (aarch64);
-// a single 64-byte `u64` loop falls back to scalar shifts.
-#[inline(never)]
-pub(crate) fn eq64_arr(chunk: &[u8; 64], b: u8) -> u64 {
+/// Pack a 64-byte predicate into a `u64` bitmask via two 32-byte `u32` halves.
+// Why: two 32-byte `u32` loops (`lo | (hi << 32)`) trigger native `vpmovmskb`/`kmovd` (x86_64)
+// and NEON `addp.16b` (aarch64); a single 64-byte `u64` loop falls back to scalar shifts.
+// Callers must be `#[inline(never)]` so LLVM SROA does not scalarize `[u8; 64]` loads into
+// byte-by-byte `umov`/`vpextrb` chains (4×–5.4× instruction blowup).
+#[inline(always)]
+fn pack64(chunk: &[u8; 64], pred: impl Fn(u8) -> bool) -> u64 {
     #[inline(always)]
     #[allow(clippy::needless_range_loop)]
-    fn half(g: &[u8; 32], b: u8) -> u32 {
+    fn half(g: &[u8; 32], pred: &impl Fn(u8) -> bool) -> u32 {
         let mut m = 0u32;
         for i in 0..32 {
-            m |= u32::from(g[i] == b) << i;
+            m |= u32::from(pred(g[i])) << i;
         }
         m
     }
-    let lo = half(chunk[0..32].try_into().unwrap(), b) as u64;
-    let hi = half(chunk[32..64].try_into().unwrap(), b) as u64;
+    let lo = half(chunk[0..32].try_into().unwrap(), &pred) as u64;
+    let hi = half(chunk[32..64].try_into().unwrap(), &pred) as u64;
     lo | (hi << 32)
 }
 
+/// Compare 64 bytes against `b`, returning one bit per byte.
+// Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
+#[inline(never)]
+pub(crate) fn eq64_arr(chunk: &[u8; 64], b: u8) -> u64 {
+    pack64(chunk, |x| x == b)
+}
+
 /// Range-compare 64 bytes (`b.wrapping_sub(lo) <= span`), returning one bit per byte.
-// Why: `#[inline(never)]` + two 32-byte `u32` `half` loops — see `eq64_arr`.
+// Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
 #[inline(never)]
 pub(crate) fn range64_arr(chunk: &[u8; 64], lo: u8, span: u8) -> u64 {
-    #[inline(always)]
-    #[allow(clippy::needless_range_loop)]
-    fn half(g: &[u8; 32], lo: u8, span: u8) -> u32 {
-        let mut m = 0u32;
-        for i in 0..32 {
-            m |= u32::from(g[i].wrapping_sub(lo) <= span) << i;
-        }
-        m
-    }
-    let lo_m = half(chunk[0..32].try_into().unwrap(), lo, span) as u64;
-    let hi_m = half(chunk[32..64].try_into().unwrap(), lo, span) as u64;
-    lo_m | (hi_m << 32)
+    pack64(chunk, |x| x.wrapping_sub(lo) <= span)
 }
 
 /// ASCII letter predicate (`(b | 0x20).wrapping_sub(b'a') <= 25`), returning one bit per byte.
-// Why: `#[inline(never)]` + two 32-byte `u32` `half` loops — see `eq64_arr`.
+// Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
 #[inline(never)]
 pub(crate) fn ascii_letter64_arr(chunk: &[u8; 64]) -> u64 {
-    #[inline(always)]
-    #[allow(clippy::needless_range_loop)]
-    fn half(g: &[u8; 32]) -> u32 {
-        let mut m = 0u32;
-        for i in 0..32 {
-            m |= u32::from((g[i] | 0x20).wrapping_sub(b'a') <= 25) << i;
-        }
-        m
-    }
-    let lo_m = half(chunk[0..32].try_into().unwrap()) as u64;
-    let hi_m = half(chunk[32..64].try_into().unwrap()) as u64;
-    lo_m | (hi_m << 32)
+    pack64(chunk, |x| (x | 0x20).wrapping_sub(b'a') <= 25)
 }
 
 /// Newline predicate (`b == b'\n' || b == b'\r'`), returning one bit per byte.
-// Why: `#[inline(never)]` + `2×32B` `half` (see `eq64_arr`), plus bitwise `|` on `bool`s instead
-// of `||` to avoid short-circuit branches so LLVM emits straight-line SIMD compares.
+// Why: `#[inline(never)]` (see `pack64`), plus bitwise `|` on `bool`s instead of `||` to avoid
+// short-circuit branches so LLVM emits straight-line SIMD compares.
 #[inline(never)]
 pub(crate) fn nl64_arr(chunk: &[u8; 64]) -> u64 {
-    #[inline(always)]
-    #[allow(clippy::needless_range_loop)]
-    fn half(g: &[u8; 32]) -> u32 {
-        let mut m = 0u32;
-        for i in 0..32 {
-            m |= u32::from((g[i] == b'\n') | (g[i] == b'\r')) << i;
-        }
-        m
-    }
-    let lo_m = half(chunk[0..32].try_into().unwrap()) as u64;
-    let hi_m = half(chunk[32..64].try_into().unwrap()) as u64;
-    lo_m | (hi_m << 32)
+    pack64(chunk, |x| (x == b'\n') | (x == b'\r'))
 }
 
 /// Non-whitespace ASCII control predicate (`0x00..=0x08`, `0x0E..=0x1F`, `0x7F`).
-// Why: `#[inline(never)]` + `2×32B` `half` (see `eq64_arr`), plus bitwise `&` on `bool`s instead
-// of `&&` to keep the predicate branchless for SIMD auto-vectorization.
+// Why: `#[inline(never)]` (see `pack64`), plus bitwise `&` on `bool`s instead of `&&` to keep
+// the predicate branchless for SIMD auto-vectorization.
 #[inline(never)]
 pub(crate) fn ascii_gap64_arr(chunk: &[u8; 64]) -> u64 {
-    #[inline(always)]
-    #[allow(clippy::needless_range_loop)]
-    fn half(g: &[u8; 32]) -> u32 {
-        let mut m = 0u32;
-        for i in 0..32 {
-            let b = g[i];
-            m |= u32::from((b.wrapping_sub(0x20) >= 0x5F) & !(b.wrapping_sub(0x09) <= 4)) << i;
-        }
-        m
-    }
-    let lo_m = half(chunk[0..32].try_into().unwrap()) as u64;
-    let hi_m = half(chunk[32..64].try_into().unwrap()) as u64;
-    lo_m | (hi_m << 32)
+    pack64(chunk, |b| {
+        (b.wrapping_sub(0x20) >= 0x5F) & !(b.wrapping_sub(0x09) <= 4)
+    })
 }
 
 /// Compare 64 bytes of `text[base..base + 64]` against `b`, returning one bit per byte.
 #[inline]
-pub fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
+pub(crate) fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
     let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
     eq64_arr(chunk, b)
 }
@@ -127,16 +92,16 @@ pub(crate) fn any64_arr(chunk: &[u8; 64], b: u8) -> bool {
 
 /// Test whether any byte in `text[base..base + 64]` equals `b`.
 #[inline]
-pub fn any64(text: &[u8], base: usize, b: u8) -> bool {
+pub(crate) fn any64(text: &[u8], base: usize, b: u8) -> bool {
     let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
     any64_arr(chunk, b)
 }
 
-/// Check if all 64 bytes are ASCII (`< 0x80`).
+/// Check if all bytes in a fixed-size chunk are ASCII (`< 0x80`).
 // Why: non-short-circuiting `non_ascii |= b >= 0x80` lowers to `umaxv.16b` (aarch64) and
 // `pmovmskb`/`vpmovmskb` (x86_64) instead of a branching scalar scan.
 #[inline(always)]
-pub(crate) fn is_all_ascii64(chunk: &[u8; 64]) -> bool {
+pub(crate) fn is_all_ascii<const N: usize>(chunk: &[u8; N]) -> bool {
     let mut non_ascii = false;
     for &b in chunk {
         non_ascii |= b >= 0x80;
@@ -144,22 +109,17 @@ pub(crate) fn is_all_ascii64(chunk: &[u8; 64]) -> bool {
     !non_ascii
 }
 
+/// Check if all 64 bytes are ASCII (`< 0x80`).
+#[inline(always)]
+pub(crate) fn is_all_ascii64(chunk: &[u8; 64]) -> bool {
+    is_all_ascii(chunk)
+}
+
 /// Extract one bit-plane `(cd[i] & bit) != 0` across 64 bytes into a `u64` bitmask.
-// Why: `#[inline(never)]` + two 32-byte `u32` `half` loops — see `eq64_arr`.
+// Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
 #[inline(never)]
 fn plane64(cd: &[u8; 64], bit: u8) -> u64 {
-    #[inline(always)]
-    #[allow(clippy::needless_range_loop)]
-    fn half(g: &[u8; 32], bit: u8) -> u32 {
-        let mut m = 0u32;
-        for i in 0..32 {
-            m |= u32::from((g[i] & bit) != 0) << i;
-        }
-        m
-    }
-    let lo = half(cd[0..32].try_into().unwrap(), bit) as u64;
-    let hi = half(cd[32..64].try_into().unwrap(), bit) as u64;
-    lo | (hi << 32)
+    pack64(cd, |x| (x & bit) != 0)
 }
 
 /// Propagate UTF-8 lead tags across `CONT` bytes on one 16-byte chunk, carrying `prev_1`/`prev_2`.
@@ -183,14 +143,14 @@ fn fill_cont16(raw: &[u8; 16], prev_1: u8, prev_2: u8) -> [u8; 16] {
     s2
 }
 
-/// Compute optional `AUX_CJK` bitstream for a 64-byte block.
+/// Compute optional CJK auxiliary bitstream (`Hiragana/Katakana ∪ Han U+4E00..9FA5`) for a 64B block.
 #[inline(always)]
-fn build_aux64<const AUX: u8>(text: &[u8], base: usize, cont: u64, cur_aux: bool) -> u64 {
-    if AUX == AUX_NONE {
+fn build_aux64<const NEED_CJK: bool>(text: &[u8], base: usize, cont: u64, cur_aux: bool) -> u64 {
+    if !NEED_CJK {
         return 0;
     }
     let text_chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
-    // AUX == AUX_CJK: Hiragana/Katakana U+3040..30FF (E3 [81-83] xx) and
+    // Hiragana/Katakana U+3040..30FF (E3 [81-83] xx) and
     // Han U+4E00..9FA5 (E4 [B8-BF] xx / E5-E8 xx xx / E9 [80-BD] xx / E9 BE [80-A5]).
     let mut aux = 0u64;
     let mut any_e3e9 = false;
@@ -289,9 +249,9 @@ fn extract_planes(cd: &[u8; 64], mask: u8) -> (u64, u64, u64, u64, u64, u64, u64
 }
 
 /// Extract requested bit-planes from a known all-ASCII 64-byte tag array (zero continuations,
-/// zero `AUX_CJK` bytes, skips `any64_arr(CONT)` and `fill_cont16` completely).
+/// zero `NEED_CJK` bytes, skips `any64_arr(CONT)` and `fill_cont16` completely).
 #[inline]
-pub(crate) fn build64_tags_ascii(tag_chunk: &[u8; 64], mask: u8) -> (TagBlk, u8) {
+pub(crate) fn build64_tags_ascii(tag_chunk: &[u8; 64], mask: u8) -> (TagBlk, Tag) {
     let (p0, p1, p2, p3, p4, p5, p6) = extract_planes(tag_chunk, mask);
     (
         TagBlk {
@@ -305,27 +265,27 @@ pub(crate) fn build64_tags_ascii(tag_chunk: &[u8; 64], mask: u8) -> (TagBlk, u8)
             p6,
             aux: 0,
         },
-        tag_chunk[63],
+        Tag::from_raw(tag_chunk[63]),
     )
 }
 
 /// LUT-free 64-byte block builder over a 64-byte tag array (slice or stack buffer).
 #[inline]
-pub(crate) fn build64_tags_arr<const AUX: u8>(
+pub(crate) fn build64_tags_arr<const NEED_CJK: bool>(
     text: &[u8],
     base: usize,
     tag_chunk: &[u8; 64],
     mask: u8,
-    cur_tag: u8,
+    cur_tag: Tag,
     cur_aux: bool,
-) -> (TagBlk, u8) {
+) -> (TagBlk, Tag) {
     let (cont, p0, p1, p2, p3, p4, p5, p6, last_tag) = if !any64_arr(tag_chunk, CONT) {
         let (p0, p1, p2, p3, p4, p5, p6) = extract_planes(tag_chunk, mask);
         (0u64, p0, p1, p2, p3, p4, p5, p6, tag_chunk[63])
     } else {
         let mut cd = [0u8; 64];
-        let mut prev_1 = cur_tag;
-        let mut prev_2 = cur_tag;
+        let mut prev_1 = cur_tag.to_u8();
+        let mut prev_2 = prev_1;
         for k in 0..4 {
             let off = k * 16;
             let raw16: &[u8; 16] = tag_chunk[off..off + 16].try_into().unwrap();
@@ -338,7 +298,7 @@ pub(crate) fn build64_tags_arr<const AUX: u8>(
         (eq64_arr(tag_chunk, CONT), p0, p1, p2, p3, p4, p5, p6, prev_1)
     };
 
-    let aux = build_aux64::<AUX>(text, base, cont, cur_aux);
+    let aux = build_aux64::<NEED_CJK>(text, base, cont, cur_aux);
     (
         TagBlk {
             cont,
@@ -351,6 +311,6 @@ pub(crate) fn build64_tags_arr<const AUX: u8>(
             p6,
             aux,
         },
-        last_tag,
+        Tag::from_raw(last_tag),
     )
 }

@@ -2,6 +2,7 @@
 
 use crate::Span;
 use crate::bitops::shr1;
+use crate::classify::Tag;
 
 /// A grammar's compact per-block bit-planes passed through [`blocks`].
 ///
@@ -110,12 +111,19 @@ pub(crate) fn blocks<C, S, B, R>(
     }
 }
 
-pub(crate) const CONT: u8 = 15; // Atom::Cont
-
-/// What a grammar wants in the text-derived `TagBlk::aux` stream. Tag-derived classes come directly
-/// from bit-field tags; `AUX_CJK` is the only remaining raw-byte predicate.
-pub(crate) const AUX_NONE: u8 = 0;
-pub(crate) const AUX_CJK: u8 = 1; // deepseek Split-2: Han U+4E00..9FA5 ∪ kana U+3040..30FF
+/// Named bit-plane selection masks for [`build_block_tags`].
+pub(crate) mod plane {
+    /// Low 4 bits (`p0..p3`, the `lo4` atom discriminant).
+    pub const LO4: u8 = 0x0F;
+    /// Planes `p1` and `p3` (sufficient for `ClassMask::PUNCT = p3 & !p1`).
+    pub const PUNCT: u8 = 0x0A;
+    /// Plane `p4` (`FLAG_NUMERIC`).
+    pub const NUMERIC: u8 = 0x10;
+    /// Plane `p5` (`FLAG_WORD`).
+    pub const WORD: u8 = 0x20;
+    /// Plane `p6` (`FLAG_HAN`).
+    pub const HAN: u8 = 0x40;
+}
 
 /// Bit-planes extracted directly from filled bit-field tags (zero dynamic LUT).
 /// `p0..p3` = bits 0..3 (`lo4`), `p4` = `FLAG_NUMERIC`, `p5` = `FLAG_WORD`, `p6` = `FLAG_HAN`.
@@ -133,25 +141,25 @@ pub(crate) struct TagBlk {
 }
 
 /// Fused LUT-free block builder: classifies `text[base..base+len]` into a stack `[u8; 64]` on the
-/// fly (zero heap `tags` buffer), skipping `any64`/`fill_cont16`/`AUX_CJK` on pure-ASCII 64B blocks.
+/// fly (zero heap `tags` buffer), skipping `any64`/`fill_cont16`/CJK checks on pure-ASCII 64B blocks.
 #[inline]
-pub(crate) fn build_block_tags<const AUX: u8>(
+pub(crate) fn build_block_tags<const NEED_CJK: bool>(
     text: &[u8],
     base: usize,
     len: usize,
     mask: u8,
-    cur_tag: u8,
+    cur_tag: Tag,
     cur_aux: bool,
-) -> (TagBlk, u8) {
+) -> (TagBlk, Tag) {
     let mut local_tags = [0u8; 64];
     if len == 64 {
         let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
-        if crate::simd::safe::is_all_ascii64(chunk) {
+        if crate::simd::is_all_ascii64(chunk) {
             crate::classify::classify_ascii64(chunk, &mut local_tags);
-            return crate::simd::safe::build64_tags_ascii(&local_tags, mask);
+            return crate::simd::build64_tags_ascii(&local_tags, mask);
         }
         crate::classify::classify_block_into(text, base, 64, &mut local_tags);
-        return crate::simd::safe::build64_tags_arr::<AUX>(
+        return crate::simd::build64_tags_arr::<NEED_CJK>(
             text,
             base,
             &local_tags,
@@ -161,30 +169,29 @@ pub(crate) fn build_block_tags<const AUX: u8>(
         );
     }
     crate::classify::classify_block_into(text, base, len, &mut local_tags);
-    build_block_tags_slice::<AUX>(text, &local_tags[..len], base, len, mask, cur_tag, cur_aux)
+    build_block_tags_slice::<NEED_CJK>(text, &local_tags[..len], base, mask, cur_tag, cur_aux)
 }
 
 #[inline]
-fn build_block_tags_slice<const AUX: u8>(
+fn build_block_tags_slice<const NEED_CJK: bool>(
     text: &[u8],
     tag_slice: &[u8],
     base: usize,
-    len: usize,
     mask: u8,
-    cur_tag: u8,
+    cur_tag: Tag,
     cur_aux: bool,
-) -> (TagBlk, u8) {
+) -> (TagBlk, Tag) {
     let mut b = TagBlk::default();
-    let mut tag = cur_tag;
+    let mut tag = cur_tag.to_u8();
     let mut aux = cur_aux;
-    for (i, &t) in tag_slice.iter().enumerate().take(len) {
+    for (i, &t) in tag_slice.iter().enumerate() {
         let p = base + i;
         let bit = 1u64 << i;
-        if t == CONT {
+        if t == Tag::CONT.to_u8() {
             b.cont |= bit;
         } else {
             tag = t;
-            aux = AUX != AUX_NONE && aux_at::<AUX>(text, p);
+            aux = NEED_CJK && is_cjk_at(text, p);
         }
         if mask & 0x01 != 0 {
             b.p0 |= bit * u64::from(tag & 0x01 != 0);
@@ -207,15 +214,15 @@ fn build_block_tags_slice<const AUX: u8>(
         if mask & 0x40 != 0 {
             b.p6 |= bit * u64::from(tag & 0x40 != 0);
         }
-        if AUX != AUX_NONE {
+        if NEED_CJK {
             b.aux |= bit * u64::from(aux);
         }
     }
-    (b, tag)
+    (b, Tag::from_raw(tag))
 }
 
-/// deepseek Split-2's isolated range: Han U+4E00..9FA5 ∪ Hiragana/Katakana U+3040..30FF (all
-/// 3-byte, leads E3..E9). Same predicate as `fsm_deepseek`'s `ds_is_cjk_at`.
+/// DeepSeek Split-2's isolated range: Han U+4E00..9FA5 ∪ Hiragana/Katakana U+3040..30FF
+/// (all 3-byte UTF-8, lead bytes `0xE3..=0xE9`).
 #[inline]
 pub(crate) fn is_cjk_at(text: &[u8], p: usize) -> bool {
     let b = text[p];
@@ -226,15 +233,6 @@ pub(crate) fn is_cjk_at(text: &[u8], p: usize) -> bool {
         | ((text[p + 1] as u32 & 0x3F) << 6)
         | (text[p + 2] as u32 & 0x3F);
     (0x4E00..=0x9FA5).contains(&cp) || (0x3040..=0x30FF).contains(&cp)
-}
-
-/// The `AUX` predicate at a lead byte.
-#[inline]
-pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
-    match AUX {
-        AUX_CJK => is_cjk_at(text, p),
-        _ => false,
-    }
 }
 
 /// Convert a `starts` bitmap into contiguous `[start, end)` token spans (used by all 8 regex
@@ -316,7 +314,7 @@ pub(crate) fn emit_spans_masked(
     let (mut w, mut open) = (0usize, u32::MAX);
     for (bi, &word) in starts.iter().enumerate().take(nblk) {
         let mut m = word;
-        let fw = fake.get(bi).copied().unwrap_or(0);
+        let fw = fake[bi];
         let base = (bi * 64) as u32;
         while m != 0 {
             let t = m.trailing_zeros();

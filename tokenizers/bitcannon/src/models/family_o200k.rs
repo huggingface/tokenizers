@@ -5,31 +5,27 @@
 //!
 //! | knob | o200k | tekken | kimi |
 //! |---|---|---|---|
+//! | `SLASH_TAIL` — rule-4 tail includes `/` (`[\r\n/]*` vs `[\r\n]*`) | yes | yes | no |
 //! | `CONTR` — letter tokens take a `(?i:'s\|'t\|…)` suffix | yes | no | yes |
 //! | `DIGITS` — rule-3 cap, `\p{N}{1,DIGITS}` | 3 | 1 | 3 |
-//! | `AUX` — rule-4 tail, and kimi's leading `[\p{Han}]+` arm | `[\r\n/]*` | `[\r\n/]*` | `[\r\n]*` |
-//!
-//! These were three files. The bitstream half was 97% identical between o200k and tekken and 91%
-//! against kimi, and the atom table, `decode` and the whole scalar escape (`step`, `emit`) were
-//! byte-identical — so a fix had to be applied three times to be a fix at all. What differs between
-//! the three is named in that table and nowhere else.
+//! | `HAN` — leading `[\p{Han}]+` arm, Han subtracted from letter classes | no | no | yes |
 //!
 //! Two things are worth knowing before reading the algebra:
 //!
-//!  1. **The case split is a scalar escape, on purpose.** `[UC]*[LC]+ | [UC]+[LC]*` has no local
-//!     form: `中Qz` is ONE token (a U after a C is not a boundary) but `ʰABC` is two (it is, when no
-//!     L follows) — the difference is whether an L appears LATER in the run, so no `bk` decides it.
-//!     The bit half instead computes a cheap gate: a letter token is escaped only if the block holds
-//!     an interior upper or a trailing apostrophe, so all-lowercase and Capitalised text never pays.
+//!  1. **The case split is pure bit algebra (`scanthru` + `later_in_run`) with lazy cross-block
+//!     lookahead.** `[UC]*[LC]+ | [UC]+[LC]*` has no local form: `中Qz` is ONE token (a U after a C
+//!     is not a boundary) but `ʰABC` is two (it is, when no L follows). Within a block, `scanthru`
+//!     and `later_in_run` decide every cut branchlessly; only a candidate `lt_cut` in a block's
+//!     trailing letter run peeks ahead via `has_later_l_or_cm`.
 //!  2. **The contraction is a SUFFIX here, not an alternative.** cl100k emits `'t` as its own token;
-//!     o200k glues it onto the letter token before it. So this uses `emit_contr_suffix`, which
-//!     *extends* the open token instead of opening one — the mirror image of `emit_contr`.
+//!     o200k glues it onto the letter token before it via [`SuffixCarry::apply`], which suppresses
+//!     interior starts and forces a token start just past the suffix.
 
-use crate::classify::{FLAG_HAN, char_len, classify_char_at};
+use crate::classify::{Tag, char_len, classify_char_at};
 use crate::{
-    AUX_NONE, Block, CONT, DigitRun, Out, Span, TrailingNewline, blocks, build_block_tags,
-    contr_len, emit_spans, fill_to_last, later_in_run, lead_run, scanthru, shl1, shr1, to_lead,
-    trail_run,
+    Block, DigitRun, Out, Span, TrailingNewline, after_last_nl, bit63, blocks, build_block_tags,
+    contr_len, emit_spans, fill_to_last, later_in_run, lead_run, plane, scanthru, shl1, shr1,
+    to_lead, trail_run,
 };
 
 /// Compact raw bit-planes for one 64-byte block (5 `u64`s for o200k/tekken, 6 for kimi — down
@@ -134,9 +130,13 @@ struct Carry {
 
 /// Extract one block's raw bit-planes directly from `text` via fused bit-field tags.
 #[inline]
-fn planes<const HAN: bool>(text: &[u8], base: usize, len: usize, cur_tag: u8) -> (Planes, u8) {
-    let mask = if HAN { 0x4F } else { 0x0F };
-    let (b, last_tag) = build_block_tags::<{ AUX_NONE }>(text, base, len, mask, cur_tag, false);
+fn planes<const HAN: bool>(text: &[u8], base: usize, len: usize, cur_tag: Tag) -> (Planes, Tag) {
+    let mask = if HAN {
+        plane::LO4 | plane::HAN
+    } else {
+        plane::LO4
+    };
+    let (b, last_tag) = build_block_tags::<false>(text, base, len, mask, cur_tag, false);
     (
         Planes {
             cont: b.cont,
@@ -161,13 +161,13 @@ fn has_later_l_or_cm<const HAN: bool>(text: &[u8], start: usize) -> bool {
             i += 1;
             continue;
         }
-        let t = classify_char_at(text, i);
-        let lo = t & 0x0F;
+        let tag = classify_char_at(text, i);
+        let lo = tag.lo4();
         if lo == 0 {
             i += char_len(b);
             continue; // U: keep scanning
         }
-        return lo <= 3 && (!HAN || (t & FLAG_HAN) == 0);
+        return lo <= 3 && (!HAN || !tag.is_han());
     }
     false
 }
@@ -189,7 +189,7 @@ pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize
     blocks(
         ntext,
         starts,
-        CONT,
+        Tag::CONT,
         |base, len, seed| planes::<HAN>(text, base, len, seed),
         |x, starts| {
             let (valid, len, lead) = (x.valid, x.len, x.lead);
@@ -287,12 +287,7 @@ pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize
             let ws_start = ws & lead & !bk_ws;
             let (steal, steal_patch) =
                 to_lead(ws & !nl & x.lb & !x.eof & !fw_ws, cont, x.pv_cont);
-            let anl = bk_nl & ws & lead;
-            let after_nl = if anl != 0 {
-                anl & !later_in_run(nl, ws)
-            } else {
-                0
-            };
+            let after_nl = after_last_nl(bk_nl, nl, ws, lead);
 
             let l_start = letter
                 & lead
@@ -387,9 +382,9 @@ pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize
 
             // ── carries
             cy.nl_run = nl_e >> 64 != 0;
-            cy.prev_absorbed = nl_span >> (len - 1) & 1 != 0;
+            cy.prev_absorbed = bit63(nl_span);
             cy.dig.commit(DIGITS, groups, n_eff, lead, valid, len, nx_n);
-            cy.han_open = han_tok >> (len - 1) & 1 != 0;
+            cy.han_open = bit63(han_tok);
             cy.anl.commit(
                 x.base,
                 after_nl,
@@ -400,16 +395,16 @@ pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize
                 nx_ws,
                 cy.pv.ws,
             );
-            cy.prev_osf = osf >> (len - 1) & 1 != 0;
-            cy.mark_oth_open = mark_oth >> (len - 1) & 1 != 0;
+            cy.prev_osf = bit63(osf);
+            cy.mark_oth_open = bit63(mark_oth);
             cy.pv = PrevEdge {
-                sp: sp >> 63 != 0,
-                ws: ws >> 63 != 0,
-                nl: nl >> 63 != 0,
-                cm: (c | mark) >> 63 != 0,
-                oth: oth >> (len - 1) & 1 != 0,
-                letter: letter >> (len - 1) & 1 != 0,
-                n: n_eff >> (len - 1) & 1 != 0,
+                sp: bit63(sp),
+                ws: bit63(ws),
+                nl: bit63(nl),
+                cm: bit63(c | mark),
+                oth: bit63(oth),
+                letter: bit63(letter),
+                n: bit63(n_eff),
             };
 
             Out {

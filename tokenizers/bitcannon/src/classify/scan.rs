@@ -6,7 +6,8 @@
 //! riscv64 RVV.
 
 use super::atom_tables::ATOM_TABLES;
-use super::{Atom, CONT, char_len};
+use super::{Atom, CONT, Tag, char_len};
+use crate::simd::is_all_ascii;
 
 const CJK_TAG: u8 = Atom::Letter as u8;
 const HAN_TAG: u8 = Atom::HanLetter as u8;
@@ -20,13 +21,11 @@ fn select_u8(cond: bool, then_val: u8, else_val: u8) -> u8 {
     (else_val & !mask) | (then_val & mask)
 }
 
-/// Branchless ASCII classifier for a single byte `b < 0x80`.
-///
-/// Exact match with `ATOM_TABLES.ascii_lo` / `ascii_hi` (verified by unit tests over `0..128`).
+/// Branchless ASCII classifier for a single byte `b < 0x80` (raw `u8` for SIMD array loops).
 // Why: uses only bitwise `&`/`|` on `bool`s (never `&&`/`||`) and `select_u8` so LLVM lowers the
 // entire 16B/32B/64B ASCII loop to straight-line vector compares + blends with zero branches.
 #[inline(always)]
-pub(crate) fn classify_ascii_byte(b: u8) -> u8 {
+fn classify_ascii_u8(b: u8) -> u8 {
     let mut t = Atom::Punct as u8; // 9 (default)
     t = select_u8((b <= 0x1F) | (b == 0x7F), Atom::Control as u8, t);
     t = select_u8(b.wrapping_sub(0x09) <= 4, Atom::WsOther as u8, t);
@@ -42,28 +41,60 @@ pub(crate) fn classify_ascii_byte(b: u8) -> u8 {
     t
 }
 
+/// Branchless ASCII classifier for a single byte `b < 0x80`.
+///
+/// Exact match with `ATOM_TABLES.ascii_lo` / `ascii_hi` (verified by unit tests over `0..128`).
+#[inline(always)]
+pub(crate) fn classify_ascii_byte(b: u8) -> Tag {
+    Tag::from_raw(classify_ascii_u8(b))
+}
+
+/// Classify a known pure-ASCII `N`-byte array into `out` (branchless SIMD).
+#[inline(always)]
+fn classify_ascii_arr<const N: usize>(blk: &[u8; N], out: &mut [u8; N]) {
+    for j in 0..N {
+        out[j] = classify_ascii_u8(blk[j]);
+    }
+}
+
 /// Classify a known pure-ASCII 64-byte block into `out` (branchless SIMD).
 #[inline(always)]
 pub(crate) fn classify_ascii64(blk: &[u8; 64], out: &mut [u8; 64]) {
-    for j in 0..64 {
-        out[j] = classify_ascii_byte(blk[j]);
+    classify_ascii_arr(blk, out);
+}
+
+/// Copy `N` raw tag bytes into a `#[repr(transparent)]` `[Tag; N]` slice (zero-cost in IR).
+#[inline(always)]
+fn write_tags<const N: usize>(dst: &mut [Tag; N], src: &[u8; N]) {
+    for j in 0..N {
+        dst[j] = Tag::from_raw(src[j]);
     }
 }
 
-/// Check if all bytes in a fixed-size chunk are ASCII (`< 0x80`).
-// Why: non-short-circuiting `non_ascii |= b >= 0x80` lowers to `umaxv.16b` (aarch64) and
-// `pmovmskb`/`vpmovmskb` (x86_64) instead of a branching scalar loop.
+/// Shared scalar UTF-8 tail loop for `text[start..end]`, emitting `(offset_from_start, Tag)`.
 #[inline(always)]
-fn is_all_ascii<const N: usize>(chunk: &[u8; N]) -> bool {
-    let mut non_ascii = false;
-    for &b in chunk {
-        non_ascii |= b >= 0x80;
+fn classify_tail(text: &[u8], start: usize, end: usize, mut write: impl FnMut(usize, Tag)) {
+    let mut i = start;
+    while i < end {
+        let b = text[i];
+        if b & 0xC0 == 0x80 {
+            write(i - start, Tag::CONT);
+            i += 1;
+            continue;
+        }
+        write(i - start, ATOM_TABLES.classify_char(text, i));
+        let w = char_len(b);
+        let mut j = 1;
+        while j < w && i + j < end {
+            write(i + j - start, Tag::CONT);
+            j += 1;
+        }
+        i += j;
     }
-    !non_ascii
 }
 
 /// Pure safe Rust whole-buffer classifier. Byte-exact with `classify_scalar`.
-pub(crate) fn classify(text: &[u8], tags: &mut [u8]) {
+pub(crate) fn classify(text: &[u8], tags: &mut [Tag]) {
     assert!(
         tags.len() >= text.len(),
         "bitcannon::classify: `tags` shorter than `text`"
@@ -76,20 +107,24 @@ pub(crate) fn classify(text: &[u8], tags: &mut [u8]) {
     // ── 64-byte fast path (both pure-ASCII and full-width 64B multibyte/CJK) ──
     while i + 64 <= n {
         let blk64: &[u8; 64] = text[i..i + 64].try_into().unwrap();
-        let out64: &mut [u8; 64] = (&mut tags[i..i + 64]).try_into().unwrap();
+        let mut tmp64 = [0u8; 64];
         if is_all_ascii(blk64) {
-            classify_ascii64(blk64, out64);
+            classify_ascii_arr(blk64, &mut tmp64);
+            write_tags((&mut tags[i..i + 64]).try_into().unwrap(), &tmp64);
             i += 64;
             continue;
         }
         if i + 66 <= n {
-            classify_chunk_into::<64>(text, i, out64);
+            classify_chunk_into::<64>(text, i, &mut tmp64);
+            write_tags((&mut tags[i..i + 64]).try_into().unwrap(), &tmp64);
             i += 64;
             continue;
         }
         // Final 64–65 byte mixed block: process three 16B chunks and let the tail loop handle the rest.
         for _ in 0..3 {
-            classify_chunk_into::<16>(text, i, (&mut tags[i..i + 16]).try_into().unwrap());
+            let mut tmp16 = [0u8; 16];
+            classify_chunk_into::<16>(text, i, &mut tmp16);
+            write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
             i += 16;
         }
     }
@@ -98,20 +133,22 @@ pub(crate) fn classify(text: &[u8], tags: &mut [u8]) {
     while i + 32 <= n {
         let blk32: &[u8; 32] = text[i..i + 32].try_into().unwrap();
         if is_all_ascii(blk32) {
-            let out32: &mut [u8; 32] = (&mut tags[i..i + 32]).try_into().unwrap();
-            for j in 0..32 {
-                out32[j] = classify_ascii_byte(blk32[j]);
-            }
+            let mut tmp32 = [0u8; 32];
+            classify_ascii_arr(blk32, &mut tmp32);
+            write_tags((&mut tags[i..i + 32]).try_into().unwrap(), &tmp32);
             i += 32;
             continue;
         }
 
         // First 16-byte half: `i + 18 <= i + 32 <= n` always holds.
-        classify_chunk_into::<16>(text, i, (&mut tags[i..i + 16]).try_into().unwrap());
+        let mut tmp16 = [0u8; 16];
+        classify_chunk_into::<16>(text, i, &mut tmp16);
+        write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
         i += 16;
         // Second 16-byte half: needs `i + 18 <= n` for b1/b2 lookahead.
         if i + 18 <= n {
-            classify_chunk_into::<16>(text, i, (&mut tags[i..i + 16]).try_into().unwrap());
+            classify_chunk_into::<16>(text, i, &mut tmp16);
+            write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
             i += 16;
         }
     }
@@ -119,34 +156,18 @@ pub(crate) fn classify(text: &[u8], tags: &mut [u8]) {
     // One more 16-byte chunk if `18 <= n - i < 32`.
     if i + 18 <= n {
         let blk16: &[u8; 16] = text[i..i + 16].try_into().unwrap();
-        let out16: &mut [u8; 16] = (&mut tags[i..i + 16]).try_into().unwrap();
+        let mut tmp16 = [0u8; 16];
         if is_all_ascii(blk16) {
-            for j in 0..16 {
-                out16[j] = classify_ascii_byte(blk16[j]);
-            }
+            classify_ascii_arr(blk16, &mut tmp16);
         } else {
-            classify_chunk_into::<16>(text, i, out16);
+            classify_chunk_into::<16>(text, i, &mut tmp16);
         }
+        write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
         i += 16;
     }
 
     // ── scalar tail (< 18 bytes) ──
-    while i < n {
-        let b = text[i];
-        if b & 0xC0 == 0x80 {
-            tags[i] = CONT;
-            i += 1;
-            continue;
-        }
-        tags[i] = ATOM_TABLES.classify_char(text, i);
-        let w = char_len(b);
-        let mut j = 1;
-        while j < w && i + j < n {
-            tags[i + j] = CONT;
-            j += 1;
-        }
-        i += w;
-    }
+    classify_tail(text, i, n, |off, tag| tags[i + off] = tag);
 }
 
 /// Classify `text[base..base+len]` (`len <= 64`) into a stack `[u8; 64]` buffer for fused
@@ -166,24 +187,7 @@ pub(crate) fn classify_block_into(text: &[u8], base: usize, len: usize, out: &mu
         i += 16;
         o += 16;
     }
-    while i < end {
-        let b = text[i];
-        if b & 0xC0 == 0x80 {
-            out[o] = CONT;
-            i += 1;
-            o += 1;
-            continue;
-        }
-        out[o] = ATOM_TABLES.classify_char(text, i);
-        let w = char_len(b);
-        let mut j = 1;
-        while j < w && i + j < end {
-            out[o + j] = CONT;
-            j += 1;
-        }
-        i += j;
-        o += j;
-    }
+    classify_tail(text, i, end, |off, tag| out[o + off] = tag.to_u8());
 }
 
 /// Classify `N` bytes (16 or 64) at `text[i..i+N]` when `i + N + 2 <= text.len()` (so `b1` and
@@ -206,9 +210,7 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
         any_ascii |= b < 0x80;
     }
     if any_ascii {
-        for j in 0..N {
-            out[j] = classify_ascii_byte(b0[j]);
-        }
+        classify_ascii_arr(b0, &mut out);
     }
 
     // ── CJK fast path (leads 0xE3..=0xED): Han, Hangul, Kana, and E3 80 CJK punct/space ──
@@ -296,11 +298,11 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
     // only a few 2-byte or astral leads need exact `ATOM_TABLES` lookup.
     if N == 64 {
         let res64: &[u8; 64] = (&resolved[..]).try_into().unwrap();
-        let mut m = crate::simd::safe::eq64_arr(res64, 0);
+        let mut m = crate::simd::eq64_arr(res64, 0);
         while m != 0 {
             let j = m.trailing_zeros() as usize;
             m &= m - 1;
-            dst[j] = ATOM_TABLES.classify_char(text, i + j);
+            dst[j] = ATOM_TABLES.classify_char(text, i + j).to_u8();
         }
     } else {
         let mut any_unresolved = false;
@@ -310,7 +312,7 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
         if any_unresolved {
             for j in 0..N {
                 if resolved[j] == 0 {
-                    dst[j] = ATOM_TABLES.classify_char(text, i + j);
+                    dst[j] = ATOM_TABLES.classify_char(text, i + j).to_u8();
                 }
             }
         }
@@ -330,7 +332,7 @@ mod tests {
                 ATOM_TABLES.ascii_hi[(b - 64) as usize]
             };
             assert_eq!(
-                classify_ascii_byte(b),
+                classify_ascii_byte(b).to_u8(),
                 expected,
                 "ASCII mismatch at byte {b:#04x}"
             );

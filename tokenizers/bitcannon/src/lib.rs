@@ -14,7 +14,7 @@
 //! let mut scratch = Scratch::new();
 //! let text = "Hello, world! Don't stop.";
 //! let tokens: Vec<&str> = Grammar::O200k
-//!     .split_str(text, &mut scratch)
+//!     .split(text, &mut scratch)
 //!     .iter()
 //!     .map(|span| span.as_str(text))
 //!     .collect();
@@ -43,7 +43,7 @@
 //! MiniMax-M2), [`Grammar::Tekken`], [`Grammar::Kimi`], and [`Grammar::DeepSeek`].
 
 mod bitops;
-pub mod classes;
+mod classes;
 pub mod classify;
 mod engine;
 pub mod literal;
@@ -53,14 +53,14 @@ mod simd;
 mod state;
 
 pub use classes::{CharDelimiterSplit, ClassSplit};
-pub use literal::{EmptyPattern, Literal};
+pub use literal::{EmptyPattern, Literal, Matches};
 
 pub(crate) use bitops::{
-    fill_to_last, later_in_run, lead_run, scanthru, shl1, shr1, to_lead, trail_run,
+    after_last_nl, bit63, fill_to_last, later_in_run, lead_run, scanthru, shl1, shr1, to_lead,
+    trail_run,
 };
 pub(crate) use engine::{
-    AUX_CJK, AUX_NONE, Block, CONT, Out, TagBlk, blocks, build_block_tags, emit_spans,
-    emit_spans_masked,
+    Block, Out, TagBlk, blocks, build_block_tags, emit_spans, emit_spans_masked, plane,
 };
 pub(crate) use state::{DigitRun, TrailingNewline, contr_len};
 
@@ -75,7 +75,7 @@ pub(crate) use state::{DigitRun, TrailingNewline, contr_len};
 /// use bitcannon::{Grammar, Scratch, Splitter};
 ///
 /// let mut scratch = Scratch::with_capacity(64);
-/// let spans = Grammar::O200k.split_str("Hello, world!", &mut scratch);
+/// let spans = Grammar::O200k.split("Hello, world!", &mut scratch);
 /// assert_eq!(spans.len(), 4);
 /// ```
 #[derive(Default, Debug)]
@@ -101,7 +101,7 @@ impl Scratch {
         Self {
             starts: Vec::with_capacity(words),
             fake: Vec::new(),
-            spans: Vec::with_capacity(bytes + 1),
+            spans: Vec::with_capacity(bytes),
         }
     }
 
@@ -136,9 +136,8 @@ impl Scratch {
 
     #[inline]
     fn ensure_spans(&mut self, ntext: usize) {
-        let needed = ntext + 1;
-        if self.spans.len() < needed {
-            self.spans.resize(needed, Span::default());
+        if self.spans.len() < ntext {
+            self.spans.resize(ntext, Span::default());
         }
     }
 }
@@ -149,16 +148,16 @@ impl Scratch {
 /// Call [`Splitter::split`] for zero-boilerplate splitting into reusable [`Scratch`] storage, or
 /// [`Splitter::split_into`] to write directly into a caller-supplied `&mut [Span]` slice.
 pub trait Splitter {
-    /// Split `text` (well-formed UTF-8) into token spans written into `out`
-    /// (`out.len() >= text.len()`), returning the number of spans written.
+    /// Split `text` into token spans written into `out` (`out.len() >= text.len()`), returning
+    /// the number of spans written.
     #[must_use]
-    fn split_into(&self, text: &[u8], scratch: &mut Scratch, out: &mut [Span]) -> usize;
+    fn split_into(&self, text: &str, scratch: &mut Scratch, out: &mut [Span]) -> usize;
 
-    /// Split `text` (well-formed UTF-8) into reusable [`Scratch`] storage and return the resulting
-    /// slice of [`Span`]s (zero heap allocations in steady state).
+    /// Split `text` into reusable [`Scratch`] storage and return the resulting slice of [`Span`]s
+    /// (zero heap allocations in steady state).
     #[inline]
     #[must_use]
-    fn split<'s>(&self, text: &[u8], scratch: &'s mut Scratch) -> &'s [Span] {
+    fn split<'s>(&self, text: &str, scratch: &'s mut Scratch) -> &'s [Span] {
         if text.is_empty() {
             return &[];
         }
@@ -167,13 +166,6 @@ pub trait Splitter {
         let k = self.split_into(text, scratch, &mut spans);
         scratch.spans = spans;
         &scratch.spans[..k]
-    }
-
-    /// Convenience wrapper over [`Splitter::split`] for `&str` inputs.
-    #[inline]
-    #[must_use]
-    fn split_str<'s>(&self, text: &str, scratch: &'s mut Scratch) -> &'s [Span] {
-        self.split(text.as_bytes(), scratch)
     }
 }
 
@@ -186,7 +178,7 @@ pub trait Splitter {
 /// let mut scratch = Scratch::new();
 /// let text = "Don't stop!";
 /// let tokens: Vec<&str> = Grammar::ByteLevel
-///     .split_str(text, &mut scratch)
+///     .split(text, &mut scratch)
 ///     .iter()
 ///     .map(|s| s.as_str(text))
 ///     .collect();
@@ -214,20 +206,21 @@ pub enum Grammar {
 
 impl Splitter for Grammar {
     #[inline]
-    fn split_into(&self, text: &[u8], scratch: &mut Scratch, out: &mut [Span]) -> usize {
+    fn split_into(&self, text: &str, scratch: &mut Scratch, out: &mut [Span]) -> usize {
         if text.is_empty() {
             return 0;
         }
-        let starts = scratch.starts(text.len());
+        let bytes = text.as_bytes();
+        let starts = scratch.starts(bytes.len());
         match self {
-            Self::ByteLevel => models::gpt2::split(text, starts, out),
-            Self::Cl100k => models::cl100k::split_cl100k(text, starts, out),
-            Self::Qwen => models::cl100k::split_qwen(text, starts, out),
-            Self::Qwen35 => models::cl100k::split_qwen35(text, starts, out),
-            Self::O200k => models::o200k::split(text, starts, out),
-            Self::Tekken => models::tekken::split(text, starts, out),
-            Self::Kimi => models::kimi::split(text, starts, out),
-            Self::DeepSeek => models::deepseek::split(text, starts, out),
+            Self::ByteLevel => models::gpt2::split(bytes, starts, out),
+            Self::Cl100k => models::cl100k::split_cl100k(bytes, starts, out),
+            Self::Qwen => models::cl100k::split_qwen(bytes, starts, out),
+            Self::Qwen35 => models::cl100k::split_qwen35(bytes, starts, out),
+            Self::O200k => models::o200k::split(bytes, starts, out),
+            Self::Tekken => models::tekken::split(bytes, starts, out),
+            Self::Kimi => models::kimi::split(bytes, starts, out),
+            Self::DeepSeek => models::deepseek::split(bytes, starts, out),
         }
     }
 }
@@ -299,11 +292,5 @@ impl From<(u32, u32)> for Span {
     #[inline]
     fn from((start, end): (u32, u32)) -> Self {
         Self { start, end }
-    }
-}
-
-impl PartialEq<(u32, u32)> for Span {
-    fn eq(&self, other: &(u32, u32)) -> bool {
-        self.start == other.0 && self.end == other.1
     }
 }

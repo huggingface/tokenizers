@@ -1,7 +1,7 @@
 use crate::RegexPattern;
 use crate::pipeline;
 use crate::utils::{Grammar, SysRegex, recognize};
-use bitcannon::literal::Literal;
+use bitcannon::Literal;
 
 use crate::tokenizer::{
     Result, SplitDelimiterBehavior,

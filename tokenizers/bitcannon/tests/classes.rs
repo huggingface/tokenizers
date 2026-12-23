@@ -1,38 +1,48 @@
-//! Differential test for the class-run family: the bitstream `class_runs_into` against the scalar
+//! Differential test for the class-run family: the bitstream `ClassSplit` against the scalar
 //! FSM it replaced. Truncating the corpus at every char boundary walks every construct through
 //! every block phase, which is the only thing that exercises the cross-block carries.
 
-use bitcannon::classify::{CONT, char_len, classify, in_mask, mask};
+use bitcannon::classify::{ClassMask, Tag, classify};
 use bitcannon::{ClassSplit, Scratch, Span, Splitter};
 
 /// The scalar class-run FSM, verbatim from `classes.rs` before the bitstream port.
-fn reference(text: &[u8], tags: &[u8], dropm: u16, isolatem: u16, keepa: u16) -> Vec<Span> {
+fn reference(
+    text: &str,
+    tags: &[Tag],
+    dropm: ClassMask,
+    isolatem: ClassMask,
+    keepa: ClassMask,
+) -> Vec<Span> {
     let n = text.len();
-    let other = !(dropm | isolatem | keepa);
-    let run_end = |mut i: usize, m: u16| {
-        let m = m | 1u16 << CONT;
-        while i < n && in_mask(tags[i], m) {
+    let run_end = |mut i: usize, m: ClassMask, invert: bool| {
+        while i < n {
+            let t = tags[i];
+            if !t.is_cont() && (t.in_mask(m) == invert) {
+                break;
+            }
             i += 1;
         }
         i
     };
+    let all_named = dropm | isolatem | keepa;
     let (mut i, mut out) = (0usize, Vec::new());
     while i < n {
         let t = tags[i];
-        if t == CONT {
+        if t.is_cont() {
             i += 1;
-        } else if in_mask(t, dropm) {
-            i = run_end(i, dropm);
-        } else if in_mask(t, isolatem) {
+        } else if t.in_mask(dropm) {
+            i = run_end(i, dropm, false);
+        } else if t.in_mask(isolatem) {
             let s = i;
-            i += char_len(text[i]);
+            let ch = text[i..].chars().next().unwrap();
+            i += ch.len_utf8();
             out.push(Span::new(s as u32, i as u32));
         } else {
             let s = i;
-            i = if in_mask(t, keepa) {
-                run_end(i, keepa)
+            i = if t.in_mask(keepa) {
+                run_end(i, keepa, false)
             } else {
-                run_end(i, other)
+                run_end(i, all_named, true)
             };
             out.push(Span::new(s as u32, i as u32));
         }
@@ -40,9 +50,16 @@ fn reference(text: &[u8], tags: &[u8], dropm: u16, isolatem: u16, keepa: u16) ->
     out
 }
 
-fn check(name: &str, mode: ClassSplit, dropm: u16, isolatem: u16, keepa: u16, text: &[u8]) {
-    let mut tags = vec![0u8; text.len()];
-    classify(text, &mut tags);
+fn check(
+    name: &str,
+    mode: ClassSplit,
+    dropm: ClassMask,
+    isolatem: ClassMask,
+    keepa: ClassMask,
+    text: &str,
+) {
+    let mut tags = vec![Tag::CONT; text.len()];
+    classify(text.as_bytes(), &mut tags);
     let want = reference(text, &tags, dropm, isolatem, keepa);
     let mut scratch = Scratch::new();
     let got = mode.split(text, &mut scratch);
@@ -50,14 +67,15 @@ fn check(name: &str, mode: ClassSplit, dropm: u16, isolatem: u16, keepa: u16, te
 }
 
 /// Every live instantiation across `tk-encode`'s pre-tokenizers.
-fn all_combos(name: &str, t: &[u8]) {
-    check(name, ClassSplit::WhitespaceSplit, mask::WS, 0, 0, t);
-    check(name, ClassSplit::Punctuation { isolated: true }, 0, mask::PUNCT, 0, t);
-    check(name, ClassSplit::Punctuation { isolated: false }, mask::PUNCT, 0, 0, t);
-    check(name, ClassSplit::Digits { individual: false }, 0, 0, mask::NUMERIC, t);
-    check(name, ClassSplit::Digits { individual: true }, 0, mask::NUMERIC, 0, t);
-    check(name, ClassSplit::Whitespace, mask::WS, 0, mask::WORD, t);
-    check(name, ClassSplit::Bert, mask::WS, mask::PUNCT, 0, t);
+fn all_combos(name: &str, t: &str) {
+    let none = ClassMask::NONE;
+    check(name, ClassSplit::WhitespaceSplit, ClassMask::WS, none, none, t);
+    check(name, ClassSplit::Punctuation { isolated: true }, none, ClassMask::PUNCT, none, t);
+    check(name, ClassSplit::Punctuation { isolated: false }, ClassMask::PUNCT, none, none, t);
+    check(name, ClassSplit::Digits { individual: false }, none, none, ClassMask::NUMERIC, t);
+    check(name, ClassSplit::Digits { individual: true }, none, ClassMask::NUMERIC, none, t);
+    check(name, ClassSplit::Whitespace, ClassMask::WS, none, ClassMask::WORD, t);
+    check(name, ClassSplit::Bert, ClassMask::WS, ClassMask::PUNCT, none, t);
 }
 
 /// Mixed enough that every branch is live, and long enough to span several blocks.
@@ -69,7 +87,7 @@ const MIXED: &str = "Hello, world! 42 items — naïve café 3.14\tX\r\n\n  ¡Ho
 fn block_phase_sweep() {
     let s = MIXED;
     for (i, _) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
-        all_combos("MIXED", &s.as_bytes()[..i]);
+        all_combos("MIXED", &s[..i]);
     }
 }
 
@@ -102,7 +120,7 @@ fn corpora() {
                 .rev()
                 .find(|&i| s.is_char_boundary(i))
                 .unwrap_or(0);
-            all_combos(&name, &s.as_bytes()[..end]);
+            all_combos(&name, &s[..end]);
         }
     }
     eprintln!("{} corpora x 4 lengths x 7 combos ok", files.len());

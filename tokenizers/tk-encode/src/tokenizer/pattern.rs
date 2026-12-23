@@ -1,6 +1,6 @@
 use crate::Result;
 use crate::utils::SysRegex;
-use bitcannon::literal::Literal;
+use bitcannon::Literal;
 
 /// Pattern used by `Split` and `Replace` to find the spans to split on or replace.
 pub(crate) trait Pattern {

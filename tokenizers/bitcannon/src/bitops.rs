@@ -1,5 +1,11 @@
 //! Bit-parallel 64-bit mask primitives shared by every bitstream grammar.
 
+/// Extract bit 63 (the carry-out bit of a full 64-byte block).
+#[inline(always)]
+pub(crate) const fn bit63(x: u64) -> bool {
+    x >> 63 != 0
+}
+
 /// Shift stream `cur` one position later, carrying in a 1-bit `prev` from bit 63 of the previous block.
 #[inline(always)]
 pub(crate) const fn shl1(cur: u64, prev: bool) -> u64 {
@@ -80,6 +86,18 @@ pub(crate) fn later_in_run(m: u64, c: u64) -> u64 {
         return 0;
     }
     fill_to_last(m.reverse_bits(), c.reverse_bits()).reverse_bits()
+}
+
+/// `\s*[\r\n]+` runs through a whitespace run's LAST newline, so a token opens right after a
+/// newline unless another newline still follows inside the same whitespace run.
+#[inline]
+pub(crate) fn after_last_nl(bk_nl: u64, nl: u64, ws: u64, lead: u64) -> u64 {
+    let cand = bk_nl & ws & lead;
+    if cand != 0 {
+        cand & !later_in_run(nl, ws)
+    } else {
+        0
+    }
 }
 
 /// Absolute position of the highest set bit of `x`, for a block starting at `base` (`x != 0`).
