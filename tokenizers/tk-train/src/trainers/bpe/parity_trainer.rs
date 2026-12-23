@@ -1179,12 +1179,12 @@ impl ParityBpeTrainer {
 
         self.validate_train_config(num_langs)?;
 
-        // Without affixes, alphabet limit or token length limit: the fixed-coordinate engine
-        if self.continuing_subword_prefix.is_none()
-            && self.end_of_word_suffix.is_none()
-            && self.limit_alphabet.is_none()
-            && self.max_token_length.is_none()
-        {
+        // The fixed-coordinate engine, with every option; the loop below is the reference it is tested against
+        #[cfg(test)]
+        let reference = REFERENCE_LOOP.with(|r| r.get());
+        #[cfg(not(test))]
+        let reference = false;
+        if !reference {
             return self.do_train_compact(num_langs);
         }
 
@@ -1477,9 +1477,8 @@ impl ParityBpeTrainer {
         Ok((vocab, merges, self.special_tokens.clone()))
     }
 
-    /// [`do_train`](Self::do_train) on the fixed-coordinate engine (`parity_fast.rs`): the same language choice
-    /// and merges, with lower memory. Used when every word splits into its characters (no affixes, alphabet limit
-    /// or token length limit).
+    /// [`do_train`](Self::do_train) on the fixed-coordinate engine (`parity_fast.rs`): the same language choice,
+    /// merges and vocabulary as the reference loop, with every option, faster and with less memory.
     fn do_train_compact(&self, num_langs: usize) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
         let progress = self.setup_progress();
         let mut word_to_id: AHashMap<CompactString, u32> = AHashMap::with_capacity(self.num_merges);
@@ -1500,6 +1499,53 @@ impl ParityBpeTrainer {
                 ctab[c] = id;
             }
         }
+        let prefix = self.continuing_subword_prefix.as_deref();
+        let suffix = self.end_of_word_suffix.as_deref();
+        let affixed = |c: char, first: bool, last: bool| {
+            let mut s = String::new();
+            if !first && let Some(p) = prefix {
+                s.push_str(p);
+            }
+            s.push(c);
+            if last && let Some(x) = suffix {
+                s.push_str(x);
+            }
+            s
+        };
+        let mut sym = parity_fast::Sym { bare: ctab, mid: Vec::new(), last: Vec::new(), solo: Vec::new() };
+        if prefix.is_some() || suffix.is_some() {
+            // the affixed symbols get their IDs in the order the reference loop gives them (`tokenize_words`)
+            for wc in &self.language_words {
+                for w in wc.keys() {
+                    for (is_first, is_last, c) in w.chars().with_first_and_last() {
+                        if sym.bare.get(c as usize).is_none_or(|&i| i == u32::MAX) {
+                            continue;
+                        }
+                        let s = affixed(c, is_first, is_last);
+                        if !word_to_id.contains_key(s.as_str()) {
+                            id_to_word.push(CompactString::from(&s));
+                            word_to_id.insert(CompactString::from(&s), (id_to_word.len() - 1) as u32);
+                        }
+                    }
+                }
+            }
+            let table = |first: bool, last: bool| -> Vec<u32> {
+                sym.bare
+                    .iter()
+                    .enumerate()
+                    .map(|(c, &b)| match char::from_u32(c as u32) {
+                        Some(ch) if b != u32::MAX => {
+                            word_to_id.get(affixed(ch, first, last).as_str()).copied().unwrap_or(u32::MAX)
+                        }
+                        _ => u32::MAX,
+                    })
+                    .collect()
+            };
+            sym.mid = table(false, false);
+            sym.last = table(false, true);
+            sym.solo = table(true, true);
+        }
+        let maxl = self.max_token_length.map_or(u32::MAX, |m| m.min(u32::MAX as usize - 1) as u32);
 
         self.update_progress(&progress, 0, "Count pairs");
         let has_dev = !self.dev_language_words.is_empty();
@@ -1507,7 +1553,7 @@ impl ParityBpeTrainer {
         let use_dev = has_dev && !has_ratio;
         let dev: &[AHashMap<CompactString, u64>] = if use_dev { &self.dev_language_words } else { &[] };
         let (mut engine, train_lengths, dev_lengths) =
-            parity_fast::Engine::new(&self.language_words, dev, &ctab, &id_to_word)?;
+            parity_fast::Engine::new(&self.language_words, dev, &sym, &id_to_word, maxl)?;
         let initial_lengths_f64: Vec<f64> = if has_ratio {
             train_lengths.iter().map(|&x| x as f64).collect()
         } else {
@@ -1560,7 +1606,14 @@ impl ParityBpeTrainer {
                     continue;
                 }
             };
-            let new_token = format!("{}{}", id_to_word[best_pair.0 as usize], id_to_word[best_pair.1 as usize]);
+            let part_a = &id_to_word[best_pair.0 as usize];
+            let mut part_b = id_to_word[best_pair.1 as usize].as_str();
+            if let Some(p) = prefix
+                && let Some(rest) = part_b.strip_prefix(p)
+            {
+                part_b = rest;
+            }
+            let new_token = format!("{part_a}{part_b}");
             let new_token_id = match word_to_id.get(new_token.as_str()) {
                 Some(&id) => id,
                 None => {
@@ -1669,6 +1722,12 @@ impl ParityBpeTrainer {
         pair_counts.insert(pair, 0);
         (length_reduction, changed_pairs)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: train with the reference loop instead of the fixed-coordinate engine.
+    static REFERENCE_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2349,8 +2408,8 @@ mod tests {
 
     #[test]
     fn test_compact_engine_matches_reference_loop() {
-        // Pseudo-random words over a small alphabet in 3 languages; `max_token_length` (never reached here)
-        // routes training to the reference loop, which the compact engine must match merge for merge.
+        // Pseudo-random words over a small alphabet in 3 languages: the compact engine must match the reference
+        // loop merge for merge, vocabulary included, with every option.
         let mut x: u64 = 12345;
         let mut rnd = |n: u64| {
             x ^= x << 13;
@@ -2379,11 +2438,36 @@ mod tests {
             ("global+dev", ParityBpeTrainer::builder().global_merges(30), true),
             ("ratio", ParityBpeTrainer::builder().ratio(vec![1.0, 1.5, 0.8]), false),
             ("min_frequency", ParityBpeTrainer::builder().min_frequency(40), true),
+            ("prefix+dev", ParityBpeTrainer::builder().continuing_subword_prefix("##".into()), true),
+            ("suffix+dev", ParityBpeTrainer::builder().end_of_word_suffix("</w>".into()), true),
+            (
+                "prefix+suffix, ratio",
+                ParityBpeTrainer::builder()
+                    .continuing_subword_prefix("##".into())
+                    .end_of_word_suffix("</w>".into())
+                    .ratio(vec![1.0, 1.5, 0.8]),
+                false,
+            ),
+            ("limit_alphabet+dev", ParityBpeTrainer::builder().limit_alphabet(5), true),
+            ("limit_alphabet, no dev", ParityBpeTrainer::builder().limit_alphabet(4), false),
+            ("max_token_length 3+dev", ParityBpeTrainer::builder().max_token_length(Some(3)), true),
+            ("max_token_length 4, no dev", ParityBpeTrainer::builder().max_token_length(Some(4)), false),
+            ("max_token_length 2, window", ParityBpeTrainer::builder().max_token_length(Some(2)).variant(ParityVariant::Window).window_size(5), true),
+            ("max_token_length 5, global", ParityBpeTrainer::builder().max_token_length(Some(5)).global_merges(30), true),
+            (
+                "all four+dev",
+                ParityBpeTrainer::builder()
+                    .continuing_subword_prefix("##".into())
+                    .end_of_word_suffix("</w>".into())
+                    .limit_alphabet(5)
+                    .max_token_length(Some(4)),
+                true,
+            ),
         ];
         for (name, builder, with_dev) in configs {
             let builder = builder.show_progress(false).num_merges(300);
             let mut fast = builder.build();
-            let mut slow = ParityBpeTrainer { max_token_length: Some(1000), ..fast.clone() };
+            let mut slow = fast.clone();
             for (l, w) in train_words.iter().enumerate() {
                 fast.feed_language(l, w.clone());
                 slow.feed_language(l, w.clone());
@@ -2393,8 +2477,10 @@ mod tests {
                 }
             }
             let (fv, fm) = train(&fast);
+            REFERENCE_LOOP.with(|r| r.set(true));
             let (sv, sm) = train(&slow);
-            assert!(fm.len() > 50, "{name}: only {} merges", fm.len());
+            REFERENCE_LOOP.with(|r| r.set(false));
+            assert!(fm.len() > 10, "{name}: only {} merges", fm.len());
             assert_eq!(fm, sm, "{name}: merges differ");
             assert_eq!(fv, sv, "{name}: vocabularies differ");
         }

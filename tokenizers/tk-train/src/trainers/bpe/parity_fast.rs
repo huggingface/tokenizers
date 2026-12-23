@@ -174,10 +174,12 @@ fn new_out() -> Out {
 /// column a queue of upper bounds and the number of pairs with a positive count.
 struct Shard {
     idx: FxMap<u64, u32>,
-    cnt: Vec<u64>,
+    cnt: Vec<i64>,
     occ: Vec<Vec<u32>>,
     free: Vec<u32>,
     ncol: usize,
+    /// keep a pair's occurrences when its count drops to zero (with `max_token_length`)
+    keep: bool,
     h: Vec<Heap>,
     ok: Vec<bool>,
     live: Vec<usize>,
@@ -187,13 +189,14 @@ struct Shard {
 }
 
 impl Shard {
-    fn new(ncol: usize) -> Self {
+    fn new(ncol: usize, keep: bool) -> Self {
         Shard {
             idx: FxMap::default(),
             cnt: Vec::new(),
             occ: Vec::new(),
             free: Vec::new(),
             ncol,
+            keep,
             h: (0..ncol).map(|_| Heap::default()).collect(),
             ok: vec![false; ncol],
             live: vec![0; ncol],
@@ -215,7 +218,7 @@ impl Shard {
         }) as usize
     }
     #[inline]
-    fn count(&self, k: u64, c: usize) -> u64 {
+    fn count(&self, k: u64, c: usize) -> i64 {
         self.idx.get(&k).map_or(0, |&s| self.cnt[s as usize * self.ncol + c])
     }
     fn release(&mut self, k: u64) {
@@ -245,15 +248,15 @@ impl Shard {
         self.ok[c] = false;
         let v = &mut self.cnt[s * self.ncol + c];
         let ov = *v;
-        let nv = (ov as i64 + d).max(0) as u64;
+        let nv = ov + d;
         *v = nv;
-        if ov == 0 && nv > 0 {
+        if ov <= 0 && nv > 0 {
             self.live[c] += 1;
-        } else if ov > 0 && nv == 0 {
+        } else if ov > 0 && nv <= 0 {
             self.live[c] -= 1;
         }
         if nv > 0 && d > 0 {
-            self.h[c].push(E { c: nv, p: k }, names);
+            self.h[c].push(E { c: nv as u64, p: k }, names);
         }
     }
     /// Rebuild the queues that hold far more stale entries than live pairs.
@@ -266,7 +269,7 @@ impl Shard {
                     .iter()
                     .filter_map(|(&k, &s)| {
                         let v = cnt[s as usize * ncol + c];
-                        (v > 0).then_some(E { c: v, p: k })
+                        (v > 0).then_some(E { c: v as u64, p: k })
                     })
                     .collect();
                 self.h[c] = Heap::from_vec(v, names);
@@ -281,12 +284,12 @@ impl Shard {
         self.ok[c] = true;
         while let Some(&e) = self.h[c].0.first() {
             let cur = self.count(e.p, c);
-            if cur == e.c {
+            if cur == e.c as i64 {
                 return true;
             }
             self.h[c].pop(names);
             if cur > 0 {
-                self.h[c].push(E { c: cur, p: e.p }, names);
+                self.h[c].push(E { c: cur as u64, p: e.p }, names);
             }
         }
         false
@@ -347,7 +350,7 @@ impl Shard {
                 if d != 0 {
                     self.upd(s, k, c, d, names);
                     // no live occurrence left: free the pair (births come before counts, so none is lost)
-                    if d < 0 && c == gcol && self.cnt[s * self.ncol + c] == 0 {
+                    if d < 0 && c == gcol && !self.keep && self.cnt[s * self.ncol + c] <= 0 {
                         gone = true;
                     }
                 }
@@ -385,9 +388,55 @@ struct Corpus {
 
 type Word = (Vec<u32>, Vec<(u16, u64)>, u64);
 
-/// Builds the corpus of `langs` (word counts per language), each character mapped to its ID by `ctab`. Also
-/// returns each language's length in symbols, over all its words.
-fn build(langs: &[AHashMap<CompactString, u64>], ctab: &[u32]) -> Result<(Corpus, Vec<i64>)> {
+/// Character -> symbol ID tables (`u32::MAX`: none). `bare` holds the alphabet; with a `continuing_subword_prefix`
+/// or `end_of_word_suffix`, `mid`, `last` and `solo` hold the symbols of a character inside a word, at its end
+/// after the first character, and as a whole one-character word (a first, non-last character is `bare`).
+pub(super) struct Sym {
+    pub(super) bare: Vec<u32>,
+    pub(super) mid: Vec<u32>,
+    pub(super) last: Vec<u32>,
+    pub(super) solo: Vec<u32>,
+}
+
+#[inline]
+fn look(t: &[u32], c: char) -> Option<u32> {
+    t.get(c as usize).copied().filter(|&i| i != u32::MAX)
+}
+
+/// A word as symbols, as the reference loop splits it: in training, characters outside the alphabet are left
+/// out; in dev words, any character without a symbol drops the whole word (`None`).
+fn symbols(w: &str, sym: &Sym, dev: bool) -> Option<Vec<u32>> {
+    if sym.mid.is_empty() {
+        return if dev {
+            w.chars().map(|c| look(&sym.bare, c)).collect()
+        } else {
+            Some(w.chars().filter_map(|c| look(&sym.bare, c)).collect())
+        };
+    }
+    let mut v = Vec::with_capacity(w.len());
+    let mut it = w.chars().peekable();
+    let mut first = true;
+    while let Some(c) = it.next() {
+        let last = it.peek().is_none();
+        let t = match (first, last) {
+            (true, false) => &sym.bare,
+            (true, true) => &sym.solo,
+            (false, true) => &sym.last,
+            (false, false) => &sym.mid,
+        };
+        first = false;
+        match look(t, c) {
+            Some(i) => v.push(i),
+            None if dev || look(&sym.bare, c).is_some() => return None,
+            None => {}
+        }
+    }
+    Some(v)
+}
+
+/// Builds the corpus of `langs` (word counts per language), split into symbols by `sym` (`dev`: as dev words).
+/// Also returns each language's length in symbols, over all its words.
+fn build(langs: &[AHashMap<CompactString, u64>], sym: &Sym, dev: bool) -> Result<(Corpus, Vec<i64>)> {
     let nl = langs.len();
     // words spread over shards by hash, per piece of a language's words
     let lists: Vec<Vec<(&str, u64)>> = langs
@@ -435,11 +484,12 @@ fn build(langs: &[AHashMap<CompactString, u64>], ctab: &[u32]) -> Result<(Corpus
             let mut len = vec![0i64; nl];
             let mut out = Vec::new();
             for (w, ls, t) in ws {
-                let v = w
-                    .chars()
-                    .map(|c| ctab.get(c as usize).copied().filter(|&i| i != u32::MAX))
-                    .collect::<Option<Vec<u32>>>()
-                    .ok_or("parity-aware BPE: a character is missing from the alphabet")?;
+                let Some(v) = symbols(w, sym, dev) else {
+                    if dev {
+                        continue;
+                    }
+                    return Err("parity-aware BPE: a character is missing from the alphabet".into());
+                };
                 if t >= 1 << 48 {
                     return Err("parity-aware BPE: a word count is above 2^48".into());
                 }
@@ -545,6 +595,7 @@ fn build(langs: &[AHashMap<CompactString, u64>], ctab: &[u32]) -> Result<(Corpus
 
 /// Merges `(a, b) -> id` at the slots `occ` (first slots of the left token) where it is still there. `tok` / `ln`
 /// are the slots from `base` on. `out(pair, sign, slot)` gets the pair count changes, `hit(slot)` each merge made.
+/// A new pair is only born when its two tokens are shorter than `maxl` symbols together (`max_token_length`).
 #[inline]
 fn merge(
     tok: &mut [u32],
@@ -552,6 +603,7 @@ fn merge(
     base: usize,
     occ: &[u32],
     (a, b, id): (u32, u32, u32),
+    maxl: u32,
     out: &mut impl FnMut(u64, i64, u32),
     hit: &mut impl FnMut(u32),
 ) {
@@ -569,18 +621,23 @@ fn merge(
         let at = |x: usize| (base + x) as u32;
         hit(at(p));
         out(key(a, b), -1, at(p));
+        let len = ln[p] + ln[q];
         let l = tok[p - 1];
         if l != SEP {
-            let pl = p - (ln[p - 1] & !HI) as usize;
+            let ll = ln[p - 1] & !HI;
+            let pl = p - ll as usize;
             out(key(l, a), -1, at(pl));
-            out(key(l, id), 1, at(pl));
+            if ll + len < maxl {
+                out(key(l, id), 1, at(pl));
+            }
         }
         let r = if e + 1 < n { tok[e + 1] } else { SEP };
         if r != SEP {
             out(key(b, r), -1, at(q));
-            out(key(id, r), 1, at(p));
+            if len + ln[e + 1] < maxl {
+                out(key(id, r), 1, at(p));
+            }
         }
-        let len = ln[p] + ln[q];
         tok[q - 1] = DEAD;
         tok[q] = DEAD;
         tok[p] = id;
@@ -652,17 +709,20 @@ pub(super) struct Engine {
     shards: Vec<Shard>,
     dev: Option<(Corpus, FxMap<u64, Vec<u32>>)>,
     nl: usize,
+    /// `max_token_length` (`u32::MAX`: none)
+    maxl: u32,
 }
 
 impl Engine {
-    /// Builds the training corpus from `train` and, if `dev` is not empty, the dev corpus. `ctab` maps each
-    /// character to its symbol ID, `names` holds the symbol names. Returns the engine and the training and dev
-    /// lengths per language.
+    /// Builds the training corpus from `train` and, if `dev` is not empty, the dev corpus. `sym` maps characters
+    /// to symbol IDs, `names` holds the symbol names, `maxl` is `max_token_length` (`u32::MAX`: none). Returns
+    /// the engine and the training and dev lengths per language.
     pub(super) fn new(
         train: &[AHashMap<CompactString, u64>],
         dev: &[AHashMap<CompactString, u64>],
-        ctab: &[u32],
+        sym: &Sym,
         names: &[CompactString],
+        maxl: u32,
     ) -> Result<(Self, Vec<i64>, Vec<i64>)> {
         let nl = train.len();
         if nl >= 1 << 8 {
@@ -670,7 +730,7 @@ impl Engine {
         }
         let gcol = nl;
         let ncol = nl + 1;
-        let (tr, train_len) = build(train, ctab)?;
+        let (tr, train_len) = build(train, sym, false)?;
         // the initial pairs: births and counts per chunk and shard, then each shard takes its own
         type Births = (Vec<FxMap<u64, Vec<u32>>>, Vec<FxMap<(u64, u32), i64>>);
         let births: Vec<Births> = tr
@@ -698,7 +758,7 @@ impl Engine {
         let shards: Vec<Shard> = (0..NSH)
             .into_par_iter()
             .map(|s| {
-                let mut sd = Shard::new(ncol);
+                let mut sd = Shard::new(ncol, maxl != u32::MAX);
                 let mut m: FxMap<(u64, u32), i64> = FxMap::default();
                 for (v, cm) in &births {
                     for (&k, ps) in &v[s] {
@@ -720,7 +780,7 @@ impl Engine {
         let (dev, dev_len) = if dev.is_empty() {
             (None, vec![0; nl])
         } else {
-            let (dv, dev_len) = build(dev, ctab)?;
+            let (dv, dev_len) = build(dev, sym, true)?;
             let mut docc: FxMap<u64, Vec<u32>> = FxMap::default();
             for p in 1..dv.tok.len().saturating_sub(1) {
                 if dv.tok[p] != SEP && dv.tok[p + 1] != SEP {
@@ -729,7 +789,39 @@ impl Engine {
             }
             (Some((dv, docc)), dev_len)
         };
-        Ok((Engine { tr, shards, dev, nl }, train_len, dev_len))
+        Ok((Engine { tr, shards, dev, nl, maxl }, train_len, dev_len))
+    }
+
+    /// With `max_token_length`, the reference loop merges a pair everywhere in each word where it was ever counted,
+    /// including occurrences too long to be counted: every occurrence, left to right, in the words of `occ`.
+    fn whole_words(&self, occ: &[u32], x: u32, y: u32) -> Vec<u32> {
+        let (tok, ln) = (&self.tr.tok, &self.tr.ln);
+        let mut starts: Vec<usize> = occ
+            .iter()
+            .map(|&p| {
+                let mut s = p as usize;
+                while tok[s - 1] != SEP {
+                    s -= 1;
+                }
+                s
+            })
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut v = Vec::new();
+        for s in starts {
+            let mut p = s;
+            while tok[p] != SEP {
+                let q = p + ln[p] as usize;
+                if tok[p] == x && tok[q] == y {
+                    v.push(p as u32);
+                    p = q + ln[q] as usize;
+                } else {
+                    p = q;
+                }
+            }
+        }
+        v
     }
 
     /// The best pair and its count for language `lang`, or over all languages for `None`.
@@ -766,6 +858,10 @@ impl Engine {
         // training words: count changes go straight to their shard; for a != b every (a, b) goes, its counts are
         // dropped as a whole afterwards
         let mut occ = self.shards[sh(k)].take_occ(k);
+        let maxl = self.maxl;
+        if maxl != u32::MAX {
+            occ = self.whole_words(&occ, x, y);
+        }
         let gone = if x != y { k } else { u64::MAX };
         let wo = &self.tr.wo;
         let res = over(&mut self.tr.tok, &mut self.tr.ln, &self.tr.cuts, &mut occ, x == y, |t, l, base, o| {
@@ -777,6 +873,7 @@ impl Engine {
                 base,
                 o,
                 rule,
+                maxl,
                 &mut |k, sg, at| {
                     if k == gone {
                         return;
@@ -804,7 +901,7 @@ impl Engine {
             hits.extend(h);
         }
         let train_red = if train_lengths { reduction(&self.tr, &hits, self.nl) } else { Vec::new() };
-        if x != y {
+        if x != y || maxl != u32::MAX {
             self.shards[sh(k)].release(k);
         }
         let nev: usize = outs.iter().map(|o| o.iter().map(|x| x.0.len()).sum::<usize>()).sum();
@@ -833,6 +930,7 @@ impl Engine {
                         base,
                         o,
                         rule,
+                        u32::MAX,
                         &mut |k, sg, at| {
                             if sg > 0 {
                                 ev.push((k, at))
