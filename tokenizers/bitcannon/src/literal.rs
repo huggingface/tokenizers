@@ -100,12 +100,34 @@ pub(crate) fn split_bytes(needle: &[u8], text: &[u8], out: &mut [Span]) -> usize
     w
 }
 
+/// Zero-allocation literal split appending directly into `out` (`Removed` behavior).
+#[inline]
+pub(crate) fn split_bytes_vec(needle: &[u8], text: &[u8], out: &mut Vec<Span>) {
+    debug_assert!(!needle.is_empty());
+    let (n, dl) = (text.len(), needle.len());
+    let mut start = 0usize;
+    for m in matches_bytes(needle, text) {
+        if m > start {
+            out.push(Span::new(start as u32, m as u32));
+        }
+        start = m + dl;
+    }
+    if start < n {
+        out.push(Span::new(start as u32, n as u32));
+    }
+}
+
 impl Splitter for Literal {
     /// Split on non-overlapping occurrences of `self` (`Removed` behavior: drops delimiters,
     /// emits non-empty runs between them).
     #[inline]
     fn split_into(&self, text: &str, _scratch: &mut Scratch, out: &mut [Span]) -> usize {
         split_bytes(&self.needle, text.as_bytes(), out)
+    }
+
+    #[inline]
+    fn split_append(&self, text: &str, _scratch: &mut Scratch, out: &mut Vec<Span>) {
+        split_bytes_vec(&self.needle, text.as_bytes(), out);
     }
 }
 

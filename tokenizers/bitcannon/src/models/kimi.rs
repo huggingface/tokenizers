@@ -6,9 +6,7 @@
 //! The grammar lives in [`super::family_o200k`]; this is o200k's regex with `HAN = true`, which
 //! routes Script=Han (atom refinement 3) to its own LUT codes and drops `/` from the rule-4 tail.
 
-use crate::Span;
-
 /// kimi-k2 pre-tokenization.
-pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run::<false, true, 3, true>(text, starts, out)
+pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
+    super::family_o200k::run::<false, true, 3, true>(text, starts);
 }

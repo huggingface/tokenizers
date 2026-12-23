@@ -115,7 +115,7 @@ pub(crate) fn split_with(
     scratch: &mut PreTokenizerScratch,
     out: &mut Vec<Span>,
 ) {
-    out.extend_from_slice(splitter.split(text, &mut scratch.bitcannon));
+    splitter.split_append(text, &mut scratch.bitcannon, out);
 }
 
 /// The pre-tokenizers a [`Tokenizer`](super::Tokenizer) can run.

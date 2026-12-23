@@ -23,9 +23,9 @@
 
 use crate::classify::{Tag, char_len, classify_char_at};
 use crate::{
-    Block, DigitRun, Out, Span, TrailingNewline, after_last_nl, bit63, blocks, build_block_tags,
-    contr_len, emit_spans, fill_to_last, later_in_run, lead_run, plane, scanthru, shl1, shr1,
-    to_lead, trail_run,
+    Block, DigitRun, Out, TrailingNewline, after_last_nl, bit63, blocks, build_block_tags,
+    contr_len, fill_to_last, later_in_run, lead_run, plane, scanthru, shl1, shr1, to_lead,
+    trail_run,
 };
 
 /// Compact raw bit-planes for one 64-byte block (5 `u64`s for o200k/tekken, 6 for kimi — down
@@ -172,18 +172,14 @@ fn has_later_l_or_cm<const HAN: bool>(text: &[u8], start: usize) -> bool {
     false
 }
 
-/// Run the o200k-family grammar (`o200k`, `tekken`, `kimi`).
+/// Run the o200k-family grammar (`o200k`, `tekken`, `kimi`), populating `starts`.
 pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
     text: &[u8],
     starts: &mut [u64],
-    out: &mut [Span],
-) -> usize {
+) {
     let ntext = text.len();
-    if ntext == 0 {
-        return 0;
-    }
     let nblk = ntext.div_ceil(64);
-    assert!(starts.len() >= nblk && out.len() >= ntext);
+    assert!(starts.len() >= nblk);
     let mut cy = Carry::default();
 
     blocks(
@@ -413,6 +409,4 @@ pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize
             }
         },
     );
-
-    emit_spans(starts, nblk, ntext, out)
 }

@@ -6,8 +6,8 @@ use crate::simd::{
     ascii_gap64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr,
 };
 use crate::{
-    Block, DigitRun, Out, Span, TrailingNewline, after_last_nl, bit63, blocks, build_block_tags,
-    emit_spans, plane, scanthru, shl1, shr1, to_lead,
+    Block, DigitRun, Out, TrailingNewline, after_last_nl, bit63, blocks, build_block_tags, plane,
+    scanthru, shl1, shr1, to_lead,
 };
 
 /// Compact per-block class streams for DeepSeek (`ps = valid & !(lm_raw|n_raw|ws|gap|cjk)`).
@@ -118,14 +118,11 @@ fn build_block(
     )
 }
 
-/// DeepSeek-V3/V4 pre-tokenization. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`).
-pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+/// DeepSeek-V3/V4 pre-tokenization. Populates `starts` (len ≥ `div_ceil(64)`).
+pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
     let ntext = text.len();
-    if ntext == 0 {
-        return 0;
-    }
     let nblk = ntext.div_ceil(64);
-    assert!(starts.len() >= nblk && out.len() >= ntext);
+    assert!(starts.len() >= nblk);
     let mut cy = Carry::default();
 
     blocks(
@@ -250,6 +247,4 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
             }
         },
     );
-
-    emit_spans(starts, nblk, ntext, out)
 }

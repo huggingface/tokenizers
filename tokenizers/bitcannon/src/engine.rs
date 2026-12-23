@@ -235,71 +235,96 @@ pub(crate) fn is_cjk_at(text: &[u8], p: usize) -> bool {
     (0x4E00..=0x9FA5).contains(&cp) || (0x3040..=0x30FF).contains(&cp)
 }
 
+/// Emit `dst.len()` spans for one 64-byte block's non-zero `starts` word using a 4-way unrolled
+/// `trailing_zeros` loop with an exact 0..3 remainder switch.
+///
+/// Why `chunks_exact_mut(4)` + exact `match` tail: 4-way unrolling exposes `trailing_zeros` ILP
+/// (`m0..m3` clear sequentially while `tzcnt` executes in parallel), and the exact remainder switch
+/// eliminates data-dependent loop-exit branch mispredicts (+24–69%).
+#[inline(always)]
+fn emit_word(mut m: u64, base: u32, open: &mut u32, dst: &mut [Span]) {
+    let mut cur = *open;
+    let (chunks, rem) = dst.as_chunks_mut::<4>();
+    for c in chunks {
+        let m0 = m;
+        let m1 = m0 & (m0 - 1);
+        let m2 = m1 & (m1 - 1);
+        let m3 = m2 & (m2 - 1);
+        m = m3 & (m3 - 1);
+        let p0 = base + m0.trailing_zeros();
+        let p1 = base + m1.trailing_zeros();
+        let p2 = base + m2.trailing_zeros();
+        let p3 = base + m3.trailing_zeros();
+        c[0] = Span::new(cur, p0);
+        c[1] = Span::new(p0, p1);
+        c[2] = Span::new(p1, p2);
+        c[3] = Span::new(p2, p3);
+        cur = p3;
+    }
+    match rem {
+        [r0] => {
+            let p0 = base + m.trailing_zeros();
+            *r0 = Span::new(cur, p0);
+            cur = p0;
+        }
+        [r0, r1] => {
+            let m1 = m & (m - 1);
+            let p0 = base + m.trailing_zeros();
+            let p1 = base + m1.trailing_zeros();
+            *r0 = Span::new(cur, p0);
+            *r1 = Span::new(p0, p1);
+            cur = p1;
+        }
+        [r0, r1, r2] => {
+            let m1 = m & (m - 1);
+            let m2 = m1 & (m1 - 1);
+            let p0 = base + m.trailing_zeros();
+            let p1 = base + m1.trailing_zeros();
+            let p2 = base + m2.trailing_zeros();
+            *r0 = Span::new(cur, p0);
+            *r1 = Span::new(p0, p1);
+            *r2 = Span::new(p1, p2);
+            cur = p2;
+        }
+        _ => {}
+    }
+    *open = cur;
+}
+
 /// Convert a `starts` bitmap into contiguous `[start, end)` token spans (used by all 8 regex
 /// grammars, where every start opens a real token and bit 0 is always set).
-///
-/// Why `count_ones()` + `chunks_exact_mut(4)` + exact `match` tail: slicing `out[w..w + cnt]`
-/// once per 64B block hoists the bounds check out of the per-token loop, 4-way unrolling exposes
-/// `trailing_zeros` ILP (`m0..m3` clear sequentially while `tzcnt` executes in parallel), and the
-/// exact 0..3 remainder switch eliminates data-dependent loop-exit branch mispredicts (+24–69%).
 pub(crate) fn emit_spans(starts: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
     let (mut w, mut open) = (0usize, 0u32);
     for (bi, &word) in starts.iter().enumerate().take(nblk) {
-        let mut m = if bi == 0 { word & !1 } else { word };
+        let m = if bi == 0 { word & !1 } else { word };
         if m == 0 {
             continue;
         }
         let cnt = m.count_ones() as usize;
-        let base = (bi * 64) as u32;
-        let dst = &mut out[w..w + cnt];
-        let (chunks, rem) = dst.as_chunks_mut::<4>();
-        for c in chunks {
-            let m0 = m;
-            let m1 = m0 & (m0 - 1);
-            let m2 = m1 & (m1 - 1);
-            let m3 = m2 & (m2 - 1);
-            m = m3 & (m3 - 1);
-            let p0 = base + m0.trailing_zeros();
-            let p1 = base + m1.trailing_zeros();
-            let p2 = base + m2.trailing_zeros();
-            let p3 = base + m3.trailing_zeros();
-            c[0] = Span::new(open, p0);
-            c[1] = Span::new(p0, p1);
-            c[2] = Span::new(p1, p2);
-            c[3] = Span::new(p2, p3);
-            open = p3;
-        }
-        match rem {
-            [r0] => {
-                let p0 = base + m.trailing_zeros();
-                *r0 = Span::new(open, p0);
-                open = p0;
-            }
-            [r0, r1] => {
-                let m1 = m & (m - 1);
-                let p0 = base + m.trailing_zeros();
-                let p1 = base + m1.trailing_zeros();
-                *r0 = Span::new(open, p0);
-                *r1 = Span::new(p0, p1);
-                open = p1;
-            }
-            [r0, r1, r2] => {
-                let m1 = m & (m - 1);
-                let m2 = m1 & (m1 - 1);
-                let p0 = base + m.trailing_zeros();
-                let p1 = base + m1.trailing_zeros();
-                let p2 = base + m2.trailing_zeros();
-                *r0 = Span::new(open, p0);
-                *r1 = Span::new(p0, p1);
-                *r2 = Span::new(p1, p2);
-                open = p2;
-            }
-            _ => {}
-        }
+        emit_word(m, (bi * 64) as u32, &mut open, &mut out[w..w + cnt]);
         w += cnt;
     }
     out[w] = Span::new(open, n as u32);
     w + 1
+}
+
+/// Append contiguous `[start, end)` token spans from `starts` directly into `out`, staging each
+/// 64-byte block in an L1-resident `[Span; 64]` buffer (100% safe, zero full-buffer memset,
+/// zero intermediate DRAM copy).
+pub(crate) fn emit_spans_vec(starts: &[u64], nblk: usize, n: usize, out: &mut Vec<Span>) {
+    out.reserve(n);
+    let mut buf = [Span::default(); 64];
+    let mut open = 0u32;
+    for (bi, &word) in starts.iter().enumerate().take(nblk) {
+        let m = if bi == 0 { word & !1 } else { word };
+        if m == 0 {
+            continue;
+        }
+        let cnt = m.count_ones() as usize;
+        emit_word(m, (bi * 64) as u32, &mut open, &mut buf[..cnt]);
+        out.extend_from_slice(&buf[..cnt]);
+    }
+    out.push(Span::new(open, n as u32));
 }
 
 /// Convert a `starts` bitmap into spans where bits also set in `fake` close the previous token
@@ -332,4 +357,39 @@ pub(crate) fn emit_spans_masked(
         w += 1;
     }
     w
+}
+
+/// Append masked spans from `(starts, fake)` directly into `out` (100% safe, zero DRAM copy).
+pub(crate) fn emit_spans_masked_vec(
+    starts: &[u64],
+    fake: &[u64],
+    nblk: usize,
+    n: usize,
+    out: &mut Vec<Span>,
+) {
+    out.reserve(n);
+    let mut buf = [Span::default(); 64];
+    let mut open = u32::MAX;
+    for (bi, &word) in starts.iter().enumerate().take(nblk) {
+        let mut m = word;
+        let fw = fake[bi];
+        let base = (bi * 64) as u32;
+        let mut k = 0usize;
+        while m != 0 {
+            let t = m.trailing_zeros();
+            let pos = base + t;
+            if open != u32::MAX {
+                buf[k] = Span::new(open, pos);
+                k += 1;
+            }
+            open = if (fw >> t) & 1 != 0 { u32::MAX } else { pos };
+            m &= m - 1;
+        }
+        if k != 0 {
+            out.extend_from_slice(&buf[..k]);
+        }
+    }
+    if open != u32::MAX {
+        out.push(Span::new(open, n as u32));
+    }
 }

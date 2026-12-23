@@ -60,7 +60,8 @@ pub(crate) use bitops::{
     trail_run,
 };
 pub(crate) use engine::{
-    Block, Out, TagBlk, blocks, build_block_tags, emit_spans, emit_spans_masked, plane,
+    Block, Out, TagBlk, blocks, build_block_tags, emit_spans, emit_spans_masked,
+    emit_spans_masked_vec, emit_spans_vec, plane,
 };
 pub(crate) use state::{DigitRun, TrailingNewline, contr_len};
 
@@ -145,27 +146,42 @@ impl Scratch {
 /// Uniform splitting interface implemented by every `bitcannon` pre-tokenizer:
 /// [`Grammar`], [`ClassSplit`], [`CharDelimiterSplit`], and [`Literal`].
 ///
-/// Call [`Splitter::split`] for zero-boilerplate splitting into reusable [`Scratch`] storage, or
-/// [`Splitter::split_into`] to write directly into a caller-supplied `&mut [Span]` slice.
+/// - [`Splitter::split`]: zero-boilerplate splitting into reusable [`Scratch`] storage.
+/// - [`Splitter::split_append`]: append spans directly into a caller-owned `Vec<Span>` (zero
+///   intermediate DRAM copy, 100% safe).
+/// - [`Splitter::split_into`]: write spans directly into a caller-supplied `&mut [Span]` slice.
 pub trait Splitter {
     /// Split `text` into token spans written into `out` (`out.len() >= text.len()`), returning
     /// the number of spans written.
     #[must_use]
     fn split_into(&self, text: &str, scratch: &mut Scratch, out: &mut [Span]) -> usize;
 
+    /// Split `text` and append the resulting [`Span`]s into `out`.
+    #[inline]
+    fn split_append(&self, text: &str, scratch: &mut Scratch, out: &mut Vec<Span>) {
+        if text.is_empty() {
+            return;
+        }
+        scratch.ensure_spans(text.len());
+        let mut spans = core::mem::take(&mut scratch.spans);
+        let k = self.split_into(text, scratch, &mut spans);
+        out.extend_from_slice(&spans[..k]);
+        scratch.spans = spans;
+    }
+
     /// Split `text` into reusable [`Scratch`] storage and return the resulting slice of [`Span`]s
     /// (zero heap allocations in steady state).
     #[inline]
     #[must_use]
     fn split<'s>(&self, text: &str, scratch: &'s mut Scratch) -> &'s [Span] {
+        scratch.spans.clear();
         if text.is_empty() {
             return &[];
         }
-        scratch.ensure_spans(text.len());
         let mut spans = core::mem::take(&mut scratch.spans);
-        let k = self.split_into(text, scratch, &mut spans);
+        self.split_append(text, scratch, &mut spans);
         scratch.spans = spans;
-        &scratch.spans[..k]
+        &scratch.spans
     }
 }
 
@@ -204,6 +220,22 @@ pub enum Grammar {
     DeepSeek,
 }
 
+impl Grammar {
+    #[inline]
+    fn mark_starts(self, bytes: &[u8], starts: &mut [u64]) {
+        match self {
+            Self::ByteLevel => models::gpt2::mark_starts(bytes, starts),
+            Self::Cl100k => models::cl100k::mark_cl100k(bytes, starts),
+            Self::Qwen => models::cl100k::mark_qwen(bytes, starts),
+            Self::Qwen35 => models::cl100k::mark_qwen35(bytes, starts),
+            Self::O200k => models::o200k::mark_starts(bytes, starts),
+            Self::Tekken => models::tekken::mark_starts(bytes, starts),
+            Self::Kimi => models::kimi::mark_starts(bytes, starts),
+            Self::DeepSeek => models::deepseek::mark_starts(bytes, starts),
+        }
+    }
+}
+
 impl Splitter for Grammar {
     #[inline]
     fn split_into(&self, text: &str, scratch: &mut Scratch, out: &mut [Span]) -> usize {
@@ -211,17 +243,23 @@ impl Splitter for Grammar {
             return 0;
         }
         let bytes = text.as_bytes();
-        let starts = scratch.starts(bytes.len());
-        match self {
-            Self::ByteLevel => models::gpt2::split(bytes, starts, out),
-            Self::Cl100k => models::cl100k::split_cl100k(bytes, starts, out),
-            Self::Qwen => models::cl100k::split_qwen(bytes, starts, out),
-            Self::Qwen35 => models::cl100k::split_qwen35(bytes, starts, out),
-            Self::O200k => models::o200k::split(bytes, starts, out),
-            Self::Tekken => models::tekken::split(bytes, starts, out),
-            Self::Kimi => models::kimi::split(bytes, starts, out),
-            Self::DeepSeek => models::deepseek::split(bytes, starts, out),
+        let n = bytes.len();
+        assert!(out.len() >= n);
+        let starts = scratch.starts(n);
+        self.mark_starts(bytes, starts);
+        emit_spans(starts, n.div_ceil(64), n, out)
+    }
+
+    #[inline]
+    fn split_append(&self, text: &str, scratch: &mut Scratch, out: &mut Vec<Span>) {
+        if text.is_empty() {
+            return;
         }
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let starts = scratch.starts(n);
+        self.mark_starts(bytes, starts);
+        emit_spans_vec(starts, n.div_ceil(64), n, out);
     }
 }
 

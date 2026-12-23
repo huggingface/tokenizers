@@ -3,9 +3,7 @@
 //!
 //! The grammar lives in [`super::family_o200k`]; this is o200k's regex at `CONTR = false, DIGITS = 1`.
 
-use crate::Span;
-
 /// Mistral tekken pre-tokenization.
-pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run::<true, false, 1, false>(text, starts, out)
+pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
+    super::family_o200k::run::<true, false, 1, false>(text, starts);
 }

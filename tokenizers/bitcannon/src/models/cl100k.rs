@@ -10,8 +10,8 @@
 use super::family_gpt::{ContractionCarry, build_block};
 use crate::classify::Tag;
 use crate::{
-    DigitRun, Out, Span, TrailingNewline, after_last_nl, bit63, blocks, emit_spans, fill_to_last,
-    scanthru, shl1, shr1, to_lead,
+    DigitRun, Out, TrailingNewline, after_last_nl, bit63, blocks, fill_to_last, scanthru, shl1,
+    shr1, to_lead,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -25,32 +25,24 @@ struct PrevEdge {
 }
 
 /// cl100k_base / Llama-3 / GLM-4.6 — rule 3 is `\p{N}{1,3}`.
-pub(crate) fn split_cl100k(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    cl100k::<false>(text, starts, out, 3)
+pub(crate) fn mark_cl100k(text: &[u8], starts: &mut [u64]) {
+    cl100k::<false>(text, starts, 3);
 }
 
 /// Qwen2 / Qwen3 — cl100k character-for-character except rule 3 is a bare `\p{N}`.
-pub(crate) fn split_qwen(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    cl100k::<false>(text, starts, out, 1)
+pub(crate) fn mark_qwen(text: &[u8], starts: &mut [u64]) {
+    cl100k::<false>(text, starts, 1);
 }
 
 /// Qwen3.5 and Qwen3.8 use the Qwen digit rule and include marks in letter runs.
-pub(crate) fn split_qwen35(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    cl100k::<true>(text, starts, out, 1)
+pub(crate) fn mark_qwen35(text: &[u8], starts: &mut [u64]) {
+    cl100k::<true>(text, starts, 1);
 }
 
-fn cl100k<const INCLUDE_MARK: bool>(
-    text: &[u8],
-    starts: &mut [u64],
-    out: &mut [Span],
-    digit_cap: usize,
-) -> usize {
+fn cl100k<const INCLUDE_MARK: bool>(text: &[u8], starts: &mut [u64], digit_cap: usize) {
     let ntext = text.len();
-    if ntext == 0 {
-        return 0;
-    }
     let nblk = ntext.div_ceil(64);
-    assert!(starts.len() >= nblk && out.len() >= ntext);
+    assert!(starts.len() >= nblk);
     let mut nl_run = false;
     let mut dig = DigitRun::default();
     let mut prev_osf = false; // previous block's last byte belonged to a token-opening "other" char
@@ -134,5 +126,4 @@ fn cl100k<const INCLUDE_MARK: bool>(
             }
         },
     );
-    emit_spans(starts, nblk, ntext, out)
 }

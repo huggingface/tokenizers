@@ -5,9 +5,7 @@
 //! Same skeleton as cl100k; only the letter half differs. The grammar itself lives in
 //! [`super::family_o200k`] — tekken and kimi are the same one at different knob settings.
 
-use crate::Span;
-
 /// o200k_base / GPT-4o — and byte-for-byte the same regex Llama-4, gpt-oss and MiniMax-M2 ship.
-pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run::<true, true, 3, false>(text, starts, out)
+pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
+    super::family_o200k::run::<true, true, 3, false>(text, starts);
 }

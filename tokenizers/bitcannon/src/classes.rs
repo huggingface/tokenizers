@@ -6,7 +6,8 @@
 use crate::classify::{ClassMask, Tag, classify_ascii_byte};
 use crate::simd::{ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
 use crate::{
-    Scratch, Span, Splitter, TagBlk, bit63, build_block_tags, emit_spans_masked, plane, shl1,
+    Scratch, Span, Splitter, TagBlk, bit63, build_block_tags, emit_spans_masked,
+    emit_spans_masked_vec, plane, shl1,
 };
 
 const M_NONE: u16 = ClassMask::NONE.bits();
@@ -50,6 +51,29 @@ pub enum ClassSplit {
     },
 }
 
+impl ClassSplit {
+    #[inline]
+    fn mark_starts(self, bytes: &[u8], starts: &mut [u64], fake: &mut [u64]) {
+        match self {
+            Self::WhitespaceSplit => mark_class_runs::<M_WS, M_NONE, M_NONE>(bytes, starts, fake),
+            Self::Whitespace => mark_class_runs::<M_WS, M_NONE, M_WORD>(bytes, starts, fake),
+            Self::Bert => mark_class_runs::<M_WS, M_PUNCT, M_NONE>(bytes, starts, fake),
+            Self::Punctuation { isolated: true } => {
+                mark_class_runs::<M_NONE, M_PUNCT, M_NONE>(bytes, starts, fake)
+            }
+            Self::Punctuation { isolated: false } => {
+                mark_class_runs::<M_PUNCT, M_NONE, M_NONE>(bytes, starts, fake)
+            }
+            Self::Digits { individual: true } => {
+                mark_class_runs::<M_NONE, M_NUMERIC, M_NONE>(bytes, starts, fake)
+            }
+            Self::Digits { individual: false } => {
+                mark_class_runs::<M_NONE, M_NONE, M_NUMERIC>(bytes, starts, fake)
+            }
+        }
+    }
+}
+
 impl Splitter for ClassSplit {
     #[inline]
     fn split_into(&self, text: &str, scratch: &mut Scratch, out: &mut [Span]) -> usize {
@@ -57,24 +81,23 @@ impl Splitter for ClassSplit {
             return 0;
         }
         let bytes = text.as_bytes();
-        let (starts, fake) = scratch.starts_and_fake(bytes.len());
-        match self {
-            Self::WhitespaceSplit => class_runs_into::<M_WS, M_NONE, M_NONE>(bytes, starts, fake, out),
-            Self::Whitespace => class_runs_into::<M_WS, M_NONE, M_WORD>(bytes, starts, fake, out),
-            Self::Bert => class_runs_into::<M_WS, M_PUNCT, M_NONE>(bytes, starts, fake, out),
-            Self::Punctuation { isolated: true } => {
-                class_runs_into::<M_NONE, M_PUNCT, M_NONE>(bytes, starts, fake, out)
-            }
-            Self::Punctuation { isolated: false } => {
-                class_runs_into::<M_PUNCT, M_NONE, M_NONE>(bytes, starts, fake, out)
-            }
-            Self::Digits { individual: true } => {
-                class_runs_into::<M_NONE, M_NUMERIC, M_NONE>(bytes, starts, fake, out)
-            }
-            Self::Digits { individual: false } => {
-                class_runs_into::<M_NONE, M_NONE, M_NUMERIC>(bytes, starts, fake, out)
-            }
+        let n = bytes.len();
+        assert!(out.len() >= n);
+        let (starts, fake) = scratch.starts_and_fake(n);
+        self.mark_starts(bytes, starts, fake);
+        emit_spans_masked(starts, fake, n.div_ceil(64), n, out)
+    }
+
+    #[inline]
+    fn split_append(&self, text: &str, scratch: &mut Scratch, out: &mut Vec<Span>) {
+        if text.is_empty() {
+            return;
         }
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let (starts, fake) = scratch.starts_and_fake(n);
+        self.mark_starts(bytes, starts, fake);
+        emit_spans_masked_vec(starts, fake, n.div_ceil(64), n, out);
     }
 }
 
@@ -120,19 +143,15 @@ fn eval_mask<const M: u16>(b: &TagBlk) -> u64 {
     }
 }
 
-/// Monomorphized class-run splitter core: writes spans into `out` and returns the count.
-fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
+/// Monomorphized class-run bitmap builder: populates `starts` and `fake`.
+fn mark_class_runs<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
     text: &[u8],
     starts: &mut [u64],
     fake: &mut [u64],
-    out: &mut [Span],
-) -> usize {
+) {
     let ntext = text.len();
-    if ntext == 0 {
-        return 0;
-    }
     let nblk = ntext.div_ceil(64);
-    assert!(starts.len() >= nblk && fake.len() >= nblk && out.len() >= ntext);
+    assert!(starts.len() >= nblk && fake.len() >= nblk);
     let mask = plane_mask(DROP) | plane_mask(ISOLATE) | plane_mask(KEEP_A);
     let mut seed = Tag::CONT;
     let (mut pv_keep_a, mut pv_other, mut pv_dropped) = (false, false, false);
@@ -178,7 +197,6 @@ fn class_runs_into<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
         pv_other = bit63(other);
         pv_dropped = bit63(dropped);
     }
-    emit_spans_masked(starts, fake, nblk, ntext, out)
 }
 
 /// `Split(char, Removed)` — splits on a single literal `char` (`Removed`), scanning bytes directly
@@ -210,5 +228,12 @@ impl Splitter for CharDelimiterSplit {
         let mut buf = [0u8; 4];
         let delim = self.0.encode_utf8(&mut buf).as_bytes();
         crate::literal::split_bytes(delim, text.as_bytes(), out)
+    }
+
+    #[inline]
+    fn split_append(&self, text: &str, _scratch: &mut Scratch, out: &mut Vec<Span>) {
+        let mut buf = [0u8; 4];
+        let delim = self.0.encode_utf8(&mut buf).as_bytes();
+        crate::literal::split_bytes_vec(delim, text.as_bytes(), out);
     }
 }

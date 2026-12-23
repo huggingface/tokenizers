@@ -8,7 +8,7 @@
 
 use super::family_gpt::{ContractionCarry, build_block};
 use crate::classify::Tag;
-use crate::{Out, Span, bit63, blocks, emit_spans, shl1, shr1, to_lead};
+use crate::{Out, bit63, blocks, shl1, shr1, to_lead};
 
 #[derive(Clone, Copy, Default)]
 struct PrevEdge {
@@ -19,14 +19,11 @@ struct PrevEdge {
     sp: bool,
 }
 
-/// GPT-2 / byte-level pre-tokenization. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`).
-pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+/// GPT-2 / byte-level pre-tokenization. Populates `starts` (len ≥ `div_ceil(64)`).
+pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
     let ntext = text.len();
-    if ntext == 0 {
-        return 0;
-    }
     let nblk = ntext.div_ceil(64);
-    assert!(starts.len() >= nblk && out.len() >= ntext);
+    assert!(starts.len() >= nblk);
     let mut contr = ContractionCarry::default();
     let mut pv = PrevEdge::default();
 
@@ -66,5 +63,4 @@ pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize 
             Out { st, patch }
         },
     );
-    emit_spans(starts, nblk, ntext, out)
 }
