@@ -27,8 +27,9 @@
 
 use crate::classify::{FLAG_HAN, char_len, classify_char_at};
 use crate::{
-    AUX_NONE, Anl, Block, CONT, Digits, Out, Span, blocks, build_block_tags, contr_len,
-    fill_to_last, later_in_run, lead_run, scanthru, shl1, shr1, to_lead, trail_run,
+    AUX_NONE, Block, CONT, DigitRun, Out, Span, TrailingNewline, blocks, build_block_tags,
+    contr_len, emit_spans, fill_to_last, later_in_run, lead_run, scanthru, shl1, shr1, to_lead,
+    trail_run,
 };
 
 /// Compact raw bit-planes for one 64-byte block (5 `u64`s for o200k/tekken, 6 for kimi — down
@@ -51,42 +52,91 @@ impl Block for Planes {
     }
 }
 
+/// Previous block's bit-63 class flags.
+#[derive(Clone, Copy, Default)]
+struct PrevEdge {
+    sp: bool,
+    ws: bool,
+    nl: bool,
+    cm: bool, // `c | mark`
+    oth: bool,
+    letter: bool,
+    n: bool,
+}
+
+/// Cross-block carry for the contraction **suffix** `(?i:'s|'t|'re|'ve|'m|'ll|'d)?`.
+///
+/// Unlike GPT-2/cl100k where contractions are their own token, o200k glues the suffix onto the
+/// preceding letter token and opens a new token right after it (`a's's` → `a's`, `'s`, so `end`
+/// prevents a second suffix from chaining onto the first).
+#[derive(Clone, Copy, Default)]
+struct SuffixCarry {
+    carry: u64, // suffix bytes that spilled past the last block edge
+    force: u64, // forced token start just past the suffix, if it landed in this block
+    end: usize, // byte offset just past the last consumed suffix
+}
+
+impl SuffixCarry {
+    /// Resolve any carried suffix spillover and contraction suffixes at `apo_after` in this block.
+    /// Returns `(sfx_mask, sfx_open_mask)`.
+    #[inline]
+    fn apply(&mut self, text: &[u8], apo_after: u64, base: usize, ntext: usize) -> (u64, u64) {
+        let mut sfx = self.carry;
+        let mut sfx_open = self.force;
+        self.carry = 0;
+        self.force = 0;
+        let mut a = apo_after;
+        while a != 0 {
+            let j = a.trailing_zeros() as usize;
+            a &= a - 1;
+            let p = base + j;
+            if p == self.end {
+                continue; // its predecessor is inside a suffix: `?` applies once
+            }
+            let k = contr_len(text, p, true);
+            if k == 0 {
+                continue;
+            }
+            self.end = p + k;
+            let hi = j + k;
+            let inb = if hi >= 64 { !0u64 } else { (1u64 << hi) - 1 };
+            sfx |= inb & !((1u64 << j) - 1);
+            if hi > 64 {
+                self.carry |= (1u64 << (hi - 64)) - 1;
+            }
+            // the suffix ENDS its token, so the next char opens one (`a'sa` → `a's`, `a`).
+            if p + k < ntext {
+                if hi < 64 {
+                    sfx_open |= 1u64 << hi;
+                } else {
+                    self.force |= 1u64 << (hi - 64);
+                }
+            }
+        }
+        (sfx, sfx_open)
+    }
+}
+
 /// Cross-block state that is not a raw plane.
 #[derive(Default)]
 struct Carry {
     nl_run: bool,
-    oth_edge: bool,      // rule 4's effective `oth` at the previous block's last byte
-    letter_edge: bool,   // ...and the adjusted `letter` there
     mark_oth_open: bool, // a mark stretch rule 4 took was still running at the last edge
     prev_osf: bool,
     prev_absorbed: bool, // the block's last byte was eaten by a `[\r\n/]*` tail
-    pv_sp: bool,         // previous block's bit 63 of `sp`
-    pv_ws: bool,         // previous block's bit 63 of `ws`
-    pv_nl: bool,         // previous block's bit 63 of `nl`
-    pv_cm: bool,         // previous block's bit 63 of `c | mark`
-    dig: Digits,
-    anl: Anl,
-    sfx_carry: u64, // bytes of a contraction suffix that spilled past the last block edge
-    force: u64,     // ...and the start it opens just past itself, if that landed past the edge
-    sfx_end: usize, // just past the last consumed suffix: the apostrophe THERE is a prefix, not
-    // a second suffix -- `(?i:...)?` applies once (`a's's` is `a's`, `'s`)
-    lc_open: bool,  // an `lc` run was still open at the last block edge
-    han_open: bool, // a `[\p{Han}]+` token was still open at the last block edge
-    n_edge: bool,   // the previous block's last byte was in a digit group (not a Han token)
+    lc_open: bool,       // an `lc` run was still open at the last block edge
+    han_open: bool,      // a `[\p{Han}]+` token was still open at the last block edge
+    pv: PrevEdge,
+    dig: DigitRun,
+    anl: TrailingNewline,
+    sfx: SuffixCarry,
 }
 
-/// Extract one block's raw bit-planes directly from bit-field tags (or fused from `text`).
+/// Extract one block's raw bit-planes directly from `text` via fused bit-field tags.
 #[inline]
-fn planes<const HAN: bool, const FUSED: bool>(
-    text: &[u8],
-    tags: &[u8],
-    base: usize,
-    len: usize,
-    cur_tag: u8,
-) -> (Planes, u8) {
+fn planes<const HAN: bool>(text: &[u8], base: usize, len: usize, cur_tag: u8) -> (Planes, u8) {
     let mask = if HAN { 0x4F } else { 0x0F };
-    let (b, last_tag) =
-        build_block_tags::<{ AUX_NONE }, FUSED>(text, tags, base, len, mask, cur_tag, false);
+    let (b, last_tag) = build_block_tags::<{ AUX_NONE }>(text, base, len, mask, cur_tag, false);
     (
         Planes {
             cont: b.cont,
@@ -102,89 +152,29 @@ fn planes<const HAN: bool, const FUSED: bool>(
 
 /// Forward scan from `start` when a candidate `lt_cut` sits in the trailing letter run of a block.
 /// Returns `true` if `l`, `c`, or `mark` appears before the letter run ends (suppressing the cut).
-fn has_later_l_or_cm<const HAN: bool, const FUSED: bool>(
-    text: &[u8],
-    tags: &[u8],
-    start: usize,
-) -> bool {
-    if FUSED {
-        let n = text.len();
-        let mut i = start;
-        while i < n {
-            let b = text[i];
-            if b & 0xC0 == 0x80 {
-                i += 1;
-                continue;
-            }
-            let t = classify_char_at(text, i);
-            let lo = t & 0x0F;
-            if lo == 0 {
-                i += char_len(b);
-                continue; // U: keep scanning
-            }
-            if lo <= 3 && (!HAN || (t & FLAG_HAN) == 0) {
-                return true;
-            }
-            return false;
-        }
-        return false;
-    }
-    for &t in &tags[start..] {
-        if t == CONT {
+fn has_later_l_or_cm<const HAN: bool>(text: &[u8], start: usize) -> bool {
+    let n = text.len();
+    let mut i = start;
+    while i < n {
+        let b = text[i];
+        if b & 0xC0 == 0x80 {
+            i += 1;
             continue;
         }
+        let t = classify_char_at(text, i);
         let lo = t & 0x0F;
         if lo == 0 {
+            i += char_len(b);
             continue; // U: keep scanning
         }
-        if lo <= 3 && (!HAN || (t & FLAG_HAN) == 0) {
-            return true; // L, C, or Mark (non-Han when HAN): suppresses cut
-        }
-        return false; // non-letter: run ended as pure U
+        return lo <= 3 && (!HAN || (t & FLAG_HAN) == 0);
     }
     false
 }
 
-/// Run the family grammar. Pass `tags = &[]` (or call `run_fused`) to skip `classify`.
-#[must_use]
+/// Run the o200k-family grammar (`o200k`, `tekken`, `kimi`).
 pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
     text: &[u8],
-    tags: &[u8],
-    starts: &mut [u64],
-    _flag: &mut [u64],
-    _later: &mut [u64],
-    out: &mut [Span],
-) -> usize {
-    if tags.is_empty() {
-        run_inner::<SLASH_TAIL, CONTR, DIGITS, HAN, true>(text, tags, starts, out)
-    } else {
-        run_inner::<SLASH_TAIL, CONTR, DIGITS, HAN, false>(text, tags, starts, out)
-    }
-}
-
-#[must_use]
-pub(crate) fn run_fused<
-    const SLASH_TAIL: bool,
-    const CONTR: bool,
-    const DIGITS: usize,
-    const HAN: bool,
->(
-    text: &[u8],
-    starts: &mut [u64],
-    out: &mut [Span],
-) -> usize {
-    run_inner::<SLASH_TAIL, CONTR, DIGITS, HAN, true>(text, &[], starts, out)
-}
-
-fn run_inner<
-    const SLASH_TAIL: bool,
-    const CONTR: bool,
-    const DIGITS: usize,
-    const HAN: bool,
-    const FUSED: bool,
->(
-    text: &[u8],
-    tags: &[u8],
     starts: &mut [u64],
     out: &mut [Span],
 ) -> usize {
@@ -193,14 +183,14 @@ fn run_inner<
         return 0;
     }
     let nblk = ntext.div_ceil(64);
-    assert!((FUSED || tags.len() >= ntext) && starts.len() >= nblk && out.len() >= ntext);
+    assert!(starts.len() >= nblk && out.len() >= ntext);
     let mut cy = Carry::default();
 
     blocks(
         ntext,
-        &mut *starts,
+        starts,
         CONT,
-        |base, len, seed| planes::<HAN, FUSED>(text, tags, base, len, seed),
+        |base, len, seed| planes::<HAN>(text, base, len, seed),
         |x, starts| {
             let (valid, len, lead) = (x.valid, x.len, x.lead);
             let (p0, p1, p2, p3, cont) = (x.cur.p0, x.cur.p1, x.cur.p2, x.cur.p3, x.cur.cont);
@@ -234,23 +224,16 @@ fn run_inner<
             let nx_n = (nx_w & !x.nx.p1 & !x.nx.p0) != 0;
             let nx_ws = (nx_w & (x.nx.p1 | x.nx.p0)) != 0;
 
-            let bk_sp = shl1(sp, cy.pv_sp);
-            let bk_ws = shl1(ws, cy.pv_ws);
-            let bk_nl = shl1(nl, cy.pv_nl);
+            let bk_sp = shl1(sp, cy.pv.sp);
+            let bk_ws = shl1(ws, cy.pv.ws);
+            let bk_nl = shl1(nl, cy.pv.nl);
             let fw_ws = shr1(ws, nx_ws);
 
             // Rule 4's `[\r\n/]*` tail. `/` is in BOTH the `+` body and the tail, so one tail run
             // can collect SEVERAL markers (`!\n/\n`: the `\n` after `!` and the `\n` after `/`).
-            // That is exactly what `fill_to_last` is for -- `nl_e - nl_m` would span only from the
-            // last one.
             let tail_cls = nl | slash;
 
             // ── rule 4 ` ?[^\s\p{L}\p{N}]+[\r\n/]*` and rules 5-7 — identical to cl100k.
-            //
-            // `oth` is a fixpoint because `\p{M}` is in BOTH the letter classes and rule 4's, so a
-            // mark rule 4 keeps joins its run, which can suppress a later `o_start` and demote
-            // further marks. Monotone (`oth` only grows) and bounded by the marks in the block; with
-            // no marks it settles on the first pass.
             let oth0 = oth_raw & !dual; // a Han "other" joins only via `hoth_in`
             let mut oth = oth0;
             let mut o_start;
@@ -259,41 +242,28 @@ fn run_inner<
             let mut hoth_in = 0; // the Han `\p{P}\p{S}\p{M}` an open rule-4 run keeps eating
             let (mut nl_e, mut nl_span);
             loop {
-                let bk_oth = shl1(oth, cy.oth_edge);
-                // The carried marker must NOT be masked with `tail_cls`: the carry says a tail was
-                // in flight at the edge, so if bit 0 is not in the class the tail LANDED there and
-                // that position opens a token. Masking it dropped the start whenever a tail ended
-                // exactly on a block edge (`…!\n` | ` \r`). `nl_span` still masks, because a landing
-                // is not *inside* the tail.
+                let bk_oth = shl1(oth, cy.pv.oth);
                 let nl_m64 = (bk_oth & nl & lead) | u64::from(cy.nl_run);
                 nl_e = scanthru(nl_m64 as u128, tail_cls as u128);
                 nl_span = fill_to_last(nl_m64 & tail_cls, tail_cls);
 
-                // A char absorbed by a `[\r\n/]*` tail is NOT part of the `+` body, so an "other"
-                // after it opens a fresh run (`\u{1f600}\r\n/#` is the tail, then `#` starts again).
                 let o_prev = oth & !nl_span;
                 o_start = oth
                     & lead
                     & !nl_span // a char INSIDE the tail never opens a run
-                    & !shl1(o_prev, cy.oth_edge && !cy.prev_absorbed)
+                    & !shl1(o_prev, cy.pv.oth && !cy.prev_absorbed)
                     & !bk_sp;
 
-                // `[^\r\n\p{L}\p{N}]?` before a letter run: any token-opening non-newline
-                // non-letter non-digit char, smeared across its char's continuation bytes so the
-                // test downstream is a plain shift (see cl100k).
                 osf = fill_to_last(shl1(o_start, cy.prev_osf) & cont, cont) | o_start;
 
-                // Which arm claims a `\p{M}`?
                 mark_oth = if mark != 0 || cy.mark_oth_open {
                     let contested = fill_to_last(
-                        shl1(o_prev, cy.oth_edge && !cy.prev_absorbed) & mark & lead,
+                        shl1(o_prev, cy.pv.oth && !cy.prev_absorbed) & mark & lead,
                         mark,
                     );
                     let claimed = fill_to_last(shl1(osf, cy.prev_osf) & mark & lead, mark);
                     let mut m = contested & !claimed;
                     if cy.mark_oth_open {
-                        // a stretch rule 4 already took, still running at the last edge: its lead is in
-                        // the previous block, so `contested`'s `& lead` cannot see it
                         m |= lead_run(mark, valid);
                     }
                     m
@@ -301,10 +271,7 @@ fn run_inner<
                     0
                 };
                 if HAN {
-                    // Han wins at a token start, so a Han "other" joins rule 4 only when the run is
-                    // already open (`!⺀`) or took the space before it (` ⺀`). Monotone like
-                    // `mark_oth`: it only adds `oth`, which only removes `o_start`s.
-                    let body = shl1(o_prev, cy.oth_edge && !cy.prev_absorbed);
+                    let body = shl1(o_prev, cy.pv.oth && !cy.prev_absorbed);
                     let hoth = oth_raw & dual;
                     hoth_in = fill_to_last(hoth & (body | bk_sp), hoth);
                 }
@@ -315,7 +282,7 @@ fn run_inner<
                 oth = grown;
             }
             let letter = letter_base & !mark_oth;
-            let bk_letter = shl1(letter, cy.letter_edge);
+            let bk_letter = shl1(letter, cy.pv.letter);
 
             let ws_start = ws & lead & !bk_ws;
             let (steal, steal_patch) =
@@ -333,44 +300,12 @@ fn run_inner<
                 & !(bk_ws & !bk_nl)
                 & !shl1(osf, cy.prev_osf);
             // ── the contraction suffix `(?i:'s|'t|'re|'ve|'m|'ll|'d)?`, resolved FIRST because its
-            // letters belong to the token before it: leaving them in `letter` would make the
-            // alternation below start its run on the suffix (`…'s中Ĳa中` would split after `中`).
-            let apo_after = if CONTR { apo & lead & bk_letter } else { 0 };
-            let mut sfx = cy.sfx_carry; // a suffix that spilled past the last edge
-            let mut sfx_open = cy.force; // ...and the start it opens just past itself
-            cy.sfx_carry = 0;
-            cy.force = 0;
-            if CONTR {
-                let mut a = apo_after;
-                while a != 0 {
-                    let j = a.trailing_zeros() as usize;
-                    a &= a - 1;
-                    let p = x.base + j;
-                    if p == cy.sfx_end {
-                        continue; // its predecessor is inside a suffix: `?` applies once
-                    }
-                    let k = contr_len(text, p, true);
-                    if k == 0 {
-                        continue;
-                    }
-                    cy.sfx_end = p + k;
-                    let hi = j + k;
-                    let inb = if hi >= 64 { !0u64 } else { (1u64 << hi) - 1 };
-                    sfx |= inb & !((1u64 << j) - 1);
-                    if hi > 64 {
-                        cy.sfx_carry |= (1u64 << (hi - 64)) - 1;
-                    }
-                    // the suffix ENDS its token, so the next char opens one -- nothing else would,
-                    // since it sits mid-letter-run (`a'sa` is `a's`, `a`).
-                    if p + k < ntext {
-                        if hi < 64 {
-                            sfx_open |= 1u64 << hi;
-                        } else {
-                            cy.force |= 1u64 << (hi - 64);
-                        }
-                    }
-                }
-            }
+            // letters belong to the token before it.
+            let (sfx, sfx_open) = if CONTR {
+                cy.sfx.apply(text, apo & lead & bk_letter, x.base, ntext)
+            } else {
+                (0, 0)
+            };
 
             // ── the letter alternation `[UC]*[LC]+ | [UC]+[LC]*`, in bits.
             let lalt = letter & !sfx; // the suffix belongs to the token before it
@@ -383,13 +318,10 @@ fn run_inner<
             let lt_in = (f as u64) & lalt;
             cy.lc_open = f >> 64 != 0;
 
-            // The one backtrack: alt-1 needs an `lc` AFTER `uc*`, so a `uc`-run that ENDS the letter
-            // run cuts after its last `cm` (`ʰABC` -> `ʰ`,`ABC`). `中Qz` is untouched because an `l`
-            // follows. Computed lazily only when a `cm -> u` candidate exists (identically 0 on ASCII).
             let lt_cut = if case_gate == 0 {
                 0
             } else {
-                let cand = uc & lead & shl1(cm, cy.pv_cm);
+                let cand = uc & lead & shl1(cm, cy.pv.cm);
                 if cand == 0 {
                     0
                 } else {
@@ -400,9 +332,7 @@ fn run_inner<
                     let mut cut = cand & !ca & !la;
                     if cut != 0 && !x.last_blk {
                         let t_let = trail_run(letter_base, valid, len);
-                        if cut & t_let != 0
-                            && has_later_l_or_cm::<HAN, FUSED>(text, tags, x.base + len)
-                        {
+                        if cut & t_let != 0 && has_later_l_or_cm::<HAN>(text, x.base + len) {
                             cut &= !t_let;
                         }
                     }
@@ -412,8 +342,7 @@ fn run_inner<
 
             // ── kimi's `[\p{Han}]+`, ahead of everything else. Zero for the other two.
             let (groups, han_tok) = if dual == 0 {
-                // Han letters only (or none): every Han byte is in a Han token.
-                let groups = cy.dig.starts(DIGITS, n, lead, cont, cy.n_edge);
+                let groups = cy.dig.starts(DIGITS, n, lead, cont, cy.pv.n);
                 (groups, han)
             } else {
                 let han_in = if cy.han_open {
@@ -422,9 +351,7 @@ fn run_inner<
                     0
                 };
                 let n_all = n & !han_in;
-                let mut groups = cy.dig.starts(DIGITS, n_all, lead, cont, cy.n_edge);
-                // Rule 3 ran through the Han token as if it were digits: cut at each group start
-                // on a Han digit and regroup after its Han run from a fresh counter.
+                let mut groups = cy.dig.starts(DIGITS, n_all, lead, cont, cy.pv.n);
                 let hnum = n & dual;
                 let mut h = groups & hnum;
                 while h != 0 {
@@ -432,7 +359,7 @@ fn run_inner<
                     let e = scanthru(s as u128, han as u128);
                     let after = if e >> 64 == 0 { !((e as u64) - 1) } else { 0 };
                     groups = groups & ((s << 1).wrapping_sub(1))
-                        | Digits::default().starts(DIGITS, n_all & after, lead, cont, false);
+                        | DigitRun::Idle.starts(DIGITS, n_all & after, lead, cont, false);
                     h = groups & hnum & after;
                 }
                 let seeds = han & !dual | oth_raw & dual & !hoth_in | groups & hnum;
@@ -441,7 +368,7 @@ fn run_inner<
             let han_start = han_tok & lead & !shl1(han_tok, cy.han_open);
             let n_eff = n & !han_tok;
 
-            cy.anl.retract(starts, cy.pv_ws, ws, nl, valid);
+            cy.anl.retract(starts, cy.pv.ws, ws, nl, valid);
 
             let mut st = groups
                 | l_start
@@ -462,7 +389,6 @@ fn run_inner<
             cy.nl_run = nl_e >> 64 != 0;
             cy.prev_absorbed = nl_span >> (len - 1) & 1 != 0;
             cy.dig.commit(DIGITS, groups, n_eff, lead, valid, len, nx_n);
-            cy.n_edge = n_eff >> (len - 1) & 1 != 0;
             cy.han_open = han_tok >> (len - 1) & 1 != 0;
             cy.anl.commit(
                 x.base,
@@ -472,16 +398,19 @@ fn run_inner<
                 len,
                 nl_e as u64,
                 nx_ws,
-                cy.pv_ws,
+                cy.pv.ws,
             );
             cy.prev_osf = osf >> (len - 1) & 1 != 0;
-            cy.oth_edge = oth >> (len - 1) & 1 != 0;
-            cy.letter_edge = letter >> (len - 1) & 1 != 0;
             cy.mark_oth_open = mark_oth >> (len - 1) & 1 != 0;
-            cy.pv_sp = sp >> 63 != 0;
-            cy.pv_ws = ws >> 63 != 0;
-            cy.pv_nl = nl >> 63 != 0;
-            cy.pv_cm = (c | mark) >> 63 != 0;
+            cy.pv = PrevEdge {
+                sp: sp >> 63 != 0,
+                ws: ws >> 63 != 0,
+                nl: nl >> 63 != 0,
+                cm: (c | mark) >> 63 != 0,
+                oth: oth >> (len - 1) & 1 != 0,
+                letter: letter >> (len - 1) & 1 != 0,
+                n: n_eff >> (len - 1) & 1 != 0,
+            };
 
             Out {
                 st,
@@ -490,5 +419,5 @@ fn run_inner<
         },
     );
 
-    crate::emit(starts, &[], nblk, ntext, out)
+    emit_spans(starts, nblk, ntext, out)
 }

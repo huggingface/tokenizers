@@ -2,8 +2,8 @@
 //! FSM it replaced. Truncating the corpus at every char boundary walks every construct through
 //! every block phase, which is the only thing that exercises the cross-block carries.
 
-use bitcannon::Span;
 use bitcannon::classify::{CONT, char_len, classify, in_mask, mask};
+use bitcannon::{ClassSplit, Scratch, Span};
 
 /// The scalar class-run FSM, verbatim from `classes.rs` before the bitstream port.
 fn reference(text: &[u8], tags: &[u8], dropm: u16, isolatem: u16, keepa: u16) -> Vec<Span> {
@@ -40,39 +40,30 @@ fn reference(text: &[u8], tags: &[u8], dropm: u16, isolatem: u16, keepa: u16) ->
     out
 }
 
-fn check<const D: u16, const I: u16, const K: u16>(name: &str, text: &[u8]) {
+fn check(name: &str, mode: ClassSplit, dropm: u16, isolatem: u16, keepa: u16, text: &[u8]) {
     let mut tags = vec![0u8; text.len()];
     classify(text, &mut tags);
-    let want = reference(text, &tags, D, I, K);
-    let words = text.len().div_ceil(64) + 1;
-    let (mut st, mut fk) = (vec![0u64; words], vec![0u64; words]);
+    let want = reference(text, &tags, dropm, isolatem, keepa);
+    let mut scratch = Scratch::new();
     let mut got = vec![Span::default(); text.len() + 1];
-    let k = bitcannon::classes::class_runs_into::<D, I, K>(text, &tags, &mut st, &mut fk, &mut got);
+    let k = mode.split(text, &mut scratch, &mut got);
     assert_eq!(
         &got[..k],
         &want[..],
-        "{name} D={D:#06x} I={I:#06x} K={K:#06x} len={}",
-        text.len()
-    );
-    let kf =
-        bitcannon::classes::class_runs_into_fused::<D, I, K>(text, &mut st, &mut fk, &mut got);
-    assert_eq!(
-        &got[..kf],
-        &want[..],
-        "{name} (fused) D={D:#06x} I={I:#06x} K={K:#06x} len={}",
+        "{name} {mode:?} len={}",
         text.len()
     );
 }
 
 /// Every live instantiation across `tk-encode`'s pre-tokenizers.
 fn all_combos(name: &str, t: &[u8]) {
-    check::<{ mask::WS }, 0, 0>(name, t); // WhitespaceSplit
-    check::<0, { mask::PUNCT }, 0>(name, t); // Punctuation, Isolated
-    check::<{ mask::PUNCT }, 0, 0>(name, t); // Punctuation, Removed
-    check::<0, 0, { mask::NUMERIC }>(name, t); // Digits, runs
-    check::<0, { mask::NUMERIC }, 0>(name, t); // Digits, individual
-    check::<{ mask::WS }, 0, { mask::WORD }>(name, t); // Whitespace `\w+|[^\w\s]+`
-    check::<{ mask::WS }, { mask::PUNCT }, 0>(name, t); // Bert
+    check(name, ClassSplit::WhitespaceSplit, mask::WS, 0, 0, t);
+    check(name, ClassSplit::Punctuation { isolated: true }, 0, mask::PUNCT, 0, t);
+    check(name, ClassSplit::Punctuation { isolated: false }, mask::PUNCT, 0, 0, t);
+    check(name, ClassSplit::Digits { individual: false }, 0, 0, mask::NUMERIC, t);
+    check(name, ClassSplit::Digits { individual: true }, 0, mask::NUMERIC, 0, t);
+    check(name, ClassSplit::Whitespace, mask::WS, 0, mask::WORD, t);
+    check(name, ClassSplit::Bert, mask::WS, mask::PUNCT, 0, t);
 }
 
 /// Mixed enough that every branch is live, and long enough to span several blocks.

@@ -95,7 +95,6 @@ fn any_bits(text: &[u8], base: usize, b: u8) -> bool {
     if base + 64 <= text.len() {
         return crate::simd::safe::any64(text, base, b);
     }
-    let _ = b;
     true
 }
 

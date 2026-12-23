@@ -8,20 +8,6 @@
 use crate::Span;
 
 /// o200k_base / GPT-4o — and byte-for-byte the same regex Llama-4, gpt-oss and MiniMax-M2 ship.
-#[must_use]
-pub fn bitcannon_o200k(
-    text: &[u8],
-    tags: &[u8],
-    starts: &mut [u64],
-    flag: &mut [u64],
-    later: &mut [u64],
-    out: &mut [Span],
-) -> usize {
-    super::family_o200k::run::<true, true, 3, false>(text, tags, starts, flag, later, out)
-}
-
-/// Fused o200k_base / GPT-4o pre-tokenization with zero `tags` buffer.
-#[must_use]
-pub fn bitcannon_o200k_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run_fused::<true, true, 3, false>(text, starts, out)
+pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    super::family_o200k::run::<true, true, 3, false>(text, starts, out)
 }

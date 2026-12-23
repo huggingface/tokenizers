@@ -178,9 +178,7 @@ unsafe impl pipeline::PreTokenize for Split {
         {
             scratch.split_on_bits(
                 text.as_bytes(),
-                |t, tags, starts, flag, later, out| {
-                    grammar.split(t, tags, starts, flag, later, out)
-                },
+                |t, sc, out| grammar.split(t, sc, out),
                 out,
             );
             return Ok(());

@@ -10,14 +10,9 @@
 //! Usage:
 //!   cargo bench -p bitcannon --bench microbench -- [--filter <substr>] [--sizes 64,4096,...] [--dists ascii_prose,...] [--csv] [--samples 11]
 
-use bitcannon::classes::{class_runs_into, class_runs_into_fused};
-use bitcannon::classify::{classify, classify_scalar, mask};
+use bitcannon::classify::{classify, classify_scalar};
 use bitcannon::literal::Literal;
-use bitcannon::{
-    Span, bitcannon_byte_level, bitcannon_byte_level_fused, bitcannon_cl100k,
-    bitcannon_cl100k_fused, bitcannon_deepseek, bitcannon_deepseek_fused, bitcannon_o200k,
-    bitcannon_o200k_fused,
-};
+use bitcannon::{ClassSplit, Grammar, Scratch, Span};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -230,10 +225,10 @@ fn run_case<F: FnMut() -> usize>(
     f: F,
 ) {
     let full_name = format!("{bench}/{}/{size_label}", dist.name());
-    if let Some(ref flt) = cfg.filter {
-        if !full_name.contains(flt.as_str()) {
-            return;
-        }
+    if let Some(ref flt) = cfg.filter
+        && !full_name.contains(flt.as_str())
+    {
+        return;
     }
     let st = measure(actual_bytes, cfg.samples, f);
     if cfg.csv {
@@ -261,8 +256,8 @@ fn main() {
         println!("bench,dist,size,bytes,median_ns,gb_per_s,iqr_pct");
     } else {
         println!(
-            "{:<26} {:<18} {:<5} {:>13}  {:>12}  {}",
-            "benchmark", "dist", "size", "median", "throughput", "spread"
+            "{:<26} {:<18} {:<5} {:>13}  {:>12}  spread",
+            "benchmark", "dist", "size", "median", "throughput"
         );
         println!("{}", "-".repeat(86));
     }
@@ -274,11 +269,8 @@ fn main() {
         for &(target_size, size_label) in &cfg.sizes {
             let text = make_input(dist, target_size);
             let n = text.len();
-            let nblk = n.div_ceil(64).max(1);
             let mut tags = vec![0u8; n];
-            let mut starts = vec![0u64; nblk];
-            let mut flag = vec![0u64; nblk];
-            let mut later = vec![0u64; 2 * nblk];
+            let mut scratch = Scratch::new();
             let mut out = vec![Span::default(); n];
 
             // 1. Isolated classify kernels
@@ -295,9 +287,6 @@ fn main() {
                 tags[n - 1] as usize
             });
 
-            // Pre-classify once for splitter-only microbenchmarks
-            classify(&text, &mut tags);
-
             // 2. Literal matchers (exercises simd::safe::any64 / eq64)
             run_case(&cfg, "literal_space", dist, size_label, n, || {
                 let t = black_box(text.as_slice());
@@ -308,114 +297,34 @@ fn main() {
                 lit_word.matches(t).count()
             });
 
-            // 4. class_runs_into (exercises build_block::<AUX_NONE, false> + minimal algebra)
-            run_case(&cfg, "class_runs_ws", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                let g = black_box(tags.as_slice());
-                let k = class_runs_into::<{ mask::WS }, 0, { mask::WORD }>(
-                    t,
-                    g,
-                    &mut starts,
-                    &mut flag,
-                    &mut out,
-                );
-                black_box(&out[..k]);
-                k
-            });
-
-            // 5. Splitter-only (pre-classified tags)
-            run_case(&cfg, "split_gpt2", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                let g = black_box(tags.as_slice());
-                let k = bitcannon_byte_level(t, g, &mut starts, &mut flag, &mut out);
-                black_box(&out[..k]);
-                k
-            });
-            run_case(&cfg, "split_cl100k", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                let g = black_box(tags.as_slice());
-                let k = bitcannon_cl100k(t, g, &mut starts, &mut flag, &mut out);
-                black_box(&out[..k]);
-                k
-            });
-            run_case(&cfg, "split_o200k", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                let g = black_box(tags.as_slice());
-                let k = bitcannon_o200k(t, g, &mut starts, &mut flag, &mut later, &mut out);
-                black_box(&out[..k]);
-                k
-            });
-            run_case(&cfg, "split_deepseek", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                let g = black_box(tags.as_slice());
-                let k = bitcannon_deepseek(t, g, &mut starts, &mut out);
-                black_box(&out[..k]);
-                k
-            });
-
-            // 6. End-to-end (classify + splitter)
-            run_case(&cfg, "e2e_gpt2", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                classify(t, &mut tags);
-                let k = bitcannon_byte_level(t, &tags, &mut starts, &mut flag, &mut out);
-                black_box(&out[..k]);
-                k
-            });
-            run_case(&cfg, "e2e_cl100k", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                classify(t, &mut tags);
-                let k = bitcannon_cl100k(t, &tags, &mut starts, &mut flag, &mut out);
-                black_box(&out[..k]);
-                k
-            });
-            run_case(&cfg, "e2e_o200k", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                classify(t, &mut tags);
-                let k = bitcannon_o200k(t, &tags, &mut starts, &mut flag, &mut later, &mut out);
-                black_box(&out[..k]);
-                k
-            });
-            run_case(&cfg, "e2e_deepseek", dist, size_label, n, || {
-                let t = black_box(text.as_slice());
-                classify(t, &mut tags);
-                let k = bitcannon_deepseek(t, &tags, &mut starts, &mut out);
-                black_box(&out[..k]);
-                k
-            });
-
-            // 7. Fused end-to-end (Ablation D: zero `tags` buffer, pure-ASCII 64B fast path)
+            // 3. Fused end-to-end splitters (unified Grammar / ClassSplit API, zero `tags` buffer)
             run_case(&cfg, "fused_class_runs_ws", dist, size_label, n, || {
                 let t = black_box(text.as_slice());
-                let k = class_runs_into_fused::<{ mask::WS }, 0, { mask::WORD }>(
-                    t,
-                    &mut starts,
-                    &mut flag,
-                    &mut out,
-                );
+                let k = ClassSplit::Whitespace.split(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });
             run_case(&cfg, "fused_gpt2", dist, size_label, n, || {
                 let t = black_box(text.as_slice());
-                let k = bitcannon_byte_level_fused(t, &mut starts, &mut out);
+                let k = Grammar::ByteLevel.split(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });
             run_case(&cfg, "fused_cl100k", dist, size_label, n, || {
                 let t = black_box(text.as_slice());
-                let k = bitcannon_cl100k_fused(t, &mut starts, &mut out);
+                let k = Grammar::Cl100k.split(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });
             run_case(&cfg, "fused_o200k", dist, size_label, n, || {
                 let t = black_box(text.as_slice());
-                let k = bitcannon_o200k_fused(t, &mut starts, &mut out);
+                let k = Grammar::O200k.split(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });
             run_case(&cfg, "fused_deepseek", dist, size_label, n, || {
                 let t = black_box(text.as_slice());
-                let k = bitcannon_deepseek_fused(t, &mut starts, &mut out);
+                let k = Grammar::DeepSeek.split(t, &mut scratch, &mut out);
                 black_box(&out[..k]);
                 k
             });

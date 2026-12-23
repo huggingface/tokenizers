@@ -1,11 +1,9 @@
-#![forbid(unsafe_code)]
-
-//! Pure safe Rust Unicode atom classifier, structured for LLVM auto-vectorization.
+//! Pure safe Rust Unicode atom scanner, structured for LLVM auto-vectorization.
 //!
-//! Byte-exact with `classify_scalar` and the hand-written SIMD kernels (`neon`, `avx`, `wasm`).
-//! Uses non-short-circuiting bitwise `&`/`|` predicates and branchless select idioms so LLVM
-//! auto-vectorizes the ASCII fast path, `< 0x80` gate, and CJK range compares across aarch64 NEON,
-//! x86_64 SSE2/AVX2/AVX-512, wasm32 simd128, and riscv64 RVV.
+//! Byte-exact with `classify_scalar`. Uses non-short-circuiting bitwise `&`/`|` predicates and
+//! branchless select idioms so LLVM auto-vectorizes the ASCII fast path, `< 0x80` gate, and
+//! CJK/emoji range compares across aarch64 NEON, x86_64 SSE2/AVX2/AVX-512, wasm32 SIMD128, and
+//! riscv64 RVV.
 
 use super::atom_tables::ATOM_TABLES;
 use super::{Atom, CONT, char_len};
@@ -13,8 +11,9 @@ use super::{Atom, CONT, char_len};
 const CJK_TAG: u8 = Atom::Letter as u8;
 const HAN_TAG: u8 = Atom::HanLetter as u8;
 
-/// Branchless lane-select: `if cond { then_val } else { else_val }` via arithmetic mask so LLVM
-/// reliably emits vector `bsl`/`pblendvb`/`vmovdqu8 {k}` even on aarch64.
+/// Branchless lane-select: `if cond { then_val } else { else_val }`.
+// Why: arithmetic mask (`0u8.wrapping_sub(u8::from(cond))`) prevents branchy scalar fallback and
+// guarantees LLVM emits vector `bsl` (aarch64) / `pblendvb` / `vmovdqu8 {k}` (x86_64).
 #[inline(always)]
 fn select_u8(cond: bool, then_val: u8, else_val: u8) -> u8 {
     let mask = 0u8.wrapping_sub(u8::from(cond));
@@ -24,8 +23,8 @@ fn select_u8(cond: bool, then_val: u8, else_val: u8) -> u8 {
 /// Branchless ASCII classifier for a single byte `b < 0x80`.
 ///
 /// Exact match with `ATOM_TABLES.ascii_lo` / `ascii_hi` (verified by unit tests over `0..128`).
-/// Uses only bitwise `&`/`|` on `bool`s and `select_u8` so LLVM lowers the whole 16B/32B loop to
-/// straight-line vector compares + blends with zero branches.
+// Why: uses only bitwise `&`/`|` on `bool`s (never `&&`/`||`) and `select_u8` so LLVM lowers the
+// entire 16B/32B/64B ASCII loop to straight-line vector compares + blends with zero branches.
 #[inline(always)]
 pub(crate) fn classify_ascii_byte(b: u8) -> u8 {
     let mut t = Atom::Punct as u8; // 9 (default)
@@ -52,8 +51,8 @@ pub(crate) fn classify_ascii64(blk: &[u8; 64], out: &mut [u8; 64]) {
 }
 
 /// Check if all bytes in a fixed-size chunk are ASCII (`< 0x80`).
-/// Uses `non_ascii |= b >= 0x80` which LLVM lowers to `umaxv.16b` (6 insns on aarch64) and
-/// `pmovmskb`/`vpmovmskb` (5 insns on x86_64).
+// Why: non-short-circuiting `non_ascii |= b >= 0x80` lowers to `umaxv.16b` (aarch64) and
+// `pmovmskb`/`vpmovmskb` (x86_64) instead of a branching scalar loop.
 #[inline(always)]
 fn is_all_ascii<const N: usize>(chunk: &[u8; N]) -> bool {
     let mut non_ascii = false;
@@ -64,10 +63,10 @@ fn is_all_ascii<const N: usize>(chunk: &[u8; N]) -> bool {
 }
 
 /// Pure safe Rust whole-buffer classifier. Byte-exact with `classify_scalar`.
-pub fn classify_safe(text: &[u8], tags: &mut [u8]) {
+pub(crate) fn classify(text: &[u8], tags: &mut [u8]) {
     assert!(
         tags.len() >= text.len(),
-        "bitcannon::classify_safe: `tags` shorter than `text`"
+        "bitcannon::classify: `tags` shorter than `text`"
     );
 
     let n = text.len();
@@ -151,7 +150,7 @@ pub fn classify_safe(text: &[u8], tags: &mut [u8]) {
 }
 
 /// Classify `text[base..base+len]` (`len <= 64`) into a stack `[u8; 64]` buffer for fused
-/// block-at-a-time pre-tokenization. Byte-exact with `classify_safe(text, tags)[base..base+len]`.
+/// block-at-a-time pre-tokenization. Byte-exact with `classify(text, tags)[base..base+len]`.
 #[inline]
 pub(crate) fn classify_block_into(text: &[u8], base: usize, len: usize, out: &mut [u8; 64]) {
     let n = text.len();
@@ -240,7 +239,9 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
             let hole_30fb = (c1 == 0x83) & (c2 == 0xBB);
             let kana = is_e3 & (c1.wrapping_sub(0x81) <= 2) & !(hole_3040 | hole_309x | hole_30fb);
 
-            // E3 80 xx CJK punctuation (、。「」『』…) & U+3000 ideographic space
+            // Why: `E3 80 xx` CJK punctuation (、。「」『』…) and U+3000 ideographic space occur
+            // constantly in Chinese/Japanese prose; resolving them in SIMD avoids hitting the
+            // scalar `ATOM_TABLES` fallback on almost every 64B CJK chunk.
             let is_e380 = is_e3 & (c1 == 0x80);
             let cjk_punct = is_e380
                 & ((c2.wrapping_sub(0x81) <= 2)
@@ -258,7 +259,9 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
         }
     }
 
-    // ── 4-byte emoji & CJK Ext-B fast path (lead 0xF0): decidable from already-loaded (b0,b1,b2) ──
+    // ── 4-byte emoji & CJK Ext-B fast path (lead 0xF0) ──
+    // Why: both ranges are fully decidable from the already-loaded `(b0, b1, b2)` vectors without
+    // a fourth unaligned load.
     let mut any_f0 = false;
     for &b in b0 {
         any_f0 |= b == 0xF0;
@@ -288,8 +291,9 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
 
     *dst = out;
 
-    // Sparse exact fallback: for N == 64 pack unresolved lanes into a `u64` bitmask and iterate
-    // ONLY the set bits (avoids scanning all 64 lanes when only a few 2B/astral leads exist).
+    // Why: for `N == 64`, pack unresolved lanes into a `u64` bitmask via `eq64_arr` and iterate
+    // only set bits (`trailing_zeros` / `m &= m - 1`). Avoids a 64-lane scalar branch loop when
+    // only a few 2-byte or astral leads need exact `ATOM_TABLES` lookup.
     if N == 64 {
         let res64: &[u8; 64] = (&resolved[..]).try_into().unwrap();
         let mut m = crate::simd::safe::eq64_arr(res64, 0);

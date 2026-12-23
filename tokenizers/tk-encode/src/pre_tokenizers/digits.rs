@@ -1,7 +1,6 @@
 use crate::pipeline::{self, PreTokenizerScratch};
 use crate::tokenizer::Result;
-use bitcannon::classes::class_runs_into;
-use bitcannon::classify::mask;
+use bitcannon::ClassSplit;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Pre tokenizes the numbers into single tokens. If individual_digits is set
@@ -37,13 +36,7 @@ unsafe impl pipeline::PreTokenize for Digits {
         let individual = self.individual_digits;
         scratch.split_on_bits(
             text.as_bytes(),
-            |b, t, st, fk, _, s| {
-                if individual {
-                    class_runs_into::<0, { mask::NUMERIC }, 0>(b, t, st, fk, s) // isolate each digit
-                } else {
-                    class_runs_into::<0, 0, { mask::NUMERIC }>(b, t, st, fk, s) // keep digit runs
-                }
-            },
+            |b, sc, s| ClassSplit::Digits { individual }.split(b, sc, s),
             out,
         );
         Ok(())

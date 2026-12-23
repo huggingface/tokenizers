@@ -1,17 +1,16 @@
 //! DeepSeek-V3/V4 pre-tokenization: the `Sequence` of `\p{N}{1,3}` → `[一-龥぀-ゟ゠-ヿ]+` →
-//! the big regex, all `Isolated`, as one bitstream program. Byte-exact with
-//! `bitcannon::bitcannon_deepseek`.
+//! the big regex, all `Isolated`, as one bitstream program.
 
-use crate::classify::safe::classify_ascii_byte;
+use crate::classify::classify_ascii_byte;
 use crate::simd::safe::{
     ascii_gap64_arr, ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr,
 };
 use crate::{
-    AUX_CJK, Anl, Block, CONT, Digits, Out, Span, blocks, build_block_tags, emit, later_in_run,
-    scanthru, shl1, shr1, to_lead,
+    AUX_CJK, Block, CONT, DigitRun, Out, Span, TrailingNewline, blocks, build_block_tags,
+    emit_spans, later_in_run, scanthru, shl1, shr1, to_lead,
 };
 
-/// Compact per-block class streams for DeepSeek (8 `u64`s; `ps = valid & !(lm_raw|n_raw|ws|gap|cjk)`).
+/// Compact per-block class streams for DeepSeek (`ps = valid & !(lm_raw|n_raw|ws|gap|cjk)`).
 #[derive(Clone, Copy, Default)]
 struct DsBlk {
     cont: u64,
@@ -31,45 +30,56 @@ impl Block for DsBlk {
     }
 }
 
-/// Packed previous-block bit-63 carries (10 bits in a single `u16` register instead of 15 `u64`s).
-const PV_LM: u16 = 1 << 0;
-const PV_PREFIX: u16 = 1 << 1;
-const PV_WS: u16 = 1 << 2;
-const PV_GAP: u16 = 1 << 3;
-const PV_PS: u16 = 1 << 4;
-const PV_SP: u16 = 1 << 5;
-const PV_CJK_L: u16 = 1 << 6;
-const PV_CJK_P: u16 = 1 << 7;
-const PV_NL: u16 = 1 << 8;
-const PV_NUM: u16 = 1 << 9;
+/// Packed previous-block bit-63 carries (10 flags in one `u16` register so they never spill).
+#[derive(Clone, Copy, Default)]
+struct PrevEdge(u16);
+
+impl PrevEdge {
+    const LM: u16 = 1 << 0;
+    const PREFIX: u16 = 1 << 1;
+    const WS: u16 = 1 << 2;
+    const GAP: u16 = 1 << 3;
+    const PS: u16 = 1 << 4;
+    const SP: u16 = 1 << 5;
+    const CJK_L: u16 = 1 << 6;
+    const CJK_P: u16 = 1 << 7;
+    const NL: u16 = 1 << 8;
+    const NUM: u16 = 1 << 9;
+
+    #[inline(always)]
+    fn has(self, flag: u16) -> bool {
+        self.0 & flag != 0
+    }
+}
 
 /// Cross-block state that is not a raw plane.
 #[derive(Default)]
 struct Carry {
     aa_run: bool, // an alt-1 `[A-Za-z]+` run is still open
     nl_run: bool, // a `[\p{P}\p{S}]+[\r\n]*` newline tail is still open
-    pv: u16,      // previous block's bit-63 class flags
-    dig: Digits,
-    anl: Anl,
+    pv: PrevEdge,
+    dig: DigitRun,
+    anl: TrailingNewline,
 }
 
-/// Extract one block's streams directly from `text` on pure-ASCII fused blocks, or from bit-field tags.
+/// Extract one block's streams directly from `text` on pure-ASCII 64B blocks, or from bit-field tags.
 #[inline]
-fn build_ds<const FUSED: bool>(
+fn build_block(
     text: &[u8],
-    tags: &[u8],
     base: usize,
     len: usize,
     cur_tag: u8,
     cjk_in: bool,
 ) -> (DsBlk, u8, bool) {
-    if FUSED && len == 64 {
+    if len == 64 {
         let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
         if is_all_ascii64(chunk) {
             let lm_raw = ascii_letter64_arr(chunk);
             let n_raw = range64_arr(chunk, b'0', 9);
             let sp = eq64_arr(chunk, b' ');
             let ws = sp | range64_arr(chunk, 0x09, 4);
+            // Why unconditional `nl64_arr` / `ascii_gap64_arr`: avoids 50/50 branch mispredicts
+            // on English prose (-38% regression when gated on `ws_ctrl != 0`).
             let nl = nl64_arr(chunk);
             let gap = ascii_gap64_arr(chunk);
             return (
@@ -89,8 +99,7 @@ fn build_ds<const FUSED: bool>(
         }
     }
     let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_tag) =
-        build_block_tags::<{ AUX_CJK }, FUSED>(text, tags, base, len, 0x0F, cur_tag, cjk_in);
+    let (b, last_tag) = build_block_tags::<{ AUX_CJK }>(text, base, len, 0x0F, cur_tag, cjk_in);
     let (p0, p1, p2, p3, cjk) = (b.p0, b.p1, b.p2, b.p3, b.aux);
     let lm_raw = !p3 & !p2 & valid;
     let w = !p3 & p2;
@@ -116,45 +125,22 @@ fn build_ds<const FUSED: bool>(
     )
 }
 
-/// Pre-tokenize `text` (well-formed UTF-8) with the DeepSeek grammar: writes token spans into `out`
-/// and returns the count. Pass `tags = &[]` (or call [`bitcannon_deepseek_fused`]) to skip `classify`.
-#[must_use]
-pub fn bitcannon_deepseek(text: &[u8], tags: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    if tags.is_empty() {
-        deepseek_inner::<true>(text, tags, starts, out)
-    } else {
-        deepseek_inner::<false>(text, tags, starts, out)
-    }
-}
-
-/// Fused DeepSeek-V3/V4 pre-tokenization with zero `tags` buffer.
-#[must_use]
-pub fn bitcannon_deepseek_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    deepseek_inner::<true>(text, &[], starts, out)
-}
-
-fn deepseek_inner<const FUSED: bool>(
-    text: &[u8],
-    tags: &[u8],
-    starts: &mut [u64],
-    out: &mut [Span],
-) -> usize {
+/// DeepSeek-V3/V4 pre-tokenization. `starts` is a scratch bitmap (len ≥ `div_ceil(64)`).
+pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
     let ntext = text.len();
     if ntext == 0 {
         return 0;
     }
-    assert!(
-        (FUSED || tags.len() >= ntext) && starts.len() >= ntext.div_ceil(64) && out.len() >= ntext
-    );
     let nblk = ntext.div_ceil(64);
+    assert!(starts.len() >= nblk && out.len() >= ntext);
     let mut cy = Carry::default();
 
     blocks(
         ntext,
-        &mut *starts,
+        starts,
         (CONT, false),
         |base, len, (code, cjk_in)| {
-            let (c, last, last_cjk) = build_ds::<FUSED>(text, tags, base, len, code, cjk_in);
+            let (c, last, last_cjk) = build_block(text, base, len, code, cjk_in);
             (c, (last, last_cjk))
         },
         |x, starts| {
@@ -184,7 +170,7 @@ fn deepseek_inner<const FUSED: bool>(
             let nx_lm = ((x.nx.lm_raw & !x.nx.cjk) & 1) != 0;
 
             let pv = cy.pv;
-            let pv_ws = pv & PV_WS != 0;
+            let pv_ws = pv.has(PrevEdge::WS);
 
             // a char that is both its own first and last byte is single-byte, i.e. ASCII; an ASCII
             // char in `\p{L}∪\p{M}` is exactly `[A-Za-z]` (ASCII has no marks).
@@ -192,19 +178,22 @@ fn deepseek_inner<const FUSED: bool>(
             let aa = lm_raw & ascii;
 
             // ── run starts. All purely backward-looking, so the carry alone makes them exact. ──
-            let bk_ps = shl1(ps, pv & PV_PS != 0);
-            let lm_start = lm & lead & !shl1(lm, pv & PV_LM != 0) & !shl1(prefix, pv & PV_PREFIX != 0);
+            let bk_ps = shl1(ps, pv.has(PrevEdge::PS));
+            let lm_start = lm
+                & lead
+                & !shl1(lm, pv.has(PrevEdge::LM))
+                & !shl1(prefix, pv.has(PrevEdge::PREFIX));
             let ws_start = ws & lead & !shl1(ws, pv_ws);
-            let gap_start = gap & lead & !shl1(gap, pv & PV_GAP != 0);
-            let ps_start = ps & lead & !bk_ps & !shl1(sp, pv & PV_SP != 0);
-            let cjk_start = (cjk_l & lead & !shl1(cjk_l, pv & PV_CJK_L != 0))
-                | (cjk_p & lead & !shl1(cjk_p, pv & PV_CJK_P != 0));
+            let gap_start = gap & lead & !shl1(gap, pv.has(PrevEdge::GAP));
+            let ps_start = ps & lead & !bk_ps & !shl1(sp, pv.has(PrevEdge::SP));
+            let cjk_start = (cjk_l & lead & !shl1(cjk_l, pv.has(PrevEdge::CJK_L)))
+                | (cjk_p & lead & !shl1(cjk_p, pv.has(PrevEdge::CJK_P)));
 
             // ── Split-1 `\p{N}{1,3}`
-            let groups = cy.dig.starts(3, num, lead, cont, pv & PV_NUM != 0);
+            let groups = cy.dig.starts(3, num, lead, cont, pv.has(PrevEdge::NUM));
 
             // ── whitespace: `\s*[\r\n]+ | \s+(?!\S) | \s+`.
-            let anl = shl1(nl, pv & PV_NL != 0) & ws & lead;
+            let anl = shl1(nl, pv.has(PrevEdge::NL)) & ws & lead;
             let after_nl = if anl != 0 {
                 anl & !later_in_run(nl, ws)
             } else {
@@ -258,16 +247,18 @@ fn deepseek_inner<const FUSED: bool>(
                 nx_ws,
                 pv_ws,
             );
-            cy.pv = (u16::from(lm >> 63 != 0) * PV_LM)
-                | (u16::from(prefix >> 63 != 0) * PV_PREFIX)
-                | (u16::from(ws >> 63 != 0) * PV_WS)
-                | (u16::from(gap >> 63 != 0) * PV_GAP)
-                | (u16::from(ps >> 63 != 0) * PV_PS)
-                | (u16::from(sp >> 63 != 0) * PV_SP)
-                | (u16::from(cjk_l >> 63 != 0) * PV_CJK_L)
-                | (u16::from(cjk_p >> 63 != 0) * PV_CJK_P)
-                | (u16::from(nl >> 63 != 0) * PV_NL)
-                | (u16::from(num >> 63 != 0) * PV_NUM);
+            cy.pv = PrevEdge(
+                (u16::from(lm >> 63 != 0) * PrevEdge::LM)
+                    | (u16::from(prefix >> 63 != 0) * PrevEdge::PREFIX)
+                    | (u16::from(ws >> 63 != 0) * PrevEdge::WS)
+                    | (u16::from(gap >> 63 != 0) * PrevEdge::GAP)
+                    | (u16::from(ps >> 63 != 0) * PrevEdge::PS)
+                    | (u16::from(sp >> 63 != 0) * PrevEdge::SP)
+                    | (u16::from(cjk_l >> 63 != 0) * PrevEdge::CJK_L)
+                    | (u16::from(cjk_p >> 63 != 0) * PrevEdge::CJK_P)
+                    | (u16::from(nl >> 63 != 0) * PrevEdge::NL)
+                    | (u16::from(num >> 63 != 0) * PrevEdge::NUM),
+            );
 
             Out {
                 st,
@@ -276,5 +267,5 @@ fn deepseek_inner<const FUSED: bool>(
         },
     );
 
-    emit(starts, &[], nblk, ntext, out)
+    emit_spans(starts, nblk, ntext, out)
 }

@@ -30,29 +30,18 @@ pub(crate) enum Grammar {
 }
 
 impl Grammar {
-    /// Write the token spans into `out`, returning the count. `starts`/`flag` are `u64` scratch
-    /// bitmaps of length >= `text.len().div_ceil(64)`; `later` is 2x that, and only the o200k family
-    /// reads it (it holds the two `later_in_run` streams).
-    pub fn split(
-        self,
-        text: &[u8],
-        tags: &[u8],
-        starts: &mut [u64],
-        flag: &mut [u64],
-        later: &mut [u64],
-        out: &mut [Span],
-    ) -> usize {
-        match self {
-            Grammar::Gpt2 => bitcannon::bitcannon_byte_level(text, tags, starts, flag, out),
-            Grammar::Cl100k { digit_cap: 1 } => {
-                bitcannon::bitcannon_qwen(text, tags, starts, flag, out)
-            }
-            Grammar::Cl100k { .. } => bitcannon::bitcannon_cl100k(text, tags, starts, flag, out),
-            Grammar::Qwen35 => bitcannon::bitcannon_qwen35(text, tags, starts, out),
-            Grammar::O200k => bitcannon::bitcannon_o200k(text, tags, starts, flag, later, out),
-            Grammar::Tekken => bitcannon::bitcannon_tekken(text, tags, starts, flag, later, out),
-            Grammar::Kimi => bitcannon::bitcannon_kimi(text, tags, starts, flag, later, out),
-        }
+    /// Write the token spans into `out`, returning the count.
+    pub fn split(self, text: &[u8], scratch: &mut bitcannon::Scratch, out: &mut [Span]) -> usize {
+        let g = match self {
+            Grammar::Gpt2 => bitcannon::Grammar::ByteLevel,
+            Grammar::Cl100k { digit_cap: 1 } => bitcannon::Grammar::Qwen,
+            Grammar::Cl100k { .. } => bitcannon::Grammar::Cl100k,
+            Grammar::Qwen35 => bitcannon::Grammar::Qwen35,
+            Grammar::O200k => bitcannon::Grammar::O200k,
+            Grammar::Tekken => bitcannon::Grammar::Tekken,
+            Grammar::Kimi => bitcannon::Grammar::Kimi,
+        };
+        g.split(text, scratch, out)
     }
 }
 

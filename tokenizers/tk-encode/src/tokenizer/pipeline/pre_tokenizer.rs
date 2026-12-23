@@ -87,10 +87,8 @@ impl<'a> PreTokens<'a> {
 pub struct PreTokenizerScratch {
     /// An intermediate buffer in which the FSM writes the Span before they get appended to the output
     spans: Vec<Span>,
-    /// The `u64` bitmaps a bitstream grammar works in: the token starts and the flags its operators
-    /// key on. One bit per input byte.
-    starts: Vec<u64>,
-    flags: Vec<u64>,
+    /// Reusable `bitcannon` scratch bitmaps (`starts` + lazy `fake`).
+    bitcannon: bitcannon::Scratch,
     /// The two buffers a [`Sequence`] reads and writes as each of its children subdivides
     /// the spans the child before it produced. Handed out by [`Self::take_pair`] rather than
     /// borrowed, so the sequence can pass the rest of the scratch to its children while it holds
@@ -116,23 +114,16 @@ impl PreTokenizerScratch {
         out.extend_from_slice(&spans[..k]);
     }
 
-    /// Run a fused [`bitcannon`] bitstream splitter over `bytes` (zero `tags` buffer) and append
-    /// the spans to `out`.
+    /// Run a fused [`bitcannon`] bitstream splitter over `bytes` and append the spans to `out`.
     pub(crate) fn split_on_bits(
         &mut self,
         bytes: &[u8],
-        split: impl FnOnce(&[u8], &[u8], &mut [u64], &mut [u64], &mut [u64], &mut [Span]) -> usize,
+        split: impl FnOnce(&[u8], &mut bitcannon::Scratch, &mut [Span]) -> usize,
         out: &mut Vec<Span>,
     ) {
         let n = bytes.len();
         if n == 0 {
             return;
-        }
-        let Self { starts, flags, .. } = self;
-        let words = n.div_ceil(64) + 1;
-        if starts.len() < words {
-            starts.resize(words, 0);
-            flags.resize(words, 0);
         }
         let base = out.len();
         out.reserve(n + 1);
@@ -141,10 +132,7 @@ impl PreTokenizerScratch {
         let k = unsafe {
             split(
                 bytes,
-                &[],
-                &mut starts[..words],
-                &mut flags[..words],
-                &mut [],
+                &mut self.bitcannon,
                 std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), n + 1),
             )
         };

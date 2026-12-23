@@ -9,20 +9,6 @@
 use crate::Span;
 
 /// kimi-k2 pre-tokenization.
-#[must_use]
-pub fn bitcannon_kimi(
-    text: &[u8],
-    tags: &[u8],
-    starts: &mut [u64],
-    flag: &mut [u64],
-    later: &mut [u64],
-    out: &mut [Span],
-) -> usize {
-    super::family_o200k::run::<false, true, 3, true>(text, tags, starts, flag, later, out)
-}
-
-/// Fused kimi-k2 pre-tokenization with zero `tags` buffer.
-#[must_use]
-pub fn bitcannon_kimi_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run_fused::<false, true, 3, true>(text, starts, out)
+pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    super::family_o200k::run::<false, true, 3, true>(text, starts, out)
 }

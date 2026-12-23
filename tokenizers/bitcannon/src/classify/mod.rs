@@ -2,10 +2,10 @@
 //! lossless bit-field "atom" tag consumed by every grammar in `models/` and `classes`.
 //! `atom_tables.rs` is generated (`cargo run -p bitmap_gen`) and `tables.rs` is its layout.
 mod atom_tables;
-pub(crate) mod safe;
+mod scan;
 mod tables;
 
-pub use safe::classify_safe;
+pub(crate) use scan::{classify_ascii64, classify_ascii_byte, classify_block_into};
 
 use atom_tables::ATOM_TABLES;
 
@@ -67,8 +67,7 @@ pub enum Atom {
     Zwj = 0x2B,          // U+200C/U+200D (\p{Cf} AND \w)
     // Slash (lo = 12)
     Slash = 0x0C,        // 0x2F only — Punct refinement for o200k/tekken `[\r\n/]*` tail
-    // Internal / Continuation
-    MultiByte = 0x0E,    // transient sentinel during classify, never emitted
+    // Continuation
     Cont = 0x0F,         // UTF-8 continuation byte — transparent to every FSM
 }
 
@@ -155,7 +154,7 @@ pub const CONT: u8 = Atom::Cont as u8;
 /// Pure safe Rust auto-vectorizable kernel, byte-exact with `classify_scalar`.
 #[inline]
 pub fn classify(text: &[u8], tags: &mut [u8]) {
-    safe::classify_safe(text, tags);
+    scan::classify(text, tags);
 }
 
 /// The shared scalar walk loop. One forward pass; per char-start calls `ATOM_TABLES.classify_char`,

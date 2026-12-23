@@ -1,8 +1,7 @@
 use crate::pipeline::{self, PreTokenizerScratch};
 use crate::tokenizer::Result;
 
-use bitcannon::classes::class_runs_into;
-use bitcannon::classify::mask;
+use bitcannon::ClassSplit;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BertPreTokenizer;
@@ -22,9 +21,7 @@ unsafe impl pipeline::PreTokenize for BertPreTokenizer {
         // the legacy `char::is_whitespace` / `is_punc` split above (see the tests).
         scratch.split_on_bits(
             text.as_bytes(),
-            |b, t, st, fk, _, s| {
-                class_runs_into::<{ mask::WS }, { mask::PUNCT }, 0>(b, t, st, fk, s)
-            },
+            |b, sc, s| ClassSplit::Bert.split(b, sc, s),
             out,
         );
         Ok(())

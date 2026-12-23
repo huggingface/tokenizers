@@ -1,8 +1,7 @@
 use crate::pipeline::{self, PreTokenizerScratch};
 use crate::tokenizer::{Result, SplitDelimiterBehavior};
 use SplitDelimiterBehavior::{Isolated, Removed};
-use bitcannon::classes::class_runs_into;
-use bitcannon::classify::mask;
+use bitcannon::ClassSplit;
 use unicode_categories::UnicodeCategories;
 
 pub(crate) fn is_punc(x: char) -> bool {
@@ -41,15 +40,10 @@ unsafe impl pipeline::PreTokenize for Punctuation {
         // atom `PUNCT` == `is_punc` (ASCII-punct ∪ \p{P}), so Isolated/Removed map to the class-runs FSM
         // byte-exactly. The merge/contiguous behaviors aren't a class-runs shape → keep the scalar split.
         if matches!(self.behavior, Isolated | Removed) {
+            let isolated = self.behavior == Isolated;
             scratch.split_on_bits(
                 text.as_bytes(),
-                |b, t, st, fk, _, s| {
-                    if self.behavior == Removed {
-                        class_runs_into::<{ mask::PUNCT }, 0, 0>(b, t, st, fk, s) // drop punct
-                    } else {
-                        class_runs_into::<0, { mask::PUNCT }, 0>(b, t, st, fk, s) // isolate each punct
-                    }
-                },
+                |b, sc, s| ClassSplit::Punctuation { isolated }.split(b, sc, s),
                 out,
             );
         } else {

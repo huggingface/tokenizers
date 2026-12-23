@@ -4,7 +4,7 @@ use crate::tokenizer::Result;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Whitespace;
 
-use bitcannon::classify::mask;
+use bitcannon::ClassSplit;
 
 impl Default for Whitespace {
     fn default() -> Self {
@@ -28,9 +28,7 @@ unsafe impl pipeline::PreTokenize for WhitespaceSplit {
         // atom `WS` == `char::is_whitespace`, so byte-exact with the scalar path.
         scratch.split_on_bits(
             text.as_bytes(),
-            |b, t, st, fk, _, o| {
-                bitcannon::classes::class_runs_into::<{ mask::WS }, 0, 0>(b, t, st, fk, o)
-            },
+            |b, sc, o| ClassSplit::WhitespaceSplit.split(b, sc, o),
             out,
         );
         Ok(())
@@ -65,11 +63,7 @@ unsafe impl pipeline::PreTokenize for Whitespace {
         // bitcannon classify + class-runs FSM (`WORD` = `\w`; keep-A = word, keep-B = symbol).
         scratch.split_on_bits(
             text.as_bytes(),
-            |b, t, st, fk, _, o| {
-                bitcannon::classes::class_runs_into::<{ mask::WS }, 0, { mask::WORD }>(
-                    b, t, st, fk, o,
-                )
-            },
+            |b, sc, o| ClassSplit::Whitespace.split(b, sc, o),
             out,
         );
         Ok(())

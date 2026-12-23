@@ -32,11 +32,7 @@ unsafe impl pipeline::PreTokenize for CharDelimiterSplit {
         scratch.split_on_bytes(
             text.as_bytes(),
             |bytes, spans| {
-                bitcannon::classes::CharDelimiterSplit(self.delimiter).pre_tokenize(
-                    bytes,
-                    &mut [],
-                    spans,
-                )
+                bitcannon::classes::CharDelimiterSplit(self.delimiter).pre_tokenize(bytes, spans)
             },
             out,
         );

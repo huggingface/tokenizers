@@ -10,37 +10,30 @@
 //!      64-bit register op, branchlessly — the FSM's per-token unpredictable branch disappears.
 //!   2. **Interleaved execution.** Do NOT run one loop per bitstream instruction over the whole
 //!      input (that is the "sequential" baseline the paper beats: every intermediate stream is
-//!      materialised and re-read). Instead fuse *all* instructions into ONE block-wise loop, so an
-//!      intermediate stream lives in a register for the ~100 ops it is needed and dies there. The
-//!      only thing that reaches memory is the final `starts` bitmap (n/8 bytes).
+//!      materialised and re-read). Instead fuse *all* instructions into ONE 64-byte block-wise
+//!      loop, so intermediate streams live in registers for the ~100 ops they are needed and die
+//!      there. The only thing that reaches memory is the final `starts` bitmap (`n/8` bytes).
 //!
 //! The paper's third contribution (dependency-aware thread-data mapping) is a GPU concern — it
 //! resolves cross-block dependencies by recomputing them on other SMs. On one core the blocks are
 //! visited in order, so those dependencies are carried in a handful of scalar registers and, for
-//! the one genuinely backward-in-time rule, patched into the already-written bitmap.
+//! the one genuinely backward-in-time rule (`TrailingNewline`), retracted in the already-written
+//! bitmap.
 //!
-//! We do not re-derive character classes: [`classify`] already emits one `Atom` tag per byte. The
-//! builder folds those 16 atoms into a grammar-specific **dense 3-bit code** and extracts 3
-//! bit-planes of it; every class stream is then a 2–3 op boolean function of the planes.
+//! Pure-ASCII 64-byte blocks extract character-class bitmasks directly from raw UTF-8 bytes;
+//! non-ASCII and tail blocks classify into a stack `[u8; 64]` using orthogonal 8-bit bit-field
+//! tags (`0 | HAN | WORD | NUMERIC | lo4`, zero dynamic LUT) and extract bit-planes directly.
 //!
-//! Grammars: [`bitcannon_deepseek`], [`bitcannon_byte_level`] (GPT-2), [`bitcannon_cl100k`]. All three
-//! byte-exact with the oniguruma oracle over a block-phase sweep — see `tests/parity.rs`.
+//! Grammars (all 8 byte-exact with Oniguruma over block-phase sweeps — see `tests/parity.rs`):
+//! [`Grammar::ByteLevel`] (GPT-2), [`Grammar::Cl100k`] (cl100k / Llama-3 / GLM-4.6),
+//! [`Grammar::Qwen`], [`Grammar::Qwen35`], [`Grammar::O200k`] (GPT-4o / Llama-4 / gpt-oss /
+//! MiniMax-M2), [`Grammar::Tekken`], [`Grammar::Kimi`], and [`Grammar::DeepSeek`].
 
-/// Declares a grammar's block-local class streams, and with them the two carried shifts every
-/// rule needs: `back` — what held one position earlier, carrying in the previous block's last
-/// bit — and `fwd`, one position later, carrying in the next block's first bit.
-///
-/// This is the whole cross-block story. Keeping the carry in the *stream* instead of passing it at
-/// every call site is what lets a rule read as plain stream algebra: "a run starts where this class
-/// holds and the position before it did not" is `x & lead & !bk.x`, exact at a block edge. Before
-/// this, each grammar rebuilt the edge byte's class into a `u16` mask (`code_bits`/`bits_at`) and
-/// threaded it through every shift by hand — so the boundary byte got classified twice, once by the
-/// builder and again scalar-side.
 /// A grammar's compact per-block bit-planes passed through [`blocks`].
 ///
-/// Storing only the raw bit-planes (5–6 `u64`s) instead of 15–16 derived class streams, and
-/// keeping only `pv_cont` + scalar edge bits instead of a full `pv: C`, cuts live register state
-/// across `build_block_tags` by >75% (eliminating stack spills on aarch64 and x86_64).
+/// Storing only compact bit-planes (5–8 `u64`s) instead of 15–16 derived class streams, and
+/// keeping only `pv_cont` + scalar edge bits instead of a full previous-block struct, cuts live
+/// register state across block builders by >75% (eliminating stack spills on aarch64 and x86_64).
 pub(crate) trait Block: Copy + Default {
     fn cont(&self) -> u64;
 }
@@ -162,15 +155,91 @@ mod models;
 pub mod regexes;
 mod simd;
 
-pub use models::cl100k::{
-    bitcannon_cl100k, bitcannon_cl100k_fused, bitcannon_qwen, bitcannon_qwen_fused,
-    bitcannon_qwen35, bitcannon_qwen35_fused,
-};
-pub use models::deepseek::{bitcannon_deepseek, bitcannon_deepseek_fused};
-pub use models::gpt2::{bitcannon_byte_level, bitcannon_byte_level_fused};
-pub use models::kimi::{bitcannon_kimi, bitcannon_kimi_fused};
-pub use models::o200k::{bitcannon_o200k, bitcannon_o200k_fused};
-pub use models::tekken::{bitcannon_tekken, bitcannon_tekken_fused};
+pub use classes::ClassSplit;
+
+/// Reusable scratch bitmaps for [`Grammar::split`] and [`ClassSplit::split`].
+///
+/// Holds only `starts` (`n/8` bytes) and `fake` (`n/8` bytes, grown lazily only by class-run
+/// splitters). Reusing one `Scratch` across calls avoids all per-call heap allocations.
+#[derive(Default, Debug)]
+pub struct Scratch {
+    starts: Vec<u64>,
+    fake: Vec<u64>,
+}
+
+impl Scratch {
+    /// Create an empty scratch buffer (grows on first use).
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn starts(&mut self, ntext: usize) -> &mut [u64] {
+        let words = ntext.div_ceil(64) + 1;
+        if self.starts.len() < words {
+            self.starts.resize(words, 0);
+        }
+        &mut self.starts[..words]
+    }
+
+    #[inline]
+    pub(crate) fn starts_and_fake(&mut self, ntext: usize) -> (&mut [u64], &mut [u64]) {
+        let words = ntext.div_ceil(64) + 1;
+        if self.starts.len() < words {
+            self.starts.resize(words, 0);
+        }
+        if self.fake.len() < words {
+            self.fake.resize(words, 0);
+        }
+        (&mut self.starts[..words], &mut self.fake[..words])
+    }
+}
+
+/// A built-in GPT-family pre-tokenization grammar, byte-exact with its Oniguruma regex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Grammar {
+    /// GPT-2 / ByteLevel.
+    ByteLevel,
+    /// cl100k_base / Llama-3 / GLM-4.6 (`\p{N}{1,3}`).
+    Cl100k,
+    /// Qwen2 / Qwen3 (cl100k with single-digit `\p{N}`).
+    Qwen,
+    /// Qwen3.5 / Qwen3.8 (Qwen digit rule + `[\p{L}\p{M}]+` letters).
+    Qwen35,
+    /// o200k_base / GPT-4o / Llama-4 / gpt-oss / MiniMax-M2.
+    O200k,
+    /// Mistral tekken (o200k without contraction suffix, single-digit `\p{N}`).
+    Tekken,
+    /// Kimi-K2 / K3 (o200k + leading `[\p{Han}]+` arm, `[\r\n]*` rule-4 tail).
+    Kimi,
+    /// DeepSeek-V3 / V4 (3-stage `Sequence` collapsed into one pass).
+    DeepSeek,
+}
+
+impl Grammar {
+    /// Split `text` (well-formed UTF-8) into token spans written into `out`
+    /// (`out.len() >= text.len()`), returning the number of spans written.
+    #[inline]
+    #[must_use]
+    pub fn split(self, text: &[u8], scratch: &mut Scratch, out: &mut [Span]) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let starts = scratch.starts(text.len());
+        match self {
+            Self::ByteLevel => models::gpt2::split(text, starts, out),
+            Self::Cl100k => models::cl100k::split_cl100k(text, starts, out),
+            Self::Qwen => models::cl100k::split_qwen(text, starts, out),
+            Self::Qwen35 => models::cl100k::split_qwen35(text, starts, out),
+            Self::O200k => models::o200k::split(text, starts, out),
+            Self::Tekken => models::tekken::split(text, starts, out),
+            Self::Kimi => models::kimi::split(text, starts, out),
+            Self::DeepSeek => models::deepseek::split(text, starts, out),
+        }
+    }
+}
 
 /// A token span: byte offsets `[start, end)` into the input. `#[repr(C)]` so the output buffer has a
 /// stable `[start, end]` layout — the pipeline reuses it with zero conversion, and it can be
@@ -225,48 +294,31 @@ pub(crate) struct TagBlk {
     pub aux: u64,
 }
 
-/// LUT-free block builder: when `FUSED` is false, reads pre-classified `tags[base..base+len]`;
-/// when `FUSED` is true, classifies `text[base..base+len]` into a stack `[u8; 64]` on the fly
-/// (zero heap `tags` buffer, with a fast path skipping `any64`/`fill_cont16`/`AUX_CJK` on
-/// pure-ASCII 64B blocks).
+/// Fused LUT-free block builder: classifies `text[base..base+len]` into a stack `[u8; 64]` on the
+/// fly (zero heap `tags` buffer), skipping `any64`/`fill_cont16`/`AUX_CJK` on pure-ASCII 64B blocks.
 #[inline]
-pub(crate) fn build_block_tags<const AUX: u8, const FUSED: bool>(
+pub(crate) fn build_block_tags<const AUX: u8>(
     text: &[u8],
-    tags: &[u8],
     base: usize,
     len: usize,
     mask: u8,
     cur_tag: u8,
     cur_aux: bool,
 ) -> (TagBlk, u8) {
-    if FUSED {
-        let mut local_tags = [0u8; 64];
-        if len == 64 {
-            let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
-            if crate::simd::safe::is_all_ascii64(chunk) {
-                crate::classify::safe::classify_ascii64(chunk, &mut local_tags);
-                return crate::simd::safe::build64_tags_ascii(&local_tags, mask);
-            }
-            crate::classify::safe::classify_block_into(text, base, 64, &mut local_tags);
-            return crate::simd::safe::build64_tags_arr::<AUX>(
-                text, base, &local_tags, mask, cur_tag, cur_aux,
-            );
+    let mut local_tags = [0u8; 64];
+    if len == 64 {
+        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+        if crate::simd::safe::is_all_ascii64(chunk) {
+            crate::classify::classify_ascii64(chunk, &mut local_tags);
+            return crate::simd::safe::build64_tags_ascii(&local_tags, mask);
         }
-        crate::classify::safe::classify_block_into(text, base, len, &mut local_tags);
-        return build_block_tags_slice::<AUX>(
-            text,
-            &local_tags[..len],
-            base,
-            len,
-            mask,
-            cur_tag,
-            cur_aux,
+        crate::classify::classify_block_into(text, base, 64, &mut local_tags);
+        return crate::simd::safe::build64_tags_arr::<AUX>(
+            text, base, &local_tags, mask, cur_tag, cur_aux,
         );
     }
-    if len == 64 {
-        return crate::simd::safe::build64_tags::<AUX>(text, tags, base, mask, cur_tag, cur_aux);
-    }
-    build_block_tags_slice::<AUX>(text, &tags[base..base + len], base, len, mask, cur_tag, cur_aux)
+    crate::classify::classify_block_into(text, base, len, &mut local_tags);
+    build_block_tags_slice::<AUX>(text, &local_tags[..len], base, len, mask, cur_tag, cur_aux)
 }
 
 #[inline]
@@ -282,13 +334,13 @@ fn build_block_tags_slice<const AUX: u8>(
     let mut b = TagBlk::default();
     let mut tag = cur_tag;
     let mut aux = cur_aux;
-    for i in 0..len {
+    for (i, &t) in tag_slice.iter().enumerate().take(len) {
         let p = base + i;
         let bit = 1u64 << i;
-        if tag_slice[i] == CONT {
+        if t == CONT {
             b.cont |= bit;
         } else {
-            tag = tag_slice[i];
+            tag = t;
             aux = AUX != AUX_NONE && aux_at::<AUX>(text, p);
         }
         if mask & 0x01 != 0 {
@@ -345,9 +397,13 @@ pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
 // ── bitstream primitives ────────────────────────────────────────────────────────────────────────
 
 /// `ScanThru`: move every marker in `m` forward past the run of `c` it sits in, landing on the
-/// first position not in `c`. The classic Parabix carry-propagation trick — one add. Done in `u128`
-/// so a run reaching bit 63 puts its landing bit at 64 instead of vanishing: that bit *is* the
-/// block's carry-out, and `e - m` still yields the right in-block span.
+/// first position not in `c`.
+///
+/// Why `m.wrapping_add(c) & !c` in `u128`: binary addition propagates a carry bit across every
+/// contiguous run of `1`s in `c` in a single hardware `add`, stopping at the first `0` bit; `& !c`
+/// isolates those landing bits. Doing the add in `u128` places a run reaching bit 63 onto bit 64
+/// instead of overflowing, so `e >> 64` is the exact block carry-out and `e - m` is still the
+/// exact in-block span.
 #[inline]
 pub(crate) const fn scanthru(m: u128, c: u128) -> u128 {
     m.wrapping_add(c) & !c
@@ -437,26 +493,34 @@ fn digits_since(groups: u64, tn: u64, n: u64, lead: u64, since: u32, cap: usize)
     }
 }
 
-/// `\p{N}{1,cap}` across block edges: whether a digit run is still open at the edge, and how far
-/// into its current group it got. All three grammars kept exactly this pair, recomputed it with the
-/// same `trail_run`, and two of them spelled the counter out identically.
-#[derive(Default)]
-pub(crate) struct Digits {
-    open: bool,
-    since: u32,
+/// Cross-block state machine for `\p{N}{1,cap}` digit-group boundaries.
+///
+/// Tracks whether a digit run is open at the block edge and how many digits of the current
+/// `cap`-sized group were already consumed (`Idle` makes `!open && consumed != 0` unrepresentable).
+#[derive(Clone, Copy, Default)]
+pub(crate) enum DigitRun {
+    #[default]
+    Idle,
+    Open {
+        consumed: u32,
+    },
 }
 
-impl Digits {
+impl DigitRun {
     /// This block's group starts: a boundary every `cap` chars from the run start.
     pub(crate) fn starts(
-        &self,
+        self,
         cap: usize,
         n: u64,
         lead: u64,
         cont: u64,
         prev_is_digit: bool,
     ) -> u64 {
-        digit_groups(cap, n, lead, cont, prev_is_digit, self.open, self.since)
+        let (open, consumed) = match self {
+            Self::Idle => (false, 0),
+            Self::Open { consumed } => (true, consumed),
+        };
+        digit_groups(cap, n, lead, cont, prev_is_digit, open, consumed)
     }
 
     /// Carry the run into the next block. `next_is_digit` is that block's first byte.
@@ -474,30 +538,40 @@ impl Digits {
         next_is_digit: bool,
     ) {
         if !next_is_digit || cap <= 1 || cap >= 64 {
-            self.open = false;
-            self.since = 0;
+            *self = Self::Idle;
             return;
         }
         let tn = trail_run(n, valid, len);
-        self.open = tn != 0;
-        self.since = if self.open {
-            digits_since(groups, tn, n, lead, self.since, cap)
+        if tn == 0 {
+            *self = Self::Idle;
         } else {
-            0
-        };
+            let prev_consumed = match *self {
+                Self::Idle => 0,
+                Self::Open { consumed } => consumed,
+            };
+            *self = Self::Open {
+                consumed: digits_since(groups, tn, n, lead, prev_consumed, cap),
+            };
+        }
     }
 }
 
-/// `\s*[\r\n]+` versus `\s+(?!\S)`: the one backward-in-time rule these grammars have. `\s*[\r\n]+`
-/// runs through a whitespace run's LAST newline, so a token opens right after it — but a newline
-/// arriving in a LATER block moves which newline is last, retracting a start already written. All
-/// three grammars carried this verbatim, comments included; it lives here instead.
-#[derive(Default)]
-pub(crate) struct Anl(Option<usize>);
+/// Cross-block state machine for `\s*[\r\n]+` versus `\s+(?!\S)` — the one backward-in-time rule
+/// these grammars have. `\s*[\r\n]+` runs through a whitespace run's LAST newline, so a token opens
+/// right after it — but a newline arriving in a LATER block moves which newline is last, retracting
+/// the pending start already written into `starts`.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum TrailingNewline {
+    #[default]
+    None,
+    PendingRetract {
+        pos: usize,
+    },
+}
 
-impl Anl {
-    /// Top of a block: a newline has arrived inside the run that was open at the edge, so the start
-    /// committed for it is no longer after the last newline.
+impl TrailingNewline {
+    /// Top of a block: if a newline arrives inside the whitespace run that was open at the edge,
+    /// retract the previously committed post-newline start.
     pub(crate) fn retract(
         &mut self,
         starts: &mut [u64],
@@ -506,19 +580,19 @@ impl Anl {
         nl: u64,
         valid: u64,
     ) {
-        if let Some(p) = self.0
+        if let Self::PendingRetract { pos } = *self
             && prev_ws
             && ws & 1 != 0
             && nl & lead_run(ws, valid) != 0
         {
-            starts[p / 64] &= !(1u64 << (p % 64));
-            self.0 = None;
+            starts[pos / 64] &= !(1u64 << (pos % 64));
+            *self = Self::None;
         }
     }
 
-    /// Bottom of a block: remember the start a later newline could still retract. `absorbed` is what
-    /// a punct run's `[\r\n]*` tail already claimed — a bit that tail made a run start cannot be
-    /// reached back past, because the absorption cut the whitespace run.
+    /// Bottom of a block: record the post-newline start a later newline could still retract.
+    /// `absorbed` is what a punct run's `[\r\n]*` tail already claimed — absorption cuts the
+    /// whitespace run, so a later newline cannot reach back past it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit(
         &mut self,
@@ -532,19 +606,21 @@ impl Anl {
         prev_ws: bool,
     ) {
         if !ws_next {
-            self.0 = None;
+            *self = Self::None;
             return;
         }
         let tws = trail_run(ws, valid, len);
-        if tws != 0 {
-            let a = after_nl & tws & !absorbed;
-            if a != 0 {
-                self.0 = Some(last_pos(base, a));
-            } else if !(tws & 1 != 0 && prev_ws) {
-                self.0 = None; // a fresh run with no newline yet — nothing left to retract
-            }
-        } else {
-            self.0 = None;
+        if tws == 0 {
+            *self = Self::None;
+            return;
+        }
+        let a = after_nl & tws & !absorbed;
+        if a != 0 {
+            *self = Self::PendingRetract {
+                pos: last_pos(base, a),
+            };
+        } else if !(tws & 1 != 0 && prev_ws) {
+            *self = Self::None; // a fresh run with no newline yet — nothing left to retract
         }
     }
 }
@@ -641,70 +717,82 @@ fn digit_groups(
 
 // ── emit ────────────────────────────────────────────────────────────────────────────────────────
 
-/// `starts` bitmap → spans. Each set bit closes the previous token and opens the next; `tzcnt`
-/// walks them at ~3 ops per token. A bit also set in `fake` closes but opens nothing — that is how
-/// the class-run family expresses a *dropped* run: it is a boundary, not a token. Pass `&[]` when
-/// every start is a real one.
-pub(crate) fn emit(starts: &[u64], fake: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
-    if fake.is_empty() {
-        let (mut w, mut open) = (0usize, 0u32);
-        for (bi, &word) in starts.iter().enumerate().take(nblk) {
-            let mut m = if bi == 0 { word & !1 } else { word };
-            if m == 0 {
-                continue;
+/// Convert a `starts` bitmap into contiguous `[start, end)` token spans (used by all 8 regex
+/// grammars, where every start opens a real token and bit 0 is always set).
+///
+/// Why `count_ones()` + `chunks_exact_mut(4)` + exact `match` tail: slicing `out[w..w + cnt]`
+/// once per 64B block hoists the bounds check out of the per-token loop, 4-way unrolling exposes
+/// `trailing_zeros` ILP (`m0..m3` clear sequentially while `tzcnt` executes in parallel), and the
+/// exact 0..3 remainder switch eliminates data-dependent loop-exit branch mispredicts (+24–69%).
+pub(crate) fn emit_spans(starts: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
+    let (mut w, mut open) = (0usize, 0u32);
+    for (bi, &word) in starts.iter().enumerate().take(nblk) {
+        let mut m = if bi == 0 { word & !1 } else { word };
+        if m == 0 {
+            continue;
+        }
+        let cnt = m.count_ones() as usize;
+        let base = (bi * 64) as u32;
+        let dst = &mut out[w..w + cnt];
+        let (chunks, rem) = dst.as_chunks_mut::<4>();
+        for c in chunks {
+            let m0 = m;
+            let m1 = m0 & (m0 - 1);
+            let m2 = m1 & (m1 - 1);
+            let m3 = m2 & (m2 - 1);
+            m = m3 & (m3 - 1);
+            let p0 = base + m0.trailing_zeros();
+            let p1 = base + m1.trailing_zeros();
+            let p2 = base + m2.trailing_zeros();
+            let p3 = base + m3.trailing_zeros();
+            c[0] = Span::new(open, p0);
+            c[1] = Span::new(p0, p1);
+            c[2] = Span::new(p1, p2);
+            c[3] = Span::new(p2, p3);
+            open = p3;
+        }
+        match rem {
+            [r0] => {
+                let p0 = base + m.trailing_zeros();
+                *r0 = Span::new(open, p0);
+                open = p0;
             }
-            let cnt = m.count_ones() as usize;
-            let base = (bi * 64) as u32;
-            let dst = &mut out[w..w + cnt];
-            let mut chunks = dst.chunks_exact_mut(4);
-            for c in &mut chunks {
-                let m0 = m;
-                let m1 = m0 & (m0 - 1);
+            [r0, r1] => {
+                let m1 = m & (m - 1);
+                let p0 = base + m.trailing_zeros();
+                let p1 = base + m1.trailing_zeros();
+                *r0 = Span::new(open, p0);
+                *r1 = Span::new(p0, p1);
+                open = p1;
+            }
+            [r0, r1, r2] => {
+                let m1 = m & (m - 1);
                 let m2 = m1 & (m1 - 1);
-                let m3 = m2 & (m2 - 1);
-                m = m3 & (m3 - 1);
-                let p0 = base + m0.trailing_zeros();
+                let p0 = base + m.trailing_zeros();
                 let p1 = base + m1.trailing_zeros();
                 let p2 = base + m2.trailing_zeros();
-                let p3 = base + m3.trailing_zeros();
-                c[0] = Span::new(open, p0);
-                c[1] = Span::new(p0, p1);
-                c[2] = Span::new(p1, p2);
-                c[3] = Span::new(p2, p3);
-                open = p3;
+                *r0 = Span::new(open, p0);
+                *r1 = Span::new(p0, p1);
+                *r2 = Span::new(p1, p2);
+                open = p2;
             }
-            match chunks.into_remainder() {
-                [r0] => {
-                    let p0 = base + m.trailing_zeros();
-                    *r0 = Span::new(open, p0);
-                    open = p0;
-                }
-                [r0, r1] => {
-                    let m1 = m & (m - 1);
-                    let p0 = base + m.trailing_zeros();
-                    let p1 = base + m1.trailing_zeros();
-                    *r0 = Span::new(open, p0);
-                    *r1 = Span::new(p0, p1);
-                    open = p1;
-                }
-                [r0, r1, r2] => {
-                    let m1 = m & (m - 1);
-                    let m2 = m1 & (m1 - 1);
-                    let p0 = base + m.trailing_zeros();
-                    let p1 = base + m1.trailing_zeros();
-                    let p2 = base + m2.trailing_zeros();
-                    *r0 = Span::new(open, p0);
-                    *r1 = Span::new(p0, p1);
-                    *r2 = Span::new(p1, p2);
-                    open = p2;
-                }
-                _ => {}
-            }
-            w += cnt;
+            _ => {}
         }
-        out[w] = Span::new(open, n as u32);
-        return w + 1;
+        w += cnt;
     }
+    out[w] = Span::new(open, n as u32);
+    w + 1
+}
+
+/// Convert a `starts` bitmap into spans where bits also set in `fake` close the previous token
+/// without opening a new one (how [`classes::class_runs_into`] drops whitespace/punctuation runs).
+pub(crate) fn emit_spans_masked(
+    starts: &[u64],
+    fake: &[u64],
+    nblk: usize,
+    n: usize,
+    out: &mut [Span],
+) -> usize {
     let (mut w, mut open) = (0usize, u32::MAX);
     for (bi, &word) in starts.iter().enumerate().take(nblk) {
         let mut m = word;

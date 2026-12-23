@@ -66,9 +66,7 @@ unsafe impl pipeline::PreTokenize for Sequence {
         if self.is_deepseek() {
             scratch.split_on_bits(
                 text.as_bytes(),
-                |t, tags, starts, _flags, _later, out| {
-                    bitcannon::bitcannon_deepseek(t, tags, starts, out)
-                },
+                |t, sc, out| bitcannon::Grammar::DeepSeek.split(t, sc, out),
                 out,
             );
             return Ok(());

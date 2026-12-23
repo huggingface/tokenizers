@@ -6,20 +6,6 @@
 use crate::Span;
 
 /// Mistral tekken pre-tokenization.
-#[must_use]
-pub fn bitcannon_tekken(
-    text: &[u8],
-    tags: &[u8],
-    starts: &mut [u64],
-    flag: &mut [u64],
-    later: &mut [u64],
-    out: &mut [Span],
-) -> usize {
-    super::family_o200k::run::<true, false, 1, false>(text, tags, starts, flag, later, out)
-}
-
-/// Fused Mistral tekken pre-tokenization with zero `tags` buffer.
-#[must_use]
-pub fn bitcannon_tekken_fused(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
-    super::family_o200k::run_fused::<true, false, 1, false>(text, starts, out)
+pub(crate) fn split(text: &[u8], starts: &mut [u64], out: &mut [Span]) -> usize {
+    super::family_o200k::run::<true, false, 1, false>(text, starts, out)
 }
