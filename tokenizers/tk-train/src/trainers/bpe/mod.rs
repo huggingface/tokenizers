@@ -2,6 +2,8 @@
 
 mod fast;
 #[cfg(feature = "parity-aware-bpe")]
+mod parity_fast;
+#[cfg(feature = "parity-aware-bpe")]
 pub(crate) mod parity_trainer;
 mod word;
 #[cfg(feature = "parity-aware-bpe")]
