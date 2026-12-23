@@ -274,13 +274,13 @@ fn main() {
 
             // 1. Isolated classify kernels
             run_case(&cfg, "kern_classify_safe", dist, size_label, n, || {
-                let t = black_box(text.as_bytes());
+                let t = black_box(text.as_str());
                 classify(t, &mut tags);
                 black_box(tags.as_slice());
                 tags[n - 1].to_u8() as usize
             });
             run_case(&cfg, "kern_classify_scalar", dist, size_label, n, || {
-                let t = black_box(text.as_bytes());
+                let t = black_box(text.as_str());
                 classify_scalar(t, &mut tags);
                 black_box(tags.as_slice());
                 tags[n - 1].to_u8() as usize

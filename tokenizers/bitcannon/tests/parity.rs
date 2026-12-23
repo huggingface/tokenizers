@@ -347,7 +347,7 @@ fn classifier_matches_onig_categories() {
     let chars: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
     let text: String = chars.iter().collect();
     let mut tags = vec![Tag::CONT; text.len()];
-    classify(text.as_bytes(), &mut tags);
+    classify(&text, &mut tags);
 
     // (oracle property, "is this tag in it?")
     type Tagged = fn(Tag) -> bool;
@@ -417,7 +417,7 @@ fn numeric_mask_matches_std_is_numeric() {
     let chars: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
     let text: String = chars.iter().collect();
     let mut tags = vec![Tag::CONT; text.len()];
-    classify(text.as_bytes(), &mut tags);
+    classify(&text, &mut tags);
 
     let mut bad = Vec::new();
     for (&c, (i, _)) in chars.iter().zip(text.char_indices()) {

@@ -97,8 +97,16 @@ pub enum Atom {
 ///
 /// Lead bytes carry the [`Atom`] for their codepoint; UTF-8 continuation bytes carry [`Tag::CONT`].
 #[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Tag(u8);
+
+impl Default for Tag {
+    /// Defaults to [`Tag::CONT`], a valid [`Atom::Cont`] discriminant outside all character classes.
+    #[inline]
+    fn default() -> Self {
+        Self::CONT
+    }
+}
 
 impl Tag {
     /// Continuation byte tag (`Atom::Cont`).
@@ -206,6 +214,13 @@ impl From<Atom> for Tag {
     }
 }
 
+impl From<Tag> for Atom {
+    #[inline]
+    fn from(tag: Tag) -> Self {
+        tag.atom()
+    }
+}
+
 /// Bitmask over coarse Unicode character classes used by [`Tag::in_mask`] and [`crate::ClassSplit`].
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -308,15 +323,16 @@ pub(crate) const fn char_len(b: u8) -> usize {
 ///
 /// Pure safe Rust auto-vectorizable kernel, byte-exact with `classify_scalar`.
 #[inline]
-pub fn classify(text: &[u8], tags: &mut [Tag]) {
-    scan::classify(text, tags);
+pub fn classify(text: &str, tags: &mut [Tag]) {
+    scan::classify(text.as_bytes(), tags);
 }
 
 /// The shared scalar walk loop. One forward pass; per char-start calls `ATOM_TABLES.classify_char`,
 /// fills continuation bytes with [`Tag::CONT`]. The non-SIMD fallback and the byte-exact test
 /// oracle for the SIMD kernels — not part of the supported public surface.
 #[doc(hidden)]
-pub fn classify_scalar(text: &[u8], tags: &mut [Tag]) {
+pub fn classify_scalar(text: &str, tags: &mut [Tag]) {
+    let text = text.as_bytes();
     let n = text.len();
     let mut i = 0;
     while i < n {
@@ -335,5 +351,30 @@ pub fn classify_scalar(text: &[u8], tags: &mut [Tag]) {
             j += 1;
         }
         i += w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_default_is_valid_cont() {
+        let t = Tag::default();
+        assert_eq!(t, Tag::CONT);
+        assert_eq!(Atom::from(t), Atom::Cont);
+        assert_eq!(Tag::from_atom(t.atom()), t);
+        assert!(t.is_cont());
+        assert!(!t.is_word());
+        assert!(!t.is_numeric());
+        assert!(!t.is_han());
+        for mask in [
+            ClassMask::WORD,
+            ClassMask::WS,
+            ClassMask::NUMERIC,
+            ClassMask::PUNCT,
+        ] {
+            assert!(!t.in_mask(mask), "Tag::default() matched {mask:?}");
+        }
     }
 }

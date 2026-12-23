@@ -59,7 +59,7 @@ fn check(
     text: &str,
 ) {
     let mut tags = vec![Tag::CONT; text.len()];
-    classify(text.as_bytes(), &mut tags);
+    classify(text, &mut tags);
     let want = reference(text, &tags, dropm, isolatem, keepa);
     let mut scratch = Scratch::new();
     let got = mode.split(text, &mut scratch);

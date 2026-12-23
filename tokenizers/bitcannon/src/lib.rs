@@ -46,7 +46,7 @@ mod bitops;
 mod classes;
 pub mod classify;
 mod engine;
-pub mod literal;
+mod literal;
 mod models;
 pub mod regexes;
 mod simd;
