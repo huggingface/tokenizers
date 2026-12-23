@@ -1,0 +1,337 @@
+//! Block-wise bitstream execution engine: block driver, fused tag-plane builder, and span emitters.
+
+use crate::Span;
+use crate::bitops::shr1;
+
+/// A grammar's compact per-block bit-planes passed through [`blocks`].
+///
+/// Storing only compact bit-planes (5–8 `u64`s) instead of 15–16 derived class streams, and
+/// keeping only `pv_cont` + scalar edge bits instead of a full previous-block struct, cuts live
+/// register state across block builders by >75% (eliminating stack spills on aarch64 and x86_64).
+pub(crate) trait Block: Copy + Default {
+    fn cont(&self) -> u64;
+}
+
+/// Everything a rule needs about one block, prepared once by [`blocks`] instead of re-derived by
+/// every grammar: the current and next compact planes, the previous block's continuation bits, and
+/// the block geometry.
+pub(crate) struct Ctx<C> {
+    pub cur: C,
+    /// the next block's compact planes (all-zero past the last)
+    pub nx: C,
+    /// previous block's continuation bits (only the top 3 bits are read by `to_lead`)
+    pub pv_cont: u64,
+    pub bi: usize,
+    pub base: usize,
+    pub len: usize,
+    /// bits inside this block (`!0` for a full one)
+    pub valid: u64,
+    pub last_blk: bool,
+    /// lead bytes inside this block (`valid & !cur.cont()`)
+    pub lead: u64,
+    /// this position is the LAST byte of its char (the input's final byte counts)
+    pub lb: u64,
+    /// the input's final byte as a bit, else 0
+    pub eof: u64,
+}
+
+/// What a rule returns for its block: the token-start bitmap and a patch OR-ed into the *previous*
+/// block (a char straddling the edge lands its lead in the word already written).
+pub(crate) struct Out {
+    pub st: u64,
+    pub patch: u64,
+}
+
+/// Drive a grammar block by block with one block of lookahead.
+///
+/// This owns everything that is *not* grammar — block geometry, the fill-seed threading, the
+/// current/next rotation, `lead`, `lb`, the eof bit, and the starts assembly. `rule` also gets
+/// `starts` because `anl` retracts a start it committed in an earlier block.
+#[inline]
+pub(crate) fn blocks<C, S, B, R>(
+    ntext: usize,
+    starts: &mut [u64],
+    seed0: S,
+    mut build: B,
+    mut rule: R,
+) where
+    C: Block,
+    B: FnMut(usize, usize, S) -> (C, S),
+    R: FnMut(&Ctx<C>, &mut [u64]) -> Out,
+{
+    let mut seed = seed0;
+    let nblk = ntext.div_ceil(64);
+    let blen = |bi: usize| (ntext - bi * 64).min(64);
+    let mut pv_cont = 0u64;
+    let (mut cur, s) = build(0, blen(0), seed);
+    seed = s;
+
+    for bi in 0..nblk {
+        let base = bi * 64;
+        let len = blen(bi);
+        let last_blk = base + len == ntext;
+        // built BEFORE this block is processed, which is what makes `nx` bit-0 lookahead exact
+        let nx = if last_blk {
+            C::default()
+        } else {
+            let (c, s) = build(base + 64, blen(bi + 1), seed);
+            seed = s;
+            c
+        };
+        let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+        let eof = if last_blk { 1u64 << (len - 1) } else { 0 };
+        let lead = valid & !cur.cont();
+        let nx_lead0 = !last_blk && (nx.cont() & 1 == 0);
+        let lb = (shr1(lead, nx_lead0) & valid) | eof;
+        let ctx = Ctx {
+            cur,
+            nx,
+            pv_cont,
+            bi,
+            base,
+            len,
+            valid,
+            last_blk,
+            lead,
+            lb,
+            eof,
+        };
+        let o = rule(&ctx, starts);
+        let mut st = o.st & lead;
+        if bi == 0 {
+            st |= 1; // position 0 always opens a token
+        }
+        starts[bi] = st;
+        if bi > 0 {
+            starts[bi - 1] |= o.patch;
+        }
+        pv_cont = cur.cont();
+        cur = nx;
+    }
+}
+
+pub(crate) const CONT: u8 = 15; // Atom::Cont
+
+/// What a grammar wants in the text-derived `TagBlk::aux` stream. Tag-derived classes come directly
+/// from bit-field tags; `AUX_CJK` is the only remaining raw-byte predicate.
+pub(crate) const AUX_NONE: u8 = 0;
+pub(crate) const AUX_CJK: u8 = 1; // deepseek Split-2: Han U+4E00..9FA5 ∪ kana U+3040..30FF
+
+/// Bit-planes extracted directly from filled bit-field tags (zero dynamic LUT).
+/// `p0..p3` = bits 0..3 (`lo4`), `p4` = `FLAG_NUMERIC`, `p5` = `FLAG_WORD`, `p6` = `FLAG_HAN`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TagBlk {
+    pub cont: u64,
+    pub p0: u64,
+    pub p1: u64,
+    pub p2: u64,
+    pub p3: u64,
+    pub p4: u64,
+    pub p5: u64,
+    pub p6: u64,
+    pub aux: u64,
+}
+
+/// Fused LUT-free block builder: classifies `text[base..base+len]` into a stack `[u8; 64]` on the
+/// fly (zero heap `tags` buffer), skipping `any64`/`fill_cont16`/`AUX_CJK` on pure-ASCII 64B blocks.
+#[inline]
+pub(crate) fn build_block_tags<const AUX: u8>(
+    text: &[u8],
+    base: usize,
+    len: usize,
+    mask: u8,
+    cur_tag: u8,
+    cur_aux: bool,
+) -> (TagBlk, u8) {
+    let mut local_tags = [0u8; 64];
+    if len == 64 {
+        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+        if crate::simd::safe::is_all_ascii64(chunk) {
+            crate::classify::classify_ascii64(chunk, &mut local_tags);
+            return crate::simd::safe::build64_tags_ascii(&local_tags, mask);
+        }
+        crate::classify::classify_block_into(text, base, 64, &mut local_tags);
+        return crate::simd::safe::build64_tags_arr::<AUX>(
+            text,
+            base,
+            &local_tags,
+            mask,
+            cur_tag,
+            cur_aux,
+        );
+    }
+    crate::classify::classify_block_into(text, base, len, &mut local_tags);
+    build_block_tags_slice::<AUX>(text, &local_tags[..len], base, len, mask, cur_tag, cur_aux)
+}
+
+#[inline]
+fn build_block_tags_slice<const AUX: u8>(
+    text: &[u8],
+    tag_slice: &[u8],
+    base: usize,
+    len: usize,
+    mask: u8,
+    cur_tag: u8,
+    cur_aux: bool,
+) -> (TagBlk, u8) {
+    let mut b = TagBlk::default();
+    let mut tag = cur_tag;
+    let mut aux = cur_aux;
+    for (i, &t) in tag_slice.iter().enumerate().take(len) {
+        let p = base + i;
+        let bit = 1u64 << i;
+        if t == CONT {
+            b.cont |= bit;
+        } else {
+            tag = t;
+            aux = AUX != AUX_NONE && aux_at::<AUX>(text, p);
+        }
+        if mask & 0x01 != 0 {
+            b.p0 |= bit * u64::from(tag & 0x01 != 0);
+        }
+        if mask & 0x02 != 0 {
+            b.p1 |= bit * u64::from(tag & 0x02 != 0);
+        }
+        if mask & 0x04 != 0 {
+            b.p2 |= bit * u64::from(tag & 0x04 != 0);
+        }
+        if mask & 0x08 != 0 {
+            b.p3 |= bit * u64::from(tag & 0x08 != 0);
+        }
+        if mask & 0x10 != 0 {
+            b.p4 |= bit * u64::from(tag & 0x10 != 0);
+        }
+        if mask & 0x20 != 0 {
+            b.p5 |= bit * u64::from(tag & 0x20 != 0);
+        }
+        if mask & 0x40 != 0 {
+            b.p6 |= bit * u64::from(tag & 0x40 != 0);
+        }
+        if AUX != AUX_NONE {
+            b.aux |= bit * u64::from(aux);
+        }
+    }
+    (b, tag)
+}
+
+/// deepseek Split-2's isolated range: Han U+4E00..9FA5 ∪ Hiragana/Katakana U+3040..30FF (all
+/// 3-byte, leads E3..E9). Same predicate as `fsm_deepseek`'s `ds_is_cjk_at`.
+#[inline]
+pub(crate) fn is_cjk_at(text: &[u8], p: usize) -> bool {
+    let b = text[p];
+    if !(0xE3..=0xE9).contains(&b) || p + 2 >= text.len() {
+        return false;
+    }
+    let cp = ((b as u32 & 0x0F) << 12)
+        | ((text[p + 1] as u32 & 0x3F) << 6)
+        | (text[p + 2] as u32 & 0x3F);
+    (0x4E00..=0x9FA5).contains(&cp) || (0x3040..=0x30FF).contains(&cp)
+}
+
+/// The `AUX` predicate at a lead byte.
+#[inline]
+pub(crate) fn aux_at<const AUX: u8>(text: &[u8], p: usize) -> bool {
+    match AUX {
+        AUX_CJK => is_cjk_at(text, p),
+        _ => false,
+    }
+}
+
+/// Convert a `starts` bitmap into contiguous `[start, end)` token spans (used by all 8 regex
+/// grammars, where every start opens a real token and bit 0 is always set).
+///
+/// Why `count_ones()` + `chunks_exact_mut(4)` + exact `match` tail: slicing `out[w..w + cnt]`
+/// once per 64B block hoists the bounds check out of the per-token loop, 4-way unrolling exposes
+/// `trailing_zeros` ILP (`m0..m3` clear sequentially while `tzcnt` executes in parallel), and the
+/// exact 0..3 remainder switch eliminates data-dependent loop-exit branch mispredicts (+24–69%).
+pub(crate) fn emit_spans(starts: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
+    let (mut w, mut open) = (0usize, 0u32);
+    for (bi, &word) in starts.iter().enumerate().take(nblk) {
+        let mut m = if bi == 0 { word & !1 } else { word };
+        if m == 0 {
+            continue;
+        }
+        let cnt = m.count_ones() as usize;
+        let base = (bi * 64) as u32;
+        let dst = &mut out[w..w + cnt];
+        let (chunks, rem) = dst.as_chunks_mut::<4>();
+        for c in chunks {
+            let m0 = m;
+            let m1 = m0 & (m0 - 1);
+            let m2 = m1 & (m1 - 1);
+            let m3 = m2 & (m2 - 1);
+            m = m3 & (m3 - 1);
+            let p0 = base + m0.trailing_zeros();
+            let p1 = base + m1.trailing_zeros();
+            let p2 = base + m2.trailing_zeros();
+            let p3 = base + m3.trailing_zeros();
+            c[0] = Span::new(open, p0);
+            c[1] = Span::new(p0, p1);
+            c[2] = Span::new(p1, p2);
+            c[3] = Span::new(p2, p3);
+            open = p3;
+        }
+        match rem {
+            [r0] => {
+                let p0 = base + m.trailing_zeros();
+                *r0 = Span::new(open, p0);
+                open = p0;
+            }
+            [r0, r1] => {
+                let m1 = m & (m - 1);
+                let p0 = base + m.trailing_zeros();
+                let p1 = base + m1.trailing_zeros();
+                *r0 = Span::new(open, p0);
+                *r1 = Span::new(p0, p1);
+                open = p1;
+            }
+            [r0, r1, r2] => {
+                let m1 = m & (m - 1);
+                let m2 = m1 & (m1 - 1);
+                let p0 = base + m.trailing_zeros();
+                let p1 = base + m1.trailing_zeros();
+                let p2 = base + m2.trailing_zeros();
+                *r0 = Span::new(open, p0);
+                *r1 = Span::new(p0, p1);
+                *r2 = Span::new(p1, p2);
+                open = p2;
+            }
+            _ => {}
+        }
+        w += cnt;
+    }
+    out[w] = Span::new(open, n as u32);
+    w + 1
+}
+
+/// Convert a `starts` bitmap into spans where bits also set in `fake` close the previous token
+/// without opening a new one (how [`crate::ClassSplit`] drops whitespace/punctuation runs).
+pub(crate) fn emit_spans_masked(
+    starts: &[u64],
+    fake: &[u64],
+    nblk: usize,
+    n: usize,
+    out: &mut [Span],
+) -> usize {
+    let (mut w, mut open) = (0usize, u32::MAX);
+    for (bi, &word) in starts.iter().enumerate().take(nblk) {
+        let mut m = word;
+        let fw = fake.get(bi).copied().unwrap_or(0);
+        let base = (bi * 64) as u32;
+        while m != 0 {
+            let t = m.trailing_zeros();
+            let pos = base + t;
+            if open != u32::MAX {
+                out[w] = Span::new(open, pos);
+                w += 1;
+            }
+            open = if (fw >> t) & 1 != 0 { u32::MAX } else { pos };
+            m &= m - 1;
+        }
+    }
+    if open != u32::MAX {
+        out[w] = Span::new(open, n as u32);
+        w += 1;
+    }
+    w
+}
