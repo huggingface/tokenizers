@@ -62,7 +62,7 @@ jobs:
       - name: upload sdist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: wheels-sdist
+          name: wheels-pypi-sdist
           path: bindings/python/dist
           if-no-files-found: error
       - name: twine check
@@ -96,13 +96,14 @@ jobs:
       matrix:
         config:
           # ---- Linux glibc, abi3 (one wheel for 3.11+) -------------------------------------
+          # `pypi: false` targets are published only to the HF Hub PEP 503 wheel index to stay within PyPI's storage quota.
           - { runner: ubuntu-24.04,     target: x86_64,  manylinux: auto, python: "3.14" }
           - { runner: ubuntu-24.04-arm, target: aarch64, manylinux: auto, python: "3.14" }
-          - { runner: ubuntu-24.04,     target: i686,    manylinux: auto, python: "3.14" }
-          - { runner: ubuntu-24.04,     target: armv7,   manylinux: auto, python: "3.14" }
-          - { runner: ubuntu-24.04,     target: ppc64le, manylinux: auto, python: "3.14" }
-          - { runner: ubuntu-24.04,     target: s390x,   manylinux: auto, python: "3.14" }
-          - { runner: ubuntu-24.04,     target: riscv64, manylinux: auto, python: "3.14" }
+          - { runner: ubuntu-24.04,     target: i686,    manylinux: auto, python: "3.14", pypi: false }
+          - { runner: ubuntu-24.04,     target: armv7,   manylinux: auto, python: "3.14", pypi: false }
+          - { runner: ubuntu-24.04,     target: ppc64le, manylinux: auto, python: "3.14", pypi: false }
+          - { runner: ubuntu-24.04,     target: s390x,   manylinux: auto, python: "3.14", pypi: false }
+          - { runner: ubuntu-24.04,     target: riscv64, manylinux: auto, python: "3.14", pypi: false }
 
           # ---- Linux glibc, free-threaded (cp314t) ------------------------------------------
           - { runner: ubuntu-24.04,     target: x86_64,  manylinux: auto, python: "3.14t" }
@@ -111,8 +112,8 @@ jobs:
           # ---- Linux musl ------------------------------------------------------------------
           - { runner: ubuntu-24.04, target: x86_64,  manylinux: musllinux_1_2, python: "3.14" }
           - { runner: ubuntu-24.04, target: aarch64, manylinux: musllinux_1_2, python: "3.14" }
-          - { runner: ubuntu-24.04, target: i686,    manylinux: musllinux_1_2, python: "3.14" }
-          - { runner: ubuntu-24.04, target: armv7,   manylinux: musllinux_1_2, python: "3.14" }
+          - { runner: ubuntu-24.04, target: i686,    manylinux: musllinux_1_2, python: "3.14", pypi: false }
+          - { runner: ubuntu-24.04, target: armv7,   manylinux: musllinux_1_2, python: "3.14", pypi: false }
           - { runner: ubuntu-24.04, target: x86_64,  manylinux: musllinux_1_2, python: "3.14t" }
           - { runner: ubuntu-24.04, target: aarch64, manylinux: musllinux_1_2, python: "3.14t" }
 
@@ -125,7 +126,7 @@ jobs:
 
           # ---- Windows ---------------------------------------------------------------------
           - { runner: windows-latest, target: x86_64,  python: "3.14" }
-          - { runner: windows-latest, target: i686,    python: "3.14",  python-arch: x86 }
+          - { runner: windows-latest, target: i686,    python: "3.14",  python-arch: x86, pypi: false }
           - { runner: windows-11-arm, target: aarch64, python: "3.14",  python-arch: arm64 }
           - { runner: windows-latest, target: x86_64,  python: "3.14t" }
     steps:
@@ -158,7 +159,7 @@ jobs:
       - name: upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: wheels-${{ matrix.config.runner }}-${{ matrix.config.target }}-${{ matrix.config.manylinux || 'host' }}-${{ matrix.config.python }}
+          name: wheels-${{ matrix.config.pypi == false && 'hf' || 'pypi' }}-${{ matrix.config.runner }}-${{ matrix.config.target }}-${{ matrix.config.manylinux || 'host' }}-${{ matrix.config.python }}
           path: bindings/python/dist
           if-no-files-found: error
       - name: twine check
@@ -262,7 +263,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          pattern: wheels-*
+          pattern: wheels-pypi-*
           path: dist
           merge-multiple: true
       # Defaults left on: verify-metadata runs twine check over dist/, attestations uploads a
@@ -272,3 +273,31 @@ jobs:
           packages-dir: dist
           # PyPI files are immutable, so a re-run after a half-failed upload must skip what landed.
           skip-existing: true
+
+  publish-hf-hub:
+    # Tag pushes only; publishes all wheels + sdist to a PEP 503 Static Space on the HF Hub
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: ["test-wheel", "build-sdist"]
+    name: Publish wheels to HF Hub index
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+      url: https://tokenizers-community-tokenizers-wheels.static.hf.space/simple/tokenizers/
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3646cd9  # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - name: Publish PEP 503 index to HF Hub
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          uv run --with "huggingface_hub>=0.24,<3" .github/scripts/publish_hf_index.py \
+            --dist-dir dist \
+            --repo-id tokenizers-community/tokenizers-wheels \
+            --message "Publish tokenizers ${GITHUB_REF_NAME}"
