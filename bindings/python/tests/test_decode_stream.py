@@ -33,6 +33,24 @@ def test_prompt_ids_are_not_returned(gpt2):
     assert run_stream(DecodeStream(gpt2, ids=prompt.ids), generated) == " general Kenobi"
 
 
+def test_flush_returns_the_held_back_text(gpt2):
+    # "世" takes two byte-level tokens; the stream stops after the first one
+    ids = gpt2.encode("Hello 世").ids
+    decode_stream = gpt2.decode_stream()
+    text = run_stream(decode_stream, ids[:-1])
+
+    assert text + decode_stream.flush() == gpt2.decode(ids[:-1])
+    # flush does not consume the held-back bytes: the next step still completes "世"
+    assert text + decode_stream.step(ids[-1]) == gpt2.decode(ids)
+    assert decode_stream.flush() is None
+
+
+def test_flush_does_not_return_the_prompt(gpt2):
+    decode_stream = gpt2.decode_stream(ids=gpt2.encode("Hello there,"))
+
+    assert decode_stream.flush() is None
+
+
 def test_keeps_special_tokens_by_default(llama3):
     ids = llama3.encode("Hello").ids
 
