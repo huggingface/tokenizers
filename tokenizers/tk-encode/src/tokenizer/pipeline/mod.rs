@@ -1009,10 +1009,13 @@ pub struct DecodeStream {
     options: DecodeOptions,
     ids: Vec<u32>,
     /// The text of `ids[..prefix_index]`. Each decode of `ids` must start with it, and the
-    /// text after it is new.
+    /// text after it is new. A prompt that ends inside a character leaves `prefix_index` at 0,
+    /// and `prefix` holds the prompt's text up to that character.
     prefix: String,
     /// How many ids at the front of `ids` make up `prefix`
     prefix_index: usize,
+    /// Whether the prompt ids are still waiting for the first step to decode them.
+    prompt_pending: bool,
 }
 
 impl DecodeStream {
@@ -1023,6 +1026,7 @@ impl DecodeStream {
         Self {
             tokenizer,
             options,
+            prompt_pending: !prompt.is_empty(),
             ids: prompt,
             prefix: String::new(),
             prefix_index: 0,
@@ -1035,11 +1039,18 @@ impl DecodeStream {
     /// changes text that an earlier step already returned.
     pub fn step(&mut self, ids: &[u32]) -> Result<Option<String>> {
         // Decode the prompt lazily on the first step so construction stays infallible.
-        if self.prefix.is_empty() && !self.ids.is_empty() {
-            let new_prefix = self.tokenizer.decode(&self.ids, &self.options)?;
-            if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
-                self.prefix = new_prefix;
+        if self.prompt_pending {
+            let prompt = self.tokenizer.decode(&self.ids, &self.options)?;
+            self.prompt_pending = false;
+            // A prompt can end partway through a character, which decodes to U+FFFD until the
+            // next ids complete it. The text before that character is still the prompt's.
+            let complete = prompt.trim_end_matches(char::REPLACEMENT_CHARACTER);
+            if complete.len() == prompt.len() {
+                self.prefix = prompt;
                 self.prefix_index = self.ids.len();
+            } else {
+                // Keep the prompt ids: the incomplete character needs them to decode.
+                self.prefix = complete.to_owned();
             }
         }
 
