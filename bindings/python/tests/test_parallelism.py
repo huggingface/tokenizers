@@ -1,6 +1,6 @@
 import pytest
 
-from tokenizers import get_max_threads, set_max_threads
+from tokenizers import AddedToken, Tokenizer, get_max_threads, models, pre_tokenizers, set_max_threads
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +46,23 @@ def test_set_max_threads_rejects_wrong_type(bad_value):
     with pytest.raises(TypeError):
         set_max_threads(bad_value)
     assert get_max_threads() == 2
+
+
+def test_parallel_added_token_keeps_original_word_boundary():
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "a": 1}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.add_tokens([AddedToken("x", normalized=False), AddedToken("foo", normalized=False, single_word=True)])
+    compiled = tokenizer.compile()
+
+    # Splitting after "x" must not turn the following "foo" into a whole word.
+    suffix = " " * (16 * 1024) + "a"
+    batch = ["xfoo" + suffix, "x foo" + suffix, "xfoo"]
+    set_max_threads(1)
+    expected = [compiled.encode(text).ids for text in batch]
+    assert expected == [[2, 0, 1], [2, 3, 1], [2, 0]]
+
+    set_max_threads(2)
+    assert [row.ids for row in compiled.encode_batch(batch)] == expected
 
 
 def test_encode_matches_across_thread_counts(gpt2):

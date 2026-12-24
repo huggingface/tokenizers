@@ -168,12 +168,26 @@ impl EncodeBatch {
                         Seq::B => s2,
                     },
                 };
-                self.tokenizer.encode_sequence_with(
-                    &input[chunk.range.clone()],
-                    chunk.range.start,
+                let text = &input[chunk.range.clone()];
+                if text.is_empty() || text.len() == input.len() {
+                    return self
+                        .tokenizer
+                        .encode_sequence_with(text, &self.options, scratch);
+                }
+                // plan_sequence already matched raw added tokens against the full input.
+                // Matching again on a slice would invent word boundaries at its edges.
+                let segment = Segment::Text {
+                    text,
+                    input_offset: chunk.range.start,
+                };
+                let mut output = Vec::with_capacity(chunk.range.len() / 4);
+                self.tokenizer.encode_segments_into(
+                    std::iter::once(segment),
                     &self.options,
                     scratch,
-                )
+                    &mut output,
+                )?;
+                Ok(output)
             }))
             .unwrap_or_else(|_| Err("encode worker panicked".into()));
             // SAFETY: no two threads can share the same chunk because each chunk is owned by
