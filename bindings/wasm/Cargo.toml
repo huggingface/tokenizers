@@ -1,6 +1,6 @@
 [package]
 name = "tokenizers-wasm"
-version = "1.0.1-dev.0"
+version = "1.0.1"
 edition = "2024"
 authors = ["Simon Brandeis <simon@huggingface.co>"]
 description = "Fast State-of-the-Art Tokenizers optimized for Production"

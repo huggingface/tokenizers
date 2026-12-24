@@ -95,7 +95,7 @@ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitcannon"
-version = "0.1.1-dev.0"
+version = "0.1.1"
 
 [[package]]
 name = "bitflags"
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "tk-convert"
-version = "0.1.1-dev.0"
+version = "0.1.1"
 dependencies = [
  "bitcannon",
  "serde_json",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "tk-encode"
-version = "0.1.1-dev.0"
+version = "0.1.1"
 dependencies = [
  "ahash",
  "bitcannon",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "tk-serialize"
-version = "0.1.1-dev.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bitcannon",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "tokenizers"
-version = "1.0.1-dev.0"
+version = "1.0.1"
 dependencies = [
  "tk-convert",
  "tk-encode",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "tokenizers-wasm"
-version = "1.0.1-dev.0"
+version = "1.0.1"
 dependencies = [
  "getrandom",
  "js-sys",
