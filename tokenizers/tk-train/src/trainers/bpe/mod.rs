@@ -25,6 +25,32 @@ use rayon::prelude::*;
 use tk_encode::Result;
 use tk_encode::models::bpe::{BPE, BpeConfig, Merges, Pair, Vocab};
 
+// Affixed symbols are discovered in hash-map order. Their IDs break ties between
+// equally frequent pairs, so order just the new symbols before counting pairs.
+fn order_affixed_symbols(
+    start: usize,
+    w2id: &mut AHashMap<CompactString, u32>,
+    id2w: &mut [CompactString],
+    words: &mut [Word],
+) {
+    let added = &mut id2w[start..];
+    if added.is_sorted() {
+        return;
+    }
+
+    added.sort_unstable();
+    let mut remap = vec![0; added.len()];
+    for (i, token) in added.iter().enumerate() {
+        let id = w2id.get_mut(token).unwrap();
+        let old = *id as usize;
+        *id = (start + i) as u32;
+        remap[old - start] = *id;
+    }
+    for word in words {
+        word.remap_ids(start, &remap);
+    }
+}
+
 #[derive(Debug, Eq)]
 struct Merge {
     pair: Pair,
@@ -357,7 +383,8 @@ impl BpeTrainer {
 
         // Remove the unwanted chars
         if to_remove > 0 {
-            kept.sort_unstable_by_key(|k| *k.1);
+            // Drop the larger code point first when counts tie at the cutoff.
+            kept.sort_unstable_by_key(|&(c, count)| (*count, std::cmp::Reverse(*c)));
             kept.drain(..to_remove);
         }
 
@@ -387,6 +414,7 @@ impl BpeTrainer {
         id2w: &mut Vec<CompactString>,
         p: &Option<ProgressBar>,
     ) -> (Vec<Word>, Vec<u64>) {
+        let start = id2w.len();
         let mut words: Vec<Word> = Vec::with_capacity(wc.len());
         let mut counts: Vec<u64> = Vec::with_capacity(wc.len());
 
@@ -423,6 +451,7 @@ impl BpeTrainer {
             }
         }
 
+        order_affixed_symbols(start, w2id, id2w, &mut words);
         (words, counts)
     }
 
@@ -730,6 +759,59 @@ mod tests {
     use super::{BpeTrainer, Merges};
     use ahash::AHashMap;
     use compact_str::CompactString;
+
+    #[test]
+    fn affix_ids_break_merge_ties() {
+        let trainer = BpeTrainer::builder()
+            .show_progress(false)
+            .continuing_subword_prefix("##".into())
+            .end_of_word_suffix("</w>".into())
+            .vocab_size(18)
+            .build();
+        // Nine characters and eight affixed symbols leave room for one merge.
+        let words = ["ai", "ah", "ag", "af", "ae", "ad", "ac", "ab"]
+            .into_iter()
+            .map(|word| (word.into(), 1))
+            .collect();
+        let (vocab, merges, _) = trainer.do_train(&words).unwrap();
+
+        assert_eq!(merges, [("a".into(), "##b</w>".into())]);
+        assert_eq!(vocab["##b</w>"], 9);
+        assert_eq!(vocab["ab</w>"], 17);
+    }
+
+    #[test]
+    fn reordering_affixes_preserves_word_symbols() {
+        let trainer = BpeTrainer::builder()
+            .show_progress(false)
+            .continuing_subword_prefix("##".into())
+            .vocab_size(6)
+            .build();
+        // The word encounters ##b before ##a, opposite to their final ID order.
+        let words = [("zba".into(), 1)].into_iter().collect();
+        let (vocab, merges, _) = trainer.do_train(&words).unwrap();
+
+        assert_eq!(vocab["##a"], 3);
+        assert_eq!(vocab["##b"], 4);
+        assert_eq!(merges, [("z".into(), "##b".into())]);
+        assert_eq!(vocab["zb"], 5);
+    }
+
+    #[test]
+    fn limited_alphabet_breaks_frequency_ties() {
+        let trainer = BpeTrainer::builder()
+            .show_progress(false)
+            .limit_alphabet(3)
+            .initial_alphabet(['z'].into())
+            .build();
+        let words = [("éδcba".into(), 1), ("x".into(), 2)].into_iter().collect();
+        let (vocab, _, _) = trainer.do_train(&words).unwrap();
+
+        assert_eq!(
+            vocab,
+            [("a".into(), 0), ("x".into(), 1), ("z".into(), 2)].into()
+        );
+    }
 
     #[test]
     fn test_train() {
