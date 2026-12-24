@@ -189,6 +189,8 @@ const REFUSED: &[(&str, &str, &str)] = &[
     ("pre_tokenizer", r#"{"type": "ByteLevel", "use_regex": true}"#, "`ByteLevel` pre-tokenizer"),
     ("pre_tokenizer", r#"{"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"}"#,
         "`Metaspace` pre-tokenizer"),
+    ("post_processor", r#"{"type": "TemplateProcessing", "single": [{"seq": "A"}],
+        "pair": [{"seq": "A"}, {"seq": "B", "type_id": 257}]}"#, "type_id"),
     ("post_processor", r#"{"type": "BertProcessing", "sep": ["b", 1], "cls": ["a", 0]}"#, "`BertProcessing` post-processor"),
     ("post_processor", r#"{"type": "Sequence", "processors": []}"#, "`Sequence` post-processor"),
     ("padding", r#"{"direction": "Right", "pad_id": 0, "pad_type_id": 0, "pad_token": "[PAD]"}"#, "no `strategy`"),
