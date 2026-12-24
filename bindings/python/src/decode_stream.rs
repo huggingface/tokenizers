@@ -1,6 +1,7 @@
 use std::slice;
 
 use pyo3::prelude::*;
+use pyo3::type_hint_union;
 use tk::pipeline;
 
 use crate::compiled::CompiledTokenizer;
@@ -49,17 +50,35 @@ impl DecodeStream {
     }
 }
 
-#[derive(FromPyObject)]
-enum StepIds {
+enum StepIds<'py> {
     One(u32),
-    Many(Vec<u32>),
+    Many(TokenIds<'py>),
 }
 
-impl StepIds {
+impl<'py> FromPyObject<'_, 'py> for StepIds<'py> {
+    type Error = PyErr;
+    const INPUT_TYPE: pyo3::inspect::PyStaticExpr =
+        type_hint_union!(u32::INPUT_TYPE, TokenIds::INPUT_TYPE);
+
+    fn extract(obj: pyo3::Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if !obj.is_instance_of::<pyo3::types::PyInt>() && obj.hasattr("__dlpack__")? {
+            // Even a one-element device tensor may implement __index__. Inspect its
+            // device before Python can implicitly synchronize and convert it.
+            return crate::dlpack::import_ids(obj, true)
+                .map(|ids| Self::Many(TokenIds::Copied(ids)));
+        }
+        if let Ok(id) = obj.extract::<u32>() {
+            return Ok(Self::One(id));
+        }
+        obj.extract::<TokenIds>().map(Self::Many)
+    }
+}
+
+impl StepIds<'_> {
     fn as_slice(&self) -> &[u32] {
         match self {
             Self::One(id) => slice::from_ref(id),
-            Self::Many(ids) => ids,
+            Self::Many(ids) => ids.as_slice(),
         }
     }
 }
@@ -79,13 +98,15 @@ impl DecodeStream {
     /// Adds the next id, or several ids, to the stream and returns the new text.
     ///
     /// Args:
-    ///     id: int | list[int]
-    ///         The next id, or a list of the next ids.
+    ///     id:
+    ///         The next id, or several ids as a sequence, Encoding or contiguous
+    ///         one-dimensional CPU DLPack integer tensor. Wait for any asynchronous
+    ///         writes to host tensors to finish before calling step.
     ///
     /// Returns:
     ///     str | None
     ///         The new text, or `None` while the text ends with an incomplete character.
-    fn step(&mut self, id: StepIds) -> PyResult<Option<String>> {
+    fn step(&mut self, id: StepIds<'_>) -> PyResult<Option<String>> {
         self.0.step(id.as_slice()).map_err(err)
     }
 }

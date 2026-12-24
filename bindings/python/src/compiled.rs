@@ -222,7 +222,10 @@ impl CompiledTokenizer {
     ///
     /// Args:
     ///     ids:
-    ///         The ids to decode, an `Encoding`, a numpy array or any sequence of ints.
+    ///         An `Encoding`, a sequence of ints, or a contiguous one-dimensional
+    ///         CPU DLPack integer tensor. Tensor ids are copied into Rust-owned
+    ///         storage, without converting through Python integers. Wait for any
+    ///         asynchronous writes to host tensors before calling decode.
     ///     skip_special_tokens: bool
     ///         Whether special tokens should not be added to the decoded text.
     ///
@@ -246,7 +249,9 @@ impl CompiledTokenizer {
     ///
     /// Args:
     ///     ids:
-    ///         The ids to convert, an `Encoding`, a numpy array or any sequence of ints.
+    ///         An `Encoding`, a sequence of ints, or a contiguous one-dimensional
+    ///         CPU DLPack integer tensor. Wait for any asynchronous writes to host
+    ///         tensors before calling decode_tokens.
     ///     skip_special_tokens: bool
     ///         Whether to skip special tokens
     ///
