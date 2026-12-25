@@ -18,6 +18,31 @@ impl Strip {
             stop,
         }
     }
+
+    pub(crate) fn decode_token_into(&self, token: &str, out: &mut String) {
+        let chars: Vec<char> = token.chars().collect();
+
+        let mut start_cut = 0;
+        for (i, &c) in chars.iter().enumerate().take(self.start) {
+            if c == self.content {
+                start_cut = i + 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut stop_cut = chars.len();
+        for i in 0..self.stop {
+            let index = chars.len() - i - 1;
+            if chars[index] == self.content {
+                stop_cut = index;
+            } else {
+                break;
+            }
+        }
+
+        out.extend(&chars[start_cut..stop_cut]);
+    }
 }
 
 impl Decode for Strip {
@@ -25,30 +50,8 @@ impl Decode for Strip {
         Ok(tokens
             .into_iter()
             .map(|token| {
-                let chars: Vec<char> = token.chars().collect();
-
-                let mut start_cut = 0;
-                for (i, &c) in chars.iter().enumerate().take(self.start) {
-                    if c == self.content {
-                        start_cut = i + 1;
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-
-                let mut stop_cut = chars.len();
-                for i in 0..self.stop {
-                    let index = chars.len() - i - 1;
-                    if chars[index] == self.content {
-                        stop_cut = index;
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-
-                let new_token: String = chars[start_cut..stop_cut].iter().collect();
+                let mut new_token = String::new();
+                self.decode_token_into(&token, &mut new_token);
                 new_token
             })
             .collect())

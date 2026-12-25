@@ -31,7 +31,9 @@ use parallel::StreamingIter;
 use super::Result;
 
 pub(crate) mod decode_options;
+mod decode_stream;
 pub(crate) mod encode_options;
+pub use decode_stream::DecodeStream;
 #[cfg(feature = "parallelism")]
 mod parallel;
 mod scratch_pool;
@@ -749,16 +751,52 @@ impl Tokenizer {
     pub fn decode_tokens(&self, ids: &[u32], options: &DecodeOptions) -> Vec<String> {
         let skip_special_tokens = options.skip_special_tokens;
         ids.iter()
-            .filter_map(|&id| {
-                if id >= self.inner.added_id_min
-                    && let Some((bytes, flags)) = self.inner.added_vocabulary.id_to_token_bytes(id)
-                {
-                    return (!skip_special_tokens || !flags.special)
-                        .then(|| String::from_utf8_lossy(bytes).into_owned());
-                }
-                self.inner.model.id_to_token(id)
-            })
+            .filter_map(|&id| self.decode_token(id, skip_special_tokens))
             .collect()
+    }
+
+    pub(crate) fn decode_token(&self, id: u32, skip_special_tokens: bool) -> Option<String> {
+        if id >= self.inner.added_id_min
+            && let Some((bytes, flags)) = self.inner.added_vocabulary.id_to_token_bytes(id)
+        {
+            return (!skip_special_tokens || !flags.special)
+                .then(|| String::from_utf8_lossy(bytes).into_owned());
+        }
+        self.inner.model.id_to_token(id)
+    }
+
+    pub(crate) fn is_byte_level_bpe(&self) -> bool {
+        #[allow(irrefutable_let_patterns)]
+        {
+            matches!(&self.inner.model, Model::BPE(bpe) if bpe.is_byte_level())
+        }
+    }
+
+    pub(crate) fn byte_level_token_bytes(
+        &self,
+        id: u32,
+        skip_special_tokens: bool,
+    ) -> Option<&[u8]> {
+        #[allow(irrefutable_let_patterns)]
+        let Model::BPE(bpe) = &self.inner.model else {
+            return None;
+        };
+        let added = if id >= self.inner.added_id_min {
+            self.inner.added_vocabulary.id_to_token_bytes(id)
+        } else {
+            None
+        };
+        if skip_special_tokens && added.is_some_and(|(_, flags)| flags.special) {
+            return None;
+        }
+        bpe.id_to_token_bytes(id).or(added.map(|(bytes, _)| bytes))
+    }
+
+    pub(crate) fn decode_token_strings(&self, tokens: Vec<String>) -> Result<String> {
+        match &self.inner.decoder {
+            Some(decoder) => decoder.decode(tokens),
+            None => Ok(tokens.join(" ")),
+        }
     }
 
     /// Pick the template the input shape calls for and let it add the specials.
@@ -991,78 +1029,6 @@ impl Tokenizer {
     /// The first steps decode `prompt` as context, without returning its text.
     pub fn decode_stream(&self, prompt: Vec<u32>, options: DecodeOptions) -> DecodeStream {
         DecodeStream::new(self.clone(), prompt, options)
-    }
-}
-
-/// Decodes a stream of token ids, such as a model's output, into text as the ids arrive.
-///
-/// Decoding each id on its own gives wrong text, for two reasons. One character can span
-/// several tokens: a byte-level tokenizer splits "é" into two byte tokens. And some decoders
-/// join neighbouring tokens: WordPiece glues a `##` token to the token before it.
-///
-/// So each step decodes the recent ids together and returns only the new text at the end.
-/// An incomplete character decodes to U+FFFD (`�`), so a step returns `None` while the text
-/// ends with one.
-#[derive(Clone)]
-pub struct DecodeStream {
-    tokenizer: Tokenizer,
-    options: DecodeOptions,
-    ids: Vec<u32>,
-    /// The text of `ids[..prefix_index]`. Each decode of `ids` must start with it, and the
-    /// text after it is new.
-    prefix: String,
-    /// How many ids at the front of `ids` make up `prefix`
-    prefix_index: usize,
-}
-
-impl DecodeStream {
-    /// Creates a stream bound to `tokenizer` that continues `prompt`.
-    ///
-    /// The first steps decode the prompt ids as context, but never return their text.
-    pub fn new(tokenizer: Tokenizer, prompt: Vec<u32>, options: DecodeOptions) -> Self {
-        Self {
-            tokenizer,
-            options,
-            ids: prompt,
-            prefix: String::new(),
-            prefix_index: 0,
-        }
-    }
-
-    /// Adds `ids` to the stream and returns the new text.
-    ///
-    /// Returns `None` while the text ends with an incomplete character. Fails when the decode
-    /// changes text that an earlier step already returned.
-    pub fn step(&mut self, ids: &[u32]) -> Result<Option<String>> {
-        // Decode the prompt lazily on the first step so construction stays infallible.
-        if self.prefix.is_empty() && !self.ids.is_empty() {
-            let new_prefix = self.tokenizer.decode(&self.ids, &self.options)?;
-            if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
-                self.prefix = new_prefix;
-                self.prefix_index = self.ids.len();
-            }
-        }
-
-        self.ids.extend_from_slice(ids);
-        let decoded = self.tokenizer.decode(&self.ids, &self.options)?;
-        if decoded.len() <= self.prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
-            Ok(None)
-        } else {
-            let Some(new_text) = decoded.strip_prefix(self.prefix.as_str()) else {
-                // vLLM resets its stream when an error message starts with these words.
-                return Err(format!(
-                    "Invalid prefix encountered while decoding stream. Token ID: {}, Expected prefix: '{}', Actual string: '{decoded}'",
-                    self.ids.last().expect("a non-empty decode has at least one id"),
-                    self.prefix,
-                )
-                .into());
-            };
-            let new_text = new_text.to_owned();
-            self.ids.drain(..self.prefix_index);
-            self.prefix = self.tokenizer.decode(&self.ids, &self.options)?;
-            self.prefix_index = self.ids.len();
-            Ok(Some(new_text))
-        }
     }
 }
 
