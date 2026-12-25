@@ -3,7 +3,7 @@
 use super::model::{Atoms, BPE, Unk, build_byte_to_gate};
 use crate::models::bpe::convert::{AFFIX_BUF, Affixes};
 use crate::models::bpe::tables::{BpeTables, NO_SYMBOL};
-use crate::models::bpe::{Error, MergeMap, Merges, Pair, Vocab};
+use crate::models::bpe::{Error, MergeMap, Merges, Vocab};
 use crate::tokenizer::Result;
 use crate::utils::byte_level::{self};
 use crate::utils::cache::DEFAULT_CACHE_CAPACITY;
@@ -155,34 +155,33 @@ impl BPE {
             .as_deref()
             .unwrap_or_default();
         let mut buffer = String::new();
-        let merges: MergeMap = merges
-            .into_iter()
-            .enumerate()
-            .map(|(i, (a, b))| -> Result<(Pair, (u32, u32))> {
-                let a_id = vocab
-                    .get(&a)
-                    .ok_or_else(|| Error::MergeTokenOutOfVocabulary(a.to_owned()))?;
-                let b_id = vocab
-                    .get(&b)
-                    .ok_or_else(|| Error::MergeTokenOutOfVocabulary(b.to_owned()))?;
-                let Some(b_suffix) = b.strip_prefix(prefix) else {
-                    return Err(Error::MergeTokenWithoutPrefix {
-                        token: b,
-                        prefix: prefix.to_owned(),
-                    }
-                    .into());
-                };
-                buffer.clear();
-                buffer.push_str(&a);
-                buffer.push_str(b_suffix);
-                let new_id = vocab
-                    .get(&buffer)
-                    .ok_or_else(|| Error::MergeTokenOutOfVocabulary(buffer.clone()))?;
-                Ok(((*a_id, *b_id), (i as u32, *new_id)))
-            })
-            .collect::<Result<MergeMap>>()?;
+        let mut merge_map = MergeMap::with_capacity(merges.len());
+        for (i, (a, b)) in merges.into_iter().enumerate() {
+            let a_id = vocab
+                .get(&a)
+                .ok_or_else(|| Error::MergeTokenOutOfVocabulary(a.to_owned()))?;
+            let b_id = vocab
+                .get(&b)
+                .ok_or_else(|| Error::MergeTokenOutOfVocabulary(b.to_owned()))?;
+            let Some(b_suffix) = b.strip_prefix(prefix) else {
+                return Err(Error::MergeTokenWithoutPrefix {
+                    token: b,
+                    prefix: prefix.to_owned(),
+                }
+                .into());
+            };
+            buffer.clear();
+            buffer.push_str(&a);
+            buffer.push_str(b_suffix);
+            let new_id = vocab
+                .get(&buffer)
+                .ok_or_else(|| Error::MergeTokenOutOfVocabulary(buffer.clone()))?;
+            merge_map
+                .entry((*a_id, *b_id))
+                .or_insert((i as u32, *new_id));
+        }
 
-        Self::from_merge_map(vocab, merges, config)
+        Self::from_merge_map(vocab, merge_map, config)
     }
 
     /// The same construction, entered from a vocabulary and a merge map that have *already*
