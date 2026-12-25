@@ -31,6 +31,17 @@ impl ReplaceDecoder {
     pub fn content(&self) -> &str {
         &self.content
     }
+
+    pub(crate) fn decode_token_into(&self, token: &str, out: &mut String) -> Result<()> {
+        for ((start, stop), is_match) in self.search.find_matches(token)? {
+            if is_match {
+                out.push_str(&self.content);
+            } else {
+                out.push_str(&token[start..stop]);
+            }
+        }
+        Ok(())
+    }
 }
 
 // `search` is derived from `pattern`, so it is rebuilt rather than cloned, and ignored when
@@ -52,15 +63,8 @@ impl Decode for ReplaceDecoder {
         tokens
             .into_iter()
             .map(|token| -> Result<String> {
-                let mut new_token = "".to_string();
-
-                for ((start, stop), is_match) in self.search.find_matches(&token)? {
-                    if is_match {
-                        new_token.push_str(&self.content);
-                    } else {
-                        new_token.push_str(&token[start..stop]);
-                    }
-                }
+                let mut new_token = String::new();
+                self.decode_token_into(&token, &mut new_token)?;
                 Ok(new_token)
             })
             .collect()

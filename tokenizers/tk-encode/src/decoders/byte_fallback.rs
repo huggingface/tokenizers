@@ -12,6 +12,14 @@ impl ByteFallback {
     pub fn new() -> Self {
         Self {}
     }
+
+    pub(crate) fn parse_byte_token(token: &str) -> Option<u8> {
+        if token.len() == 6 && token.starts_with("<0x") && token.ends_with('>') {
+            u8::from_str_radix(&token[3..5], 16).ok()
+        } else {
+            None
+        }
+    }
 }
 
 impl Decode for ByteFallback {
@@ -20,12 +28,7 @@ impl Decode for ByteFallback {
         let mut previous_byte_tokens: Vec<u8> = vec![];
 
         for token in tokens {
-            let bytes = if token.len() == 6 && token.starts_with("<0x") && token.ends_with('>') {
-                u8::from_str_radix(&token[3..5], 16).ok()
-            } else {
-                None
-            };
-            if let Some(bytes) = bytes {
+            if let Some(bytes) = Self::parse_byte_token(&token) {
                 previous_byte_tokens.push(bytes);
             } else {
                 if !previous_byte_tokens.is_empty() {
