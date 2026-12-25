@@ -12,6 +12,12 @@ use byte_level::{ByteLevelFold, Fold};
 use crate::models::bpe::tables::NO_SYMBOL;
 use crate::models::bpe::{At, MergeMap, Vocab};
 
+// Internal IDs occupy at most 30 bits. The end-of-span permission is
+// always set for a conditional fold, so bit 30 also tags its packed entry.
+const CONDITIONAL: u32 = 1 << 30;
+// Bits 22..29 cover eight pairs of three-byte leads. Each pair must be safe.
+const SYMBOL_MASK: u32 = (1 << 22) - 1;
+
 /// A bitmap of which codepoints fold, plus the symbols they fold to.
 ///
 /// A codepoint fits in a u16, so there are 65536 of them and one bit each is 65536 bits = 1024
@@ -125,10 +131,24 @@ impl SparseFold {
     #[inline(always)]
     pub fn get_bytes(&self, bytes: &[u8], start: usize, lead: u8, char_len: usize) -> u32 {
         match char_len {
-            3 => self.get(
-                (((lead & 0x0F) as usize) << 6) | (bytes.at(start + 1) & 0x3F) as usize,
-                (bytes.at(start + 2) & 0x3F) as u32,
-            ),
+            3 => {
+                let entry = self.get(
+                    (((lead & 0x0F) as usize) << 6) | (bytes.at(start + 1) & 0x3F) as usize,
+                    (bytes.at(start + 2) & 0x3F) as u32,
+                );
+                if entry == NO_SYMBOL || entry & CONDITIONAL == 0 {
+                    return entry;
+                }
+                if start > 0 && bytes[start - 1] < 0x80 {
+                    return NO_SYMBOL;
+                }
+                if let Some(&b) = bytes.get(start + 3)
+                    && (b & 0xf0 != 0xe0 || entry & (1 << (22 + (b & 7))) == 0)
+                {
+                    return NO_SYMBOL;
+                }
+                entry & SYMBOL_MASK
+            }
             2 => self.get((lead & 0x1F) as usize, (bytes.at(start + 1) & 0x3F) as u32),
             // four bytes: past the Basic Multilingual Plane, so the bitmap does not cover it
             _ => {
@@ -187,6 +207,9 @@ pub(super) fn build(
         // merges are  predetermined. See `byte_level`.
         let folder = ByteLevelFold::new(vocab, merges, internal_id_map, unmap);
         byte_internal = folder.byte_internal();
+        // Dropping an unknown byte can expose a different neighbour to BPE.
+        // Only trust the input's UTF-8 boundaries when every byte survives.
+        let complete_alphabet = !byte_internal.contains(&NO_SYMBOL);
         for (s, external) in vocab.iter() {
             match folder.fold(s, *external) {
                 Fold::Folds(ch, id) => {
@@ -194,6 +217,12 @@ pub(super) fn build(
                     folded += 1;
                 }
                 Fold::Unsafe => unsafe_chars += 1,
+                Fold::Context(ch, id, mask) => {
+                    let entry = (u32::from(mask) << 22) | id;
+                    if complete_alphabet && id <= SYMBOL_MASK && entry != NO_SYMBOL {
+                        cp_to_internal_id[ch as usize] = entry;
+                    }
+                }
                 Fold::Skip => {}
             }
         }
