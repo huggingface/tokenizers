@@ -74,7 +74,56 @@ give the same tokens on the test strings below.
 
 </Tip>
 
-<!-- @kavya5cloud: "Measured impact" (Gujarati BPE, 1.49 → 3.59 chars/token at 8k) and the runnable Split example go here. -->
+## Measured impact
+
+To see what the cap means for a trained tokenizer, we trained byte-level BPE on the same Gujarati
+text (Gujarati Wikipedia and Wikisource, about 44 million characters) twice, once with GPT-2's pattern
+and once with a mark-aware split, and measured characters per token on the same text:
+
+| Vocabulary size | `\p{L}+` (GPT-2) | Mark-aware |
+|--:|--:|--:|
+| 8,000 | 1.49 | 3.59 |
+| 16,000 | 1.50 | 3.97 |
+
+With GPT-2's pattern, doubling the vocabulary does not help at all: the merges are already capped by
+the pieces, so the extra vocabulary is spent on nothing useful. With the mark-aware split, the same
+vocabulary sizes give tokens more than twice as long, which means shorter sequences for the same text
+and more context per model window.
+
+These runs used tokenizers 0.23.3 and a slightly different mark-aware pattern,
+` ?[^\s\p{P}\p{S}]+| ?[\p{P}\p{S}]+|\s+`, which keeps any run of non-punctuation, non-space characters
+together. On Gujarati words it gives the same pieces as the pattern above; the main difference is that it
+keeps digits attached to letters (`2024માં` stays one piece). The measurements come from training the
+tokenizer for [GujjuGPT](https://huggingface.co/kavya5cloud/GujjuGPT), a small Gujarati model trained
+from scratch.
+
+### Try it
+
+This example compares the two patterns on two Gujarati words ("real city"). The vocabulary holds only
+the two whole words, so any piece that is not a whole word comes out as `[UNK]`:
+
+```python
+from tokenizers import Regex, Tokenizer, models, pre_tokenizers
+
+GPT2 = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+MARK_AWARE = r"'s|'t|'re|'ve|'m|'ll|'d| ?[\p{L}\p{M}]+| ?\p{N}+| ?[^\s\p{L}\p{M}\p{N}]+|\s+(?!\S)|\s+"
+
+# A vocabulary of two whole Gujarati words ("real", "city").
+vocab = {"[UNK]": 0, "વાસ્તવિક": 1, " શહેર": 2}
+
+for name, pattern in [("GPT-2", GPT2), ("mark-aware", MARK_AWARE)]:
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(Regex(pattern))
+    print(f"{name}:", tokenizer.compile().tokenize("વાસ્તવિક શહેર"))
+```
+
+```text
+GPT-2: ['[UNK]', '[UNK]', '[UNK]', '[UNK]', '[UNK]', '[UNK]', '[UNK]', '[UNK]', '[UNK]', '[UNK]']
+mark-aware: ['વાસ્તવિક', ' શહેર']
+```
+
+GPT-2's pattern cuts the two words into ten pieces, none of which is a word. The mark-aware pattern
+keeps both words whole. To train with the mark-aware pattern, set it as the pre-tokenizer before training.
 
 ## Test strings
 
