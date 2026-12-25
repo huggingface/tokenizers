@@ -920,13 +920,13 @@ impl Tokenizer {
 
     /// Decode token ids back to a `String`.
     ///
-    /// Two routes, picked by what the model's vocab store actually holds:
+    /// Two routes, picked by the model's vocab store and the configured decoder:
     ///
-    /// * **byte-level BPE** -- the vocab already holds decoded raw bytes from when the model was
-    ///   built, so decoding is a concatenation of borrowed slices.
-    /// * **everything else** -- the store holds the token strings as written, so the configured
-    ///   [`Decoder`] still has to invert whatever the pre-tokenizer did. Same shape as the
-    ///   released `Tokenizer::decode`.
+    /// * **byte-level BPE with a `ByteLevel` decoder** -- the vocab already holds decoded raw
+    ///   bytes from when the model was built, so decoding is a concatenation of borrowed slices.
+    /// * **everything else** -- recover the vocabulary's token strings and run the configured
+    ///   [`Decoder`], or join them with spaces if none is configured. Decoder sequences must run
+    ///   in their declared order, even when the model stores decoded raw bytes.
     pub fn decode(&self, ids: &[u32], options: &DecodeOptions) -> Result<String> {
         // Irrefutable in a `bpe`-only build, where `Model` has exactly one variant, and
         // nightly lints a leading irrefutable pattern in a let chain. Nesting the `if` instead
@@ -934,6 +934,7 @@ impl Tokenizer {
         #[allow(irrefutable_let_patterns)]
         if let Model::BPE(bpe) = &self.inner.model
             && bpe.is_byte_level()
+            && matches!(&self.inner.decoder, Some(Decoder::ByteLevel(_)))
         {
             return Ok(self.decode_byte_level(bpe, ids, options));
         }
@@ -2045,7 +2046,9 @@ mod tests {
             PreTokenizer::None,
             Model::BPE(bpe),
             PostProcessor::default(),
-            None,
+            Some(Decoder::ByteLevel(
+                crate::decoders::ByteLevelDecoder::default(),
+            )),
             Default::default(),
             None,
             None,
