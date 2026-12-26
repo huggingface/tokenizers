@@ -4,8 +4,10 @@ use crate::{pipeline, tokenizer::Result};
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
+use latin::push_latin;
 use scan::{leading_kept_len, leading_other_len};
 
+mod latin;
 mod predicates;
 mod scan;
 #[cfg(test)]
@@ -59,11 +61,17 @@ impl pipeline::Normalize for BertNormalizer {
 
         let mut out = String::with_capacity(input.len());
         out.push_str(unchanged);
+        let latin_map = self.latin_map();
         while !rest.is_empty() {
             let bulk_len = leading_kept_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
             let (bulk, after_bulk) = rest.split_at(bulk_len);
             self.push_bulk(bulk, &mut out);
             rest = after_bulk;
+            let latin_len = push_latin(rest.as_bytes(), latin_map, &mut out);
+            if latin_len > 0 {
+                rest = &rest[latin_len..];
+                continue;
+            }
             let other_len = leading_other_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
             let (other, after_other) = rest.split_at(other_len);
             if !other.is_empty() {

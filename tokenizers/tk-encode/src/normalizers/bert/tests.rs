@@ -142,6 +142,7 @@ fn tables_match_definitions() {
     }
     let ccc = CanonicalCombiningClassMapBorrowed::new();
     let nfd = DecomposingNormalizerBorrowed::new_nfd();
+    let cleaner = BertNormalizer::default();
     let in_ranges = |ranges: &[(u16, u16)], c: char| {
         ranges
             .iter()
@@ -157,6 +158,11 @@ fn tables_match_definitions() {
         assert!(predicates::is_mark_nonspacing(c) == mn, "{c:?}");
         assert!(
             predicates::lowercase_changes(c) != lowercases_to_self(c),
+            "{c:?}"
+        );
+        let latin_len = latin::push_latin(bytes, cleaner.latin_map(), &mut String::new());
+        assert!(
+            (latin_len == 2) == ('\u{C0}'..='\u{17F}').contains(&c),
             "{c:?}"
         );
         if c.len_utf8() == 2 {

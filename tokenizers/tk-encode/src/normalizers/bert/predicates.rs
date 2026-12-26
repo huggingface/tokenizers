@@ -118,6 +118,11 @@ pub(super) fn starts_kept_2byte(b: u8, next: u8) -> bool {
     is_lead2 & is_cont(next) & is_kept_2byte_point(page, low)
 }
 
+/// Whether `b` is the lead byte of a char of U+00C0..=U+017F
+pub(super) fn starts_latin(b: u8) -> bool {
+    b.wrapping_sub(0xC3) <= 0xC5 - 0xC3
+}
+
 fn is_cont(b: u8) -> bool {
     b & 0xC0 == 0x80
 }
