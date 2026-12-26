@@ -27,6 +27,13 @@ fn err(model: &str, extra: &str) -> String {
         .to_string()
 }
 
+/// The config the pass gives through a whole `Value`, which [`canonicalize_str`] must match.
+fn through_value(json: &str) -> Value {
+    let mut v: Value = serde_json::from_str(json).expect("the test literal is not JSON");
+    canonicalize_value(&mut v).expect("canonicalisation failed");
+    v
+}
+
 /// A regex pattern as the canonical file spells it, in each syntax.
 fn fancy(pattern: &str) -> Value {
     serde_json::json!({"Regex": {"pattern": pattern, "syntax": "fancy_regex"}})
@@ -649,6 +656,188 @@ fn is_idempotent() {
     assert_no_legacy_residue(&serde_json::from_str(&once).unwrap(), "the legacy literal");
 }
 
+/// What the pass gives through a whole `Value`, printed.
+fn printed_through_value(json: &str) -> String {
+    serde_json::to_string_pretty(&through_value(json)).unwrap()
+}
+
+/// The error the pass gives through a whole `Value`.
+fn refused_through_value(json: &str) -> String {
+    match serde_json::from_str::<Value>(json) {
+        Err(e) => ConvertError::from(e).to_string(),
+        Ok(mut v) => canonicalize_value(&mut v).unwrap_err().to_string(),
+    }
+}
+
+/// The vocab and merges are written out while parsed, in `to_string_pretty`'s layout: with the
+/// vocab already in the order a printed `Value` puts it, the text is the same to the byte, escapes
+/// and `"a b"` merges included.
+#[test]
+fn a_written_out_vocab_and_merges_print_as_the_value_prints() {
+    for merges in [
+        r##"["#version: 0.2", "a b", "\" \\"]"##,
+        r#"[["a", "b"], ["\"", "\\"]]"#,
+        "[]",
+    ] {
+        let json = format!(
+            r#"{{"version": "1.0",
+                "pre_tokenizer": {{"type": "ByteLevel", "use_regex": true}},
+                "model": {{"type": "BPE", "dropout": null, "merges": {merges}, "vocab": {{
+                    "\u0001x": 5, "\"": 3, "\\": 4, "a": 0, "ab": 2, "b": 1, "é": 6}}}}}}"#
+        );
+        assert_eq!(
+            canonicalize_str(&json).unwrap(),
+            printed_through_value(&json),
+            "{merges}"
+        );
+    }
+    for json in [
+        r#"{"model": {"type": "WordLevel", "vocab": {}, "unk_token": "a"}}"#,
+        r#"{"model": {"type": "Unigram", "vocab": [["<unk>", 0], ["\"a", -1.5], ["é", -2.25e-7]],
+            "unk_id": 0}}"#,
+        r#"{"model": {"vocab": [["a", 0.0]]}}"#,
+        r#"{"model": {"type": "Unigram", "vocab": [], "unk_id": null}}"#,
+    ] {
+        assert_eq!(
+            canonicalize_str(json).unwrap(),
+            printed_through_value(json),
+            "{json}"
+        );
+    }
+}
+
+/// The vocab keeps the file's order, where a printed `Value` sorts it; the config is the same.
+#[test]
+fn a_written_out_vocab_keeps_the_files_order() {
+    let json =
+        r#"{"model": {"type": "BPE", "vocab": {"b": 1, "a": 0, "ab": 2}, "merges": ["a b"]}}"#;
+    let canonical = canonicalize_str(json).unwrap();
+    assert!(
+        canonical
+            .contains("\"vocab\": {\n      \"b\": 1,\n      \"a\": 0,\n      \"ab\": 2\n    }"),
+        "{canonical}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&canonical).unwrap(),
+        through_value(json)
+    );
+}
+
+#[test]
+fn digits_before_byte_level_does_not_need_the_vocab() {
+    let digits_first = r#"{"type":"Sequence","pretokenizers":[
+        {"type":"Digits","individual_digits":true},
+        {"type":"ByteLevel","add_prefix_space":false}]}"#;
+    let model = r#"{"type":"BPE","vocab":{"b":1,"a":0,"ab":2},"merges":["a b"]}"#;
+    for json in [
+        format!(r#"{{"model":{model},"pre_tokenizer":{digits_first}}}"#),
+        format!(r#"{{"pre_tokenizer":{digits_first},"model":{model}}}"#),
+    ] {
+        let result = canonicalize_str(&json).unwrap();
+        assert!(result.contains("\"vocab\": {\n      \"b\": 1,"), "{result}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap(),
+            through_value(&json)
+        );
+    }
+}
+
+#[test]
+fn repeated_fields_and_trailing_data_use_the_original_parser() {
+    for json in [
+        r#"{"model":{"vocab":{"x":1}},"model":{"vocab":{"a":0}}}"#,
+        r#"{"model":{"vocab":{"x":1},"vocab":[["a",0.0]]}}"#,
+        r#"{"model":{"merges":["a b"],"merges":null}}"#,
+        r#"{"model":{"vocab":{"a":1,"\u0061":2}}}"#,
+        r#"{"model":{"vocab":{"z":-1,"a":4294967296}}}"#,
+    ] {
+        assert_eq!(canonicalize_str(json).unwrap(), printed_through_value(json));
+    }
+    let json = r#"{"model":{"vocab":{"a":0}}} true"#;
+    assert_eq!(
+        canonicalize_str(json).unwrap_err().to_string(),
+        refused_through_value(json)
+    );
+}
+
+/// What is not written out goes through the `Value`, and comes out as it did before.
+#[test]
+fn what_is_not_written_out_is_printed_from_the_value() {
+    let digits = r#"{"type": "Sequence", "pretokenizers": [
+        {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true},
+        {"type": "Digits", "individual_digits": true}]}"#;
+    let bpe = r#"{"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]}"#;
+    for (what, json) in [
+        (
+            "ByteLevel and Digits before the model",
+            format!(r#"{{"pre_tokenizer": {digits}, "model": {bpe}}}"#),
+        ),
+        (
+            "ByteLevel and Digits after the model",
+            format!(r#"{{"model": {bpe}, "pre_tokenizer": {digits}}}"#),
+        ),
+        (
+            "a token named twice",
+            r#"{"model": {"type": "WordLevel", "vocab": {"a": -1, "a": 0}, "unk_token": "a"}}"#
+                .to_string(),
+        ),
+        (
+            "an id that is not a number",
+            r#"{"model": {"type": "WordLevel", "vocab": {"a": "0"}, "unk_token": "a"}}"#
+                .to_string(),
+        ),
+        (
+            "null merges",
+            r#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "merges": null,
+                "unk_token": "a"}}"#
+                .to_string(),
+        ),
+        (
+            "a Unigram entry that is not a token and a score",
+            r#"{"model": {"type": "Unigram", "vocab": [["a", 0.0, 1]], "unk_id": 0}}"#.to_string(),
+        ),
+    ] {
+        assert_eq!(
+            canonicalize_str(&json).unwrap(),
+            printed_through_value(&json),
+            "{what}"
+        );
+    }
+}
+
+/// A vocab or merges the pass refuses is refused with the same error. The last two need the
+/// vocab's tokens: `Î²` is `β` after the byte map, which `Digits` would cut in two.
+#[test]
+fn a_vocab_or_merges_the_pass_refuses_is_refused_the_same_way() {
+    let digits = r#"{"type": "Sequence", "pretokenizers": [
+        {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true},
+        {"type": "Digits", "individual_digits": true}]}"#;
+    let joins = r#"{"type": "BPE", "vocab": {"Î": 0, "²": 1, "Î²": 2},
+        "merges": [["Î", "²"]]}"#;
+    for json in [
+        r#"{"model": {"vocab": {"\ud800": 0}, "merges": []}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 1e400}, "merges": []}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 0}, "merges": [["a", "b", "c"]]}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 0}, "merges": [["a"]]}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 0}, "merges": [["a", 1]]}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 0}, "merges": ["a b c"]}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 0}, "merges": [1]}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 0}, "merges": {}}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 0}, "merges": ["\ud800 a"]}}"#.to_string(),
+        r#"{"model": {"vocab": {"a": 0}, "merges": []}, "unknown": 1}"#.to_string(),
+        r#"{"model": [], "version": "1.0"}"#.to_string(),
+        r#"[]"#.to_string(),
+        format!(r#"{{"pre_tokenizer": {digits}, "model": {joins}}}"#),
+        format!(r#"{{"model": {joins}, "pre_tokenizer": {digits}}}"#),
+    ] {
+        assert_eq!(
+            canonicalize_str(&json).unwrap_err().to_string(),
+            refused_through_value(&json),
+            "{json}"
+        );
+    }
+}
+
 // ---- end to end ------------------------------------------------------------------------------
 
 /// The test that proves the point of the module: after this pass the *canonical* reader can read
@@ -692,6 +881,54 @@ fn every_fixture_canonicalises_into_something_the_canonical_reader_accepts() {
     }
     eprintln!("{read} converted and read; {skipped} not configs");
     assert!(read > 0, "no fixture was actually read");
+}
+
+/// On every fixture, writing the model's `vocab` and `merges` out while parsing gives the config,
+/// or the error, the whole-`Value` pass gives.
+#[test]
+fn every_fixture_gives_the_same_config_with_its_vocab_and_merges_written_out() {
+    let Ok(entries) = std::fs::read_dir(std::path::Path::new(DATA)) else {
+        eprintln!("skipping: no fixtures at {DATA} (populated by `make data models`)");
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+
+    let mut compared = 0usize;
+    for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(path).unwrap();
+        let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if !value.get("model").is_some_and(Value::is_object) {
+            continue;
+        }
+        match (canonicalize_value(&mut value), canonicalize_str(&text)) {
+            (Ok(()), Ok(canonical)) => {
+                // Both paths must undergo the same float formatting and parsing.
+                let printed = serde_json::to_string_pretty(&value).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&canonical).unwrap(),
+                    serde_json::from_str::<Value>(&printed).unwrap(),
+                    "{name}"
+                )
+            }
+            (Err(expected), Err(got)) => {
+                assert_eq!(got.to_string(), expected.to_string(), "{name}")
+            }
+            (expected, got) => panic!(
+                "{name}: the Value pass gave {expected:?}, canonicalize_str {:?}",
+                got.map(|_| ())
+            ),
+        }
+        compared += 1;
+    }
+    eprintln!("{compared} fixtures compared");
+    assert!(compared > 0, "no fixture was actually compared");
 }
 
 #[test]

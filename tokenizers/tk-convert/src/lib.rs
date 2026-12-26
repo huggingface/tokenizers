@@ -8,7 +8,8 @@
 //! One job: read a `tokenizer.json` written by any older version of this library and emit the
 //! *canonical* form of the same config, so that `tk_serialize`'s canonical-only reader can read it.
 //! It is a JSON→JSON rewrite — [`canonicalize_str`], [`canonicalize_file`],
-//! [`canonicalize_value`] — and it depends on nothing but `std::path` and `serde_json`.
+//! [`canonicalize_value`] — and it depends on nothing but `std::path`, `serde_json` and
+//! `serde_core`, the traits `serde_json` is built on.
 //!
 //! Configs written before the `"type"` tag existed, merges spelled `"a b"` rather than
 //! `["a", "b"]`, a `Metaspace` spelled with `add_prefix_space`, a `Unigram` identified only by the
