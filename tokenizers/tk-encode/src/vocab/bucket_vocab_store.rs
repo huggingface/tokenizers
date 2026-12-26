@@ -445,6 +445,7 @@ impl BucketVocabStore {
         self.entries.iter().filter(|e| e.key != VACANT_KEY)
     }
 
+    #[cfg(any(test, feature = "unigram"))]
     pub fn content(&self) -> Vec<(String, u32)> {
         self.occupied()
             // Mask: the stored id carries FOLD_BIT, which must never escape this type.

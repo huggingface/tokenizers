@@ -471,13 +471,28 @@ impl Buckets {
     pub fn is_empty(&self) -> bool {
         self.vocab.is_empty()
     }
+    // Normalization can give several added tokens the same matcher key. The
+    // forward lookup keeps one winner, but export and rebuild need every id.
+    // Internal ids are dense across the raw and normalized matchers together.
+    fn internal_ids(&self) -> impl Iterator<Item = u32> {
+        (0..self.vocab.id_space()).map(|id| id as u32)
+    }
+
     /// Every token's bytes with its internal id.
     pub(crate) fn token_bytes(&self) -> Vec<(Vec<u8>, u32)> {
-        self.vocab.byte_content()
+        self.internal_ids()
+            .filter_map(|id| {
+                self.vocab
+                    .id_to_token_bytes(id)
+                    .map(|bytes| (bytes.to_vec(), id))
+            })
+            .collect()
     }
     /// Every token with its internal id.
     pub(crate) fn tokens(&self) -> Vec<(String, u32)> {
-        self.vocab.content()
+        self.internal_ids()
+            .filter_map(|id| self.vocab.id_to_token(id).map(|token| (token, id)))
+            .collect()
     }
     pub(crate) fn token_to_internal_id(&self, token: &str) -> Option<u32> {
         self.vocab.token_to_id(token)

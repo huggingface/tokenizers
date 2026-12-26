@@ -541,3 +541,31 @@ fn role_to_token_survives_a_round_trip() {
 fn str_to_json_quotes_and_escapes_like_the_writer() {
     assert_eq!(str_to_json("a\"b\\c\n"), r#""a\"b\\c\n""#);
 }
+
+#[test]
+fn normalized_collision_preserves_later_ids() {
+    let added = ["mask", "MASK", "tail"]
+        .iter()
+        .enumerate()
+        .map(|(i, content)| {
+            serde_json::json!({
+                "id": 4 + i, "content": content, "normalized": true,
+                "single_word": false, "lstrip": false, "rstrip": false,
+                "special": false, "control": false
+            })
+        })
+        .collect::<Vec<_>>();
+    let text = config(&[
+        ("normalizer", r#"{"type":"Lowercase"}"#),
+        ("added_tokens", &serde_json::to_string(&added).unwrap()),
+    ]);
+    let original = from_json(&text).unwrap();
+    let written = to_json(&original).unwrap();
+    let restored = from_json(&written).unwrap();
+    let options = EncodeOptions::default();
+    for tokenizer in [&original, &restored] {
+        assert_eq!(ids(tokenizer, "MASK", &options), [4]);
+        assert_eq!(ids(tokenizer, "tail", &options), [6]);
+    }
+    assert_eq!(field_of(&written, "added_tokens"), serde_json::json!(added));
+}

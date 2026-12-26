@@ -1082,5 +1082,19 @@ mod tests {
         );
         assert_eq!(vocab.id_to_token_bytes(0).unwrap().0, b"mask");
         assert_eq!(vocab.id_to_token_bytes(1).unwrap().0, b"mask");
+
+        // Rebuilding the matchers must keep both declarations as well.
+        vocab
+            .add_tokens(
+                [AddedToken::from("tail", false)],
+                model.get_vocab_size(),
+                |t| model.token_to_id(t),
+                Some(&Lowercase),
+            )
+            .unwrap();
+        let entries: AHashMap<_, _> = vocab.vocab_iter().collect();
+        assert_eq!(entries["mask"], 0);
+        assert_eq!(entries["MASK"], 1);
+        assert_eq!(entries["tail"], 2);
     }
 }
