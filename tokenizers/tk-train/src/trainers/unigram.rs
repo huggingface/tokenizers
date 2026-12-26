@@ -195,6 +195,10 @@ impl UnigramTrainer {
         inserted.insert("<UNK>".into());
 
         let existing_pieces: AHashMap<String, f64> = model.vocab().iter().cloned().collect();
+        // Sorted, so the penalised scores below do not depend on the hash
+        // seed's iteration order for characters missing from the model.
+        let mut required_chars: Vec<String> = required_chars.into_iter().collect();
+        required_chars.sort();
         for c in required_chars {
             if let Some(t) = existing_pieces.get(&c) {
                 inserted.insert(c.clone());
@@ -260,10 +264,15 @@ impl UnigramTrainer {
     }
 
     fn required_chars(&self, word_counts: &[Sentence]) -> AHashSet<String> {
+        // Dedup as `char` first: mapping every occurrence to an owned String
+        // would allocate once per character in the corpus, not once per
+        // distinct character.
         word_counts
             .iter()
             .flat_map(|(s, _count)| s.chars())
             .chain(self.initial_alphabet.iter().copied())
+            .collect::<AHashSet<char>>()
+            .into_iter()
             .map(|c| c.to_string())
             .collect()
     }
@@ -335,7 +344,18 @@ impl UnigramTrainer {
         }
 
         // sort by decreasing score
+        //
+        // Only the best `seed_size` entries are kept. The ordering is on the
+        // whole `(score, string)` pair, reversed, so it is total: score ties
+        // break by string. Selecting that prefix therefore keeps exactly the
+        // set a full sort would, without ordering the rest.
+        let wanted = self.seed_size.saturating_sub(seed_sentencepieces.len());
+        if substr_index.len() > wanted {
+            substr_index.select_nth_unstable_by(wanted, |a, b| b.cmp(a));
+            substr_index.truncate(wanted);
+        }
         substr_index.sort_by_key(|&a| Reverse(a));
+
         for (score, char_string) in substr_index {
             // Just in case
             assert!(self.is_valid_sentencepiece(char_string));
@@ -345,7 +365,9 @@ impl UnigramTrainer {
                 break;
             }
         }
+
         to_log_prob(&mut seed_sentencepieces);
+
         seed_sentencepieces
     }
     fn prune_sentence_pieces(
@@ -353,90 +375,85 @@ impl UnigramTrainer {
         model: &Unigram,
         pieces: &[SentencePiece],
         sentences: &[Sentence],
-    ) -> Vec<SentencePiece> {
-        let mut always_keep = vec![true; pieces.len()];
-        let mut alternatives: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
-
-        let bos_id = pieces.len() + 1;
-        let eos_id = pieces.len() + 2;
-
+    ) -> (Vec<SentencePiece>, Vec<u32>) {
         // First, segments the current sentencepieces to know
         // how each sentencepiece is resegmented if this sentencepiece is removed
         // from the vocabulary.
         // To do so, we take the second best segmentation of sentencepiece[i].
         // alternatives[i] stores the sequence of second best sentencepieces.
-        for (id, (token, _score)) in pieces.iter().enumerate() {
-            // Always keep unk.
-            if id == 0 {
-                always_keep[id] = false;
-                continue;
-            }
-            let mut lattice = Lattice::from(token, bos_id, eos_id);
-            model.populate_nodes(&mut lattice);
+        let mut always_keep = vec![true; pieces.len()];
+        let mut alternatives: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
+        always_keep[0] = false;
 
-            let nbests = lattice.nbest(2);
-            if nbests.len() == 1 {
-                always_keep[id] = true;
-            } else if nbests[0].len() >= 2 {
-                always_keep[id] = false;
-            } else if nbests[0].len() == 1 {
-                always_keep[id] = true;
-                for node in &nbests[1] {
-                    let alt_id = node.borrow().id;
-                    alternatives[id].push(alt_id);
-                }
-            }
+        let bos_id = pieces.len() + 1;
+        let eos_id = pieces.len() + 2;
+
+        // Every piece is segmented on its own, which is independent per piece.
+        let segmented: Vec<(usize, bool, Vec<usize>)> = pieces[1..]
+            .par_iter()
+            .enumerate()
+            .map(|(index, (token, _score))| {
+                let id = index + 1;
+                let mut lattice = Lattice::from(token, bos_id, eos_id);
+                model.populate_nodes(&mut lattice);
+
+                let nbests = lattice.nbest(2);
+                let (keep, alt_ids) = if nbests.len() == 1 {
+                    (true, Vec::new())
+                } else if nbests[0].len() >= 2 {
+                    (false, Vec::new())
+                } else {
+                    (true, nbests[1].iter().map(|node| node.id).collect())
+                };
+                (id, keep, alt_ids)
+            })
+            .collect();
+        for (id, keep, alt_ids) in segmented {
+            always_keep[id] = keep;
+            alternatives[id] = alt_ids;
         }
 
         // Second, segments all sentences to compute likelihood
-        // with a unigram language model. inverted[i] stores
-        // the set of sentence index where the sentencepieces[i] appears.
+        // with a unigram language model. `freq[i]` is the total count of the
+        // sentences whose Viterbi path uses sentencepiece[i], which is also
+        // the `f` the loss below needs, so no per-piece sentence lists are kept.
         let chunk_size = std::cmp::max(sentences.len() / rayon::current_num_threads(), 1);
-        let indexed_sentences: Vec<(usize, &Sentence)> = sentences.iter().enumerate().collect();
-        let collected: (f64, Vec<f64>, Vec<Vec<usize>>) = indexed_sentences
+        let (vsum, freq): (f64, Vec<f64>) = sentences
             .par_chunks(chunk_size)
-            .map(|enumerated_sentence_count_chunk| {
+            .map(|sentences_chunk| {
                 let mut vsum = 0.0;
                 let mut freq: Vec<f64> = vec![0.0; pieces.len()];
-                let mut inverted: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
+                let mut lattice = Lattice::from(sentences_chunk[0].0.as_str(), bos_id, eos_id);
+                let mut path = Vec::new();
 
-                for (i, (sentence, count)) in enumerated_sentence_count_chunk {
-                    let mut lattice = Lattice::from(sentence, bos_id, eos_id);
+                for (sentence, count) in sentences_chunk {
+                    lattice.set_sentence(sentence);
                     model.populate_nodes(&mut lattice);
                     vsum += *count as f64;
-                    for node_ref in lattice.viterbi() {
-                        let id = node_ref.borrow().id;
+                    lattice.viterbi_token_ids(&mut path);
+                    for &id in &path {
                         freq[id] += *count as f64;
-                        inverted[id].push(*i);
                     }
                 }
-                (vsum, freq, inverted)
+                (vsum, freq)
             })
             .reduce(
-                || (0.0, vec![0.0; pieces.len()], vec![Vec::new(); pieces.len()]),
-                |(vsum, freq, inverted), (lvsum, lfreq, linverted)| {
-                    (
-                        vsum + lvsum,
-                        freq.iter()
-                            .zip(lfreq)
-                            .map(|(global_el, local_el)| global_el + local_el)
-                            .collect(),
-                        inverted
-                            .iter()
-                            .zip(linverted)
-                            .map(|(global_el, local_el)| [&global_el[..], &local_el[..]].concat())
-                            .collect(),
-                    )
+                || (0.0, vec![0.0; pieces.len()]),
+                |(vsum, mut freq), (lvsum, lfreq)| {
+                    for (global_el, local_el) in freq.iter_mut().zip(lfreq) {
+                        *global_el += local_el;
+                    }
+                    (vsum + lvsum, freq)
                 },
             );
-
-        let (vsum, freq, inverted) = collected;
 
         let sum: f64 = freq.iter().sum();
         let logsum = sum.ln();
         let mut candidates: Vec<(usize, f64)> = vec![];
         let mut new_pieces: Vec<SentencePiece> = Vec::with_capacity(self.vocab_size as usize);
+        let mut kept_ids: Vec<u32> = Vec::with_capacity(self.vocab_size as usize);
         new_pieces.push(pieces[0].clone());
+        kept_ids.push(0);
 
         // Finally, computes how likely the LM likelihood is reduced if
         // the sentencepiece[i] is removed from the vocabulary.
@@ -453,13 +470,11 @@ impl UnigramTrainer {
             } else if alternatives[id].is_empty() {
                 // no alternatives. Keeps this entry.
                 new_pieces.push((token.to_string(), *score));
+                kept_ids.push(id as u32);
             } else {
-                let mut f = 0.0; // the frequency of pieces[i];
-
-                for n in &inverted[id] {
-                    let score = sentences[*n].1 as f64;
-                    f += score;
-                }
+                // The frequency of pieces[i] in the Viterbi paths, which the
+                // segmentation pass above accumulated into `freq`.
+                let mut f = freq[id];
                 // TODO: Temporary hack to avoid Nans.
                 if f == 0.0 || f.is_nan() {
                     // new_pieces.push((token.to_string(), *score));
@@ -500,9 +515,10 @@ impl UnigramTrainer {
                 break;
             }
             new_pieces.push(pieces[id].clone());
+            kept_ids.push(id as u32);
         }
 
-        new_pieces
+        (new_pieces, kept_ids)
     }
 
     /// Update the progress bar with the new provided length and message
@@ -532,38 +548,47 @@ impl UnigramTrainer {
                 let mut expected: Vec<f64> = vec![0.0; model.len()];
                 let mut objs: f64 = 0.0;
                 let mut ntokens: u32 = 0;
+                // The token count only feeds a debug log; skip its extra
+                // Viterbi pass unless someone is actually listening.
+                let count_tokens = log::log_enabled!(log::Level::Debug);
+                let mut lattice = Lattice::from(
+                    sentences_chunk[0].0.as_str(),
+                    model.bos_id(),
+                    model.eos_id(),
+                );
 
                 for (string, freq) in sentences_chunk {
-                    let mut lattice = Lattice::from(string, model.bos_id(), model.eos_id());
+                    lattice.set_sentence(string);
                     model.populate_nodes(&mut lattice);
 
                     let z: f64 = lattice.populate_marginal(*freq as f64, &mut expected);
                     if z.is_nan() {
                         panic!("likelihood is NAN. Input sentence may be too long.");
                     }
-                    ntokens += lattice.viterbi().len() as u32;
+                    if count_tokens {
+                        ntokens += lattice.viterbi().len() as u32;
+                    }
                     objs -= z / (all_sentence_freq as f64);
                 }
                 (objs, ntokens, expected)
             })
             .reduce(
                 || (0.0, 0, vec![0.0; model.len()]),
-                |(objs, ntokens, expected), (lobjs, lntokens, lexpected)| {
-                    (
-                        objs + lobjs,
-                        ntokens + lntokens,
-                        expected
-                            .iter()
-                            .zip(lexpected)
-                            .map(|(global_el, local_el)| global_el + local_el)
-                            .collect(),
-                    )
+                |(objs, ntokens, mut expected), (lobjs, lntokens, lexpected)| {
+                    for (global_el, local_el) in expected.iter_mut().zip(lexpected) {
+                        *global_el += local_el;
+                    }
+                    (objs + lobjs, ntokens + lntokens, expected)
                 },
             );
 
         collected
     }
-    fn run_m_step(&self, pieces: &[SentencePiece], expected: &[f64]) -> Vec<SentencePiece> {
+    fn run_m_step(
+        &self,
+        pieces: &[SentencePiece],
+        expected: &[f64],
+    ) -> (Vec<SentencePiece>, Vec<u32>) {
         if pieces.len() != expected.len() {
             panic!(
                 "Those two iterators are supposed to be the same length ({} vs {})",
@@ -573,6 +598,7 @@ impl UnigramTrainer {
         }
         let mut new_pieces: Vec<SentencePiece> =
             Vec::with_capacity(self.vocab_size.try_into().unwrap());
+        let mut kept_ids: Vec<u32> = Vec::with_capacity(self.vocab_size as usize);
 
         let mut sum = 0.0;
         let expected_frequency_threshold = 0.5;
@@ -581,12 +607,14 @@ impl UnigramTrainer {
             // Always keep unk.
             if i == 0 {
                 new_pieces.push((piece.clone(), f64::NAN));
+                kept_ids.push(0);
                 continue;
             }
             if *freq < expected_frequency_threshold {
                 continue;
             }
             new_pieces.push((piece.clone(), *freq));
+            kept_ids.push(i as u32);
             sum += freq;
         }
         // // Here we do not use the original EM, but use the
@@ -598,7 +626,7 @@ impl UnigramTrainer {
             .into_iter()
             .map(|(s, c)| (s, digamma(c) - logsum))
             .collect();
-        new_pieces
+        (new_pieces, kept_ids)
     }
     pub fn do_train(
         &self,
@@ -641,7 +669,7 @@ impl UnigramTrainer {
         if required_chars.len() as u32 > self.vocab_size {
             return Err(Box::new(UnigramTrainerError::VocabularyTooSmall));
         }
-        let mut new_model = Unigram::from(pieces.clone(), Some(0), false)?;
+        let mut new_model = Unigram::from_for_training(pieces, Some(0))?;
         loop {
             // Sub-EM iteration.
             for _iter in 0..self.n_sub_iterations {
@@ -649,8 +677,8 @@ impl UnigramTrainer {
                 let (_objective, _num_tokens, expected) = self.run_e_step(&new_model, &sentences);
 
                 // Executes M step.
-                pieces = self.run_m_step(&pieces, &expected);
-                new_model = Unigram::from(pieces.clone(), Some(0), false)?;
+                let (pieces, kept_ids) = self.run_m_step(new_model.vocab(), &expected);
+                new_model.retrain(pieces, &kept_ids)?;
 
                 // Useful comment for checking compatibility with spm
                 debug!(
@@ -668,13 +696,14 @@ impl UnigramTrainer {
 
             // Stops the iteration when the size of sentences reaches to the
             // desired symbol size.
-            if pieces.len() <= desired_vocab_size {
+            if new_model.len() <= desired_vocab_size {
                 break;
             }
 
             // Prunes pieces.
-            pieces = self.prune_sentence_pieces(&new_model, &pieces, &sentences);
-            new_model = Unigram::from(pieces.clone(), Some(0), false)?;
+            let (pieces, kept_ids) =
+                self.prune_sentence_pieces(&new_model, new_model.vocab(), &sentences);
+            new_model.retrain(pieces, &kept_ids)?;
         }
         self.finalize_progress(&progress, expected_updates);
 
@@ -784,6 +813,27 @@ mod tests {
         for (score, target_score) in scores.zip(target_scores) {
             assert_approx_eq!(*score, target_score, 0.01);
         }
+    }
+
+    #[test]
+    fn seed_selection_keeps_stable_tie_order() {
+        // Each repeated block yields substrings tying at scores 6 ("aa"/"aaa"
+        // and friends), so a seed cap inside the ties must keep the same
+        // pieces, in the same order, as the old stable full sort.
+        let trainer = UnigramTrainerBuilder::default()
+            .show_progress(false)
+            .seed_size(6)
+            .build()
+            .unwrap();
+        let sentences = vec![
+            ("aaaa".to_string(), 1),
+            ("bbbb".to_string(), 1),
+            ("cccc".to_string(), 1),
+            ("dddd".to_string(), 1),
+        ];
+        let table = trainer.make_seed_sentence_pieces(&sentences, &None);
+        let strings: Vec<_> = table.iter().map(|(string, _)| string.as_str()).collect();
+        assert_eq!(strings, vec!["d", "c", "b", "a", "ddd", "dd"]);
     }
 
     #[test]
