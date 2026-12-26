@@ -79,7 +79,12 @@ fn normalize_matches_reference() {
         .chain(INPUTS)
         .for_each(|s| assert_matches_reference(s));
 
-    let chars = '\u{80}'..'\u{800}';
+    let n = BertNormalizer::default();
+    let chars = ('\u{80}'..'\u{800}').chain(
+        ('\u{1000}'..=char::MAX)
+            .filter(|&c| n.clean(c) != Some(c))
+            .step_by(7),
+    );
     for c in chars {
         for prefix in ["", "e\u{301}", "\x07", "\u{4e2d}"] {
             for suffix in [
@@ -131,6 +136,8 @@ fn normalize_matches_reference() {
 #[test]
 fn tables_match_definitions() {
     for n in all_normalizers() {
+        let cleaned = n.push_cleaned("\x07a", &mut String::new());
+        assert!(cleaned == if n.clean_text { "a" } else { "\x07a" });
         for b in 0..0x80u8 {
             let c = char::from(b).to_string();
             let expected = reference(&n, &c);
@@ -151,9 +158,14 @@ fn tables_match_definitions() {
     for c in '\0'..=char::MAX {
         let utf8 = c.to_string();
         let bytes = utf8.as_bytes();
+        let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
         let unchanged = nfd.normalize(&utf8) == utf8;
         let removed = c == '\0' || c == '\u{fffd}' || predicates::is_control(c);
         assert!(predicates::clean_text_removes(c) == removed, "{c:?}");
+        assert!(
+            cleaner.clean(c) == Some(c) || predicates::may_start_cleaned(at(0)),
+            "{c:?}"
+        );
         let mn = c.is_mark_nonspacing();
         assert!(predicates::is_mark_nonspacing(c) == mn, "{c:?}");
         assert!(
