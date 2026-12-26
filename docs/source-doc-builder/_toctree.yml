@@ -30,6 +30,8 @@
     title: Tokenizer and CompiledTokenizer
   - local: guides/build
     title: Build and edit a custom tokenizer
+  - local: guides/pre-tokenizer-patterns
+    title: Choose a pre-tokenizer pattern for non-Latin scripts
   - local: guides/tokenizer-json
     title: The tokenizer.json format
 
