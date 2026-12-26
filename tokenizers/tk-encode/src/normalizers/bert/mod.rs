@@ -5,7 +5,7 @@ use crate::{pipeline, tokenizer::Result};
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
 use latin::push_latin;
-use scan::{leading_kept_len, leading_other_len};
+use scan::leading_other_len;
 
 mod latin;
 mod predicates;
@@ -52,7 +52,7 @@ impl Default for BertNormalizer {
 
 impl pipeline::Normalize for BertNormalizer {
     fn normalize<'a>(&self, input: &'a str) -> Result<Cow<'a, str>> {
-        let unchanged_len = leading_kept_len(input.as_bytes(), |b| self.is_unchanged_ascii(b));
+        let unchanged_len = self.leading_unchanged_len(input.as_bytes());
         let (unchanged, mut rest) = input.split_at(unchanged_len);
         // The kept chars are NFD starters, so what follows them can be normalized on its own.
         if rest.is_empty() || self.is_unchanged(rest) {
@@ -63,7 +63,7 @@ impl pipeline::Normalize for BertNormalizer {
         out.push_str(unchanged);
         let latin_map = self.latin_map();
         while !rest.is_empty() {
-            let bulk_len = leading_kept_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
+            let bulk_len = self.leading_bulk_len(rest.as_bytes());
             let (bulk, after_bulk) = rest.split_at(bulk_len);
             self.push_bulk(bulk, &mut out);
             rest = after_bulk;

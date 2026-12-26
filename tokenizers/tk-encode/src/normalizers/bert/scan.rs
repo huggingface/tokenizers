@@ -1,6 +1,40 @@
 //! The vector scans that split the input into runs
 
-use super::predicates;
+use super::{BertNormalizer, predicates};
+
+impl BertNormalizer {
+    /// The number of leading bytes that normalization leaves as they are. Compiled once per
+    /// `(lowercase, clean_text)`: with the flags constant, the loop for unchanged ASCII is small
+    /// enough that its speed no longer depends on where it is placed (on x86_64 the flag-testing
+    /// loop is front-end bound).
+    #[inline(never)]
+    pub(super) fn leading_unchanged_len(&self, bytes: &[u8]) -> usize {
+        fn scan<const LOWERCASE: bool, const CLEAN_TEXT: bool>(bytes: &[u8]) -> usize {
+            let n = BertNormalizer::new(CLEAN_TEXT, false, None, LOWERCASE);
+            leading_kept_len(bytes, |b| n.is_unchanged_ascii(b))
+        }
+        match (self.lowercase, self.clean_text) {
+            (false, false) => scan::<false, false>(bytes),
+            (false, true) => scan::<false, true>(bytes),
+            (true, false) => scan::<true, false>(bytes),
+            (true, true) => scan::<true, true>(bytes),
+        }
+    }
+
+    /// The number of leading bytes of bulk text. Compiled once per `clean_text`, as
+    /// [`Self::leading_unchanged_len`].
+    pub(super) fn leading_bulk_len(&self, bytes: &[u8]) -> usize {
+        fn scan<const CLEAN_TEXT: bool>(bytes: &[u8]) -> usize {
+            let n = BertNormalizer::new(CLEAN_TEXT, false, None, false);
+            leading_kept_len(bytes, |b| n.is_bulk_ascii(b))
+        }
+        if self.clean_text {
+            scan::<true>(bytes)
+        } else {
+            scan::<false>(bytes)
+        }
+    }
+}
 
 /// The number of leading bytes in ASCII that satisfies `ascii_kept` and in the chars of
 /// [`predicates::KEPT_2BYTE`]
