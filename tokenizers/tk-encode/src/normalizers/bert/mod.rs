@@ -4,10 +4,12 @@ use crate::{pipeline, tokenizer::Result};
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
+use caps::lowercase_caps;
 use cjk::leading_cjk_len;
 use latin::push_latin;
 use scan::leading_other_len;
 
+mod caps;
 mod cjk;
 mod latin;
 mod predicates;
@@ -65,9 +67,9 @@ impl pipeline::Normalize for BertNormalizer {
         out.push_str(unchanged);
         let latin_map = self.latin_map();
         while !rest.is_empty() {
-            let bulk_len = self.leading_bulk_len(rest.as_bytes());
+            let (bulk_len, may_have_cap) = self.leading_bulk_len(rest.as_bytes());
             let (bulk, after_bulk) = rest.split_at(bulk_len);
-            self.push_bulk(bulk, &mut out);
+            self.push_bulk(bulk, may_have_cap, &mut out);
             rest = after_bulk;
             let latin_len = push_latin(rest.as_bytes(), latin_map, &mut out);
             if latin_len > 0 {
@@ -80,7 +82,7 @@ impl pipeline::Normalize for BertNormalizer {
                 self.push_cjk(cjk, &mut out);
             }
             rest = after_cjk;
-            let other_len = leading_other_len(rest.as_bytes(), |b| self.is_bulk_ascii(b));
+            let other_len = leading_other_len::<true>(rest.as_bytes(), |b| self.is_bulk_ascii(b));
             let (other, after_other) = rest.split_at(other_len);
             if !other.is_empty() {
                 self.push_char_by_char(other, &mut out);
@@ -156,15 +158,19 @@ impl BertNormalizer {
         if self.clean_text && b < b' ' { b' ' } else { b }
     }
 
-    /// Pushes bulk ASCII mapped byte by byte, and kept 2-byte chars as they are
-    fn push_bulk(&self, bulk: &str, out: &mut String) {
+    /// Pushes bulk ASCII mapped byte by byte, kept 2-byte chars as they are, and the capitals of
+    /// [`predicates::CAPS_2BYTE`] lowercased in place. `may_have_cap` is false when there are none.
+    fn push_bulk(&self, bulk: &str, may_have_cap: bool, out: &mut String) {
         let start = out.len();
         out.push_str(bulk);
-        // SAFETY: ASCII bytes are mapped to ASCII bytes and the others are left as they are, so
-        // `out` stays valid UTF-8.
+        // SAFETY: ASCII bytes are mapped to ASCII bytes, the capitals to the 2 bytes of their
+        // lowercase, and the others are left as they are, so `out` stays valid UTF-8.
         let pushed = unsafe { &mut out.as_mut_vec()[start..] };
-        for b in pushed {
+        for b in pushed.iter_mut() {
             *b = self.normalize_ascii_byte(*b);
+        }
+        if self.lowercase & may_have_cap {
+            lowercase_caps(bulk.as_bytes(), pushed);
         }
     }
 
