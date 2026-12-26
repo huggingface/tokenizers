@@ -12,6 +12,10 @@ from tokenizers import Regex, Tokenizer, models, pre_tokenizers
 
 GPT2_PATTERN = r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
 MARK_AWARE_PATTERN = r"""'s|'t|'re|'ve|'m|'ll|'d| ?[\p{L}\p{M}]+| ?\p{N}+| ?[^\s\p{L}\p{M}\p{N}]+|\s+(?!\S)|\s+"""
+JOINER_AWARE_PATTERN = (
+    r"""'s|'t|'re|'ve|'m|'ll|'d| ?[\p{L}\p{M}\x{200C}\x{200D}]+| ?\p{N}+"""
+    r"""| ?[^\s\p{L}\p{M}\p{N}\x{200C}\x{200D}]+|\s+(?!\S)|\s+"""
+)
 
 # (language, text, pieces with GPT2_PATTERN, pieces with MARK_AWARE_PATTERN), pieces joined by "|"
 CASES = [
@@ -86,3 +90,25 @@ def test_mark_aware_pattern_keeps_words_whole(lang, text, gpt2_pieces, mark_awar
 def test_mark_aware_pattern_leaves_text_without_marks_unchanged():
     _, _, gpt2_pieces, mark_aware_pieces = CASES[IDS.index("eng")]
     assert gpt2_pieces == mark_aware_pieces
+
+
+# Zero-width joiner (U+200D) and non-joiner (U+200C) are format characters (\p{Cf}), not marks, so the
+# mark-aware pattern still splits at them. Written as escapes so the invisible characters stay visible.
+JOINER_CASES = [
+    ("ben-zwj", "\u0995\u09cd\u200d\u09b7"),  # ক্‍ষ
+    ("fas-zwnj", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"),  # می‌خواهم
+]
+JOINER_IDS = [case[0] for case in JOINER_CASES]
+
+
+@pytest.mark.parametrize("lang, text", JOINER_CASES, ids=JOINER_IDS)
+def test_mark_aware_pattern_splits_at_joiners(lang, text):
+    # Three pieces: the word before the joiner, the joiner on its own, and the word after it.
+    joiner = next(i for i, c in enumerate(text) if c in "\u200c\u200d")
+    pieces = [text[:joiner], text[joiner], text[joiner + 1 :]]
+    assert split_into_pieces(MARK_AWARE_PATTERN, text, pieces) == pieces
+
+
+@pytest.mark.parametrize("lang, text", JOINER_CASES, ids=JOINER_IDS)
+def test_joiner_aware_pattern_keeps_words_whole(lang, text):
+    assert split_into_pieces(JOINER_AWARE_PATTERN, text, [text]) == [text]
