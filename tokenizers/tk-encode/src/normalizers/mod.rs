@@ -1,6 +1,7 @@
 #[cfg(feature = "normalizers")]
 pub(crate) mod bert;
 pub(crate) mod byte_level;
+pub(crate) mod kept_scan;
 #[cfg(feature = "normalizers")]
 pub(crate) mod precompiled;
 pub(crate) mod prepend;
