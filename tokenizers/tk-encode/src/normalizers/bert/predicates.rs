@@ -1,4 +1,4 @@
-//! The per-char tests of BERT normalization
+//! The per-char and per-byte tests of BERT normalization
 
 use crate::normalizers::utils::lowercases_to_self;
 use crate::utils::unicode::{MARKS_ONLY_IN_UNICODE_9, is_combining_mark};
@@ -32,7 +32,7 @@ pub(super) fn clean_text_removes(c: char) -> bool {
 
 /// A cheap superset of `is_other` (`Cc`, `Cf` or `Co`), which binary-searches two tables. The
 /// non-ASCII `Cc` are `U+0080..=U+009F`, the `Co` are three ranges, and every `Cf` below `U+110BD`
-/// lies in the ranges here. `may_be_other_covers_is_other` checks every code point.
+/// lies in the ranges here.
 pub(super) fn may_be_other(c: char) -> bool {
     matches!(c,
         '\0'..='\u{1F}' | '\u{7F}'..='\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{180E}'
@@ -40,19 +40,86 @@ pub(super) fn may_be_other(c: char) -> bool {
         | '\u{110BD}'..)
 }
 
-/// `Mn`, as `unicode_categories` has it: a binary search over 1567 chars, behind ICU's
-/// trie lookup for combining marks (plus the two marks Unicode later reclassified), which is a
-/// superset of it. `is_combining_mark_covers_mark_nonspacing` checks every code point.
+/// `Mn`, as `unicode_categories` has it: its binary search sits behind ICU's trie lookup for
+/// combining marks, a superset.
 pub(super) fn is_mark_nonspacing(c: char) -> bool {
     (is_combining_mark(c) || MARKS_ONLY_IN_UNICODE_9.contains(&c)) && c.is_mark_nonspacing()
 }
 
-/// Whether lowercasing changes `c`. Only uppercase chars and the titlecase digraphs (`ǅ`, `ᾈ`, ...)
-/// have a lowercase mapping, and `is_uppercase` is a quick bitset test where `to_lowercase` is a
-/// binary search. `lowercase_changes_matches_to_lowercase` checks every code point.
+/// Whether lowercasing changes `c`. Only uppercase chars and the titlecase digraphs have a
+/// lowercase mapping, and `is_uppercase` is a quick bitset test where `to_lowercase` is a binary
+/// search.
 pub(super) fn lowercase_changes(c: char) -> bool {
     (c.is_uppercase() || matches!(c, '\u{1C5}'..='\u{1F2}' | '\u{1F88}'..='\u{1FFC}'))
         && !lowercases_to_self(c)
+}
+
+/// 2-byte code points that are NFD starters and that every config keeps as they are. Each range
+/// lies within one 256-code-point page, so they are tested on bytes.
+pub(super) const KEPT_2BYTE: [(u16, u16); 9] = [
+    (0x00A1, 0x00AC), // Latin-1 punctuation ¡..¬
+    (0x00AE, 0x00BF), // Latin-1 punctuation ®..¿
+    (0x024F, 0x02FF), // IPA, spacing modifiers
+    (0x03B1, 0x03C9), // Greek α..ω
+    (0x0430, 0x0438), // Cyrillic а..и
+    (0x043A, 0x044F), // Cyrillic к..я (й decomposes)
+    (0x05D0, 0x05EA), // Hebrew letters
+    (0x0627, 0x064A), // Arabic letters
+    (0x0671, 0x06BF), // Arabic extended letters
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < KEPT_2BYTE.len() {
+        assert!(
+            KEPT_2BYTE[i].0 >> 8 == KEPT_2BYTE[i].1 >> 8,
+            "a range crosses a page"
+        );
+        i += 1;
+    }
+};
+
+/// Whether code point `page << 8 | low` is in [`KEPT_2BYTE`]
+fn is_kept_2byte_point(page: u8, low: u8) -> bool {
+    KEPT_2BYTE.iter().fold(false, |any, &(lo, hi)| {
+        let in_page = page == (lo >> 8) as u8;
+        any | (in_page & (low.wrapping_sub(lo as u8) <= (hi - lo) as u8))
+    })
+}
+
+/// Whether byte `b`, followed by `next`, belongs to a kept char. Any continuation byte passes: a
+/// scan that stops at the first failing byte reaches one only after its lead passed.
+pub(super) fn byte_kept(b: u8, next: u8, ascii_kept: &impl Fn(u8) -> bool) -> bool {
+    ascii_kept(b) | in_kept_2byte(b, next)
+}
+
+pub(super) fn in_kept_2byte(b: u8, next: u8) -> bool {
+    starts_kept_2byte(b, next) | is_cont(b)
+}
+
+/// A superset of [`starts_kept_2byte`] on one byte
+pub(super) fn may_start_kept_2byte(b: u8) -> bool {
+    KEPT_2BYTE.iter().fold(false, |any, &(lo, hi)| {
+        let first_lead = 0xC0 | (lo >> 6) as u8;
+        any | (b.wrapping_sub(first_lead) <= ((hi >> 6) - (lo >> 6)) as u8)
+    })
+}
+
+pub(super) fn may_be_in_kept_2byte(b: u8) -> bool {
+    is_cont(b) | may_start_kept_2byte(b)
+}
+
+/// Whether byte `b`, followed by `next`, is the lead byte of a char of [`KEPT_2BYTE`]
+pub(super) fn starts_kept_2byte(b: u8, next: u8) -> bool {
+    let is_lead2 = b & 0xE0 == 0xC0;
+    // A 2-byte char `110ppp_ll 10_llllll` is code point `ppp_ll_llllll`.
+    let page = (b >> 2) & 0x07;
+    let low = (b << 6) | (next & 0x3F);
+    is_lead2 & is_cont(next) & is_kept_2byte_point(page, low)
+}
+
+fn is_cont(b: u8) -> bool {
+    b & 0xC0 == 0x80
 }
 
 /// Checks whether a character is chinese
