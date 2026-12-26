@@ -247,15 +247,25 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         println!("wrote {path}");
     }
 
-    let matches_expectation = match &args.expect_hash {
-        // Every repetition, not just the first one's hash in `ids_hash`.
-        Some(expected) => results
-            .iter()
-            .all(|row| row.runs.iter().all(|(_, _, hash)| hash == expected)),
-        None => true,
-    };
+    let first_mismatch = args.expect_hash.as_ref().and_then(|expected| {
+        results.iter().find_map(|row| {
+            row.runs.iter().enumerate().find_map(|(rep, (_, _, hash))| {
+                (hash != expected).then_some((row.corpus.clone(), rep, hash.clone()))
+            })
+        })
+    });
+    let matches_expectation = first_mismatch.is_none();
     if !all_verified || !matches_expectation {
-        if let Some(expected) = &args.expect_hash {
+        if let Some((corpus, rep, hash)) = &first_mismatch {
+            eprintln!(
+                "ids_hash mismatch: corpus {corpus} rep {rep} has {hash}, \
+                 expected {} (or training differed between reps)",
+                args.expect_hash.as_deref().unwrap_or_default()
+            );
+            if !all_verified {
+                eprintln!("training output differs between reps (see hashes above)");
+            }
+        } else if let Some(expected) = &args.expect_hash {
             eprintln!(
                 "ids_hash does not match expected {expected} (or training differed between reps)"
             );

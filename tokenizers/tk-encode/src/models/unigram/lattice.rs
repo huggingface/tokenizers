@@ -135,6 +135,9 @@ pub struct Lattice<'a> {
     /// change or full index build.
     begin_direct: Vec<u32>,
     begin_direct_active: bool,
+    /// A second fill without a reset abandons the direct index for this
+    /// sentence, so every read falls back to the arena over all nodes.
+    begin_direct_dead: bool,
     /// Viterbi-only state, kept out of [`Node`] so the E-step touches 24 bytes per node.
     backtrace_score: Vec<f64>,
     /// Per-position forward accumulator (log-sum or max of the paths ending
@@ -297,6 +300,7 @@ impl<'a> Lattice<'a> {
             end_nodes: ArenaBuffer::default(),
             begin_direct: Vec::new(),
             begin_direct_active: false,
+            begin_direct_dead: false,
             backtrace_score: Vec::new(),
             forward: Vec::new(),
             back: Vec::new(),
@@ -314,6 +318,7 @@ impl<'a> Lattice<'a> {
         self.begin_nodes.invalidate();
         self.end_nodes.invalidate();
         self.begin_direct_active = false;
+        self.begin_direct_dead = false;
 
         self.sentence = sentence;
         self.len = sentence.len();
@@ -326,6 +331,8 @@ impl<'a> Lattice<'a> {
     pub(crate) fn insert(&mut self, pos: usize, length: usize, score: f64, id: usize) {
         self.nodes
             .push(Node::new(id, pos as u32, length as u32, score));
+        // Any insert outside a fill invalidates the recorded direct ranges.
+        self.begin_direct_active = false;
         if self.begin_nodes.is_built_for(self.len + 1) {
             self.begin_nodes.invalidate();
             self.end_nodes.invalidate();
@@ -338,7 +345,18 @@ impl<'a> Lattice<'a> {
     /// The first call for a sentence must be `pos == 0`.
     #[inline]
     pub(crate) fn note_begin_position(&mut self, pos: usize) {
+        if self.begin_direct_dead {
+            return;
+        }
         if pos == 0 {
+            if self.begin_direct_active {
+                // A second fill on the same sentence: the recorded ranges
+                // would hide the first fill's nodes. Abandon the direct
+                // index so reads use the arena over every node, as nbest does.
+                self.begin_direct_active = false;
+                self.begin_direct_dead = true;
+                return;
+            }
             if self.begin_direct.len() < self.len + 1 {
                 self.begin_direct.resize(self.len + 1, u32::MAX);
             }
@@ -351,6 +369,9 @@ impl<'a> Lattice<'a> {
     /// Close the positions recorded by [`Self::note_begin_position`] and make
     /// them the begin index until the next sentence change or full build.
     pub(crate) fn finish_begin_positions(&mut self) {
+        if self.begin_direct_dead {
+            return;
+        }
         if self.begin_direct.len() < self.len + 2 {
             self.begin_direct.resize(self.len + 2, u32::MAX);
         }
@@ -486,6 +507,12 @@ impl<'a> Lattice<'a> {
                     let candidate = start_score + self.nodes[beginning_node_id].score;
                     self.backtrace_score[beginning_node_id] = candidate;
                     let end = self.nodes[beginning_node_id].end();
+                    // A zero-length node (EOS in the arena begin index) ends
+                    // where it starts; recording it as its own predecessor
+                    // would loop the backtrace forever.
+                    if end == pos {
+                        continue;
+                    }
                     if self.back[end] == u32::MAX || candidate > self.forward[end] {
                         self.forward[end] = candidate;
                         self.back[end] = beginning_node_id as u32;
@@ -1139,6 +1166,19 @@ mod tests {
         assert!(ids.is_empty());
         assert!(lattice.nbest(0).is_empty());
         assert_eq!(lattice.nbest(2), vec![Vec::<Node>::new()]);
+    }
+
+    #[test]
+    fn viterbi_without_a_complete_path_terminates_empty() {
+        // No pieces at all, and a piece that does not reach the end: the
+        // arena begin index holds EOS at the end position, which must never
+        // be recorded as its own predecessor.
+        let mut lattice = Lattice::from("ABC", 1, 2);
+        assert!(lattice.viterbi().is_empty());
+
+        lattice.insert(0, 1, 0.0, 3);
+        assert!(lattice.viterbi().is_empty());
+        assert!(lattice.nbest(2).is_empty());
     }
 
     #[test]

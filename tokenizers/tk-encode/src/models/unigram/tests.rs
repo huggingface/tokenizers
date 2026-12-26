@@ -81,6 +81,29 @@ fn retrain_keeps_a_duplicate_whose_winner_was_dropped() {
 }
 
 #[test]
+fn populating_twice_without_reset_exposes_every_candidate() {
+    // A second fill appends a second batch of nodes; reads must see all of
+    // them (the arena view), not only the latest batch (the direct view).
+    let pieces = vec![
+        ("<unk>".to_string(), 0.0),
+        ("a".to_string(), 0.1),
+        ("b".to_string(), 0.2),
+        ("ab".to_string(), 1.0),
+    ];
+    let model = Unigram::from(pieces, Some(0), false).unwrap();
+
+    let mut lattice = Lattice::from("ab", model.bos_id(), model.eos_id());
+    model.populate_nodes(&mut lattice);
+    model.populate_nodes(&mut lattice);
+    lattice.ensure_begin_nodes();
+
+    // Per batch: a, ab at 0 and b at 1, plus EOS once at 2: 2*3 + 1.
+    let total: usize = (0..=2).map(|pos| lattice.begin_nodes_at(pos).len()).sum();
+    assert_eq!(total, 7);
+    assert_eq!(lattice.viterbi().len(), 1);
+}
+
+#[test]
 fn test_populate_nodes_unk() {
     let pieces = vec![("<unk>".to_string(), 0.0)];
     let model = Unigram::from(pieces, Some(0), false).unwrap();

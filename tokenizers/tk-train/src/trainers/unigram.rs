@@ -195,6 +195,10 @@ impl UnigramTrainer {
         inserted.insert("<UNK>".into());
 
         let existing_pieces: AHashMap<String, f64> = model.vocab().iter().cloned().collect();
+        // Sorted, so the penalised scores below do not depend on the hash
+        // seed's iteration order for characters missing from the model.
+        let mut required_chars: Vec<String> = required_chars.into_iter().collect();
+        required_chars.sort();
         for c in required_chars {
             if let Some(t) = existing_pieces.get(&c) {
                 inserted.insert(c.clone());
