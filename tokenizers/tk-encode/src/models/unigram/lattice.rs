@@ -509,6 +509,11 @@ impl<'a> Lattice<'a> {
             0 => vec![],
             1 => vec![self.viterbi()],
             _ => {
+                // The one empty segmentation, as for n == 1: the heap walk
+                // below reads backtrace scores the empty walk never sized.
+                if self.len == 0 {
+                    return vec![vec![]];
+                }
                 self.ensure_nodes();
                 let mut agenda: Agenda = QuaternaryHeap::new();
                 let mut hypotheses: Vec<Vec<Node>> = vec![];
@@ -1132,6 +1137,8 @@ mod tests {
         let mut ids = vec![99];
         lattice.viterbi_token_ids(&mut ids);
         assert!(ids.is_empty());
+        assert!(lattice.nbest(0).is_empty());
+        assert_eq!(lattice.nbest(2), vec![Vec::<Node>::new()]);
     }
 
     #[test]
