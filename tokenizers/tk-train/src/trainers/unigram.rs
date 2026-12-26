@@ -341,9 +341,10 @@ impl UnigramTrainer {
 
         // sort by decreasing score
         //
-        // Only the best `seed_size` entries are kept, and every substring is
-        // unique, so selecting that prefix gives exactly the set a full sort
-        // would, without ordering the millions that are thrown away.
+        // Only the best `seed_size` entries are kept. The ordering is on the
+        // whole `(score, string)` pair, reversed, so it is total: score ties
+        // break by string. Selecting that prefix therefore keeps exactly the
+        // set a full sort would, without ordering the rest.
         let wanted = self.seed_size.saturating_sub(seed_sentencepieces.len());
         if substr_index.len() > wanted {
             substr_index.select_nth_unstable_by(wanted, |a, b| b.cmp(a));
@@ -673,7 +674,7 @@ impl UnigramTrainer {
 
                 // Executes M step.
                 let (pieces, kept_ids) = self.run_m_step(new_model.vocab(), &expected);
-                new_model.retrain(pieces, &kept_ids);
+                new_model.retrain(pieces, &kept_ids)?;
 
                 // Useful comment for checking compatibility with spm
                 debug!(
@@ -698,7 +699,7 @@ impl UnigramTrainer {
             // Prunes pieces.
             let (pieces, kept_ids) =
                 self.prune_sentence_pieces(&new_model, new_model.vocab(), &sentences);
-            new_model.retrain(pieces, &kept_ids);
+            new_model.retrain(pieces, &kept_ids)?;
         }
         self.finalize_progress(&progress, expected_updates);
 
@@ -808,6 +809,27 @@ mod tests {
         for (score, target_score) in scores.zip(target_scores) {
             assert_approx_eq!(*score, target_score, 0.01);
         }
+    }
+
+    #[test]
+    fn seed_selection_keeps_stable_tie_order() {
+        // Each repeated block yields substrings tying at scores 6 ("aa"/"aaa"
+        // and friends), so a seed cap inside the ties must keep the same
+        // pieces, in the same order, as the old stable full sort.
+        let trainer = UnigramTrainerBuilder::default()
+            .show_progress(false)
+            .seed_size(6)
+            .build()
+            .unwrap();
+        let sentences = vec![
+            ("aaaa".to_string(), 1),
+            ("bbbb".to_string(), 1),
+            ("cccc".to_string(), 1),
+            ("dddd".to_string(), 1),
+        ];
+        let table = trainer.make_seed_sentence_pieces(&sentences, &None);
+        let strings: Vec<_> = table.iter().map(|(string, _)| string.as_str()).collect();
+        assert_eq!(strings, vec!["d", "c", "b", "a", "ddd", "dd"]);
     }
 
     #[test]

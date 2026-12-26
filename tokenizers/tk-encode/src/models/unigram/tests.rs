@@ -21,6 +21,49 @@ fn encodes_a_vocab_holding_every_utf8_byte() {
 }
 
 #[test]
+fn retrain_remaps_unk_id_and_token_store() {
+    let pieces = vec![
+        ("<unk>".to_string(), 0.0),
+        ("a".to_string(), -1.0),
+        ("b".to_string(), -2.0),
+    ];
+    let mut model = Unigram::from(pieces, Some(0), false).unwrap();
+    assert_eq!(model.token_to_id("b"), Some(2));
+
+    // Keep <unk> and b: b moves 2 -> 1.
+    model
+        .retrain(
+            vec![("<unk>".to_string(), 0.0), ("b".to_string(), -2.0)],
+            &[0, 2],
+        )
+        .unwrap();
+    assert_eq!(model.unk_id(), Some(0));
+    assert_eq!(model.token_to_id("b"), Some(1));
+    assert_eq!(model.token_to_id("a"), None);
+
+    // The unknown piece moves when kept, and is dropped when it is not.
+    let mut model = Unigram::from_for_training(
+        vec![
+            ("a".to_string(), -1.0),
+            ("b".to_string(), -2.0),
+            ("<unk>".to_string(), 0.0),
+        ],
+        Some(2),
+    )
+    .unwrap();
+    model
+        .retrain(
+            vec![("a".to_string(), -1.0), ("<unk>".to_string(), 0.0)],
+            &[0, 2],
+        )
+        .unwrap();
+    assert_eq!(model.unk_id(), Some(1));
+
+    model.retrain(vec![("a".to_string(), -1.0)], &[0]).unwrap();
+    assert_eq!(model.unk_id(), None);
+}
+
+#[test]
 fn test_populate_nodes_unk() {
     let pieces = vec![("<unk>".to_string(), 0.0)];
     let model = Unigram::from(pieces, Some(0), false).unwrap();

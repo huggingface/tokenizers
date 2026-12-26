@@ -232,13 +232,32 @@ impl Unigram {
     /// current one, where `old_ids[i]` is the previous id of new piece `i`.
     ///
     /// The trie is pruned and remapped instead of rebuilt: a Unigram training
-    /// only ever drops pieces, so re-sorting the keys is wasted work.
-    pub fn retrain(&mut self, vocab: Vec<(String, f64)>, old_ids: &[u32]) {
+    /// only ever drops pieces, so re-sorting the keys is wasted work. The
+    /// unknown id is remapped too (dropped when its piece is), and a populated
+    /// token-to-id store is rebuilt for the new table; a training model's
+    /// empty store stays empty and costs nothing.
+    ///
+    /// Token ids change, so a `Tokenize` scratch created from this model
+    /// before the call holds stale ids in its word cache and must be dropped,
+    /// not reused.
+    pub fn retrain(&mut self, vocab: Vec<(String, f64)>, old_ids: &[u32]) -> Result<()> {
         let mut remap = vec![u32::MAX; self.vocab.len()];
         for (new_id, &old_id) in old_ids.iter().enumerate() {
             remap[old_id as usize] = new_id as u32;
         }
         self.trie.retain(&remap);
+        self.unk_id = self.unk_id.and_then(|old_id| {
+            let new_id = remap[old_id as usize];
+            (new_id != u32::MAX).then_some(new_id)
+        });
+        if !self.token_to_ids.is_empty() {
+            let pairs: Vec<(Vec<u8>, u32)> = vocab
+                .iter()
+                .enumerate()
+                .map(|(id, (token, _))| (token.as_bytes().to_vec(), id as u32))
+                .collect();
+            self.token_to_ids = BucketVocabStore::build(pairs)?;
+        }
 
         let mut min_score = f64::INFINITY;
         self.scores.clear();
@@ -253,6 +272,7 @@ impl Unigram {
         self.vocab = vocab;
         self.bos_id = self.vocab.len() + 1;
         self.eos_id = self.vocab.len() + 2;
+        Ok(())
     }
 
     #[cfg(test)]

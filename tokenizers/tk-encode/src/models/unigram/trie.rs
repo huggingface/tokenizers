@@ -209,7 +209,10 @@ impl Trie {
         self.edges = edges;
 
         self.root = [u32::MAX; 256];
-        let root = self.nodes[0];
+        // Nothing survived: the trie is empty and the root table stays clear.
+        let Some(&root) = self.nodes.first() else {
+            return;
+        };
         if root.flags & BRANCHING == 0 {
             if root.child != 0 {
                 self.root[root.label as usize] = root.child;
@@ -427,6 +430,16 @@ mod tests {
                 values(&fresh, query.as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn retain_to_empty_keeps_an_empty_trie() {
+        let mut builder = TrieBuilder::default();
+        builder.push_with_value(b"a", 0);
+        let mut trie = builder.build();
+
+        trie.retain(&[u32::MAX]);
+        assert_eq!(values(&trie, b"a"), []);
     }
 
     #[test]

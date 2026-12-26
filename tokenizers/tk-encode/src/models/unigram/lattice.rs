@@ -264,16 +264,24 @@ const LOG_SUM_EXP_CUTOFF: f64 = 50.0;
 ///   x = LogSumExp(x, a[i], i == 0);
 #[inline]
 fn log_sum_exp(x: f64, y: f64, init_mode: bool) -> f64 {
-    if init_mode {
-        y
+    if init_mode { y } else { log_add(x, y) }
+}
+
+/// `log(exp(x) + exp(y))`, with `-∞` as the identity so an uninitialized
+/// accumulator folds a `-∞` candidate instead of producing NaN from `-∞ - -∞`.
+#[inline]
+fn log_add(x: f64, y: f64) -> f64 {
+    if x == f64::NEG_INFINITY {
+        return y;
+    }
+    if y == f64::NEG_INFINITY {
+        return x;
+    }
+    let (vmin, vmax) = if x > y { (y, x) } else { (x, y) };
+    if vmax > vmin + LOG_SUM_EXP_CUTOFF {
+        vmax
     } else {
-        let (vmin, vmax) = if x > y { (y, x) } else { (x, y) };
-        let k_minus_log_epsilon = LOG_SUM_EXP_CUTOFF;
-        if vmax > vmin + k_minus_log_epsilon {
-            vmax
-        } else {
-            vmax + ((vmin - vmax).exp() + 1.0).ln()
-        }
+        vmax + ((vmin - vmax).exp() + 1.0).ln()
     }
 }
 
@@ -446,7 +454,11 @@ impl<'a> Lattice<'a> {
             self.backtrace_score.resize(self.nodes.len(), 0.0);
         }
         if self.forward.len() < len + 1 {
-            self.forward.resize(len + 1, f64::NEG_INFINITY);
+            self.forward.resize(len + 1, f64::NAN);
+        }
+        // `back` is sized independently: `populate_marginal` grows `forward`
+        // on its own, so a later Viterbi call must not assume it followed.
+        if self.back.len() < len + 1 {
             self.back.resize(len + 1, u32::MAX);
         }
         self.forward[..=len].fill(f64::NEG_INFINITY);
@@ -458,19 +470,23 @@ impl<'a> Lattice<'a> {
         loop {
             // `forward[pos]` is final: every node ending here starts before it.
             let start_score = self.forward[pos];
-            for beginning_node_id in begin_node_ids(
-                &self.begin_nodes,
-                &self.begin_direct,
-                self.begin_direct_active,
-                pos,
-            ) {
-                let beginning_node_id = beginning_node_id as usize;
-                let candidate = start_score + self.nodes[beginning_node_id].score;
-                self.backtrace_score[beginning_node_id] = candidate;
-                let end = self.nodes[beginning_node_id].end();
-                if candidate > self.forward[end] {
-                    self.forward[end] = candidate;
-                    self.back[end] = beginning_node_id as u32;
+            // An unreachable position has no path to extend; a `-∞` score is
+            // a (zero-probability) path and still counts as reaching its end.
+            if pos == 0 || self.back[pos] != u32::MAX {
+                for beginning_node_id in begin_node_ids(
+                    &self.begin_nodes,
+                    &self.begin_direct,
+                    self.begin_direct_active,
+                    pos,
+                ) {
+                    let beginning_node_id = beginning_node_id as usize;
+                    let candidate = start_score + self.nodes[beginning_node_id].score;
+                    self.backtrace_score[beginning_node_id] = candidate;
+                    let end = self.nodes[beginning_node_id].end();
+                    if self.back[end] == u32::MAX || candidate > self.forward[end] {
+                        self.forward[end] = candidate;
+                        self.back[end] = beginning_node_id as u32;
+                    }
                 }
             }
             if pos == len {
@@ -575,6 +591,9 @@ impl<'a> Lattice<'a> {
         if self.forward.len() < n_positions {
             self.forward.resize(n_positions, f64::NEG_INFINITY);
         }
+        if self.back.len() < n_positions {
+            self.back.resize(n_positions, u32::MAX);
+        }
 
         self.alpha[0] = 0.0;
         self.beta[len] = 0.0;
@@ -586,17 +605,19 @@ impl<'a> Lattice<'a> {
         //
         // Nodes only start and end on character boundaries, so the bytes in
         // between (two thirds of a Japanese sentence) have nothing to add.
+        // `back` marks which end positions any path reached, so a `-∞`
+        // accumulator from a `-∞` score is not mistaken for an empty one.
         self.forward[..=len].fill(f64::NEG_INFINITY);
+        self.back[..=len].fill(u32::MAX);
         let bytes = self.sentence.as_bytes();
         let mut pos = 0;
         loop {
             if pos > 0 {
-                let accumulated = self.forward[pos];
                 // An unreachable position contributes nothing, as before.
-                self.alpha[pos] = if accumulated == f64::NEG_INFINITY {
+                self.alpha[pos] = if self.back[pos] == u32::MAX {
                     0.0
                 } else {
-                    accumulated
+                    self.forward[pos]
                 };
             }
             let start_score = self.alpha[pos];
@@ -609,17 +630,12 @@ impl<'a> Lattice<'a> {
                 let beginning_node_id = beginning_node_id as usize;
                 let node = &self.nodes[beginning_node_id];
                 let candidate_score = node.score + start_score;
-                let target = &mut self.forward[node.end()];
-                let (vmin, vmax) = if *target > candidate_score {
-                    (candidate_score, *target)
-                } else {
-                    (*target, candidate_score)
-                };
-                *target = if vmax > vmin + LOG_SUM_EXP_CUTOFF {
-                    vmax
-                } else {
-                    vmax + ((vmin - vmax).exp() + 1.0).ln()
-                };
+                let end = node.end();
+                if self.back[end] == u32::MAX {
+                    self.back[end] = beginning_node_id as u32;
+                }
+                let target = &mut self.forward[end];
+                *target = log_add(*target, candidate_score);
             }
             if pos == len {
                 break;
@@ -642,16 +658,7 @@ impl<'a> Lattice<'a> {
                 let node = &self.nodes[beginning_node_id];
                 let end_score = self.beta[node.end()];
                 let candidate_score = node.score + end_score;
-                let (vmin, vmax) = if beta > candidate_score {
-                    (candidate_score, beta)
-                } else {
-                    (beta, candidate_score)
-                };
-                beta = if vmax > vmin + LOG_SUM_EXP_CUTOFF {
-                    vmax
-                } else {
-                    vmax + ((vmin - vmax).exp() + 1.0).ln()
-                };
+                beta = log_add(beta, candidate_score);
                 if pos < len {
                     let total = forward_score + node.score + end_score - sentence_log_sum;
                     expected[node.id] += freq * total.exp();
@@ -1114,6 +1121,48 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn viterbi_and_marginal_handle_negative_infinity_scores() {
+        // The only path scores -inf on its first piece: still a path.
+        let mut lattice = Lattice::from("AB", 1, 2);
+        lattice.insert(0, 1, f64::NEG_INFINITY, 3); // A
+        lattice.insert(1, 1, 0.0, 4); // B
+        assert_eq!(lattice.viterbi().len(), 2);
+
+        // A -inf end node folded before a finite one must not NaN the position.
+        for neg_inf_first in [true, false] {
+            let mut lattice = Lattice::from("A", 1, 2);
+            if neg_inf_first {
+                lattice.insert(0, 1, f64::NEG_INFINITY, 3);
+                lattice.insert(0, 1, 0.0, 4);
+            } else {
+                lattice.insert(0, 1, 0.0, 4);
+                lattice.insert(0, 1, f64::NEG_INFINITY, 3);
+            }
+            let mut probs = vec![0.0; 5];
+            let log_z = lattice.populate_marginal(1.0, &mut probs);
+            assert!(log_z.is_finite(), "neg_inf_first={neg_inf_first}");
+            assert_approx_eq!(log_z, 0.0, 0.001);
+            assert_approx_eq!(probs[3], 0.0, 0.001);
+            assert_approx_eq!(probs[4], 1.0, 0.001);
+        }
+    }
+
+    #[test]
+    fn marginal_then_viterbi_on_a_reused_lattice() {
+        // `populate_marginal` grows the forward buffer on its own; the
+        // following Viterbi pass must size `back` for itself.
+        let mut lattice = Lattice::from("ABC", 1, 2);
+        lattice.insert(0, 1, 1.0, 3);
+        lattice.insert(1, 1, 1.2, 4);
+        lattice.insert(2, 1, 2.5, 5);
+        lattice.insert(0, 3, 2.0, 6);
+
+        let mut probs = vec![0.0; 7];
+        assert!(lattice.populate_marginal(1.0, &mut probs).is_finite());
+        assert_eq!(lattice.viterbi().len(), 3);
+    }
+
     #[test]
     fn sample_multibyte() {
         // `é` is 2 bytes, so byte offset 1 is mid-character: no node starts or
