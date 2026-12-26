@@ -129,13 +129,65 @@ pub struct Lattice<'a> {
     pub(super) nodes: Vec<Node>,
     begin_nodes: ArenaBuffer,
     end_nodes: ArenaBuffer,
+    /// Start offsets recorded by the caller as it inserts nodes in start order
+    /// (`populate_nodes` does), so the begin index needs no counting pass.
+    /// Active only between `finish_begin_positions` and the next sentence
+    /// change or full index build.
+    begin_direct: Vec<u32>,
+    begin_direct_active: bool,
+    /// A second fill without a reset abandons the direct index for this
+    /// sentence, so every read falls back to the arena over all nodes.
+    begin_direct_dead: bool,
     /// Viterbi-only state, kept out of [`Node`] so the E-step touches 24 bytes per node.
-    prev: Vec<u32>,
     backtrace_score: Vec<f64>,
+    /// Per-position forward accumulator (log-sum or max of the paths ending
+    /// there) and the node that achieved the max, filled in one pass over the
+    /// nodes in start order instead of grouping them by end position.
+    forward: Vec<f64>,
+    back: Vec<u32>,
     alpha: Vec<f64>,
     beta: Vec<f64>,
     _bos_id: usize,
     _eos_id: usize,
+}
+
+/// The node ids starting at one position, see [`Lattice::begin_node_ids`].
+pub(super) enum BeginNodes<'l> {
+    Direct(std::ops::Range<u32>),
+    Arena(&'l [u32]),
+}
+
+/// Node ids starting at `pos`: a plain range when `populate_nodes` recorded
+/// the starts, the arena otherwise. Takes the fields rather than `&Lattice` so
+/// a caller can keep mutating other fields while it iterates.
+#[inline]
+fn begin_node_ids<'l>(
+    begin_nodes: &'l ArenaBuffer,
+    begin_direct: &'l [u32],
+    direct: bool,
+    pos: usize,
+) -> BeginNodes<'l> {
+    if direct {
+        BeginNodes::Direct(begin_direct[pos]..begin_direct[pos + 1])
+    } else {
+        BeginNodes::Arena(begin_nodes.at(pos))
+    }
+}
+
+impl Iterator for BeginNodes<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            BeginNodes::Direct(range) => range.next(),
+            BeginNodes::Arena(items) => {
+                let (&first, rest) = items.split_first()?;
+                *items = rest;
+                Some(first)
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Lattice<'_> {
@@ -204,6 +256,10 @@ impl Node {
     }
 }
 
+/// The `kMinusLogEpsilon` of sentencepiece: below this gap
+/// `log(exp(x) + exp(y))` is `max(x, y)` within f64 precision.
+const LOG_SUM_EXP_CUTOFF: f64 = 50.0;
+
 /// Returns log(exp(x) + exp(y)).
 /// if init_mode is true, returns log(exp(y)) == y.
 /// log(\sum_i exp(a[i])) can be computed as
@@ -211,16 +267,24 @@ impl Node {
 ///   x = LogSumExp(x, a[i], i == 0);
 #[inline]
 fn log_sum_exp(x: f64, y: f64, init_mode: bool) -> f64 {
-    if init_mode {
-        y
+    if init_mode { y } else { log_add(x, y) }
+}
+
+/// `log(exp(x) + exp(y))`, with `-∞` as the identity so an uninitialized
+/// accumulator folds a `-∞` candidate instead of producing NaN from `-∞ - -∞`.
+#[inline]
+fn log_add(x: f64, y: f64) -> f64 {
+    if x == f64::NEG_INFINITY {
+        return y;
+    }
+    if y == f64::NEG_INFINITY {
+        return x;
+    }
+    let (vmin, vmax) = if x > y { (y, x) } else { (x, y) };
+    if vmax > vmin + LOG_SUM_EXP_CUTOFF {
+        vmax
     } else {
-        let (vmin, vmax) = if x > y { (y, x) } else { (x, y) };
-        let k_minus_log_epsilon = 50.0;
-        if vmax > vmin + k_minus_log_epsilon {
-            vmax
-        } else {
-            vmax + ((vmin - vmax).exp() + 1.0).ln()
-        }
+        vmax + ((vmin - vmax).exp() + 1.0).ln()
     }
 }
 
@@ -234,8 +298,12 @@ impl<'a> Lattice<'a> {
             nodes: Vec::with_capacity(k_reserved_node_size),
             begin_nodes: ArenaBuffer::default(),
             end_nodes: ArenaBuffer::default(),
-            prev: Vec::new(),
+            begin_direct: Vec::new(),
+            begin_direct_active: false,
+            begin_direct_dead: false,
             backtrace_score: Vec::new(),
+            forward: Vec::new(),
+            back: Vec::new(),
             alpha: Vec::new(),
             beta: Vec::new(),
             _bos_id: bos_id,
@@ -249,6 +317,8 @@ impl<'a> Lattice<'a> {
         self.nodes.clear();
         self.begin_nodes.invalidate();
         self.end_nodes.invalidate();
+        self.begin_direct_active = false;
+        self.begin_direct_dead = false;
 
         self.sentence = sentence;
         self.len = sentence.len();
@@ -261,10 +331,62 @@ impl<'a> Lattice<'a> {
     pub(crate) fn insert(&mut self, pos: usize, length: usize, score: f64, id: usize) {
         self.nodes
             .push(Node::new(id, pos as u32, length as u32, score));
+        // Any insert outside a fill invalidates the recorded direct ranges.
+        self.begin_direct_active = false;
         if self.begin_nodes.is_built_for(self.len + 1) {
             self.begin_nodes.invalidate();
             self.end_nodes.invalidate();
         }
+    }
+
+    /// Record where the nodes starting at `pos` begin. Callers that insert a
+    /// position's nodes together (in ascending `pos`, as `populate_nodes`
+    /// does) can then skip building the begin index from the nodes again.
+    /// The first call for a sentence must be `pos == 0`.
+    #[inline]
+    pub(crate) fn note_begin_position(&mut self, pos: usize) {
+        if self.begin_direct_dead {
+            return;
+        }
+        if pos == 0 {
+            if self.begin_direct_active {
+                // A second fill on the same sentence: the recorded ranges
+                // would hide the first fill's nodes. Abandon the direct
+                // index so reads use the arena over every node, as nbest does.
+                self.begin_direct_active = false;
+                self.begin_direct_dead = true;
+                return;
+            }
+            if self.begin_direct.len() < self.len + 1 {
+                self.begin_direct.resize(self.len + 1, u32::MAX);
+            }
+            // Drop the previous sentence's records; this walk overwrites them.
+            self.begin_direct[..=self.len].fill(u32::MAX);
+        }
+        self.begin_direct[pos] = self.nodes.len() as u32;
+    }
+
+    /// Close the positions recorded by [`Self::note_begin_position`] and make
+    /// them the begin index until the next sentence change or full build.
+    pub(crate) fn finish_begin_positions(&mut self) {
+        if self.begin_direct_dead {
+            return;
+        }
+        if self.begin_direct.len() < self.len + 2 {
+            self.begin_direct.resize(self.len + 2, u32::MAX);
+        }
+        // Positions with no nodes get an empty range, so they take the start
+        // of the next recorded position.
+        let mut next = self.nodes.len() as u32;
+        for pos in (0..=self.len).rev() {
+            if self.begin_direct[pos] == u32::MAX {
+                self.begin_direct[pos] = next;
+            } else {
+                next = self.begin_direct[pos];
+            }
+        }
+        self.begin_direct[self.len + 1] = self.nodes.len() as u32;
+        self.begin_direct_active = true;
     }
 
     pub(super) fn ensure_nodes(&mut self) {
@@ -272,6 +394,8 @@ impl<'a> Lattice<'a> {
         if self.begin_nodes.is_built_for(slots) && self.end_nodes.is_built_for(slots) {
             return;
         }
+        // The full begin index includes EOS, which the direct one leaves out.
+        self.begin_direct_active = false;
 
         let nodes = &self.nodes;
         self.begin_nodes.build(slots, nodes.len(), |node_index| {
@@ -279,6 +403,22 @@ impl<'a> Lattice<'a> {
         });
         self.end_nodes.build(slots, nodes.len(), |node_index| {
             (node_index != 1).then(|| nodes[node_index].end())
+        });
+    }
+
+    /// Build only the start index. The E-step walks nodes in start order and
+    /// accumulates paths by end position, so it never needs the end index.
+    pub(super) fn ensure_begin_nodes(&mut self) {
+        if self.begin_direct_active {
+            return;
+        }
+        let slots = self.len + 1;
+        if self.begin_nodes.is_built_for(slots) {
+            return;
+        }
+        let nodes = &self.nodes;
+        self.begin_nodes.build(slots, nodes.len(), |node_index| {
+            (node_index != 0).then(|| nodes[node_index].start())
         });
     }
 
@@ -316,65 +456,75 @@ impl<'a> Lattice<'a> {
         if !self.populate_viterbi_backtrace() {
             return;
         }
-        let root_id = self.begin_nodes_at(self.len)[0] as usize;
-        let mut node_id = self.prev[root_id];
+        let mut node_id = self.back[self.len];
         while node_id != u32::MAX {
-            let prev = self.prev[node_id as usize];
-            if prev == u32::MAX {
+            results.push(node_id as usize);
+            let start = self.nodes[node_id as usize].start();
+            if start == 0 {
                 break;
             }
-            results.push(node_id as usize);
-            node_id = prev;
+            node_id = self.back[start];
         }
         results.reverse();
     }
 
     fn populate_viterbi_backtrace(&mut self) -> bool {
-        self.ensure_nodes();
-        let len = self.len;
-        let node_count = self.nodes.len();
-        if self.prev.len() < node_count {
-            self.prev.resize(node_count, u32::MAX);
-            self.backtrace_score.resize(node_count, 0.0);
+        if self.len == 0 {
+            return false;
         }
+        self.ensure_begin_nodes();
+        let len = self.len;
+        if self.backtrace_score.len() < self.nodes.len() {
+            self.backtrace_score.resize(self.nodes.len(), 0.0);
+        }
+        if self.forward.len() < len + 1 {
+            self.forward.resize(len + 1, f64::NAN);
+        }
+        // `back` is sized independently: `populate_marginal` grows `forward`
+        // on its own, so a later Viterbi call must not assume it followed.
+        if self.back.len() < len + 1 {
+            self.back.resize(len + 1, u32::MAX);
+        }
+        self.forward[..=len].fill(f64::NEG_INFINITY);
+        self.back[..=len].fill(u32::MAX);
+        self.forward[0] = 0.0;
+
+        let bytes = self.sentence.as_bytes();
         let mut pos = 0;
-        while pos <= len {
-            let beginning_node_ids = self.begin_nodes.at(pos);
-            if beginning_node_ids.is_empty() {
-                return false;
-            }
-            let ending_node_ids = self.end_nodes.at(pos);
-            for &beginning_node_id in beginning_node_ids {
-                let beginning_node_id = beginning_node_id as usize;
-                self.prev[beginning_node_id] = u32::MAX;
-                let mut best_score = 0.0;
-                let mut best_node: Option<u32> = None;
-                let beginning_node_score = self.nodes[beginning_node_id].score;
-                for &ending_node_id in ending_node_ids {
-                    let ending_node_id = ending_node_id as usize;
-                    let score = self.backtrace_score[ending_node_id] + beginning_node_score;
-                    if best_node.is_none() || score > best_score {
-                        best_node = Some(ending_node_id as u32);
-                        best_score = score;
+        loop {
+            // `forward[pos]` is final: every node ending here starts before it.
+            let start_score = self.forward[pos];
+            // An unreachable position has no path to extend; a `-∞` score is
+            // a (zero-probability) path and still counts as reaching its end.
+            if pos == 0 || self.back[pos] != u32::MAX {
+                for beginning_node_id in begin_node_ids(
+                    &self.begin_nodes,
+                    &self.begin_direct,
+                    self.begin_direct_active,
+                    pos,
+                ) {
+                    let beginning_node_id = beginning_node_id as usize;
+                    let candidate = start_score + self.nodes[beginning_node_id].score;
+                    self.backtrace_score[beginning_node_id] = candidate;
+                    let end = self.nodes[beginning_node_id].end();
+                    // A zero-length node (EOS in the arena begin index) ends
+                    // where it starts; recording it as its own predecessor
+                    // would loop the backtrace forever.
+                    if end == pos {
+                        continue;
+                    }
+                    if self.back[end] == u32::MAX || candidate > self.forward[end] {
+                        self.forward[end] = candidate;
+                        self.back[end] = beginning_node_id as u32;
                     }
                 }
-                match best_node {
-                    Some(bnode) => {
-                        self.prev[beginning_node_id] = bnode;
-                        self.backtrace_score[beginning_node_id] = best_score;
-                    }
-                    None => return false,
-                }
             }
-            if pos < self.len {
-                pos += utf8_char_width(self.sentence.as_bytes()[pos]);
-            } else {
+            if pos == len {
                 break;
             }
+            pos += utf8_char_width(bytes[pos]);
         }
-
-        let root_id = self.begin_nodes.at(len)[0] as usize;
-        self.prev[root_id] != u32::MAX
+        self.back[len] != u32::MAX
     }
 
     pub(crate) fn piece(&self, node: &Node) -> String {
@@ -386,6 +536,11 @@ impl<'a> Lattice<'a> {
             0 => vec![],
             1 => vec![self.viterbi()],
             _ => {
+                // The one empty segmentation, as for n == 1: the heap walk
+                // below reads backtrace scores the empty walk never sized.
+                if self.len == 0 {
+                    return vec![vec![]];
+                }
                 self.ensure_nodes();
                 let mut agenda: Agenda = QuaternaryHeap::new();
                 let mut hypotheses: Vec<Vec<Node>> = vec![];
@@ -459,7 +614,7 @@ impl<'a> Lattice<'a> {
     /// Takes `&mut self` (unlike the old `&self` version) because the
     /// forward/backward buffers are reused across sentences.
     pub fn populate_marginal(&mut self, freq: f64, expected: &mut [f64]) -> f64 {
-        self.ensure_nodes();
+        self.ensure_begin_nodes();
         let len = self.len();
         let n_positions = len + 1;
         if self.alpha.len() < n_positions {
@@ -468,73 +623,90 @@ impl<'a> Lattice<'a> {
         if self.beta.len() < n_positions {
             self.beta.resize(n_positions, 0.0);
         }
+        if self.forward.len() < n_positions {
+            self.forward.resize(n_positions, f64::NEG_INFINITY);
+        }
+        if self.back.len() < n_positions {
+            self.back.resize(n_positions, u32::MAX);
+        }
 
         self.alpha[0] = 0.0;
         self.beta[len] = 0.0;
 
-        for pos in 0..=len {
-            let ending_node_ids = self.end_nodes.at(pos);
-            if ending_node_ids.is_empty() {
-                self.alpha[pos] = 0.0;
-            } else {
-                let first = ending_node_ids[0] as usize;
-                let node = &self.nodes[first];
-                let mut alpha = node.score + self.alpha[node.pos as usize];
-                for &ending_node_id in &ending_node_ids[1..] {
-                    let ending_node_id = ending_node_id as usize;
-                    let node = &self.nodes[ending_node_id];
-                    let candidate_score = node.score + self.alpha[node.pos as usize];
-                    let (vmin, vmax) = if alpha > candidate_score {
-                        (candidate_score, alpha)
-                    } else {
-                        (alpha, candidate_score)
-                    };
-                    alpha = if vmax > vmin + 50.0 {
-                        vmax
-                    } else {
-                        vmax + ((vmin - vmax).exp() + 1.0).ln()
-                    };
-                }
-                self.alpha[pos] = alpha;
+        // Forward: accumulate the log-sum of the paths ending at each position
+        // in one pass over the nodes in start order. The end index is never
+        // needed, and for a given end position the nodes are folded in the same
+        // order as before, so the values are identical.
+        //
+        // Nodes only start and end on character boundaries, so the bytes in
+        // between (two thirds of a Japanese sentence) have nothing to add.
+        // `back` marks which end positions any path reached, so a `-∞`
+        // accumulator from a `-∞` score is not mistaken for an empty one.
+        self.forward[..=len].fill(f64::NEG_INFINITY);
+        self.back[..=len].fill(u32::MAX);
+        let bytes = self.sentence.as_bytes();
+        let mut pos = 0;
+        loop {
+            if pos > 0 {
+                // An unreachable position contributes nothing, as before.
+                self.alpha[pos] = if self.back[pos] == u32::MAX {
+                    0.0
+                } else {
+                    self.forward[pos]
+                };
             }
+            let start_score = self.alpha[pos];
+            for beginning_node_id in begin_node_ids(
+                &self.begin_nodes,
+                &self.begin_direct,
+                self.begin_direct_active,
+                pos,
+            ) {
+                let beginning_node_id = beginning_node_id as usize;
+                let node = &self.nodes[beginning_node_id];
+                let candidate_score = node.score + start_score;
+                let end = node.end();
+                if self.back[end] == u32::MAX {
+                    self.back[end] = beginning_node_id as u32;
+                }
+                let target = &mut self.forward[end];
+                *target = log_add(*target, candidate_score);
+            }
+            if pos == len {
+                break;
+            }
+            pos += utf8_char_width(bytes[pos]);
         }
         let sentence_log_sum = self.alpha[len];
-        for pos in (0..=len).rev() {
-            let beginning_node_ids = self.begin_nodes.at(pos);
-            if beginning_node_ids.is_empty() {
-                self.beta[pos] = 0.0;
-            } else {
-                let first = beginning_node_ids[0] as usize;
-                let node = &self.nodes[first];
-                let mut beta = node.score + self.beta[node.end()];
+        let mut pos = len;
+        loop {
+            let mut beta = f64::NEG_INFINITY;
+            let mut any = false;
+            let forward_score = self.alpha[pos];
+            for beginning_node_id in begin_node_ids(
+                &self.begin_nodes,
+                &self.begin_direct,
+                self.begin_direct_active,
+                pos,
+            ) {
+                let beginning_node_id = beginning_node_id as usize;
+                let node = &self.nodes[beginning_node_id];
+                let end_score = self.beta[node.end()];
+                let candidate_score = node.score + end_score;
+                beta = log_add(beta, candidate_score);
                 if pos < len {
-                    let forward_score = self.alpha[pos];
-                    let total =
-                        forward_score + node.score + self.beta[node.end()] - sentence_log_sum;
+                    let total = forward_score + node.score + end_score - sentence_log_sum;
                     expected[node.id] += freq * total.exp();
                 }
-                for &beginning_node_id in &beginning_node_ids[1..] {
-                    let beginning_node_id = beginning_node_id as usize;
-                    let node = &self.nodes[beginning_node_id];
-                    let candidate_score = node.score + self.beta[node.end()];
-                    let (vmin, vmax) = if beta > candidate_score {
-                        (candidate_score, beta)
-                    } else {
-                        (beta, candidate_score)
-                    };
-                    beta = if vmax > vmin + 50.0 {
-                        vmax
-                    } else {
-                        vmax + ((vmin - vmax).exp() + 1.0).ln()
-                    };
-                    if pos < len {
-                        let forward_score = self.alpha[pos];
-                        let total =
-                            forward_score + node.score + self.beta[node.end()] - sentence_log_sum;
-                        expected[node.id] += freq * total.exp();
-                    }
-                }
-                self.beta[pos] = beta;
+                any = true;
+            }
+            self.beta[pos] = if any { beta } else { 0.0 };
+            if pos == 0 {
+                break;
+            }
+            pos -= 1;
+            while bytes[pos] & 0xC0 == 0x80 {
+                pos -= 1;
             }
         }
         freq * sentence_log_sum
@@ -984,6 +1156,73 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn empty_sentence_has_no_viterbi_path() {
+        // The begin index holds EOS at position 0, but EOS is not a piece.
+        let mut lattice = Lattice::from("", 1, 2);
+        assert!(lattice.viterbi().is_empty());
+        let mut ids = vec![99];
+        lattice.viterbi_token_ids(&mut ids);
+        assert!(ids.is_empty());
+        assert!(lattice.nbest(0).is_empty());
+        assert_eq!(lattice.nbest(2), vec![Vec::<Node>::new()]);
+    }
+
+    #[test]
+    fn viterbi_without_a_complete_path_terminates_empty() {
+        // No pieces at all, and a piece that does not reach the end: the
+        // arena begin index holds EOS at the end position, which must never
+        // be recorded as its own predecessor.
+        let mut lattice = Lattice::from("ABC", 1, 2);
+        assert!(lattice.viterbi().is_empty());
+
+        lattice.insert(0, 1, 0.0, 3);
+        assert!(lattice.viterbi().is_empty());
+        assert!(lattice.nbest(2).is_empty());
+    }
+
+    #[test]
+    fn viterbi_and_marginal_handle_negative_infinity_scores() {
+        // The only path scores -inf on its first piece: still a path.
+        let mut lattice = Lattice::from("AB", 1, 2);
+        lattice.insert(0, 1, f64::NEG_INFINITY, 3); // A
+        lattice.insert(1, 1, 0.0, 4); // B
+        assert_eq!(lattice.viterbi().len(), 2);
+
+        // A -inf end node folded before a finite one must not NaN the position.
+        for neg_inf_first in [true, false] {
+            let mut lattice = Lattice::from("A", 1, 2);
+            if neg_inf_first {
+                lattice.insert(0, 1, f64::NEG_INFINITY, 3);
+                lattice.insert(0, 1, 0.0, 4);
+            } else {
+                lattice.insert(0, 1, 0.0, 4);
+                lattice.insert(0, 1, f64::NEG_INFINITY, 3);
+            }
+            let mut probs = vec![0.0; 5];
+            let log_z = lattice.populate_marginal(1.0, &mut probs);
+            assert!(log_z.is_finite(), "neg_inf_first={neg_inf_first}");
+            assert_approx_eq!(log_z, 0.0, 0.001);
+            assert_approx_eq!(probs[3], 0.0, 0.001);
+            assert_approx_eq!(probs[4], 1.0, 0.001);
+        }
+    }
+
+    #[test]
+    fn marginal_then_viterbi_on_a_reused_lattice() {
+        // `populate_marginal` grows the forward buffer on its own; the
+        // following Viterbi pass must size `back` for itself.
+        let mut lattice = Lattice::from("ABC", 1, 2);
+        lattice.insert(0, 1, 1.0, 3);
+        lattice.insert(1, 1, 1.2, 4);
+        lattice.insert(2, 1, 2.5, 5);
+        lattice.insert(0, 3, 2.0, 6);
+
+        let mut probs = vec![0.0; 7];
+        assert!(lattice.populate_marginal(1.0, &mut probs).is_finite());
+        assert_eq!(lattice.viterbi().len(), 3);
+    }
+
     #[test]
     fn sample_multibyte() {
         // `é` is 2 bytes, so byte offset 1 is mid-character: no node starts or

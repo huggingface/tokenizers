@@ -216,7 +216,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                      \"reps\":{},\"median_feed_seconds\":{},\"median_train_seconds\":{},\"train_mbps\":{},\
                      \"ids_hash\":\"{}\",\"token_hash\":\"{}\",\"same_tokens\":{},\"max_score_delta\":{},\
                      \"score_tolerance\":{},\"verified\":{},\"unk_id\":{},\"runs\":[{}]}}",
-                    row.corpus,
+                    json_escape(&row.corpus),
                     row.sentences,
                     row.bytes,
                     row.vocab_size,
@@ -247,12 +247,25 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         println!("wrote {path}");
     }
 
-    let matches_expectation = match &args.expect_hash {
-        Some(expected) => results.iter().all(|row| row.ids_hash == *expected),
-        None => true,
-    };
+    let first_mismatch = args.expect_hash.as_ref().and_then(|expected| {
+        results.iter().find_map(|row| {
+            row.runs.iter().enumerate().find_map(|(rep, (_, _, hash))| {
+                (hash != expected).then_some((row.corpus.clone(), rep, hash.clone()))
+            })
+        })
+    });
+    let matches_expectation = first_mismatch.is_none();
     if !all_verified || !matches_expectation {
-        if let Some(expected) = &args.expect_hash {
+        if let Some((corpus, rep, hash)) = &first_mismatch {
+            eprintln!(
+                "ids_hash mismatch: corpus {corpus} rep {rep} has {hash}, \
+                 expected {} (or training differed between reps)",
+                args.expect_hash.as_deref().unwrap_or_default()
+            );
+            if !all_verified {
+                eprintln!("training output differs between reps (see hashes above)");
+            }
+        } else if let Some(expected) = &args.expect_hash {
             eprintln!(
                 "ids_hash does not match expected {expected} (or training differed between reps)"
             );
@@ -444,6 +457,26 @@ fn token_set_hash(vocab: &[(String, f64)]) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Escape a string for interpolation into the hand-built JSON rows: corpus
+/// labels are file paths and can hold backslashes or quotes.
+fn json_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                escaped.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 #[cfg(feature = "unigram")]

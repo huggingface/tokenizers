@@ -228,6 +228,70 @@ impl Unigram {
         })
     }
 
+    /// Rebuild this model in place from a piece table that is a subset of the
+    /// current one, where `old_ids[i]` is the previous id of new piece `i`.
+    ///
+    /// The trie is pruned and remapped instead of rebuilt: a Unigram training
+    /// only ever drops pieces, so re-sorting the keys is wasted work. The
+    /// unknown id is remapped too (dropped when its piece is), and a populated
+    /// token-to-id store is rebuilt for the new table; a training model's
+    /// empty store stays empty and costs nothing.
+    ///
+    /// Token ids change, so a `Tokenize` scratch created from this model
+    /// before the call holds stale ids in its word cache and must be dropped,
+    /// not reused.
+    pub fn retrain(&mut self, vocab: Vec<(String, f64)>, old_ids: &[u32]) -> Result<()> {
+        let mut remap = vec![u32::MAX; self.vocab.len()];
+        for (new_id, &old_id) in old_ids.iter().enumerate() {
+            remap[old_id as usize] = new_id as u32;
+        }
+        // The trie keeps only the last-pushed id for a duplicate token. If
+        // retraining keeps a losing duplicate but drops the winner, pruning
+        // would lose the token entirely, so rebuild the trie from the new
+        // table for that case.
+        let winner_changed = self.trie.had_duplicates()
+            && old_ids.iter().any(|&old_id| {
+                let token = &self.vocab[old_id as usize].0;
+                self.trie.exact_value(token.as_bytes()) != Some(old_id)
+            });
+        if winner_changed {
+            let mut builder = TrieBuilder::default();
+            for (new_id, (token, _)) in vocab.iter().enumerate() {
+                builder.push_with_value(token.as_bytes(), new_id as u32);
+            }
+            self.trie = builder.build();
+        } else {
+            self.trie.retain(&remap);
+        }
+        self.unk_id = self.unk_id.and_then(|old_id| {
+            let new_id = remap[old_id as usize];
+            (new_id != u32::MAX).then_some(new_id)
+        });
+        if !self.token_to_ids.is_empty() {
+            let pairs: Vec<(Vec<u8>, u32)> = vocab
+                .iter()
+                .enumerate()
+                .map(|(id, (token, _))| (token.as_bytes().to_vec(), id as u32))
+                .collect();
+            self.token_to_ids = BucketVocabStore::build(pairs)?;
+        }
+
+        let mut min_score = f64::INFINITY;
+        self.scores.clear();
+        self.scores.reserve(vocab.len());
+        for (_, score) in &vocab {
+            self.scores.push(*score);
+            if *score < min_score {
+                min_score = *score;
+            }
+        }
+        self.min_score = min_score;
+        self.vocab = vocab;
+        self.bos_id = self.vocab.len() + 1;
+        self.eos_id = self.vocab.len() + 2;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn set_fuse_unk(&mut self, fuse_unk: bool) {
         self.fuse_unk = fuse_unk;
@@ -257,6 +321,9 @@ impl Unigram {
         while begin_pos < sentence_len {
             let mblen = utf8_char_width(lattice.sentence.as_bytes()[begin_pos]);
             let mut has_single_node = false;
+            // Nodes go in position by position, so the begin index is just
+            // these recorded offsets.
+            lattice.note_begin_position(begin_pos);
 
             self.trie.for_each_common_prefix_value(
                 &lattice.sentence.as_bytes()[begin_pos..],
@@ -275,6 +342,7 @@ impl Unigram {
 
             begin_pos += mblen;
         }
+        lattice.finish_begin_positions();
     }
 
     /// Whether [`Unigram::alpha`] asks for a tokenization drawn at random from the
