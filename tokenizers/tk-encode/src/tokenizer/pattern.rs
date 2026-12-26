@@ -59,21 +59,6 @@ impl Pattern for &SysRegex {
     }
 }
 
-/// Invert the `is_match` flags for the wrapped Pattern. This is useful
-/// for example when we use a regex that matches words instead of a delimiter,
-/// and we want to match the delimiter.
-pub(crate) struct Invert<P: Pattern>(pub P);
-impl<P: Pattern> Pattern for Invert<P> {
-    fn find_matches(&self, inside: &str) -> Result<Vec<((usize, usize), bool)>> {
-        Ok(self
-            .0
-            .find_matches(inside)?
-            .into_iter()
-            .map(|(offsets, flag)| (offsets, !flag))
-            .collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,13 +69,6 @@ mod tests {
         };
         ($inside: expr, $pattern: expr => $result: expr) => {
             assert_eq!($pattern.find_matches($inside).unwrap(), $result);
-            assert_eq!(
-                Invert($pattern).find_matches($inside).unwrap(),
-                $result
-                    .into_iter()
-                    .map(|v: ((usize, usize), bool)| (v.0, !v.1))
-                    .collect::<Vec<_>>()
-            );
         };
     }
 

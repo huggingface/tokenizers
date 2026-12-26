@@ -389,93 +389,151 @@ pub(crate) fn split_delimiter(
     });
 }
 
-/// Applies a [`SplitDelimiterBehavior`] to a match segmentation and appends the
-/// resulting pieces to `out`.
+/// Applies a [`SplitDelimiterBehavior`] directly over a streaming iterator of
+/// non-overlapping `(start, end)` byte matches in `0..text_len`, appending the
+/// resulting non-empty [`Span`]s to `out` without allocating an intermediate
+/// match vector.
 ///
-/// `matches` is the `(offsets, is_match)` sequence covering the whole input,
-/// so regex matches interleaved with the gaps between them (exactly what
-/// `Pattern::find_matches` produces). This is the pipeline-side equivalent of
-/// the fold in `NormalizedString::split`; the arms mirror it exactly. Empty and
-/// removed pieces are dropped.
+/// Mirrors the exact segmentation of `Pattern::find_matches` (with optional
+/// `invert`) followed by `NormalizedString::split`'s delimiter fold: gaps
+/// between matches carry `is_match = invert` and each match carries
+/// `is_match = !invert` (including zero-width regex matches where
+/// `start == end`, which still flip `previous_match`). If `matches` yields an
+/// error, `out` is truncated back to its entry length.
 pub(crate) fn split_matches(
     out: &mut Vec<Span>,
-    matches: Vec<((usize, usize), bool)>,
+    text_len: usize,
+    matches: impl Iterator<Item = Result<(usize, usize)>>,
     behavior: SplitDelimiterBehavior,
-) {
+    invert: bool,
+) -> Result<()> {
     use SplitDelimiterBehavior::*;
 
-    // (offsets, should_remove), mirroring `NormalizedString::split`.
-    let splits: Vec<((usize, usize), bool)> = match behavior {
-        Isolated => matches.into_iter().map(|(o, _)| (o, false)).collect(),
-        Removed => matches, // should_remove == is_match
+    if text_len == 0 {
+        return Ok(());
+    }
+
+    let checkpoint = out.len();
+    let result = match behavior {
+        Isolated => stream_segments(text_len, matches, invert, |start, end, _| {
+            push_non_empty(out, start, end);
+        }),
+        Removed => stream_segments(text_len, matches, invert, |start, end, is_match| {
+            if !is_match {
+                push_non_empty(out, start, end);
+            }
+        }),
         Contiguous => {
+            let mut cur: Option<(usize, usize)> = None;
             let mut previous_match = false;
-            matches
-                .into_iter()
-                .fold(vec![], |mut acc, (offsets, is_match)| {
-                    if is_match == previous_match {
-                        if let Some(((_, end), _)) = acc.last_mut() {
-                            *end = offsets.1;
-                        } else {
-                            acc.push((offsets, false));
-                        }
+            let res = stream_segments(text_len, matches, invert, |start, end, is_match| {
+                if is_match == previous_match {
+                    if let Some((_, cur_end)) = &mut cur {
+                        *cur_end = end;
                     } else {
-                        acc.push((offsets, false));
+                        cur = Some((start, end));
                     }
-                    previous_match = is_match;
-                    acc
-                })
+                } else {
+                    if let Some((s, e)) = cur {
+                        push_non_empty(out, s, e);
+                    }
+                    cur = Some((start, end));
+                }
+                previous_match = is_match;
+            });
+            if res.is_ok()
+                && let Some((s, e)) = cur
+            {
+                push_non_empty(out, s, e);
+            }
+            res
         }
         MergedWithPrevious => {
+            let mut cur: Option<(usize, usize)> = None;
             let mut previous_match = false;
-            matches
-                .into_iter()
-                .fold(vec![], |mut acc, (offsets, is_match)| {
-                    if is_match && !previous_match {
-                        if let Some(((_, end), _)) = acc.last_mut() {
-                            *end = offsets.1;
-                        } else {
-                            acc.push((offsets, false));
-                        }
+            let res = stream_segments(text_len, matches, invert, |start, end, is_match| {
+                if is_match && !previous_match {
+                    if let Some((_, cur_end)) = &mut cur {
+                        *cur_end = end;
                     } else {
-                        acc.push((offsets, false));
+                        cur = Some((start, end));
                     }
-                    previous_match = is_match;
-                    acc
-                })
+                } else {
+                    if let Some((s, e)) = cur {
+                        push_non_empty(out, s, e);
+                    }
+                    cur = Some((start, end));
+                }
+                previous_match = is_match;
+            });
+            if res.is_ok()
+                && let Some((s, e)) = cur
+            {
+                push_non_empty(out, s, e);
+            }
+            res
         }
         MergedWithNext => {
-            let mut previous_match = false;
-            let mut splits =
-                matches
-                    .into_iter()
-                    .rev()
-                    .fold(vec![], |mut acc, (offsets, is_match)| {
-                        if is_match && !previous_match {
-                            if let Some(((start, _), _)) = acc.last_mut() {
-                                *start = offsets.0;
-                            } else {
-                                acc.push((offsets, false));
-                            }
-                        } else {
-                            acc.push((offsets, false));
-                        }
-                        previous_match = is_match;
-                        acc
-                    });
-            splits.reverse();
-            splits
+            // In the reverse fold, segment `s_i` merges into `s_{i+1}` iff
+            // `s_i.is_match && !s_{i+1}.is_match`, and no chain of three can merge
+            // because `s_i.is_match` prevents `s_{i-1}` from merging into `s_i`.
+            let mut pending_match: Option<(usize, usize)> = None;
+            let res = stream_segments(text_len, matches, invert, |start, end, is_match| {
+                if is_match {
+                    if let Some((ps, pe)) = pending_match.replace((start, end)) {
+                        push_non_empty(out, ps, pe);
+                    }
+                } else if let Some((ps, _)) = pending_match.take() {
+                    push_non_empty(out, ps, end);
+                } else {
+                    push_non_empty(out, start, end);
+                }
+            });
+            if res.is_ok()
+                && let Some((ps, pe)) = pending_match
+            {
+                push_non_empty(out, ps, pe);
+            }
+            res
         }
     };
 
-    for ((start, end), should_remove) in splits {
-        if !should_remove && start != end {
-            out.push(Span {
-                start: start as u32,
-                end: end as u32,
-            });
-        }
+    if result.is_err() {
+        out.truncate(checkpoint);
     }
+    result
+}
+
+#[inline(always)]
+fn push_non_empty(out: &mut Vec<Span>, start: usize, end: usize) {
+    if start != end {
+        out.push(Span {
+            start: start as u32,
+            end: end as u32,
+        });
+    }
+}
+
+#[inline(always)]
+fn stream_segments(
+    text_len: usize,
+    matches: impl Iterator<Item = Result<(usize, usize)>>,
+    invert: bool,
+    mut emit: impl FnMut(usize, usize, bool),
+) -> Result<()> {
+    let mut prev = 0usize;
+    for found in matches {
+        let (start, end) = found?;
+        if prev != start {
+            emit(prev, start, invert);
+        }
+        emit(start, end, !invert);
+        prev = end;
+    }
+    if prev != text_len {
+        emit(prev, text_len, invert);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
