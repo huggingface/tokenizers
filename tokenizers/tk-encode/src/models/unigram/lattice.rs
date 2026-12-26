@@ -448,6 +448,9 @@ impl<'a> Lattice<'a> {
     }
 
     fn populate_viterbi_backtrace(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
         self.ensure_begin_nodes();
         let len = self.len;
         if self.backtrace_score.len() < self.nodes.len() {
@@ -1121,6 +1124,16 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn empty_sentence_has_no_viterbi_path() {
+        // The begin index holds EOS at position 0, but EOS is not a piece.
+        let mut lattice = Lattice::from("", 1, 2);
+        assert!(lattice.viterbi().is_empty());
+        let mut ids = vec![99];
+        lattice.viterbi_token_ids(&mut ids);
+        assert!(ids.is_empty());
+    }
+
     #[test]
     fn viterbi_and_marginal_handle_negative_infinity_scores() {
         // The only path scores -inf on its first piece: still a path.
