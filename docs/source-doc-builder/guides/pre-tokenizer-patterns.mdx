@@ -74,6 +74,17 @@ give the same tokens on the test strings below.
 
 </Tip>
 
+### Joiners
+
+The zero-width joiner (ZWJ, U+200D) and non-joiner (ZWNJ, U+200C) are format characters (`\p{Cf}`),
+not marks, so `\p{M}` does not cover them. A joiner inside a word still splits it: `ক্‍ষ` (Bengali,
+with a ZWJ) becomes `ক্`, the joiner and `ষ`. ZWNJ is common inside Persian words such as `می‌خواهم`.
+To keep joiners inside words, add them next to `\p{M}` in both classes:
+
+```text
+'s|'t|'re|'ve|'m|'ll|'d| ?[\p{L}\p{M}\x{200C}\x{200D}]+| ?\p{N}+| ?[^\s\p{L}\p{M}\p{N}\x{200C}\x{200D}]+|\s+(?!\S)|\s+
+```
+
 ## Measured impact
 
 To see what the cap means for a trained tokenizer, we trained byte-level BPE on the same Gujarati
@@ -96,6 +107,11 @@ together. On Gujarati words it gives the same pieces as the pattern above; the m
 keeps digits attached to letters (`2024માં` stays one piece). The measurements come from training the
 tokenizer for [GujjuGPT](https://huggingface.co/kavya5cloud/GujjuGPT), a small Gujarati model trained
 from scratch.
+
+On Bengali, [@BakulBd](https://github.com/BakulBd) trained BPE with a vocabulary of 2,000 on 12,651
+Tatoeba sentences. On 3,229 held-out sentences, the mark-aware split cut the token count from 89,205 to
+44,179, and on 56 UD Bengali BRU sentences from 891 to 486. Adding the joiners as above gave no further
+gain on that text, which has only two ZWJs.
 
 ### Try it
 
