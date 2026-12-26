@@ -80,11 +80,16 @@ fn normalize_matches_reference() {
         .for_each(|s| assert_matches_reference(s));
 
     let n = BertNormalizer::default();
-    let chars = ('\u{80}'..'\u{800}').chain('\u{3000}'..='\u{30FF}').chain(
-        ('\u{1000}'..=char::MAX)
-            .filter(|&c| n.clean(c) != Some(c))
-            .step_by(7),
-    );
+    let chars = ('\u{80}'..'\u{800}')
+        .chain('\u{800}'..'\u{1000}')
+        .chain('\u{1E00}'..='\u{1FFF}')
+        .chain('\u{3000}'..='\u{30FF}')
+        .chain('\u{FB1D}'..='\u{FB4F}')
+        .chain(
+            ('\u{1000}'..=char::MAX)
+                .filter(|&c| n.clean(c) != Some(c))
+                .step_by(7),
+        );
     for c in chars {
         for prefix in ["", "e\u{301}", "\x07", "\u{4e2d}"] {
             for suffix in [
@@ -103,6 +108,10 @@ fn normalize_matches_reference() {
         for pad in 0..17 {
             assert_matches_reference(&format!("{}{c}ЯБББББББББ{c}", "a".repeat(pad)));
         }
+    }
+    // A walk of `unchanged_len` must not end between two non-starters that NFD reorders.
+    for k in 0..80 {
+        assert_matches_reference(&format!("a{}\u{1D16D}\u{1D165}", "\u{e01}".repeat(k)));
     }
 
     let runs: Vec<char> = "abc .αωяклאتابيʃéÀçłАИЯΑΣΩ中文㐀かがヴーｱﾞ、「」０ａ…“"
@@ -168,10 +177,14 @@ fn tables_match_definitions() {
         );
         let mn = c.is_mark_nonspacing();
         assert!(predicates::is_mark_nonspacing(c) == mn, "{c:?}");
+        assert!(predicates::may_be_mark(c) || ccc.get_u8(c) == 0, "{c:?}");
+        assert!(!predicates::is_dropped_mark(c) || mn && unchanged, "{c:?}");
         assert!(
             predicates::lowercase_changes(c) != lowercases_to_self(c),
             "{c:?}"
         );
+        let starts_run = scan::starts_run::<true>([at(0), at(1), at(2)], &|b| b.is_ascii());
+        assert!(!starts_run || predicates::may_start_run(at(0)), "{c:?}");
         let latin_len = latin::push_latin(bytes, cleaner.latin_map(), &mut String::new());
         assert!(
             (latin_len == 2) == ('\u{C0}'..='\u{17F}').contains(&c),
@@ -194,6 +207,15 @@ fn tables_match_definitions() {
                 caps::lowercase_caps(bytes, &mut pushed);
                 assert!(pushed == lower.to_string().as_bytes(), "{c:?}");
                 assert!(c.to_lowercase().eq([lower]), "{c:?}");
+            }
+        }
+        for n in all_normalizers().filter(|n| n.strips_accents()) {
+            let table = &other::STRIPPED[usize::from(n.lowercase)];
+            if let Some(out) = other::stripped(table, c) {
+                assert!(
+                    reference(&n, &utf8) == out.iter().flatten().collect::<String>(),
+                    "{c:?}"
+                );
             }
         }
         let cjk = c.len_utf8() == 3 && in_ranges(&predicates::CJK_3BYTE, c);
