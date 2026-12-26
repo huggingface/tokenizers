@@ -216,7 +216,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                      \"reps\":{},\"median_feed_seconds\":{},\"median_train_seconds\":{},\"train_mbps\":{},\
                      \"ids_hash\":\"{}\",\"token_hash\":\"{}\",\"same_tokens\":{},\"max_score_delta\":{},\
                      \"score_tolerance\":{},\"verified\":{},\"unk_id\":{},\"runs\":[{}]}}",
-                    row.corpus,
+                    json_escape(&row.corpus),
                     row.sentences,
                     row.bytes,
                     row.vocab_size,
@@ -248,7 +248,10 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
 
     let matches_expectation = match &args.expect_hash {
-        Some(expected) => results.iter().all(|row| row.ids_hash == *expected),
+        // Every repetition, not just the first one's hash in `ids_hash`.
+        Some(expected) => results
+            .iter()
+            .all(|row| row.runs.iter().all(|(_, _, hash)| hash == expected)),
         None => true,
     };
     if !all_verified || !matches_expectation {
@@ -444,6 +447,26 @@ fn token_set_hash(vocab: &[(String, f64)]) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Escape a string for interpolation into the hand-built JSON rows: corpus
+/// labels are file paths and can hold backslashes or quotes.
+fn json_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                escaped.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 #[cfg(feature = "unigram")]

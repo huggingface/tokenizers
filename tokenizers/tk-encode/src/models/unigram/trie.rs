@@ -46,6 +46,7 @@ impl TrieBuilder {
         // (`sort_unstable_by` would leave that choice arbitrary).
         self.entries
             .sort_by(|(left, _), (right, _)| left.cmp(right));
+        let before_dedup = self.entries.len();
         self.entries.dedup_by(|right, left| {
             if left.0 == right.0 {
                 left.1 = right.1;
@@ -56,8 +57,9 @@ impl TrieBuilder {
         });
 
         let mut trie = Trie::default();
+        trie.had_duplicates = self.entries.len() < before_dedup;
         if !self.entries.is_empty() {
-            trie.build_node(&self.entries, 0, self.entries.len(), 0);
+            trie.build_root(&self.entries);
             let root = trie.nodes[0];
             if root.flags & BRANCHING == 0 {
                 trie.root[root.label as usize] = root.child;
@@ -96,8 +98,16 @@ struct Edge {
 pub struct Trie {
     nodes: Vec<TrieNode>,
     edges: Vec<Edge>,
+    /// Whether the keys this trie was built from contained a duplicate.
+    /// `retain` keeps the flag (retained duplicates stay duplicates), so
+    /// `retrain` can skip its duplicate-winner check when it is clear.
+    had_duplicates: bool,
     /// Root children by first byte, so the widest node needs no search.
     root: [u32; 256],
+    /// Reused traversal buffers for `retain`, kept between calls because a
+    /// training loop retains the same trie dozens of times.
+    scratch_order: Vec<u32>,
+    scratch_new_id: Vec<u32>,
 }
 
 impl Default for Trie {
@@ -105,82 +115,120 @@ impl Default for Trie {
         Self {
             nodes: Vec::new(),
             edges: Vec::new(),
+            had_duplicates: false,
             root: [u32::MAX; 256],
+            scratch_order: Vec::new(),
+            scratch_new_id: Vec::new(),
         }
     }
 }
 
+/// One in-progress node while building: the group cursor walks the node's
+/// entries left to right, spawning a frame per child group.
+struct BuildFrame {
+    node_id: u32,
+    end: usize,
+    depth: usize,
+    cursor: usize,
+    group_index: u32,
+    first_edge: u32,
+    branching: bool,
+}
+
 impl Trie {
-    /// Build the subtree for `entries[begin..end]`, all sharing `depth` bytes,
-    /// and return its node id.
-    fn build_node(
+    /// Create the node for `entries[begin..end]`, all sharing `depth` bytes:
+    /// mark its terminal (the entry of exactly `depth` bytes, which sorts
+    /// first in the range), reserve its edge range when it branches, and
+    /// return the frame that walks its child groups.
+    fn enter_node(
         &mut self,
         entries: &[(Vec<u8>, u32)],
         begin: usize,
         end: usize,
         depth: usize,
-    ) -> u32 {
+    ) -> BuildFrame {
         let node_id = self.nodes.len() as u32;
         self.nodes.push(TrieNode::default());
 
+        let mut cursor = begin;
+        if cursor < end && entries[cursor].0.len() == depth {
+            let node = &mut self.nodes[node_id as usize];
+            node.value = entries[cursor].1;
+            node.flags |= TERMINAL;
+            cursor += 1;
+        }
+
         let mut child_count = 0;
-        let mut index = begin;
+        let mut index = cursor;
         while index < end {
-            if entries[index].0.len() == depth {
-                let node = &mut self.nodes[node_id as usize];
-                node.value = entries[index].1;
-                node.flags |= TERMINAL;
-                index += 1;
-                continue;
-            }
             index = group_end(entries, index, end, depth);
             child_count += 1;
         }
 
-        match child_count {
-            0 => {}
-            1 => {
-                let mut index = begin;
-                while entries[index].0.len() == depth {
-                    index += 1;
-                }
-                let label = entries[index].0[depth];
-                let end_of_group = group_end(entries, index, end, depth);
-                let child = self.build_node(entries, index, end_of_group, depth + 1);
+        let mut first_edge = 0;
+        let branching = child_count > 1;
+        if branching {
+            // Reserve before descending so the children stay contiguous; the
+            // descendant edges are appended after this range.
+            first_edge = self.edges.len() as u32;
+            self.edges
+                .resize(first_edge as usize + child_count, Edge::default());
+            let node = &mut self.nodes[node_id as usize];
+            node.flags |= BRANCHING;
+            node.child = first_edge;
+            node.num_children = child_count as u32;
+        }
+
+        BuildFrame {
+            node_id,
+            end,
+            depth,
+            cursor,
+            group_index: 0,
+            first_edge,
+            branching,
+        }
+    }
+
+    /// Build the whole trie iteratively. Depth is the longest key, which is
+    /// unbounded, so the work stack lives on the heap instead of the call
+    /// stack.
+    fn build_root(&mut self, entries: &[(Vec<u8>, u32)]) {
+        let mut stack = vec![self.enter_node(entries, 0, entries.len(), 0)];
+        while let Some(frame) = stack.last() {
+            if frame.cursor >= frame.end {
+                stack.pop();
+                continue;
+            }
+            let begin = frame.cursor;
+            let (end, depth, node_id, first_edge, branching, group_index) = (
+                frame.end,
+                frame.depth,
+                frame.node_id,
+                frame.first_edge,
+                frame.branching,
+                frame.group_index,
+            );
+            let label = entries[begin].0[depth];
+            let group_end = group_end(entries, begin, end, depth);
+            let top = stack.last_mut().unwrap();
+            top.cursor = group_end;
+            top.group_index += 1;
+
+            let child = self.enter_node(entries, begin, group_end, depth + 1);
+            let child_id = child.node_id;
+            if branching {
+                self.edges[(first_edge + group_index) as usize] = Edge {
+                    label,
+                    child: child_id,
+                };
+            } else {
                 let node = &mut self.nodes[node_id as usize];
                 node.label = label;
-                node.child = child;
+                node.child = child_id;
             }
-            _ => {
-                // Reserve the edge range before recursing so the children stay
-                // contiguous; the recursion appends its own edges after it.
-                let first_edge = self.edges.len() as u32;
-                self.edges
-                    .resize(first_edge as usize + child_count, Edge::default());
-                {
-                    let node = &mut self.nodes[node_id as usize];
-                    node.flags |= BRANCHING;
-                    node.child = first_edge;
-                    node.num_children = child_count as u32;
-                }
-
-                let mut slot = first_edge as usize;
-                let mut index = begin;
-                while index < end {
-                    if entries[index].0.len() == depth {
-                        index += 1;
-                        continue;
-                    }
-                    let end_of_group = group_end(entries, index, end, depth);
-                    let label = entries[index].0[depth];
-                    let child = self.build_node(entries, index, end_of_group, depth + 1);
-                    self.edges[slot] = Edge { label, child };
-                    slot += 1;
-                    index = end_of_group;
-                }
-            }
+            stack.push(child);
         }
-        node_id
     }
 
     /// Keep only terminals whose value maps to a real id in `remap`
@@ -192,27 +240,109 @@ impl Trie {
             return;
         }
         let mut survives = vec![false; self.nodes.len()];
-        self.mark_surviving(0, remap, &mut survives);
+        let mut order = std::mem::take(&mut self.scratch_order);
+        self.mark_surviving(remap, &mut survives, &mut order);
+        self.root = [u32::MAX; 256];
+        if !survives[0] {
+            // Nothing survived: the trie is empty and the root table stays clear.
+            self.nodes.clear();
+            self.edges.clear();
+            self.scratch_order = order;
+            return;
+        }
 
-        let mut nodes = Vec::with_capacity(self.nodes.len());
+        // Assign new ids in pre-order without recursing (depth is the longest
+        // key, which is unbounded), then lay out the surviving nodes.
+        let mut new_id = std::mem::take(&mut self.scratch_new_id);
+        new_id.clear();
+        new_id.resize(self.nodes.len(), u32::MAX);
+        order.clear();
+        let mut stack = vec![0u32];
+        while let Some(old_id) = stack.pop() {
+            if new_id[old_id as usize] != u32::MAX {
+                continue;
+            }
+            new_id[old_id as usize] = order.len() as u32;
+            order.push(old_id);
+            let node = self.nodes[old_id as usize];
+            if node.flags & BRANCHING == 0 {
+                if node.child != 0 && survives[node.child as usize] {
+                    stack.push(node.child);
+                }
+            } else {
+                let start = node.child as usize;
+                for edge in self.edges[start..start + node.num_children as usize]
+                    .iter()
+                    .rev()
+                {
+                    if survives[edge.child as usize] {
+                        stack.push(edge.child);
+                    }
+                }
+            }
+        }
+
+        let mut nodes = Vec::with_capacity(order.len());
         let mut edges = Vec::with_capacity(self.edges.len());
-        copy_node(
-            &self.nodes,
-            &self.edges,
-            0,
-            remap,
-            &survives,
-            &mut nodes,
-            &mut edges,
-        );
+        for &old_id in &order {
+            let old = self.nodes[old_id as usize];
+            let terminal = old.flags & TERMINAL != 0 && remap[old.value as usize] != u32::MAX;
+            let mut node = TrieNode {
+                value: if terminal {
+                    remap[old.value as usize]
+                } else {
+                    0
+                },
+                flags: if terminal { TERMINAL } else { 0 },
+                ..TrieNode::default()
+            };
+            if old.flags & BRANCHING == 0 {
+                if old.child != 0 && survives[old.child as usize] {
+                    node.label = old.label;
+                    node.child = new_id[old.child as usize];
+                }
+            } else {
+                let start = old.child as usize;
+                let end = start + old.num_children as usize;
+                let kept = self.edges[start..end]
+                    .iter()
+                    .filter(|edge| survives[edge.child as usize])
+                    .count();
+                if kept == 1 {
+                    // Canonical single-child form, as a fresh build would produce.
+                    let edge = self.edges[start..end]
+                        .iter()
+                        .find(|edge| survives[edge.child as usize])
+                        .unwrap();
+                    node.label = edge.label;
+                    node.child = new_id[edge.child as usize];
+                } else if kept > 1 {
+                    let first_edge = edges.len() as u32;
+                    edges.resize(first_edge as usize + kept, Edge::default());
+                    let mut slot = first_edge as usize;
+                    for edge in &self.edges[start..end] {
+                        if !survives[edge.child as usize] {
+                            continue;
+                        }
+                        edges[slot] = Edge {
+                            label: edge.label,
+                            child: new_id[edge.child as usize],
+                        };
+                        slot += 1;
+                    }
+                    node.flags |= BRANCHING;
+                    node.child = first_edge;
+                    node.num_children = kept as u32;
+                }
+            }
+            nodes.push(node);
+        }
         self.nodes = nodes;
         self.edges = edges;
+        self.scratch_order = order;
+        self.scratch_new_id = new_id;
 
-        self.root = [u32::MAX; 256];
-        // Nothing survived: the trie is empty and the root table stays clear.
-        let Some(&root) = self.nodes.first() else {
-            return;
-        };
+        let root = self.nodes[0];
         if root.flags & BRANCHING == 0 {
             if root.child != 0 {
                 self.root[root.label as usize] = root.child;
@@ -225,21 +355,56 @@ impl Trie {
         }
     }
 
-    fn mark_surviving(&self, id: u32, remap: &[u32], survives: &mut [bool]) -> bool {
-        let node = self.nodes[id as usize];
-        let mut keep = node.flags & TERMINAL != 0 && remap[node.value as usize] != u32::MAX;
-        if node.flags & BRANCHING == 0 {
-            if node.child != 0 {
-                keep |= self.mark_surviving(node.child, remap, survives);
-            }
-        } else {
-            for edge in &self.edges[node.child as usize..(node.child + node.num_children) as usize]
-            {
-                keep |= self.mark_surviving(edge.child, remap, survives);
+    /// Mark every node that leads to a kept terminal, deepest first, without
+    /// recursing along the longest key.
+    fn mark_surviving(&self, remap: &[u32], survives: &mut [bool], order: &mut Vec<u32>) {
+        order.clear();
+        let mut stack = vec![0u32];
+        while let Some(id) = stack.pop() {
+            order.push(id);
+            let node = self.nodes[id as usize];
+            if node.flags & BRANCHING == 0 {
+                if node.child != 0 {
+                    stack.push(node.child);
+                }
+            } else {
+                let start = node.child as usize;
+                for edge in &self.edges[start..start + node.num_children as usize] {
+                    stack.push(edge.child);
+                }
             }
         }
-        survives[id as usize] = keep;
-        keep
+        for &id in order.iter().rev() {
+            let node = self.nodes[id as usize];
+            let mut keep = node.flags & TERMINAL != 0 && remap[node.value as usize] != u32::MAX;
+            if !keep {
+                keep = if node.flags & BRANCHING == 0 {
+                    node.child != 0 && survives[node.child as usize]
+                } else {
+                    let start = node.child as usize;
+                    self.edges[start..start + node.num_children as usize]
+                        .iter()
+                        .any(|edge| survives[edge.child as usize])
+                };
+            }
+            survives[id as usize] = keep;
+        }
+    }
+
+    /// Whether the keys this trie was built from contained a duplicate.
+    pub(crate) fn had_duplicates(&self) -> bool {
+        self.had_duplicates
+    }
+
+    /// The value stored for exactly `key`, if it is a key of this trie.
+    pub(crate) fn exact_value(&self, key: &[u8]) -> Option<u32> {
+        let mut found = None;
+        self.for_each_common_prefix_value(key, |length, value| {
+            if length == key.len() {
+                found = Some(value);
+            }
+        });
+        found
     }
 
     #[inline]
@@ -283,88 +448,6 @@ impl Trie {
             };
         }
     }
-}
-
-/// Copy the surviving part of the trie rooted at `id` into `nodes`/`edges`,
-/// remapping terminal values, and return the new node id (or `None` if nothing
-/// under it survives).
-fn copy_node(
-    old_nodes: &[TrieNode],
-    old_edges: &[Edge],
-    id: u32,
-    remap: &[u32],
-    survives: &[bool],
-    nodes: &mut Vec<TrieNode>,
-    edges: &mut Vec<Edge>,
-) -> Option<u32> {
-    if !survives[id as usize] {
-        return None;
-    }
-    let old = old_nodes[id as usize];
-    let new_id = nodes.len() as u32;
-    let terminal = old.flags & TERMINAL != 0 && remap[old.value as usize] != u32::MAX;
-    let mut node = TrieNode {
-        value: if terminal {
-            remap[old.value as usize]
-        } else {
-            0
-        },
-        flags: if terminal { TERMINAL } else { 0 },
-        ..TrieNode::default()
-    };
-    nodes.push(node);
-
-    if old.flags & BRANCHING == 0 {
-        if old.child != 0
-            && let Some(child) = copy_node(
-                old_nodes, old_edges, old.child, remap, survives, nodes, edges,
-            )
-        {
-            node.label = old.label;
-            node.child = child;
-        }
-    } else {
-        let start = old.child as usize;
-        let end = start + old.num_children as usize;
-        let kept = old_edges[start..end]
-            .iter()
-            .filter(|edge| survives[edge.child as usize])
-            .count();
-        if kept == 1 {
-            // Canonical single-child form, as a fresh build would produce.
-            let edge = old_edges[start..end]
-                .iter()
-                .find(|edge| survives[edge.child as usize])
-                .unwrap();
-            let child = copy_node(
-                old_nodes, old_edges, edge.child, remap, survives, nodes, edges,
-            )
-            .unwrap();
-            node.label = edge.label;
-            node.child = child;
-        } else if kept > 1 {
-            let first_edge = edges.len() as u32;
-            edges.resize(first_edge as usize + kept, Edge::default());
-            let mut slot = first_edge as usize;
-            for edge in &old_edges[start..end] {
-                let Some(child) = copy_node(
-                    old_nodes, old_edges, edge.child, remap, survives, nodes, edges,
-                ) else {
-                    continue;
-                };
-                edges[slot] = Edge {
-                    label: edge.label,
-                    child,
-                };
-                slot += 1;
-            }
-            node.flags |= BRANCHING;
-            node.child = first_edge;
-            node.num_children = kept as u32;
-        }
-    }
-    nodes[new_id as usize] = node;
-    Some(new_id)
 }
 
 /// End of the run of `entries[begin..end]` that shares `entries[begin]`'s
@@ -440,6 +523,38 @@ mod tests {
 
         trie.retain(&[u32::MAX]);
         assert_eq!(values(&trie, b"a"), []);
+    }
+
+    #[test]
+    fn very_long_keys_build_and_retain_without_recursion() {
+        // 100k single-child steps, then a branch at the far end: depth must
+        // not come from the call stack in build or retain.
+        let long_a = vec![b'a'; 100_000];
+        let mut branched = long_a.clone();
+        branched.push(b'b');
+        let mut builder = TrieBuilder::default();
+        builder.push_with_value(&long_a, 7);
+        builder.push_with_value(&branched, 8);
+        let mut trie = builder.build();
+
+        assert_eq!(values(&trie, &long_a), [(100_000, 7)]);
+        let mut query = branched.clone();
+        query.push(b'c');
+        assert_eq!(values(&trie, &query), [(100_000, 7), (100_001, 8)]);
+
+        trie.retain(&[
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            0,
+            1,
+        ]);
+        assert_eq!(values(&trie, &long_a), [(100_000, 0)]);
+        assert_eq!(values(&trie, &query), [(100_000, 0), (100_001, 1)]);
     }
 
     #[test]

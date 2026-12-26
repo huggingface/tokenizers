@@ -245,7 +245,24 @@ impl Unigram {
         for (new_id, &old_id) in old_ids.iter().enumerate() {
             remap[old_id as usize] = new_id as u32;
         }
-        self.trie.retain(&remap);
+        // The trie keeps only the last-pushed id for a duplicate token. If
+        // retraining keeps a losing duplicate but drops the winner, pruning
+        // would lose the token entirely, so rebuild the trie from the new
+        // table for that case.
+        let winner_changed = self.trie.had_duplicates()
+            && old_ids.iter().any(|&old_id| {
+                let token = &self.vocab[old_id as usize].0;
+                self.trie.exact_value(token.as_bytes()) != Some(old_id)
+            });
+        if winner_changed {
+            let mut builder = TrieBuilder::default();
+            for (new_id, (token, _)) in vocab.iter().enumerate() {
+                builder.push_with_value(token.as_bytes(), new_id as u32);
+            }
+            self.trie = builder.build();
+        } else {
+            self.trie.retain(&remap);
+        }
         self.unk_id = self.unk_id.and_then(|old_id| {
             let new_id = remap[old_id as usize];
             (new_id != u32::MAX).then_some(new_id)

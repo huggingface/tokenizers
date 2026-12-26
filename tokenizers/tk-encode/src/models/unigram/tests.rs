@@ -64,6 +64,23 @@ fn retrain_remaps_unk_id_and_token_store() {
 }
 
 #[test]
+fn retrain_keeps_a_duplicate_whose_winner_was_dropped() {
+    // The trie holds only the last "a" (old id 1); keeping old id 0 instead
+    // must not lose the token.
+    let mut model = Unigram::from(
+        vec![("a".to_string(), 1.0), ("a".to_string(), 2.0)],
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(model.encode("a").unwrap(), ["a"]);
+
+    model.retrain(vec![("a".to_string(), 1.0)], &[0]).unwrap();
+    assert_eq!(model.token_to_id("a"), Some(0));
+    assert_eq!(model.encode("a").unwrap(), ["a"]);
+}
+
+#[test]
 fn test_populate_nodes_unk() {
     let pieces = vec![("<unk>".to_string(), 0.0)];
     let model = Unigram::from(pieces, Some(0), false).unwrap();
