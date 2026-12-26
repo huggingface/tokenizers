@@ -43,18 +43,29 @@ pub(crate) fn cleanup(dirty_input: &str) -> String {
 
 impl Decode for WordPiece {
     fn decode_chain(&self, mut tokens: Vec<String>) -> Result<Vec<String>> {
-        for (i, token) in tokens.iter_mut().enumerate() {
+        for i in 0..tokens.len() {
+            let current_is_suffix = tokens[i].strip_prefix(&self.prefix).unwrap_or(&tokens[i]);
+            let previous_is_apostrophe = i > 0
+                && tokens[i - 1] == "'"
+                && matches!(current_is_suffix, "t" | "s" | "m" | "ve" | "re");
+
             if i != 0 {
-                if let Some(tk) = token.strip_prefix(&self.prefix) {
-                    *token = tk.to_string();
+                if let Some(tk) = tokens[i].strip_prefix(&self.prefix) {
+                    tokens[i] = tk.to_string();
+                } else if tokens[i] == "'" && self.cleanup {
+                    // Keep the apostrophe attached to the preceding word.
+                } else if previous_is_apostrophe && self.cleanup {
+                    // Keep a recognised contraction suffix attached to its apostrophe.
                 } else {
-                    *token = format!(" {token}");
+                    tokens[i] = format!(" {}", tokens[i]);
                 }
             }
+
             if self.cleanup {
-                *token = cleanup(token);
+                tokens[i] = cleanup(&tokens[i]);
             }
         }
+
         Ok(tokens)
     }
 }
@@ -80,5 +91,68 @@ mod tests {
                 .unwrap(),
             "##uelo Araújo Noguera"
         );
+    }
+    #[test]
+    fn wordpiece_decoder_contractions() {
+        let decoder = WordPiece::new("##".to_string(), true);
+
+        assert_eq!(
+            decoder
+                .decode(vec!["wasn".to_string(), "'".to_string(), "t".to_string()])
+                .unwrap(),
+            "wasn't"
+        );
+
+        assert_eq!(
+            decoder
+                .decode(vec!["it".to_string(), "'".to_string(), "s".to_string()])
+                .unwrap(),
+            "it's"
+        );
+    }
+    #[test]
+    fn wordpiece_decoder_contraction_suffixes_and_quotes() {
+        let decoder = WordPiece::new("##".to_string(), true);
+
+        assert_eq!(
+            decoder
+                .decode(vec!["I".into(), "'".into(), "m".into()])
+                .unwrap(),
+            "I'm"
+        );
+        assert_eq!(
+            decoder
+                .decode(vec!["we".into(), "'".into(), "ve".into()])
+                .unwrap(),
+            "we've"
+        );
+        assert_eq!(
+            decoder
+                .decode(vec!["they".into(), "'".into(), "re".into()])
+                .unwrap(),
+            "they're"
+        );
+        assert_eq!(
+            decoder
+                .decode(vec!["John".into(), "'".into(), "said".into()])
+                .unwrap(),
+            "John' said"
+        );
+    }
+    #[test]
+    fn wordpiece_decoder_contractions_preserve_prefixes() {
+        let decoder = WordPiece::new("##".to_string(), true);
+
+        let prefixes = [
+            decoder.decode(vec!["John".into()]).unwrap(),
+            decoder.decode(vec!["John".into(), "'".into()]).unwrap(),
+            decoder
+                .decode(vec!["John".into(), "'".into(), "s".into()])
+                .unwrap(),
+        ];
+
+        assert_eq!(prefixes, ["John", "John'", "John's"]);
+        assert!(prefixes[1].starts_with(&prefixes[0]));
+        assert!(prefixes[2].starts_with(&prefixes[1]));
     }
 }
