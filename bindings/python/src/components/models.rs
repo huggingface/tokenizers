@@ -212,6 +212,11 @@ impl WordPiece {
     }
 
     #[getter]
+    fn unk_token(slf: &Bound<'_, Self>) -> PyResult<String> {
+        slf.field("unk_token")
+    }
+
+    #[getter]
     fn continuing_subword_prefix(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
         slf.field("continuing_subword_prefix")
     }
@@ -241,6 +246,30 @@ impl Unigram {
             Self,
         )
     }
+
+    /// The index of the unknown token in the vocab, or `None`.
+    #[getter]
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<usize>> {
+        slf.field("unk_id")
+    }
+
+    /// The vocab entry at `unk_id`, or `None` when the model has no `unk_id`.
+    #[getter]
+    fn unk_token(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
+        let Some(unk_id) = slf.field::<Option<usize>>("unk_id")? else {
+            return Ok(None);
+        };
+        let json = Model::spec(slf.as_super()).json();
+        let token = json
+            .get("vocab")
+            .and_then(|vocab| vocab.get(unk_id)?.get(0)?.as_str());
+        match token {
+            Some(token) => Ok(Some(token.to_owned())),
+            None => Err(err(format!(
+                "`unk_id`: no token at index {unk_id} of the vocab"
+            ))),
+        }
+    }
 }
 
 /// Maps each word to its id, or to `unk_token`.
@@ -260,6 +289,11 @@ impl WordLevel {
             })),
             Self,
         ))
+    }
+
+    #[getter]
+    fn unk_token(slf: &Bound<'_, Self>) -> PyResult<String> {
+        slf.field("unk_token")
     }
 }
 
