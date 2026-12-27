@@ -74,10 +74,10 @@ pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
                 "continuing_subword_prefix",
                 wordpiece.continuing_subword_prefix(),
             );
-            out.field_usize(
-                "max_input_chars_per_word",
-                wordpiece.max_input_chars_per_word(),
-            );
+            match wordpiece.max_input_chars_per_word() {
+                Some(max_chars) => out.field_usize("max_input_chars_per_word", max_chars),
+                None => out.field_null("max_input_chars_per_word"),
+            }
             write_vocab_object(
                 out,
                 wordpiece

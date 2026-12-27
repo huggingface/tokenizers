@@ -335,7 +335,8 @@ Non-negotiable, because every one of these caught a real bug:
     models/
       family_gpt.rs     atom table + class decode shared by gpt2 and cl100k
       gpt2.rs           rules only
-      cl100k.rs         rules only (digit cap 3 = cl100k, 1 = qwen)
+      cl100k.rs         digit cap 3 for cl100k, 1 for Qwen
+                        Qwen3.5 and Qwen3.8 use [\p{L}\p{M}]+ for letter runs
       family_o200k.rs   ONE grammar for o200k / tekken / kimi + their scalar escape
       o200k.rs  tekken.rs  kimi.rs    entry points: three knob settings each
       deepseek.rs       rules only (its own grammar)

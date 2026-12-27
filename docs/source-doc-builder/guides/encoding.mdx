@@ -89,9 +89,9 @@ To count how many tokens a prompt uses (for example, to check an LLM context win
 <hfoption id="Python">
 
 ```python
-token_count = len(compiled.encode("Hello, world!").ids)
+token_count = len(compiled.encode("Hello, world!"))
 # Exclude automatic framing special tokens if you only want content tokens
-raw_count = len(compiled.encode("Hello, world!", add_special_tokens=False).ids)
+raw_count = len(compiled.encode("Hello, world!", add_special_tokens=False))
 ```
 
 </hfoption>

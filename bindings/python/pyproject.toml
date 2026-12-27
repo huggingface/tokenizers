@@ -3,12 +3,41 @@ name = "tokenizers"
 dynamic = ["version"]
 requires-python = ">=3.11"
 readme = "README.md"
-description = "Reworked tokenizers Python bindings, over the pipeline encode path (not for release yet)"
+description = "Fast State-of-the-Art Tokenizers optimized for Research and Production"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Arthur Zucker", email = "arthur@huggingface.co" },
+  { name = "Luc Georges", email = "luc@huggingface.co" },
+  { name = "Simon Brandeis", email = "simon@huggingface.co" },
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Education",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Rust",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+keywords = ["NLP", "tokenizer", "BPE", "transformer", "deep learning"]
 dependencies = ["huggingface_hub>=0.16.4,<3.0"]
+
+[project.urls]
+Homepage = "https://github.com/huggingface/tokenizers"
+Source = "https://github.com/huggingface/tokenizers"
+Documentation = "https://huggingface.co/docs/tokenizers"
+Issues = "https://github.com/huggingface/tokenizers/issues"
 
 [dependency-groups]
 dev = [
-    "maturin>=1.0,<2.0",
+    "maturin>=1.9.2,<2.0",
     # The tests read the `*_dlpack` getters with `numpy.from_dlpack`.
     "numpy",
     "pytest",
@@ -19,7 +48,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["maturin>=1.0,<2.0"]
+requires = ["maturin>=1.9.2,<2.0"]
 build-backend = "maturin"
 
 [tool.maturin]

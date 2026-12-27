@@ -23,7 +23,11 @@ build:
 	wasm-pack build --release --target web -- $(CARGO_FLAGS)
 	cp js/* pkg/
 	cd pkg && npm pkg set main=index.js types=index.d.ts 'files[]=index.js' 'files[]=node.js' 'files[]=index.d.ts' 'sideEffects[]=./index.js' 'sideEffects[]=./node.js' && \
-	npm pkg set --json exports='{".": {"types": "./index.d.ts", "node": "./node.js", "default": "./index.js"}}'
+	npm pkg set --json exports='{".": {"types": "./index.d.ts", "node": "./node.js", "default": "./index.js"}}' && \
+	npm pkg set bugs.url=https://github.com/huggingface/tokenizers/issues \
+		repository.url=git+https://github.com/huggingface/tokenizers.git repository.directory=bindings/wasm && \
+	npm pkg set --json contributors="$$(node -p 'JSON.stringify(require("./package.json").collaborators)')" && \
+	npm pkg delete collaborators
 
 test-data: $(TESTS_RESOURCES)
 

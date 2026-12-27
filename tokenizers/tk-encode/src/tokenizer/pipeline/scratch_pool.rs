@@ -1,14 +1,31 @@
 use std::{
-    mem,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    cell::Cell,
+    mem::ManuallyDrop,
+    ptr,
+    sync::atomic::{AtomicPtr, Ordering},
 };
 
 use bitcannon::Span;
 
 use crate::pipeline::{Model, ModelScratch, PreTokenizerScratch, Tokenize};
+
+const SCRATCH_POOL_SIZE: usize = 256;
+
+thread_local! {
+    /// Per-thread slot hint, initialized to a monotonic id. Updated when taking or putting a Slot
+    /// to a different index in the [`ScratchPool`].
+    static SLOT_HINT: Cell<usize> = Cell::new(crate::utils::thread_index());
+}
+
+#[inline]
+fn scratch_slot_hint() -> usize {
+    SLOT_HINT.with(Cell::get)
+}
+
+#[inline]
+fn set_scratch_slot_hint(slot: usize) {
+    SLOT_HINT.with(|hint| hint.set(slot));
+}
 
 #[derive(Default)]
 pub(crate) struct EncodeScratch {
@@ -19,42 +36,34 @@ pub(crate) struct EncodeScratch {
     pub(crate) normalized_piece: String,
 }
 
-/// How many independent sub-pools the scratch pool keeps.
-const SCRATCH_SHARDS: usize = 64;
-
-/// A stable per-thread sub-pool index, assigned once on first use.
-fn scratch_shard() -> usize {
-    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SCRATCH_SHARDS;
-    }
-    SHARD.with(|shard| *shard)
+/// Bounded, lock-free pool of [`EncodeScratch`] buffers
+///
+/// Retains at most `N` [`EncodeScratch`] buffers even under contention and oversubscription,
+/// dropping extra ones on `put`. Sharding avoids contention on high-core-count CPUs
+/// (https://github.com/huggingface/tokenizers/pull/2365), and being lock-free makes it fork-safe.
+pub(super) struct ScratchPool<const N: usize = SCRATCH_POOL_SIZE> {
+    slots: Box<[Slot; N]>,
 }
 
-/// A pool of [`ModelScratch`], split into [`SCRATCH_SHARDS`] independent sub-pools.
-///
-/// Sharding the thread pool considerably reduces contention on machines with a very high number of threads (NVIDIA Vera, Intel GNR, AMD Turin) - see https://github.com/huggingface/tokenizers/pull/2365
-///
-/// When calling [`Tokenizer::encode`], an instance of [`ModelScratch`] is taken out of this pool
-/// and given to the tokenizer. When the encoding is done, the scratch buffer is returned to the pool and can be
-/// reused by later calls.
-///
-/// The reusability matters because the scratch buffer may hold cache structures which are more useful when reused,
-/// and less importantly it saves an extra allocation for an fresh buffer every time.
-pub(super) struct ScratchPool(Box<[Mutex<Vec<EncodeScratch>>]>);
-
-impl ScratchPool {
-    pub(crate) fn new() -> Self {
-        Self(
-            (0..SCRATCH_SHARDS)
-                .map(|_| Mutex::new(Vec::new()))
-                .collect(),
-        )
+impl<const N: usize> ScratchPool<N> {
+    pub(super) fn new() -> Self {
+        // Ensures `% N` strength-reduces to a bitwise `and` with no division.
+        const {
+            assert!(
+                N > 0 && N.is_power_of_two(),
+                "ScratchPool slot count N must be a non-zero power of two"
+            );
+        }
+        let slots = (0..N)
+            .map(|_| Slot::empty())
+            .collect::<Box<[Slot]>>()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("allocated exactly N slots"));
+        Self { slots }
     }
 
-    /// Get a scratch buffer from the pool, wrapped in a [`ScratchGuard`].
-    /// When the [`ScratchGuard`] gets dropped, the scratch buffer is pushed back to the pool.
-    pub(crate) fn get<'a>(&'a self, model: &Model) -> ScratchGuard<'a> {
+    /// Borrows a scratch buffer from the pool, returning it on drop.
+    pub(super) fn get<'a>(&'a self, model: &Model) -> ScratchGuard<'a, N> {
         self.get_with(|| EncodeScratch {
             model: model.init_scratch(),
             split: PreTokenizerScratch::default(),
@@ -63,88 +72,165 @@ impl ScratchPool {
         })
     }
 
-    pub(crate) fn get_with<'a>(&'a self, init: impl FnOnce() -> EncodeScratch) -> ScratchGuard<'a> {
-        let shard = scratch_shard();
+    fn get_with<'a>(&'a self, init: impl FnOnce() -> EncodeScratch) -> ScratchGuard<'a, N> {
+        let initial_slot = scratch_slot_hint() % N;
+        let (scratch, slot) = self
+            .take(initial_slot)
+            .unwrap_or_else(|| (Box::new(init()), initial_slot));
         ScratchGuard {
-            scratch: self.take(shard).unwrap_or_else(init),
+            scratch: ManuallyDrop::new(scratch),
             pool: self,
-            shard,
+            slot,
         }
     }
 
-    /// Takes a scratch from the sub-pool `own`, or else from the first other one that has one.
-    ///
-    /// Never waits on a lock: a busy sub-pool is skipped. In a forked child, a sub-pool locked by
-    /// a thread the fork didn't copy stays locked forever.
-    fn take(&self, own: usize) -> Option<EncodeScratch> {
-        for step in 0..SCRATCH_SHARDS {
-            let shard = (own + step) % SCRATCH_SHARDS;
-            let Ok(mut scratches) = self.0[shard].try_lock() else {
-                continue;
-            };
-            if let Some(scratch) = scratches.pop() {
-                return Some(scratch);
+    fn take(&self, initial_slot: usize) -> Option<(Box<EncodeScratch>, usize)> {
+        let initial_slot = initial_slot % N;
+        for step in 0..N {
+            let idx = (initial_slot + step) % N;
+            if let Some(scratch) = self.slots[idx].try_take() {
+                if step > 0 {
+                    set_scratch_slot_hint(idx);
+                }
+                return Some((scratch, idx));
             }
         }
         None
     }
 
-    /// Returns a scratch to the sub-pool `own`, or else to the first other one that is free.
-    ///
-    /// Never waits on a lock, like [`Self::take`]. Drops the scratch if every sub-pool is busy.
-    fn put(&self, own: usize, scratch: EncodeScratch) {
-        for step in 0..SCRATCH_SHARDS {
-            let shard = (own + step) % SCRATCH_SHARDS;
-            if let Ok(mut scratches) = self.0[shard].try_lock() {
-                scratches.push(scratch);
-                return;
-            }
+    fn put(&self, initial_slot: usize, mut scratch: Box<EncodeScratch>) {
+        let initial_slot = initial_slot % N;
+        for step in 0..N {
+            let idx = (initial_slot + step) % N;
+            scratch = match self.slots[idx].try_put(scratch) {
+                Ok(()) => {
+                    if step > 0 {
+                        set_scratch_slot_hint(idx);
+                    }
+                    return;
+                }
+                Err(scratch) => scratch,
+            };
         }
-    }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        use std::sync::PoisonError;
-        self.0
+        // Pool is full: drop the `scratch`
+    }
+}
+#[cfg(test)]
+impl<const N: usize> ScratchPool<N> {
+    fn len(&self) -> usize {
+        self.slots
             .iter()
-            .map(|shard| shard.lock().unwrap_or_else(PoisonError::into_inner).len())
-            .sum()
+            .filter(|slot| !slot.0.load(Ordering::Relaxed).is_null())
+            .count()
     }
 }
 
-/// A wrapper around [`ModelScratch`].
-/// Implements [`Deref`] and [`DerefMut`], so it behaves as [`ModelScratch`].
-///
-/// When it gets dropped, it pushes [`Self::scratch`] back into the shared [`Self::pool`] so it can
-/// get reused by a later call to [`Tokenizer::encode`].
-///
-pub(super) struct ScratchGuard<'a> {
-    scratch: EncodeScratch,
-    pool: &'a ScratchPool,
-    /// Which sub-pool to return the scratch to; a borrowed scratch stays with the borrower.
-    shard: usize,
+/// RAII handle to a pooled `Box<EncodeScratch>`; returns it to [`ScratchPool`] on drop.
+pub(super) struct ScratchGuard<'a, const N: usize = SCRATCH_POOL_SIZE> {
+    scratch: ManuallyDrop<Box<EncodeScratch>>,
+    pool: &'a ScratchPool<N>,
+    slot: usize,
 }
 
-impl Drop for ScratchGuard<'_> {
+impl<const N: usize> Drop for ScratchGuard<'_, N> {
     fn drop(&mut self) {
-        // Steals the scratch buffer from self, replaces it with ModelScratch::default()
-        let scratch = mem::take(&mut self.scratch);
-        self.pool.put(self.shard, scratch);
+        // SAFETY: `Drop::drop` runs at most once, and `self.scratch` is never read again.
+        let scratch = unsafe { ManuallyDrop::take(&mut self.scratch) };
+        self.pool.put(self.slot, scratch);
     }
 }
 
-impl std::ops::Deref for ScratchGuard<'_> {
+impl<const N: usize> std::ops::Deref for ScratchGuard<'_, N> {
     type Target = EncodeScratch;
     fn deref(&self) -> &EncodeScratch {
         &self.scratch
     }
 }
 
-impl std::ops::DerefMut for ScratchGuard<'_> {
+impl<const N: usize> std::ops::DerefMut for ScratchGuard<'_, N> {
     fn deref_mut(&mut self) -> &mut EncodeScratch {
         &mut self.scratch
     }
 }
+
+/// A single slot holding an optional boxed [`EncodeScratch`].
+///
+/// `EncodeScratch` is ~400 B and `std` has no `AtomicOptionBox`, so we store a raw pointer for
+/// 1-instruction lock-free transfer and read-only `load(Relaxed)` checks. Aligned to 128 bytes
+/// for Apple Silicon cache lines and x86-64 adjacent-line prefetching.
+#[repr(align(128))]
+struct Slot(AtomicPtr<EncodeScratch>);
+
+impl Slot {
+    const fn empty() -> Self {
+        Self(AtomicPtr::new(ptr::null_mut()))
+    }
+
+    /// Try to take an EncodeScratch from this slot, returns `None` if the slot is empty
+    #[inline]
+    fn try_take(&self) -> Option<Box<EncodeScratch>> {
+        // This load with Relaxed ordering is read-only and does not require the executing CPU core
+        // to claim the cache line for write. This way, concurrent threads can probe for occupied slots
+        // without cache lines bouncing from core to core.
+        if self.0.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+        let ptr = self.0.swap(ptr::null_mut(), Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Non-null pointers stored in a slot always come from `Box::into_raw` with a `Release`
+        // store and unique ownership; our `Acquire` swap synchronizes-with it and takes ownership.
+        Some(unsafe { Box::from_raw(ptr) })
+    }
+
+    /// Attempts to store `scratch` if this slot is empty, returning it back on failure.
+    #[inline]
+    fn try_put(&self, scratch: Box<EncodeScratch>) -> Result<(), Box<EncodeScratch>> {
+        // This load with Relaxed ordering is read-only and does not require the executing CPU core
+        // to claim the cache line for write. This way, concurrent threads can probe for empty slots
+        // without cache lines bouncing from core to core.
+        if !self.0.load(Ordering::Relaxed).is_null() {
+            return Err(scratch);
+        }
+        let ptr = Box::into_raw(scratch);
+        if self
+            .0
+            .compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            Ok(())
+        } else {
+            // SAFETY: compare_exchange failed, so we still hold exclusive ownership of `ptr`
+            Err(unsafe { Box::from_raw(ptr) })
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let ptr = *self.0.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: `&mut self` grants exclusive access; non-null pointers are uniquely owned.
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
+
+// SAFETY: Slots transfer unique ownership of `Box<EncodeScratch>` across threads, and
+// `EncodeScratch` is `Send` (checked below).
+unsafe impl Send for Slot {}
+unsafe impl Sync for Slot {}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<EncodeScratch>();
+    assert!(std::mem::size_of::<Slot>() == 128);
+    assert!(std::mem::align_of::<Slot>() == 128);
+};
 
 #[cfg(test)]
 mod tests {
@@ -160,7 +246,6 @@ mod tests {
     use crate::pre_tokenizers::whitespace::Whitespace;
     use crate::vocab::bucket_added_vocabulary::AddedVocabulary as BucketAddedVocabulary;
 
-    /// A BPE model that merges "hello" into the single id 7.
     fn hello_bpe() -> BPE {
         use crate::models::bpe::{BpeConfig, Merges, Vocab};
 
@@ -191,8 +276,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Assembled through `from_parts` rather than from a `Tokenizer`: the config layer lives in
-    /// `tk-convert` now, and the scratch pool does not care which reader filled the parts.
     fn hello_pipeline_with(pre_tokenizer: PreTokenizer) -> Tokenizer {
         Tokenizer::from_parts(
             BucketAddedVocabulary::new(),
@@ -212,16 +295,10 @@ mod tests {
         hello_pipeline_with(PreTokenizer::None)
     }
 
-    /// The same model, with a pre-tokenizer that cuts one span per word. A pipeline with no
-    /// pre-tokenizer leaves the whole chunk as a single span, which barely exercises
-    /// [`EncodeScratch::pre_tokens`].
     fn hello_pipeline_split_on_words() -> Tokenizer {
         hello_pipeline_with(PreTokenizer::Whitespace(Whitespace))
     }
 
-    /// The same model, with a `Sequence` of two real children: the shape that runs
-    /// [`Sequence`]'s child loop, where a single child or a recognized deepseek
-    /// composition would take a fast path above it instead.
     fn hello_pipeline_sequence() -> Tokenizer {
         use crate::pre_tokenizers::digits::Digits;
         use crate::pre_tokenizers::whitespace::WhitespaceSplit;
@@ -232,18 +309,14 @@ mod tests {
         ])))
     }
 
-    /// Builds a default scratch and counts the call, for the tests that assert the pool reuses
-    /// what it has instead of building.
     fn counting_init(built: &AtomicUsize) -> EncodeScratch {
         built.fetch_add(1, Ordering::Relaxed);
         EncodeScratch::default()
     }
 
-    // Reusing scratches is the whole point of the pool, so one caller coming back a thousand
-    // times must keep getting the one scratch the first call built.
     #[test]
     fn builds_one_scratch_and_reuses_it() {
-        let pool = ScratchPool::new();
+        let pool: ScratchPool = ScratchPool::new();
         let built = Cell::new(0);
 
         for _ in 0..1000 {
@@ -256,12 +329,9 @@ mod tests {
         assert_eq!(built.get(), 1);
     }
 
-    // N callers holding at once need N scratches, and the pool must keep no more than that: it is
-    // there to hand scratches back out, not to grow. The barrier makes all N hold before any of
-    // them drops, so all N really are live at the same time.
     #[test]
     fn keeps_at_most_one_scratch_per_concurrent_holder() {
-        let pool = ScratchPool::new();
+        let pool: ScratchPool = ScratchPool::new();
         let built = AtomicUsize::new(0);
 
         let threads = 64;
@@ -277,8 +347,8 @@ mod tests {
         });
         let after_burst = pool.len();
         assert!(
-            after_burst <= threads,
-            "{after_burst} scratches kept for {threads} threads"
+            after_burst <= threads && after_burst <= SCRATCH_POOL_SIZE,
+            "{after_burst} scratches kept for {threads} threads ({SCRATCH_POOL_SIZE} slots)"
         );
 
         drop(pool.get_with(|| counting_init(&built)));
@@ -289,24 +359,133 @@ mod tests {
         );
     }
 
-    // Sharding must not turn "the pool has a scratch" into "this thread has none". A thread whose
-    // own sub-pool is empty has to take one that exists somewhere else rather than build, or a pool
-    // serving threads that come and go would allocate alongside the scratches it is already
-    // holding. Driven through `take` rather than through a second thread on purpose:
-    // sub-pool indices come from a counter shared with every other test in the binary, so which
-    // index a spawned thread lands on is not something a test can pin down.
     #[test]
-    fn an_empty_sub_pool_takes_from_another_instead_of_building() {
-        let pool = ScratchPool::new();
+    fn overflow_scratches_are_dropped_when_pool_is_full() {
+        const SLOTS: usize = 16;
+        let pool = ScratchPool::<SLOTS>::new();
+        let built = AtomicUsize::new(0);
+        let threads = SLOTS * 3;
+        let all_holding = Barrier::new(threads);
+
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let scratch = pool.get_with(|| counting_init(&built));
+                    all_holding.wait();
+                    drop(scratch);
+                });
+            }
+        });
+
+        assert_eq!(built.load(Ordering::Relaxed), threads);
+        assert_eq!(
+            pool.len(),
+            SLOTS,
+            "pool retained {} scratches for {SLOTS} slots",
+            pool.len()
+        );
+    }
+
+    #[test]
+    fn high_contention_oversubscription_stays_strictly_bounded() {
+        let compact = ScratchPool::<8>::new();
+        let compact_threads = 32;
+        let compact_start = Barrier::new(compact_threads);
+        std::thread::scope(|scope| {
+            for _ in 0..compact_threads {
+                scope.spawn(|| {
+                    compact_start.wait();
+                    for i in 0..1000 {
+                        let mut guard = compact.get_with(EncodeScratch::default);
+                        guard
+                            .normalized_piece
+                            .push(char::from(b'a' + (i % 26) as u8));
+                        drop(guard);
+                    }
+                });
+            }
+        });
+        assert!(
+            compact.len() <= 8,
+            "compact pool exceeded bound: {} > 8",
+            compact.len()
+        );
+
+        let pool = ScratchPool::<64>::new();
+        let threads = 64 * 4;
+        let start = Barrier::new(threads);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..200 {
+                        drop(pool.get_with(EncodeScratch::default));
+                    }
+                });
+            }
+        });
+        assert!(
+            pool.len() <= 64,
+            "64-slot pool exceeded bound: {} > 64",
+            pool.len()
+        );
+    }
+
+    #[test]
+    fn colliding_threads_self_heal_to_distinct_slots() {
+        let pool = ScratchPool::<16>::new();
+        let threads = 8;
+        let all_holding = Barrier::new(threads);
+        let final_hints = std::sync::Mutex::new(BTreeSet::new());
+
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    set_scratch_slot_hint(0);
+                    let guard = pool.get_with(EncodeScratch::default);
+                    all_holding.wait();
+                    drop(guard);
+                    final_hints.lock().unwrap().insert(scratch_slot_hint() % 16);
+                });
+            }
+        });
+
+        let distinct = final_hints.into_inner().unwrap().len();
+        assert_eq!(
+            distinct, threads,
+            "expected {threads} colliding threads to spread to {threads} distinct hints, got {distinct}"
+        );
+        assert_eq!(pool.len(), threads);
+    }
+
+    #[test]
+    fn large_pool_addresses_slots_past_min_count() {
+        let pool = ScratchPool::<128>::new();
+        let high_slot = 100;
+        let saved = scratch_slot_hint();
+        set_scratch_slot_hint(high_slot);
+        drop(pool.get_with(EncodeScratch::default));
+        set_scratch_slot_hint(saved);
+
+        assert_eq!(pool.len(), 1);
+        assert!(
+            !pool.slots[high_slot].0.load(Ordering::Relaxed).is_null(),
+            "expected scratch to land in slot {high_slot}"
+        );
+    }
+
+    #[test]
+    fn an_empty_slot_takes_from_another_instead_of_building() {
+        let pool: ScratchPool = ScratchPool::new();
         let built = AtomicUsize::new(0);
 
         drop(pool.get_with(|| counting_init(&built)));
         assert_eq!(pool.len(), 1, "the scratch did not come back to the pool");
 
-        let elsewhere = (scratch_shard() + 1) % SCRATCH_SHARDS;
+        let elsewhere = (scratch_slot_hint() + 1) % SCRATCH_POOL_SIZE;
         assert!(
             pool.take(elsewhere).is_some(),
-            "a sub-pool with nothing in it did not find the scratch another one held"
+            "an empty slot did not take the scratch another slot held"
         );
         assert_eq!(
             pool.len(),
@@ -315,13 +494,9 @@ mod tests {
         );
     }
 
-    // `Drop` runs while a panic unwinds, so an encode that blows up half way through still hands
-    // its scratch back rather than taking it with it.
-    //
-    // The panic message on stderr during this test is the one raised here on purpose.
     #[test]
     fn a_panicking_holder_still_returns_its_scratch() {
-        let pool = ScratchPool::new();
+        let pool: ScratchPool = ScratchPool::new();
         let built = AtomicUsize::new(0);
 
         let holder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -338,29 +513,6 @@ mod tests {
         );
     }
 
-    // ScratchGuard::drop moves the scratch to the pool with mem::take, which leaves a default
-    // EncodeScratch, holding the None model variant, behind in the guard. The pool must end up
-    // holding the scratch the model used: if the default leftover were pushed instead, the pool
-    // would still count one scratch, and the next encode would take it and panic in
-    // Model::tokenize.
-    #[test]
-    fn the_pool_gets_back_the_used_scratch_not_the_none_leftover() {
-        let pipeline = hello_pipeline();
-        pipeline
-            .encode("hello", &EncodeOptions::no_specials())
-            .wait()
-            .unwrap();
-        assert_eq!(pipeline.inner.scratch_pool.len(), 1);
-        let scratch = pipeline.inner.scratch_pool.get(&pipeline.inner.model);
-        assert!(
-            matches!(scratch.model, ModelScratch::BPE(_)),
-            "the pooled scratch is not the BPE scratch the model used"
-        );
-    }
-
-    /// Where the buffers of the pooled scratch live, and how much room each has. The capacities
-    /// are what keep the addresses honest: a `Vec` that never allocated owns no buffer, and every
-    /// one of those reports the same dangling address.
     #[derive(Debug, PartialEq)]
     struct Buffers {
         pre_tokens: (usize, usize),
@@ -381,21 +533,14 @@ mod tests {
         }
     }
 
-    // What pooling buys is the allocation the previous call already made, for the pre-token spans
-    // as much as for the model's own buffers. A warm scratch must therefore come back with the
-    // same buffers, not merely with buffers large enough: an address moves when a `Vec`
-    // reallocates, so this catches a call that replaces or regrows what the last one left.
-    //
-    // "helo " and not "hello ": a word that is itself a vocabulary entry is answered by the fold,
-    // and the merge engines that write the symbols never run.
+    // "helo " and not "hello ": a word in the vocab is answered by the fold, skipping merge
+    // buffers and the word cache.
     #[test]
     fn a_warm_scratch_reuses_the_same_allocations() {
         let pipeline = hello_pipeline_split_on_words();
         let words = 50;
         let input = "helo ".repeat(words);
 
-        // The first encode grows the buffers to what this input needs, the second runs inside
-        // them. Anything from there on has nothing left to grow.
         pipeline
             .encode(input.as_str(), &EncodeOptions::no_specials())
             .wait()
@@ -421,7 +566,6 @@ mod tests {
         );
     }
 
-    /// The addresses of the three span buffers a sequence encode rotates between.
     fn pooled_span_buffers(pipeline: &Tokenizer) -> BTreeSet<usize> {
         let scratch = pipeline.inner.scratch_pool.get(&pipeline.inner.model);
         let [first, second] = &scratch.split.pair;
@@ -431,17 +575,13 @@ mod tests {
             .collect()
     }
 
-    // `Sequence` swaps its two buffers with `pre_tokens` rather than copying out of them,
-    // so no one buffer keeps the same allocation from call to call and the per-buffer comparison
-    // above would not hold here. What must hold is that the three allocations a warm pipeline
-    // rotates are still the three it uses: a call that allocated a fresh buffer instead of taking
-    // the pooled one would show an address the warm set does not have.
+    // `Sequence` rotates between `pre_tokens` and its two buffers, so assert the 3-buffer set stays
+    // unchanged rather than comparing individual pointers.
     #[test]
     fn a_warm_sequence_reuses_the_same_span_buffers() {
         let pipeline = hello_pipeline_sequence();
         let input = "helo ".repeat(50);
 
-        // The buffers rotate, so they take a few encodes to all have been grown once.
         for _ in 0..4 {
             pipeline
                 .encode(input.as_str(), &EncodeOptions::no_specials())
@@ -449,13 +589,7 @@ mod tests {
                 .unwrap();
         }
         let warm = pooled_span_buffers(&pipeline);
-        assert_eq!(
-            warm.len(),
-            3,
-            "the encodes left buffers this test cannot compare: a `Vec` that never allocated \
-             reports the same dangling address as every other one, so a set smaller than three \
-             is comparing addresses that prove nothing"
-        );
+        assert_eq!(warm.len(), 3, "expected 3 distinct allocated span buffers");
 
         pipeline
             .encode(input.as_str(), &EncodeOptions::no_specials())
@@ -468,12 +602,7 @@ mod tests {
         );
     }
 
-    // A scratch coming back out of the pool has to still know the words of the last
-    // encode: a cache emptied between calls would never hit.
-    //
-    // "helo" and not "hello": a whole word that is itself a vocabulary entry is answered
-    // by the fold in one probe, before the cache is ever consulted, so it would never be
-    // stored. Only words that reach the merge engines land in the cache.
+    // "helo" and not "hello": only words reaching the merge engine land in the word cache.
     #[test]
     fn the_word_cache_outlives_the_encode_call() {
         let pipeline = hello_pipeline();
@@ -490,26 +619,26 @@ mod tests {
         assert_eq!(cache.lookup(b"helo").hit(), Some(&[5u32, 3][..]));
     }
 
-    /// A thread the fork didn't copy may hold this thread's sub-pool lock, and it never unlocks
-    /// in the child. The child must still encode, and still reuse its scratch.
     #[cfg(unix)]
     #[test]
-    fn child_forked_while_its_sub_pool_is_locked_reuses_its_scratch() {
+    fn child_forked_while_its_slot_is_taken_reuses_its_scratch() {
         use crate::test_utils::in_forked_child;
         use std::sync::mpsc;
 
-        let pool = ScratchPool::new();
-        let shard = scratch_shard();
-        let (locked_tx, locked_rx) = mpsc::channel();
+        let pool: ScratchPool = ScratchPool::new();
+        let shard = scratch_slot_hint() % SCRATCH_POOL_SIZE;
+        drop(pool.get_with(EncodeScratch::default));
+
+        let (drained_tx, drained_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
             let pool = &pool;
             scope.spawn(move || {
-                let _held = pool.0[shard].lock().unwrap();
-                locked_tx.send(()).unwrap();
+                let _held = pool.take(shard).expect("expected seeded scratch");
+                drained_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             });
-            locked_rx.recv().unwrap();
+            drained_rx.recv().unwrap();
 
             let child_ok = in_forked_child(|| {
                 let built = AtomicUsize::new(0);

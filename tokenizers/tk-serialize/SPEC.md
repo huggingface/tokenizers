@@ -120,7 +120,7 @@ Unigram    { "type", "unk_id":int|null,
              "byte_fallback":bool }
 
 WordPiece  { "type", "unk_token":str, "continuing_subword_prefix":str,
-             "max_input_chars_per_word":int, "vocab": {token: id} }
+             "max_input_chars_per_word":int|null, "vocab": {token: id} }
 
 WordLevel  { "type", "unk_token":str, "vocab": {token: id} }
 ```

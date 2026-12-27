@@ -1,12 +1,9 @@
 # tokenizers Python bindings
 
-This module is still experimental, expect the API to change or break.
-If used in a production setting, please pin the version number.
-
 ## Install
 
 ```
-pip install --pre tokenizers
+pip install tokenizers
 ```
 
 

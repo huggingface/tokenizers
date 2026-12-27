@@ -1,13 +1,12 @@
 use crate::utils::perfect_hash::{Mphf, mix};
+use icu_properties::CodePointMapData;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use ptr_hash::PtrHashParams;
 
-const _: () = assert!(
-    matches!(unicode_normalization::UNICODE_VERSION, (17, 0, 0)),
-    concat!(
-        "`unicode-normalization` updated its Unicode version, ",
-        "combining mark exceptions need to be updated too in tk-encode/src/utils/unicode.rs"
-    )
-);
+/// Whether `c` is a combining mark (`Mn`, `Mc` or `Me`) in the icu_normalizer version.
+pub(crate) fn is_combining_mark(c: char) -> bool {
+    GeneralCategoryGroup::Mark.contains(CodePointMapData::<GeneralCategory>::new().get(c))
+}
 
 /// A perfect hash lookup for chars that are combining marks in Unicode 17 but not in Unicode 9.
 /// We need to conform to unicode 9 to preserve backwards compatibility for legacy models:
@@ -139,5 +138,41 @@ mod tests {
                 c as u32
             );
         }
+    }
+
+    /// Make sure icu_normalizer uses Unicode 17 data
+    /// This test fails when the unicode version of icu_normalizer changes
+    ///
+    /// If this fires after a version bump: add the new version's marks to
+    /// `MARKS_ONLY_IN_UNICODE_17` (and rename it), move any that stopped being marks into
+    /// `MARKS_ONLY_IN_UNICODE_9`, then update the digest.
+    #[test]
+    fn icu_data_is_unicode_17() {
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut count = 0;
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            if is_combining_mark(c) {
+                count += 1;
+                for b in (c as u32).to_le_bytes() {
+                    digest ^= u64::from(b);
+                    digest = digest.wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        assert_eq!(
+            (count, digest),
+            (2543, 0x32ca_e48c_7516_1e57),
+            "mark set moved: ({count}, {digest:#018x})"
+        );
+        assert!(
+            MARKS_ONLY_IN_UNICODE_17
+                .iter()
+                .all(|&c| is_combining_mark(c))
+        );
+        assert!(
+            !MARKS_ONLY_IN_UNICODE_9
+                .iter()
+                .any(|&c| is_combining_mark(c))
+        );
     }
 }

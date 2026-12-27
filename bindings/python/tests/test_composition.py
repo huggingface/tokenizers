@@ -220,7 +220,9 @@ def test_wordpiece_from_a_vocab_txt(bert_spec, tmp_path):
     declared = json.loads(bert_spec.to_str())["model"]
     vocab = tmp_path / "vocab.txt"
     vocab.write_text("".join(f"{token}\n" for token in sorted(declared["vocab"], key=declared["vocab"].get)))
-    assert json.loads(models.WordPiece(str(vocab)).__getstate__())["vocab"] == declared["vocab"]
+    state = json.loads(models.WordPiece(str(vocab)).__getstate__())
+    assert state["vocab"] == declared["vocab"]
+    assert state["max_input_chars_per_word"] is None
 
 
 # --------------------------------------------------------------------------------------------------

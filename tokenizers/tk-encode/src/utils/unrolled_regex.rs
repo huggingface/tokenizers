@@ -4,7 +4,7 @@
 
 // The canonical regexes are the recognition keys; the single source of truth is `bitcannon::regexes`.
 use bitcannon::Span;
-use bitcannon::regexes::{GPT2, KIMI_K2, O200K, TEKKEN};
+use bitcannon::regexes::{GPT2, KIMI_K2, O200K, QWEN35, TEKKEN};
 // cl100k is recognized structurally (see `cl100k_digit_cap`), so the exact pattern is only a test key.
 #[cfg(test)]
 use bitcannon::regexes::CL100K;
@@ -19,6 +19,8 @@ pub(crate) enum Grammar {
     /// cl100k family. `digit_cap` is rule 3's `\p{N}{1,cap}` bound: 3 = cl100k / Llama-3 / GLM-4.6,
     /// 1 = Qwen (`\p{N}`), `usize::MAX` = an unbounded `\p{N}+`.
     Cl100k { digit_cap: usize },
+    /// Qwen3.5 and Qwen3.8 include marks in letter runs.
+    Qwen35,
     /// o200k / GPT-4o — and byte-for-byte the regex Llama-4, gpt-oss and MiniMax-M2 ship.
     O200k,
     /// Mistral tekken: o200k with no contraction suffix and one token per digit.
@@ -46,6 +48,7 @@ impl Grammar {
                 bitcannon::bitcannon_qwen(text, tags, starts, flag, out)
             }
             Grammar::Cl100k { .. } => bitcannon::bitcannon_cl100k(text, tags, starts, flag, out),
+            Grammar::Qwen35 => bitcannon::bitcannon_qwen35(text, tags, starts, out),
             Grammar::O200k => bitcannon::bitcannon_o200k(text, tags, starts, flag, later, out),
             Grammar::Tekken => bitcannon::bitcannon_tekken(text, tags, starts, flag, later, out),
             Grammar::Kimi => bitcannon::bitcannon_kimi(text, tags, starts, flag, later, out),
@@ -73,6 +76,7 @@ fn cl100k_digit_cap(pattern: &str) -> Option<usize> {
 pub fn recognize(pattern: &str) -> Option<Grammar> {
     match pattern {
         GPT2 => Some(Grammar::Gpt2),
+        QWEN35 => Some(Grammar::Qwen35),
         O200K => Some(Grammar::O200k),
         TEKKEN => Some(Grammar::Tekken),
         KIMI_K2 => Some(Grammar::Kimi),
@@ -136,6 +140,7 @@ mod tests {
     fn gpt_fsm_recognizes_family_and_extracts_digit_cap() {
         // Exact matches for gpt2 / o200k, structural (any digit cap) for the cl100k family.
         assert_eq!(recognize(GPT2), Some(Grammar::Gpt2));
+        assert_eq!(recognize(QWEN35), Some(Grammar::Qwen35));
         assert_eq!(recognize(O200K), Some(Grammar::O200k));
         assert_eq!(recognize(TEKKEN), Some(Grammar::Tekken));
         assert_eq!(recognize(CL100K), Some(Grammar::Cl100k { digit_cap: 3 }));
