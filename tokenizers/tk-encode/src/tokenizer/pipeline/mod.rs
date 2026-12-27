@@ -916,16 +916,17 @@ impl Tokenizer {
         scratch: &mut EncodeScratch,
     ) -> Result<Vec<Token>> {
         let mut output = Vec::with_capacity(input.len_bytes() / 4);
-        match input {
-            SequenceRef::Text(text) => {
-                self.encode_sequence_into(text, offset, options, scratch, &mut output)?
-            }
-            // As in 0.23, every word opens a sequence, so `PrependScheme::First` prefixes each one.
-            SequenceRef::Words(words) => {
-                for word in words {
-                    self.encode_sequence_into(word, 0, options, scratch, &mut output)?;
-                }
-            }
+        let (text, words) = match input {
+            SequenceRef::Text(text) => (Some((text, offset)), Default::default()),
+            SequenceRef::Words(words) => (None, words),
+        };
+        // As in 0.23, every word opens a sequence, so `PrependScheme::First` prefixes each one.
+        // One call site for both: a second one slows down single texts.
+        for (text, offset) in text
+            .into_iter()
+            .chain(words.iter().map(|word| (word.as_str(), 0)))
+        {
+            self.encode_sequence_into(text, offset, options, scratch, &mut output)?;
         }
         Ok(output)
     }
@@ -2149,6 +2150,40 @@ mod tests {
             assert_eq!(encodings[0].ids(), one[0].ids().repeat(n));
             assert_eq!(encodings[1].ids(), one[0].ids().repeat(2 * n));
         }
+    }
+
+    #[test]
+    fn prepend_first_marks_every_word() {
+        use crate::models::bpe::BpeConfig;
+        use crate::piece_normalizers::metaspace::{Metaspace, PrependScheme, WhitespaceMatch};
+
+        let vocab = [("▁".to_string(), 0), ("h".to_string(), 1)];
+        let model = BPE::from_config(BpeConfig {
+            vocab: vocab.into_iter().collect(),
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let metaspace = Metaspace::new('▁', PrependScheme::First, WhitespaceMatch::OnlySpace);
+        let pipeline = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            Some(PieceNormalizer::Metaspace(metaspace)),
+            PreTokenizer::None,
+            Model::BPE(model),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let words = Input::Words(vec!["h".to_string(); 2]);
+        let encodings = pipeline
+            .encode(Inputs::Single(words), &EncodeOptions::default())
+            .wait()
+            .unwrap();
+
+        assert_eq!(encodings[0].ids(), [0, 1, 0, 1]);
     }
 
     fn hello_bpe() -> BPE {

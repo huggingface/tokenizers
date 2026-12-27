@@ -181,7 +181,7 @@ class CompiledTokenizer:
     def encode(
         self,
         /,
-        input: str | Sequence[str] | Sequence[Sequence[str]],
+        input: str | Sequence[str] | Sequence[str] | Sequence[Sequence[str]],
         *,
         add_special_tokens: bool = True,
         encode_special_tokens: bool = False,
@@ -218,7 +218,7 @@ class CompiledTokenizer:
     def encode_batch(
         self,
         /,
-        inputs: Sequence[str | Sequence[str] | Sequence[Sequence[str]]],
+        inputs: Sequence[str | Sequence[str] | Sequence[str] | Sequence[Sequence[str]]],
         *,
         add_special_tokens: bool = True,
         encode_special_tokens: bool = False,
@@ -306,7 +306,7 @@ class CompiledTokenizer:
     def tokenize(
         self,
         /,
-        input: str | Sequence[str] | Sequence[Sequence[str]],
+        input: str | Sequence[str] | Sequence[str] | Sequence[Sequence[str]],
         *,
         add_special_tokens: bool = True,
         encode_special_tokens: bool = False,

@@ -138,9 +138,13 @@ def test_encode_pair_of_words(bert, pair):
 
 
 @pytest.mark.parametrize(
-    "input, is_pretokenized",
-    [("Hello there", True), (WORDS, False), ((["Hello"], ["there"]), False)],
+    "input, is_pretokenized, message",
+    [
+        ("Hello there", True, "an input is a list of words"),
+        (WORDS, False, "a str or a pair of str"),
+        ((["Hello"], ["there"]), False, "a str or a pair of str"),
+    ],
 )
-def test_encode_words_wrong_shape(bert, input, is_pretokenized):
-    with pytest.raises(TypeError, match="is_pretokenized"):
+def test_encode_words_wrong_shape(bert, input, is_pretokenized, message):
+    with pytest.raises(TypeError, match=message):
         bert.encode(input, is_pretokenized=is_pretokenized)
