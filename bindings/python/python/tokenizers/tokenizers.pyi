@@ -181,12 +181,13 @@ class CompiledTokenizer:
     def encode(
         self,
         /,
-        input: str | Sequence[str],
+        input: str | Sequence[str] | Sequence[Sequence[str]],
         *,
         add_special_tokens: bool = True,
         encode_special_tokens: bool = False,
         padding: Padding | None = ...,
         truncation: Truncation | None = ...,
+        is_pretokenized: bool = False,
     ) -> Encoding:
         """
         Encodes the given text, or pair of texts, to token ids.
@@ -195,6 +196,7 @@ class CompiledTokenizer:
             input: str or tuple[str, str]
                 A text, or a pair of texts given as a two-item tuple or list.
                 The post-processor joins a pair, for example as `[CLS] A [SEP] B [SEP]`.
+                With `is_pretokenized=True`, a list of words, or a pair of lists of words.
             add_special_tokens: bool
                  Whether the post-processor adds its special tokens, such as `[CLS]` and `[SEP]`.
             encode_special_tokens: bool
@@ -206,6 +208,9 @@ class CompiledTokenizer:
             truncation: `Truncation` or `None`
                 Truncation options. Pass `None` to disable truncation.
                 When omitted, uses the truncation the tokenizer had when compiled.
+            is_pretokenized: bool
+                Whether the input is already split into words. Each word is encoded on its own,
+                as if it were a text of its own.
 
         Returns:
             Encoding
@@ -213,12 +218,13 @@ class CompiledTokenizer:
     def encode_batch(
         self,
         /,
-        inputs: Sequence[str | Sequence[str]],
+        inputs: Sequence[str | Sequence[str] | Sequence[Sequence[str]]],
         *,
         add_special_tokens: bool = True,
         encode_special_tokens: bool = False,
         padding: Padding | None = ...,
         truncation: Truncation | None = ...,
+        is_pretokenized: bool = False,
     ) -> list[Encoding]:
         """
         Encodes a batch of texts, or pairs of texts.
@@ -228,6 +234,7 @@ class CompiledTokenizer:
             inputs: list[str | tuple[str, str]]
                 The batch to encode. Each item is a text, or a pair of texts given as a two-item
                 tuple or list. A batch can mix both.
+                With `is_pretokenized=True`, each item is a list of words, or a pair of lists of words.
             add_special_tokens: bool
                 Whether the post-processor adds its special tokens, such as `[CLS]` and `[SEP]`.
             encode_special_tokens: bool
@@ -239,6 +246,9 @@ class CompiledTokenizer:
             truncation: `Truncation` or `None`
                 Truncation options. Pass `None` to disable truncation.
                 When omitted, uses the truncation the tokenizer had when compiled.
+            is_pretokenized: bool
+                Whether the input is already split into words. Each word is encoded on its own,
+                as if it were a text of its own.
 
         Returns:
             List[Encoding]
@@ -296,12 +306,13 @@ class CompiledTokenizer:
     def tokenize(
         self,
         /,
-        input: str | Sequence[str],
+        input: str | Sequence[str] | Sequence[Sequence[str]],
         *,
         add_special_tokens: bool = True,
         encode_special_tokens: bool = False,
         padding: Padding | None = ...,
         truncation: Truncation | None = ...,
+        is_pretokenized: bool = False,
     ) -> list[str]:
         """
         Encodes the given text, or pair of texts, and returns the string representation of each token.
@@ -313,6 +324,7 @@ class CompiledTokenizer:
             input: str or tuple[str, str]
                 A text, or a pair of texts given as a two-item tuple or list.
                 The post-processor joins a pair, for example as `[CLS] A [SEP] B [SEP]`.
+                With `is_pretokenized=True`, a list of words, or a pair of lists of words.
             add_special_tokens: bool
                  Whether the post-processor adds its special tokens, such as `[CLS]` and `[SEP]`.
             encode_special_tokens: bool
@@ -324,6 +336,9 @@ class CompiledTokenizer:
             truncation: `Truncation` or `None`
                 Truncation options. Pass `None` to disable truncation.
                 When omitted, uses the truncation the tokenizer had when compiled.
+            is_pretokenized: bool
+                Whether the input is already split into words. Each word is encoded on its own,
+                as if it were a text of its own.
 
         Returns:
             list[str]
