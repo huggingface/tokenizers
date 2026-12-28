@@ -60,8 +60,17 @@ fn make_byte_char_lookup() -> [char; 256] {
     lookup
 }
 
-pub(crate) fn reverse_lookup(c: char) -> Vec<u8> {
-    char_to_byte(c).map_or_else(|| c.to_string().into_bytes(), |b| vec![b])
+/// Yield the mapped byte or the original UTF-8 without allocating for each character.
+pub(crate) fn reverse_lookup(c: char) -> impl Iterator<Item = u8> {
+    let mut bytes = [0; 4];
+    let len = match char_to_byte(c) {
+        Some(b) => {
+            bytes[0] = b;
+            1
+        }
+        None => c.encode_utf8(&mut bytes).len(),
+    };
+    bytes.into_iter().take(len)
 }
 
 pub(crate) fn transform_vocab(vocab: Vocab) -> Result<BucketVocabStore> {
@@ -88,6 +97,15 @@ mod tests {
                 *c as u32
             );
         }
+    }
+
+    #[test]
+    fn transform_vocab_preserves_unmapped_utf8() {
+        let raw = "\0\u{ad}漢😀";
+        let token = format!("Ġÿ{raw}Ċ");
+        let vocab = transform_vocab(Vocab::from([(token, 0)])).unwrap();
+        let expected = [b" \xff".as_slice(), raw.as_bytes(), b"\n"].concat();
+        assert_eq!(vocab.id_to_token_bytes(0), Some(expected.as_slice()));
     }
 
     #[test]
