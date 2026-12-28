@@ -82,7 +82,7 @@ Some `0.x` features, such as offsets, truncation stride and training, aren't in 
 
 - **`Encoding`** only has `ids`, `type_ids` and `attention_mask`, plus their `*_dlpack` exports. For token strings, call `compiled.tokenize(text)`.
 - **Pairs** are one tuple: `compiled.encode((a, b))`, not `encode(a, b)`.
-- **Pre-tokenized input** keeps `is_pretokenized=True`: `compiled.encode(words, is_pretokenized=True)`, or `(words_a, words_b)` for a pair.
+- **Pre-tokenized input** keeps `is_pretokenized=True`: `compiled.encode(words, is_pretokenized=True)`, or `(words_a, words_b)` for a pair. `word_ids` isn't in v1 yet, see the [roadmap](roadmap).
 - **`decode_batch`**, **`num_special_tokens_to_add`** and **`Tokenizer.from_buffer`** are gone.
 - **`Tokenizer.from_pretrained(auth_token=...)`** is now `token=...`. Downloads go through `huggingface_hub`.
 - **`encode`** and **`decode`** live on `CompiledTokenizer`: call `tokenizer.compile()` first.
