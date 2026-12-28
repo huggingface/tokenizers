@@ -120,12 +120,12 @@ pub use tk_encode::{
 pub use tk_serialize::BASE64;
 #[cfg(feature = "serialize")]
 pub use tk_serialize::to_json;
+pub use tk_serialize::{LoadLimits, from_json, from_json_file, from_json_with_limits};
 // Public for the Python bindings, which generate their component classes from these.
 #[doc(hidden)]
 pub use tk_serialize::{
     decoder_schemas, normalizer_schemas, piece_normalizer_schemas, pre_tokenizer_schemas, schemas,
 };
-pub use tk_serialize::{from_json, from_json_file};
 // Public for the Python bindings, which keep padding and truncation as JSON in their spec.
 #[doc(hidden)]
 pub use tk_serialize::{padding_from_json, truncation_from_json};

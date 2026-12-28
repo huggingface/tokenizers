@@ -1,11 +1,14 @@
 //! The `post_processor` object, lowered into the config path's `Template` IR.
 
-use super::unsupported;
+use super::{LoadLimits, check_token_id, unsupported};
 use crate::json::Json;
 use tk_encode::Result;
 use tk_encode::pipeline::{PostProcessor, Template, Token};
 
-pub(super) fn read_post_processor(cfg: Option<&Json<'_>>) -> Result<PostProcessor> {
+pub(super) fn read_post_processor(
+    cfg: Option<&Json<'_>>,
+    limits: &LoadLimits,
+) -> Result<PostProcessor> {
     let Some(cfg) = cfg else {
         return Ok(PostProcessor::default());
     };
@@ -13,12 +16,12 @@ pub(super) fn read_post_processor(cfg: Option<&Json<'_>>) -> Result<PostProcesso
         .type_tag()
         .ok_or_else(|| unsupported("a post-processor with no `type`"))?;
     match kind {
-        "TemplateProcessing" => read_template(cfg),
+        "TemplateProcessing" => read_template(cfg, limits),
         other => Err(unsupported(&format!("the `{other}` post-processor"))),
     }
 }
 
-fn read_template(cfg: &Json<'_>) -> Result<PostProcessor> {
+fn read_template(cfg: &Json<'_>, limits: &LoadLimits) -> Result<PostProcessor> {
     let template_for = |key: &str| -> Result<Template> {
         let pieces = cfg.need("TemplateProcessing", key, Json::as_array)?;
         let mut t = Template::default();
@@ -55,6 +58,7 @@ fn read_template(cfg: &Json<'_>) -> Result<PostProcessor> {
                     let id = id.as_u32().ok_or_else(|| -> tk_encode::Error {
                         "a template piece has a bad id".into()
                     })?;
+                    check_token_id(limits, id as usize)?;
                     dst.push((Token::from(id), type_id));
                 }
             } else {

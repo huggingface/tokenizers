@@ -302,12 +302,17 @@ fn flattens_a_normalizer_sequence_and_drops_an_empty_one() {
             {"type": "Strip", "strip_left": true, "strip_right": true}]}"#,
     )]);
     let doc = Json::parse(&seq).unwrap();
-    assert_eq!(read_normalizers(doc.field("normalizer")).unwrap().len(), 2);
+    assert_eq!(
+        read_normalizers(doc.field("normalizer"), &LoadLimits::default())
+            .unwrap()
+            .len(),
+        2
+    );
 
     let empty = config(&[("normalizer", r#"{"type": "Sequence", "normalizers": []}"#)]);
     let doc = Json::parse(&empty).unwrap();
     assert!(
-        read_normalizers(doc.field("normalizer"))
+        read_normalizers(doc.field("normalizer"), &LoadLimits::default())
             .unwrap()
             .is_empty()
     );
@@ -385,7 +390,7 @@ fn a_unigram_score_is_serdes_f64_one_ulp_off_the_correctly_rounded_one() {
             "vocab": [["<unk>", 0.0], ["▁", -2.0122928619384766]]}"#,
     )]);
     let doc = Json::parse(&json).unwrap();
-    let unigram = read_unigram(doc.field("model").unwrap()).unwrap();
+    let unigram = read_unigram(doc.field("model").unwrap(), &LoadLimits::default()).unwrap();
     let (_, score) = &unigram.vocab()[1];
     assert_eq!(score.to_bits(), 0xc000_192d_0000_0001, "serde's f64");
     let correctly_rounded = f64::from(*score as f32);
@@ -412,4 +417,147 @@ fn padding_rejects_pad_type_id_above_u8_max() {
     let json = r#"{"strategy": "BatchLongest", "direction": "Right",
         "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 256, "pad_token": "[PAD]"}"#;
     assert!(padding_from_json(json).is_err());
+}
+
+fn limit_err(text: &str, limits: &LoadLimits) -> String {
+    match from_json_with_limits(text, limits) {
+        Ok(_) => panic!("expected the reader to refuse this config"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn max_vocab_entries_bounds_the_model_vocab() {
+    let json = config(&[]);
+    let mut limits = LoadLimits::default();
+    limits.max_vocab_entries = 4;
+    from_json_with_limits(&json, &limits).unwrap();
+    limits.max_vocab_entries = 3;
+    let error = limit_err(&json, &limits);
+    assert!(
+        error.contains("max_vocab_entries") && error.contains('3'),
+        "{error}"
+    );
+}
+
+#[test]
+fn max_token_id_bounds_vocab_added_tokens_and_templates() {
+    let json = config(&[]);
+    let mut limits = LoadLimits::default();
+    limits.max_token_id = 3;
+    from_json_with_limits(&json, &limits).unwrap();
+    limits.max_token_id = 2;
+    let error = limit_err(&json, &limits);
+    assert!(
+        error.contains("max_token_id") && error.contains('2'),
+        "{error}"
+    );
+}
+
+#[test]
+fn max_merges_bounds_the_merge_list() {
+    let json = config(&[]);
+    let mut limits = LoadLimits::default();
+    limits.max_merges = 2;
+    from_json_with_limits(&json, &limits).unwrap();
+    limits.max_merges = 1;
+    let error = limit_err(&json, &limits);
+    assert!(
+        error.contains("max_merges") && error.contains('1'),
+        "{error}"
+    );
+}
+
+#[test]
+fn max_added_tokens_bounds_the_added_token_list() {
+    let added = r#"[{"id": 0, "content": "a", "single_word": false, "lstrip": false,
+        "rstrip": false, "normalized": false, "special": false, "control": false}]"#;
+    let json = config(&[("added_tokens", added)]);
+    let mut limits = LoadLimits::default();
+    limits.max_added_tokens = 1;
+    from_json_with_limits(&json, &limits).unwrap();
+    limits.max_added_tokens = 0;
+    let error = limit_err(&json, &limits);
+    assert!(
+        error.contains("max_added_tokens") && error.contains('0'),
+        "{error}"
+    );
+}
+
+#[test]
+fn max_token_bytes_bounds_tokens_and_merge_sides() {
+    let json = config(&[]);
+    let mut limits = LoadLimits::default();
+    limits.max_token_bytes = 4;
+    from_json_with_limits(&json, &limits).unwrap();
+    limits.max_token_bytes = 3;
+    let error = limit_err(&json, &limits);
+    assert!(
+        error.contains("max_token_bytes") && error.contains('3'),
+        "{error}"
+    );
+
+    let strict_merges = config(&[(
+        "model",
+        r#"{"type": "BPE", "byte_level": false, "vocab": {"a": 0, "bb": 1, "abb": 2},
+            "merges": [["a", "bb"]]}"#,
+    )]);
+    limits.max_token_bytes = 2;
+    let error = limit_err(&strict_merges, &limits);
+    assert!(
+        error.contains("max_token_bytes") && error.contains('2'),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "normalizers")]
+#[test]
+fn max_charsmap_bytes_bounds_the_decoded_charsmap() {
+    let json = config(&[(
+        "normalizer",
+        r#"{"type": "Precompiled", "precompiled_charsmap": "AAAAAA=="}"#,
+    )]);
+    let mut limits = LoadLimits::default();
+    limits.max_charsmap_bytes = 4;
+    from_json_with_limits(&json, &limits).unwrap();
+    limits.max_charsmap_bytes = 3;
+    let error = limit_err(&json, &limits);
+    assert!(
+        error.contains("max_charsmap_bytes") && error.contains('3'),
+        "{error}"
+    );
+}
+
+#[test]
+fn every_real_config_loads_with_default_limits() {
+    let dir = std::path::Path::new("../data");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    let mut checked = 0usize;
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name == "tokenizer.json" {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !serde_json::from_str::<serde_json::Value>(&text)
+            .is_ok_and(|v| v.get("model").is_some_and(serde_json::Value::is_object))
+        {
+            continue;
+        }
+        let canonical = tk_convert::canonicalize_str(&text)
+            .unwrap_or_else(|e| panic!("{name}: conversion refused: {e}"));
+        from_json_with_limits(&canonical, &LoadLimits::default())
+            .unwrap_or_else(|e| panic!("{name}: refused under default limits: {e}"));
+        checked += 1;
+    }
+    assert!(checked > 0, "../data exists but held no config to check");
 }
