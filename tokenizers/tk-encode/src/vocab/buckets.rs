@@ -330,7 +330,7 @@ impl Buckets {
     }
 
     /// Find the leftmost added-token match in `bytes`. Returns (internal_id, match_position, match_len).
-    /// Dispatch: 1 bucket -> memmem on the shared prefix; >=2 -> NEON nibble, mask-iterated.
+    /// Dispatch: 1 bucket -> memmem on the shared prefix; >=2 -> scan for candidate first bytes.
     pub(crate) fn match_bytes(&self, bytes: &[u8]) -> Option<(u32, u32, u32)> {
         match self.buckets.len() {
             0 => None,
@@ -350,6 +350,11 @@ impl Buckets {
                     start = pos + 1;
                 }
                 None
+            }
+            #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+            2 | 3 if bytes.len() >= 64 && crate::utils::rvv::has_rvv() => {
+                // SAFETY: RVV was detected on this thread.
+                unsafe { self.rvv_mask_match(bytes) }
             }
             _ => self.nibble_mask_match(bytes),
         }
@@ -430,6 +435,66 @@ impl Buckets {
                 mask &= mask - 1; // drop this lane, try the next in the window
             }
             base += 16;
+        }
+        self.scalar_match(bytes, base)
+    }
+
+    /// Scan 64 bytes at a time and verify candidates in input order, as in the SSSE3 path.
+    #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+    unsafe fn rvv_mask_match(&self, bytes: &[u8]) -> Option<(u32, u32, u32)> {
+        // Compare the first bytes directly. For two buckets, repeating the second
+        // byte leaves the mask unchanged. A one-byte token has an empty prefix.
+        let (a, b, c) = match &*self.buckets {
+            [a, b] => (a, b, b),
+            [a, b, c] => (a, b, c),
+            _ => unreachable!(),
+        };
+        let (Some(&a), Some(&b), Some(&c)) = (a.prefix.first(), b.prefix.first(), c.prefix.first())
+        else {
+            return self.scalar_match(bytes, 0);
+        };
+        let mut base = 0;
+        while base + 64 <= bytes.len() {
+            let mut mask = 0u64;
+            // SAFETY: e8/m4 holds 64 bytes at VLEN >= 128. The loop bounds the load,
+            // and vsm writes exactly 64 candidate bits into mask.
+            unsafe {
+                core::arch::asm!(
+                    ".option push",
+                    ".option arch, +v",
+                    "vsetvli zero, {len}, e8, m4, ta, ma",
+                    "vle8.v v8, ({src})",
+                    "vmseq.vx v0, v8, {a}",
+                    "vmseq.vx v1, v8, {b}",
+                    "vmseq.vx v2, v8, {c}",
+                    "vmor.mm v0, v0, v1",
+                    "vmor.mm v0, v0, v2",
+                    "vsm.v v0, ({dst})",
+                    ".option pop",
+                    a = in(reg) a as usize,
+                    b = in(reg) b as usize,
+                    c = in(reg) c as usize,
+                    len = in(reg) 64usize,
+                    src = in(reg) bytes.as_ptr().add(base),
+                    dst = in(reg) &mut mask,
+                    out("v0") _, out("v1") _, out("v2") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                    options(nostack),
+                );
+            }
+            mask = u64::from_le(mask);
+            // No bytes to skip in this block, e.g. a run of '<' characters.
+            if mask == u64::MAX {
+                return self.scalar_match(bytes, base);
+            }
+            while mask != 0 {
+                let pos = base + mask.trailing_zeros() as usize;
+                let bucket = self.first_byte_to_bucket_id[bytes[pos] as usize] as u32;
+                if let Some((id, len)) = self.match_fast(bytes, pos, bucket) {
+                    return Some((id, pos as u32, len));
+                }
+                mask &= mask - 1;
+            }
+            base += 64;
         }
         self.scalar_match(bytes, base)
     }
