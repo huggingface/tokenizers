@@ -343,6 +343,40 @@ impl Tokenizer {
 pub enum Input {
     Single(String),
     Pair(String, String),
+    /// A sequence already split into words. Each word goes through the whole pipeline on its own,
+    /// as if it were a text of its own.
+    Words(Vec<String>),
+    /// A pair of sequences already split into words.
+    WordsPair(Vec<String>, Vec<String>),
+}
+
+/// One sequence of an [`Input`].
+#[derive(Clone, Copy)]
+enum SequenceRef<'a> {
+    Text(&'a str),
+    Words(&'a [String]),
+}
+
+impl SequenceRef<'_> {
+    fn len_bytes(self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Words(words) => words.iter().map(String::len).sum(),
+        }
+    }
+}
+
+impl Input {
+    /// Sequence A, and sequence B for a pair.
+    fn sequences(&self) -> (SequenceRef<'_>, Option<SequenceRef<'_>>) {
+        use SequenceRef::{Text, Words};
+        match self {
+            Self::Single(a) => (Text(a), None),
+            Self::Pair(a, b) => (Text(a), Some(Text(b))),
+            Self::Words(a) => (Words(a), None),
+            Self::WordsPair(a, b) => (Words(a), Some(Words(b))),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -729,18 +763,13 @@ impl Tokenizer {
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
     ) -> Result<Encoding> {
-        match input {
-            Input::Single(seq) => {
-                let toks = self.encode_sequence_with(&seq, 0, options, scratch)?;
-                Ok(self.post_process(toks, None, options)?)
-            }
-            // Each side of a pair is a sequence of its own, so both start at offset 0.
-            Input::Pair(s1, s2) => {
-                let a = self.encode_sequence_with(&s1, 0, options, scratch)?;
-                let b = self.encode_sequence_with(&s2, 0, options, scratch)?;
-                Ok(self.post_process(a, Some(b), options)?)
-            }
-        }
+        let (a, b) = input.sequences();
+        // Each side of a pair is a sequence of its own, so both start at offset 0.
+        let a = self.encode_sequence_with(a, 0, options, scratch)?;
+        let b = b
+            .map(|b| self.encode_sequence_with(b, 0, options, scratch))
+            .transpose()?;
+        self.post_process(a, b, options)
     }
 
     /// Converts token ids to their vocabulary strings, without running the decoder.
@@ -881,13 +910,24 @@ impl Tokenizer {
     /// [`Self::encode_sequence_into`] into a fresh buffer, for the callers that want one back.
     fn encode_sequence_with(
         &self,
-        input: &str,
+        input: SequenceRef<'_>,
         offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
     ) -> Result<Vec<Token>> {
-        let mut output = Vec::with_capacity(input.len() / 4);
-        self.encode_sequence_into(input, offset, options, scratch, &mut output)?;
+        let mut output = Vec::with_capacity(input.len_bytes() / 4);
+        let (text, words) = match input {
+            SequenceRef::Text(text) => (Some((text, offset)), Default::default()),
+            SequenceRef::Words(words) => (None, words),
+        };
+        // Every word opens a sequence, so `PrependScheme::First` prefixes each one.
+        // One call site for both: a second one made single texts about 3% slower on WordPiece.
+        for (text, offset) in text
+            .into_iter()
+            .chain(words.iter().map(|word| (word.as_str(), 0)))
+        {
+            self.encode_sequence_into(text, offset, options, scratch, &mut output)?;
+        }
         Ok(output)
     }
 
@@ -2090,6 +2130,60 @@ mod tests {
             .wait()
             .unwrap();
         assert_eq!(encodings[0].ids(), [0, 0, PAD, PAD, PAD]);
+    }
+
+    #[cfg(feature = "parallelism")]
+    #[test]
+    fn words_encode_as_separate_texts_on_both_the_serial_and_parallel_paths() {
+        let pipeline = hello_pipeline();
+        let options = EncodeOptions::default();
+        let one = pipeline.encode("hello", &options).wait().unwrap();
+
+        // The longer list is past the threshold where a batch goes to the thread pool.
+        for n in [2, PARALLEL_MIN_BYTES] {
+            let words = vec!["hello".to_string(); n];
+            let inputs = Inputs::Batch(vec![
+                Input::Words(words.clone()),
+                Input::WordsPair(words.clone(), words),
+            ]);
+            let encodings = pipeline.encode(inputs, &options).wait().unwrap();
+            assert_eq!(encodings[0].ids(), one[0].ids().repeat(n));
+            assert_eq!(encodings[1].ids(), one[0].ids().repeat(2 * n));
+        }
+    }
+
+    #[test]
+    fn prepend_first_marks_every_word() {
+        use crate::models::bpe::BpeConfig;
+        use crate::piece_normalizers::metaspace::{Metaspace, PrependScheme, WhitespaceMatch};
+
+        let vocab = [("▁".to_string(), 0), ("h".to_string(), 1)];
+        let model = BPE::from_config(BpeConfig {
+            vocab: vocab.into_iter().collect(),
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let metaspace = Metaspace::new('▁', PrependScheme::First, WhitespaceMatch::OnlySpace);
+        let pipeline = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            Some(PieceNormalizer::Metaspace(metaspace)),
+            PreTokenizer::None,
+            Model::BPE(model),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let words = Input::Words(vec!["h".to_string(); 2]);
+        let encodings = pipeline
+            .encode(Inputs::Single(words), &EncodeOptions::default())
+            .wait()
+            .unwrap();
+
+        assert_eq!(encodings[0].ids(), [0, 1, 0, 1]);
     }
 
     fn hello_bpe() -> BPE {

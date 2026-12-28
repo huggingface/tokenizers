@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::parallelism::pool;
 use crate::pipeline::scratch_pool::{EncodeScratch, ScratchGuard};
 use crate::pipeline::{
-    EncodeHandle, EncodeOptions, Encoding, Input, Inputs, Segment, SpecialSegmentIterator, Token,
-    Tokenizer,
+    EncodeHandle, EncodeOptions, Encoding, Input, Inputs, Segment, SequenceRef,
+    SpecialSegmentIterator, Token, Tokenizer,
 };
 
 /// Which half of an [`Input::Pair`] a chunk was cut from. [`Input::Single`] is all `A`.
@@ -30,10 +30,8 @@ pub const PARALLEL_MIN_BYTES: usize = 8 * 1024;
 
 impl Input {
     fn len(&self) -> usize {
-        match self {
-            Self::Single(s) => s.len(),
-            Self::Pair(s1, s2) => s1.len() + s2.len(),
-        }
+        let (a, b) = self.sequences();
+        a.len_bytes() + b.map_or(0, SequenceRef::len_bytes)
     }
 }
 
@@ -86,7 +84,8 @@ struct SequenceChunk {
     idx: usize,
     /// Which member of the input pair ([`Seq::A`] for [`Input::Single`])
     side: Seq,
-    /// The range within the input sequence to encode
+    /// The range within the input sequence to encode. A sequence of words is never cut: its range
+    /// only counts its bytes.
     range: Range<usize>,
 }
 
@@ -161,15 +160,17 @@ impl EncodeBatch {
                     .inputs
                     .get(chunk.seq)
                     .ok_or_else(|| format!("invalid chunk index: {}", chunk.seq))?;
-                let input = match input {
-                    Input::Single(s) => s,
-                    Input::Pair(s1, s2) => match chunk.side {
-                        Seq::A => s1,
-                        Seq::B => s2,
-                    },
+                let (a, b) = input.sequences();
+                let sequence = match chunk.side {
+                    Seq::A => a,
+                    Seq::B => b.ok_or("side B of a single sequence")?,
+                };
+                let sequence = match sequence {
+                    SequenceRef::Text(text) => SequenceRef::Text(&text[chunk.range.clone()]),
+                    words => words,
                 };
                 self.tokenizer.encode_sequence_with(
-                    &input[chunk.range.clone()],
+                    sequence,
                     chunk.range.start,
                     &self.options,
                     scratch,
@@ -303,23 +304,26 @@ impl Tokenizer {
         &self,
         seq_idx: usize,
         side: Seq,
-        input: &str,
+        input: SequenceRef<'_>,
         encode_special_tokens: bool,
         chunks: &mut Vec<SequenceChunk>,
         seq_outputs: &mut Vec<ChunkResult>,
     ) {
         // If input is not at least twice the size of the minimum meaningful parallel
         // chunk's size, we emit the full input as its own chunk because splitting would be inefficient
-        if input.len() < 2 * PARALLEL_MIN_BYTES {
-            chunks.push(SequenceChunk {
-                seq: seq_idx,
-                idx: seq_outputs.len(),
-                side,
-                range: 0..input.len(),
-            });
-            seq_outputs.push(ChunkResult::new(None));
-            return;
-        }
+        let input = match input {
+            SequenceRef::Text(text) if text.len() >= 2 * PARALLEL_MIN_BYTES => text,
+            _ => {
+                chunks.push(SequenceChunk {
+                    seq: seq_idx,
+                    idx: seq_outputs.len(),
+                    side,
+                    range: 0..input.len_bytes(),
+                });
+                seq_outputs.push(ChunkResult::new(None));
+                return;
+            }
+        };
         let current_chunks_len = chunks.len();
         for segment in SpecialSegmentIterator::new(
             input,
@@ -365,38 +369,25 @@ impl Tokenizer {
         let mut outputs = Vec::with_capacity(inputs.len());
         for (seq_idx, input) in inputs.into_iter().enumerate() {
             let mut seq_outputs = vec![];
-            match input {
-                Input::Single(s) => {
-                    self.plan_sequence(
-                        seq_idx,
-                        Seq::A,
-                        s,
-                        options.encode_special_tokens,
-                        &mut chunks,
-                        &mut seq_outputs,
-                    );
-                    side_a_len.push(seq_outputs.len());
-                }
-                Input::Pair(s1, s2) => {
-                    self.plan_sequence(
-                        seq_idx,
-                        Seq::A,
-                        s1,
-                        options.encode_special_tokens,
-                        &mut chunks,
-                        &mut seq_outputs,
-                    );
-                    let a_len = seq_outputs.len();
-                    self.plan_sequence(
-                        seq_idx,
-                        Seq::B,
-                        s2,
-                        options.encode_special_tokens,
-                        &mut chunks,
-                        &mut seq_outputs,
-                    );
-                    side_a_len.push(a_len);
-                }
+            let (a, b) = input.sequences();
+            self.plan_sequence(
+                seq_idx,
+                Seq::A,
+                a,
+                options.encode_special_tokens,
+                &mut chunks,
+                &mut seq_outputs,
+            );
+            side_a_len.push(seq_outputs.len());
+            if let Some(b) = b {
+                self.plan_sequence(
+                    seq_idx,
+                    Seq::B,
+                    b,
+                    options.encode_special_tokens,
+                    &mut chunks,
+                    &mut seq_outputs,
+                );
             }
             outputs.push(seq_outputs);
         }

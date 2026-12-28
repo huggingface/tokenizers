@@ -53,12 +53,11 @@ impl CompiledTokenizer {
         })
     }
 
-    fn encode_one(
-        &self,
-        input: PyInput,
-        options: &EncodeOptions,
-    ) -> tk::Result<pipeline::Encoding> {
-        let mut encodings = self.pipeline.encode(input, options).wait()?;
+    fn encode_one(&self, input: Input, options: &EncodeOptions) -> tk::Result<pipeline::Encoding> {
+        let mut encodings = self
+            .pipeline
+            .encode(Inputs::Single(input), options)
+            .wait()?;
         Ok(encodings
             .pop()
             .expect("a single input encodes to one encoding"))
@@ -87,6 +86,7 @@ impl CompiledTokenizer {
     ///     input: str or tuple[str, str]
     ///         A text, or a pair of texts given as a two-item tuple or list.
     ///         The post-processor joins a pair, for example as `[CLS] A [SEP] B [SEP]`.
+    ///         With `is_pretokenized=True`, a list of words, or a pair of lists of words.
     ///     add_special_tokens: bool
     ///          Whether the post-processor adds its special tokens, such as `[CLS]` and `[SEP]`.
     ///     encode_special_tokens: bool
@@ -98,10 +98,14 @@ impl CompiledTokenizer {
     ///     truncation: `Truncation` or `None`
     ///         Truncation options. Pass `None` to disable truncation.
     ///         When omitted, uses the truncation the tokenizer had when compiled.
+    ///     is_pretokenized: bool
+    ///         Whether the input is already split into words. Each word is encoded on its own,
+    ///         as if it were a text of its own.
     ///
     /// Returns:
     ///     Encoding
-    #[pyo3(signature = (input, *, add_special_tokens=true, encode_special_tokens=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
+    #[pyo3(signature = (input, *, add_special_tokens=true, encode_special_tokens=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig, is_pretokenized=false))]
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         &self,
         py: Python<'_>,
@@ -110,7 +114,9 @@ impl CompiledTokenizer {
         encode_special_tokens: bool,
         padding: OverrideSentinel<PaddingParams>,
         truncation: OverrideSentinel<TruncationParams>,
+        is_pretokenized: bool,
     ) -> PyResult<Encoding> {
+        let input = input.into_input(is_pretokenized)?;
         let options = encode_options(
             add_special_tokens,
             encode_special_tokens,
@@ -133,6 +139,7 @@ impl CompiledTokenizer {
     ///     input: str or tuple[str, str]
     ///         A text, or a pair of texts given as a two-item tuple or list.
     ///         The post-processor joins a pair, for example as `[CLS] A [SEP] B [SEP]`.
+    ///         With `is_pretokenized=True`, a list of words, or a pair of lists of words.
     ///     add_special_tokens: bool
     ///          Whether the post-processor adds its special tokens, such as `[CLS]` and `[SEP]`.
     ///     encode_special_tokens: bool
@@ -144,10 +151,14 @@ impl CompiledTokenizer {
     ///     truncation: `Truncation` or `None`
     ///         Truncation options. Pass `None` to disable truncation.
     ///         When omitted, uses the truncation the tokenizer had when compiled.
+    ///     is_pretokenized: bool
+    ///         Whether the input is already split into words. Each word is encoded on its own,
+    ///         as if it were a text of its own.
     ///
     /// Returns:
     ///     list[str]
-    #[pyo3(signature = (input, *, add_special_tokens=true, encode_special_tokens=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
+    #[pyo3(signature = (input, *, add_special_tokens=true, encode_special_tokens=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig, is_pretokenized=false))]
+    #[allow(clippy::too_many_arguments)]
     fn tokenize(
         &self,
         py: Python<'_>,
@@ -156,7 +167,9 @@ impl CompiledTokenizer {
         encode_special_tokens: bool,
         padding: OverrideSentinel<PaddingParams>,
         truncation: OverrideSentinel<TruncationParams>,
+        is_pretokenized: bool,
     ) -> PyResult<Vec<String>> {
+        let input = input.into_input(is_pretokenized)?;
         let options = encode_options(
             add_special_tokens,
             encode_special_tokens,
@@ -180,6 +193,7 @@ impl CompiledTokenizer {
     ///     inputs: list[str | tuple[str, str]]
     ///         The batch to encode. Each item is a text, or a pair of texts given as a two-item
     ///         tuple or list. A batch can mix both.
+    ///         With `is_pretokenized=True`, each item is a list of words, or a pair of lists of words.
     ///     add_special_tokens: bool
     ///         Whether the post-processor adds its special tokens, such as `[CLS]` and `[SEP]`.
     ///     encode_special_tokens: bool
@@ -191,10 +205,14 @@ impl CompiledTokenizer {
     ///     truncation: `Truncation` or `None`
     ///         Truncation options. Pass `None` to disable truncation.
     ///         When omitted, uses the truncation the tokenizer had when compiled.
+    ///     is_pretokenized: bool
+    ///         Whether the input is already split into words. Each word is encoded on its own,
+    ///         as if it were a text of its own.
     ///
     /// Returns:
     ///     List[Encoding]
-    #[pyo3(signature = (inputs, *, add_special_tokens=true, encode_special_tokens=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig))]
+    #[pyo3(signature = (inputs, *, add_special_tokens=true, encode_special_tokens=false, padding=OverrideSentinel::<PaddingParams>::InheritConfig, truncation=OverrideSentinel::<TruncationParams>::InheritConfig, is_pretokenized=false))]
+    #[allow(clippy::too_many_arguments)]
     fn encode_batch(
         &self,
         py: Python<'_>,
@@ -203,6 +221,7 @@ impl CompiledTokenizer {
         encode_special_tokens: bool,
         padding: OverrideSentinel<PaddingParams>,
         truncation: OverrideSentinel<TruncationParams>,
+        is_pretokenized: bool,
     ) -> PyResult<Vec<Encoding>> {
         let options = encode_options(
             add_special_tokens,
@@ -210,7 +229,11 @@ impl CompiledTokenizer {
             padding,
             truncation,
         );
-        let inputs = Inputs::Batch(inputs.into_iter().map(Input::from).collect());
+        let inputs = inputs
+            .into_iter()
+            .map(|input| input.into_input(is_pretokenized))
+            .collect::<PyResult<_>>()?;
+        let inputs = Inputs::Batch(inputs);
         // py.detach releases the GIL while the Rust code runs.
         let encodings = py
             .detach(|| self.pipeline.encode(inputs, &options).wait())

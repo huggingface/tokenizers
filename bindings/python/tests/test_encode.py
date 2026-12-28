@@ -95,3 +95,56 @@ def test_encode_pair(bert, pair):
 def test_encode_pair_needs_two_texts(bert, pair):
     with pytest.raises(TypeError):
         bert.encode(pair)
+
+
+WORDS = ["Hello", "there,", "friend"]
+
+
+@pytest.mark.parametrize(
+    "name, ids",
+    [
+        # Byte-level BPE without a prefix space: the words lose the spaces between them.
+        ("gpt2", [15496, 8117, 11, 6726]),
+        ("bert", [1, 27462, 7495, 16, 8484, 2]),
+    ],
+)
+def test_encode_words(request, name, ids):
+    tokenizer = request.getfixturevalue(name)
+
+    encoding = tokenizer.encode(WORDS, is_pretokenized=True)
+
+    assert encoding.ids == ids
+    assert tokenizer.encode_batch([WORDS], is_pretokenized=True) == [encoding]
+    assert tokenizer.tokenize(WORDS, is_pretokenized=True) == tokenizer.decode_tokens(ids)
+
+
+# Two words look like a pair of texts, `is_pretokenized` tells them apart.
+@pytest.mark.parametrize("words", [["Hello", "there"], ("Hello", "there")])
+def test_encode_two_words(bert, words):
+    encoding = bert.encode(words, is_pretokenized=True)
+
+    assert encoding.ids == [1, 27462, 7495, 2]
+    assert encoding.type_ids == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "pair", [(["Hello", "there"], ["General", "Kenobi"]), [["Hello", "there"], ["General", "Kenobi"]]]
+)
+def test_encode_pair_of_words(bert, pair):
+    encoding = bert.encode(pair, is_pretokenized=True)
+
+    assert encoding.ids == [1, 27462, 7495, 2, 8071, 12285, 14041, 2]
+    assert encoding.type_ids == [0, 0, 0, 0, 1, 1, 1, 1]
+
+
+@pytest.mark.parametrize(
+    "input, is_pretokenized, message",
+    [
+        ("Hello there", True, "an input is a list of words"),
+        (WORDS, False, "a str or a pair of str"),
+        ((["Hello"], ["there"]), False, "a str or a pair of str"),
+    ],
+)
+def test_encode_words_wrong_shape(bert, input, is_pretokenized, message):
+    with pytest.raises(TypeError, match=message):
+        bert.encode(input, is_pretokenized=is_pretokenized)
