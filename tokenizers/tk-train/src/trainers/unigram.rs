@@ -5,6 +5,7 @@ use log::debug;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::convert::TryInto;
 use tk_encode::Result;
@@ -283,7 +284,7 @@ impl UnigramTrainer {
         let c_sentence_boundary = '\0';
         let k_sentence_boundary = '\0'.to_string();
         for (string, n) in sentences {
-            if string.is_empty() {
+            if string.is_empty() || *n == 0 {
                 continue;
             }
             flat_string.push_str(string);
@@ -321,13 +322,37 @@ impl UnigramTrainer {
                 if !self.is_valid_sentencepiece(string) {
                     return None;
                 }
-                let score = freq * string.len() as u32;
-                // if let Some(p) = &progress {
-                //     p.inc(1);
-                // }
-                Some((score, string))
+                Some((u64::from(freq), string))
             })
             .collect();
+
+        // The suffix array counts each distinct word once. Add only the extra
+        // occurrences so frequent words do not enlarge the suffix array.
+        if sentences.iter().any(|(_, count)| *count > 1) && !substr_index.is_empty() {
+            let indices: AHashMap<_, _> = substr_index
+                .iter()
+                .enumerate()
+                .map(|(index, &(_, piece))| (piece, index))
+                .collect();
+            let lengths: BTreeSet<_> = substr_index.iter().map(|(_, piece)| piece.len()).collect();
+
+            let mut chars = Vec::new();
+            for (word, count) in sentences.iter().filter(|(_, count)| *count > 1) {
+                chars.clear();
+                chars.extend(word.chars());
+                for &len in lengths.iter().take_while(|&&len| len <= chars.len()) {
+                    for piece in chars.windows(len) {
+                        if let Some(&index) = indices.get(piece) {
+                            substr_index[index].0 += u64::from(count - 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (frequency, piece) in &mut substr_index {
+            *frequency *= piece.len() as u64;
+        }
 
         // Fill seed_sentencepieces
         for (count, character) in sall_chars {
@@ -340,7 +365,7 @@ impl UnigramTrainer {
             // Just in case
             assert!(self.is_valid_sentencepiece(char_string));
             let string: String = char_string.iter().collect();
-            seed_sentencepieces.push((string, score.into()));
+            seed_sentencepieces.push((string, score as f64));
             if seed_sentencepieces.len() >= self.seed_size {
                 break;
             }
@@ -783,6 +808,31 @@ mod tests {
 
         for (score, target_score) in scores.zip(target_scores) {
             assert_approx_eq!(*score, target_score, 0.01);
+        }
+    }
+
+    #[test]
+    fn test_seed_sentence_piece_frequencies() {
+        let trainer = UnigramTrainer::builder().build().unwrap();
+        let mut sentences = vec![
+            ("This is a".to_owned(), 3),
+            ("こんにちは友達".to_owned(), 1),
+        ];
+        let seeds = trainer.make_seed_sentence_pieces(&sentences, &None);
+        let score = |piece| seeds.iter().find(|(token, _)| token == piece).unwrap().1;
+
+        // "is " occurs twice in the first sentence. Its score is 2 * 3 * 3,
+        // while the character 'こ' occurs once in the second sentence.
+        assert_approx_eq!(score("is ") - score("こ"), 18.0_f64.ln(), 1e-12);
+
+        for (_, count) in &mut sentences {
+            *count *= 10;
+        }
+        let repeated = trainer.make_seed_sentence_pieces(&sentences, &None);
+        assert_eq!(seeds.len(), repeated.len());
+        for ((piece, score), (repeated_piece, repeated_score)) in seeds.iter().zip(&repeated) {
+            assert_eq!(piece, repeated_piece);
+            assert_approx_eq!(*score, *repeated_score, 1e-12);
         }
     }
 
