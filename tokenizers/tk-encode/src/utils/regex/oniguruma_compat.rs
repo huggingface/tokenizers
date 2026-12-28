@@ -27,8 +27,12 @@ pub(super) fn rewrite_word_class(pattern: &str) -> String {
     let mut rewritten = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     let mut class_depth = 0;
+    // 2 right after `[`, 1 right after `[^`, 0 once class content has started.
+    let mut class_header = 0u8;
     while let Some(c) = chars.next() {
         let in_class = class_depth > 0;
+        let header = class_header;
+        class_header = 0;
         match c {
             '\\' => {
                 match (chars.next(), in_class) {
@@ -50,9 +54,15 @@ pub(super) fn rewrite_word_class(pattern: &str) -> String {
             // Classes nest, as in `[\p{L}&&[^\p{Han}]]`.
             '[' => {
                 class_depth += 1;
+                class_header = 2;
                 rewritten.push(c);
             }
-            ']' if in_class => {
+            '^' if header == 2 => {
+                class_header = 1;
+                rewritten.push(c);
+            }
+            // A `]` immediately after `[` or `[^` is a literal member, not the closing bracket.
+            ']' if in_class && header == 0 => {
                 class_depth -= 1;
                 rewritten.push(c);
             }
@@ -96,6 +106,42 @@ mod tests {
         assert_eq!(
             spans(r"\w+", RegexSyntax::FancyRegex, text),
             [(0, 1), (3, 8)]
+        );
+    }
+
+    #[test]
+    fn leading_closing_bracket_keeps_character_class_open() {
+        // In `[]\b]+`, the first `]` is a literal member of the class, so `\b` stays
+        // a backspace escape inside the class instead of expanding as a word boundary.
+        assert_eq!(
+            spans(r"[]\b]+", RegexSyntax::Oniguruma, "a]\x08b"),
+            [(1, 3)]
+        );
+        // Same for negated class `[^]\b]+`.
+        assert_eq!(
+            spans(r"[^]\b]+", RegexSyntax::Oniguruma, "a]\x08b"),
+            [(0, 1), (3, 4)]
+        );
+        // Leading `]` followed by `\w` must still use `WORD_IN_CLASS` (excluding `½` and ZWJ).
+        let text = "a½]b\u{200D}c";
+        assert_eq!(
+            spans(r"[]\w]+", RegexSyntax::Oniguruma, text),
+            [(0, 1), (3, 5), (8, 9)]
+        );
+        assert_eq!(
+            spans(r"[^]\w]+", RegexSyntax::Oniguruma, text),
+            [(1, 3), (5, 8)]
+        );
+        // In `[^^]\b`, the second `^` is class content, so `]` closes the class and `\b`
+        // is a word boundary outside the class (matches `a` before `\x08`, not `^` or `\x08`).
+        assert_eq!(
+            spans(r"[^^]\b", RegexSyntax::Oniguruma, "^a\x08 "),
+            [(1, 2)]
+        );
+        // Nested class whose inner class begins with `[^]`: `[\w&&[^]\b]]`.
+        assert_eq!(
+            spans(r"[\w&&[^]\b]]+", RegexSyntax::Oniguruma, "a]\x08b"),
+            [(0, 1), (3, 4)]
         );
     }
 }
