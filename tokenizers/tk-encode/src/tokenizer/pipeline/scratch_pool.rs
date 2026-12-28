@@ -2,7 +2,7 @@ use std::{
     cell::Cell,
     mem::ManuallyDrop,
     ptr,
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+    sync::atomic::{AtomicPtr, Ordering},
 };
 
 use bitcannon::Span;
@@ -11,14 +11,10 @@ use crate::pipeline::{Model, ModelScratch, PreTokenizerScratch, Tokenize};
 
 const SCRATCH_POOL_SIZE: usize = 256;
 
-static NEXT_SLOT_HINT: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
     /// Per-thread slot hint, initialized to a monotonic id. Updated when taking or putting a Slot
     /// to a different index in the [`ScratchPool`].
-    static SLOT_HINT: Cell<usize> = {
-        Cell::new(NEXT_SLOT_HINT.fetch_add(1, Ordering::Relaxed))
-    };
+    static SLOT_HINT: Cell<usize> = Cell::new(crate::utils::thread_index());
 }
 
 #[inline]
