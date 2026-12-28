@@ -284,6 +284,7 @@ impl AddedVocabulary {
     fn token_to_internal_id(&self, token: &str) -> Option<u32> {
         self.vocab
             .token_to_internal_id(token)
+            .or_else(|| self.declared_contents.token_to_id(token))
             .or_else(|| self.normalized_vocab.token_to_internal_id(token))
     }
 
@@ -841,6 +842,8 @@ mod tests {
         assert_eq!(decoder[&1], tokens[1]);
         let vocab_map: AHashMap<String, u32> = vocab.vocab_iter().collect();
         assert_eq!(vocab_map["Hello"], 0);
+        // The id is found from the declared content, the key the vocab lists it under.
+        assert_eq!(vocab.token_to_id("Hello"), Some(0));
 
         // Decoding writes the normalized form, for the decoder to undo the normalization.
         assert_eq!(vocab.id_to_token_bytes(0).unwrap().0, b"hello");
