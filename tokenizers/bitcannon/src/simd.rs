@@ -11,25 +11,48 @@
 use crate::classify::{CONT, Tag};
 use crate::{TagBlk, lead_run};
 
-/// Pack a 64-byte predicate into a `u64` bitmask via two 32-byte `u32` halves.
-// Why: two 32-byte `u32` loops (`lo | (hi << 32)`) trigger native `vpmovmskb`/`kmovd` (x86_64)
-// and NEON `addp.16b` (aarch64); a single 64-byte `u64` loop falls back to scalar shifts.
+/// Pack a 64-byte predicate into a `u64` bitmask.
+// Why:
+// - On `wasm32`, four 16-byte `u16` loops trigger native `4× i8x16.bitmask` (35–55 insns vs
+//   465–485 scalar `extract_lane_u` insns for 32-byte halves).
+// - On `x86_64` / `aarch64` / `riscv64`, two 32-byte `u32` loops (`lo | (hi << 32)`) trigger
+//   native `vpmovmskb`/`kmovd` (x86_64) and NEON `addp.16b` (aarch64); a single 64-byte `u64`
+//   loop falls back to scalar shifts.
 // Callers must be `#[inline(never)]` so LLVM SROA does not scalarize `[u8; 64]` loads into
 // byte-by-byte `umov`/`vpextrb` chains (4×–5.4× instruction blowup).
 #[inline(always)]
 fn pack64(chunk: &[u8; 64], pred: impl Fn(u8) -> bool) -> u64 {
-    #[inline(always)]
-    #[allow(clippy::needless_range_loop)]
-    fn half(g: &[u8; 32], pred: &impl Fn(u8) -> bool) -> u32 {
-        let mut m = 0u32;
-        for i in 0..32 {
-            m |= u32::from(pred(g[i])) << i;
+    #[cfg(target_arch = "wasm32")]
+    {
+        #[inline(always)]
+        #[allow(clippy::needless_range_loop)]
+        fn quarter(g: &[u8; 16], pred: &impl Fn(u8) -> bool) -> u16 {
+            let mut m = 0u16;
+            for i in 0..16 {
+                m |= u16::from(pred(g[i])) << i;
+            }
+            m
         }
-        m
+        (quarter(chunk[0..16].try_into().unwrap(), &pred) as u64)
+            | ((quarter(chunk[16..32].try_into().unwrap(), &pred) as u64) << 16)
+            | ((quarter(chunk[32..48].try_into().unwrap(), &pred) as u64) << 32)
+            | ((quarter(chunk[48..64].try_into().unwrap(), &pred) as u64) << 48)
     }
-    let lo = half(chunk[0..32].try_into().unwrap(), &pred) as u64;
-    let hi = half(chunk[32..64].try_into().unwrap(), &pred) as u64;
-    lo | (hi << 32)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        #[inline(always)]
+        #[allow(clippy::needless_range_loop)]
+        fn half(g: &[u8; 32], pred: &impl Fn(u8) -> bool) -> u32 {
+            let mut m = 0u32;
+            for i in 0..32 {
+                m |= u32::from(pred(g[i])) << i;
+            }
+            m
+        }
+        let lo = half(chunk[0..32].try_into().unwrap(), &pred) as u64;
+        let hi = half(chunk[32..64].try_into().unwrap(), &pred) as u64;
+        lo | (hi << 32)
+    }
 }
 
 /// Compare 64 bytes against `b`, returning one bit per byte.
