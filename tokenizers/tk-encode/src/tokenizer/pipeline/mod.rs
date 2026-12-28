@@ -13,7 +13,7 @@ pub use crate::pipeline::decode_options::DecodeOptions;
 pub use crate::pipeline::encode_options::EncodeOptions;
 pub use crate::pipeline::encode_options::Override;
 use crate::utils::padding::pad_encodings;
-use crate::utils::truncation::truncate_pair;
+use crate::utils::truncation::{truncate_pair, truncate_single_in_place};
 use crate::{
     PaddingParams, TruncationParams,
     decoders::{Decode as _, Decoder},
@@ -897,8 +897,8 @@ impl Tokenizer {
     /// handle, and no copy out of either. [`Self::encode`] is this plus those wrappers, and an
     /// encode-only caller in a loop -- a server, a benchmark -- wants this one.
     ///
-    /// Falls back to the general path when the post-processor actually has something to add
-    /// around the sequence, since that has to assemble a whole `Encoding` anyway.
+    /// Single-sequence template specials and truncation run in place on `out`; batch padding does
+    /// not apply here.
     pub fn encode_into(
         &self,
         input: &str,
@@ -907,14 +907,39 @@ impl Tokenizer {
     ) -> Result<()> {
         let mut scratch = self.inner.scratch_pool.get(&self.inner.model);
         let template = self.inner.post_processor.single();
-        let reproduces_sequence = self.resolve_truncation(&options.truncation).is_none()
-            && !template.has_type_ids()
-            && (!options.add_special_tokens || template.n_special() == 0);
-        if reproduces_sequence {
-            return self.encode_sequence_into(input, 0, options, &mut scratch, out);
+        debug_assert!(
+            template.infix.is_empty(),
+            "[BUG] single template with an infix"
+        );
+        let num_added_specials = if options.add_special_tokens {
+            template.n_special()
+        } else {
+            0
+        };
+        let truncation = self.resolve_truncation(&options.truncation);
+        let out_start = out.len();
+        // `type_ids` live on `Encoding`, which `encode_into` never builds.
+        if num_added_specials == 0 && truncation.is_none() {
+            return self
+                .encode_sequence_into(input, 0, options, &mut scratch, out)
+                .inspect_err(|_| out.truncate(out_start));
         }
-        let encoding = self.encode_one(Input::Single(input.to_owned()), options, &mut scratch)?;
-        out.extend_from_slice(&encoding.ids);
+
+        if num_added_specials > 0 {
+            out.extend(template.prefix.iter().map(|&(id, _)| id));
+        }
+        let seq_start = out.len();
+        if let Err(err) = self
+            .encode_sequence_into(input, 0, options, &mut scratch, out)
+            .and_then(|()| truncate_single_in_place(out, seq_start, truncation, num_added_specials))
+        {
+            // Leave any caller-supplied prefix in `out` untouched on error.
+            out.truncate(out_start);
+            return Err(err);
+        }
+        if num_added_specials > 0 {
+            out.extend(template.suffix.iter().map(|&(id, _)| id));
+        }
         Ok(())
     }
 
@@ -1820,6 +1845,192 @@ mod tests {
             .unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out, encoded[0].ids());
+    }
+
+    #[test]
+    fn test_encode_into_templates_and_truncation() {
+        use crate::utils::padding::{PaddingDirection, PaddingStrategy};
+
+        const BOS: u32 = 128_000;
+        const EOS: u32 = 128_001;
+
+        let template_pp = |prefix: &[u32], suffix: &[u32], a_type_id: u8| {
+            let map = |ids: &[u32]| ids.iter().map(|&id| (id.into(), a_type_id)).collect();
+            PostProcessor::new(
+                Template {
+                    prefix: map(prefix),
+                    suffix: map(suffix),
+                    a_type_id,
+                    ..Template::default()
+                },
+                Template {
+                    prefix: map(prefix),
+                    suffix: map(suffix),
+                    a_type_id,
+                    b_type_id: Some(a_type_id),
+                    ..Template::default()
+                },
+            )
+            .unwrap()
+        };
+
+        let left_trunc = |n, s| {
+            Some(
+                TruncationParams::new(n)
+                    .with_strategy(s)
+                    .with_direction(TruncationDirection::Left),
+            )
+        };
+        let trunc_cases = [
+            None,
+            truncation(0, TruncationStrategy::LongestFirst),
+            left_trunc(0, TruncationStrategy::LongestFirst),
+            truncation(1, TruncationStrategy::LongestFirst),
+            left_trunc(2, TruncationStrategy::LongestFirst),
+            truncation(4, TruncationStrategy::LongestFirst),
+            left_trunc(4, TruncationStrategy::LongestFirst),
+            truncation(4, TruncationStrategy::OnlyFirst),
+            left_trunc(4, TruncationStrategy::OnlyFirst),
+            Some(TruncationParams::new(4).with_stride(2)),
+        ];
+
+        for trunc in &trunc_cases {
+            for pp in [
+                PostProcessor::default(),
+                template_pp(&[BOS], &[], 0),
+                template_pp(&[], &[EOS], 0),
+                template_pp(&[BOS], &[EOS], 0),
+                bert_post_processor(),
+                template_pp(&[], &[], 1),
+                template_pp(&[CLS, BOS], &[SEP], 1),
+            ] {
+                let pipeline = pipeline_with(pp, trunc.clone());
+                let mut reusable = Vec::with_capacity(32);
+                let (ptr, cap) = (reusable.as_ptr(), reusable.capacity());
+
+                for opts in [EncodeOptions::default(), EncodeOptions::no_specials()] {
+                    for text in ["", "hello", "hhello", "hhello hhello hello hhello"] {
+                        let expected = pipeline.encode(text, &opts).wait().unwrap();
+                        for _ in 0..4 {
+                            reusable.clear();
+                            pipeline.encode_into(text, &opts, &mut reusable).unwrap();
+                            assert_eq!(reusable, expected[0].ids());
+                            assert_eq!((reusable.as_ptr(), reusable.capacity()), (ptr, cap));
+                        }
+                        let mut prefixed = tokens([991, 992]);
+                        pipeline.encode_into(text, &opts, &mut prefixed).unwrap();
+                        assert_eq!(&prefixed[..2], [991, 992]);
+                        assert_eq!(&prefixed[2..], expected[0].ids());
+                    }
+                }
+                assert_eq!(pipeline.inner.scratch_pool.len(), 1);
+            }
+        }
+
+        let tok = pipeline_with(
+            bert_post_processor(),
+            truncation(3, TruncationStrategy::LongestFirst),
+        );
+        for opts in [
+            EncodeOptions::default().without_truncation(),
+            EncodeOptions::default().with_truncation(
+                TruncationParams::new(4).with_direction(TruncationDirection::Left),
+            ),
+            EncodeOptions::no_specials().with_truncation(TruncationParams::new(2)),
+        ] {
+            let expected = tok.encode("hhello hhello", &opts).wait().unwrap();
+            let mut out = Vec::new();
+            tok.encode_into("hhello hhello", &opts, &mut out).unwrap();
+            assert_eq!(out, expected[0].ids());
+        }
+
+        let unpadded = pipeline_with(template_pp(&[BOS], &[EOS], 1), None);
+        let unpadded_ids = unpadded
+            .encode("hhello", &EncodeOptions::default())
+            .wait()
+            .unwrap();
+        for (strategy, direction) in [
+            (PaddingStrategy::BatchLongest, PaddingDirection::Right),
+            (PaddingStrategy::Fixed(10), PaddingDirection::Left),
+        ] {
+            let pad = PaddingParams {
+                strategy,
+                direction,
+                ..PaddingParams::default()
+            };
+            let padded = hello_pipeline_with(template_pp(&[BOS], &[EOS], 1), Some(pad), None);
+            let mut out = tokens([991, 992]);
+            padded
+                .encode_into("hhello", &EncodeOptions::default(), &mut out)
+                .unwrap();
+            assert_eq!(&out[..2], [991, 992]);
+            assert_eq!(&out[2..], unpadded_ids[0].ids());
+        }
+
+        for (max_len, text, should_err) in [
+            (4, "hello", false),
+            (1, "hhello", false),
+            (4, "hhello hhello", true),
+        ] {
+            let tok = pipeline_with(
+                bert_post_processor(),
+                truncation(max_len, TruncationStrategy::OnlySecond),
+            );
+            let mut out = tokens([991, 992]);
+            let res = tok.encode_into(text, &EncodeOptions::default(), &mut out);
+            let enc = tok.encode(text, &EncodeOptions::default()).wait();
+            assert_eq!((res.is_err(), enc.is_err()), (should_err, should_err));
+            if should_err {
+                assert!(matches!(
+                    res.unwrap_err().downcast_ref::<TruncationError>(),
+                    Some(TruncationError::SecondSequenceNotProvided)
+                ));
+                assert_eq!(out, [991, 992]);
+            } else {
+                assert_eq!(&out[..2], [991, 992]);
+                assert_eq!(&out[2..], enc.unwrap()[0].ids());
+            }
+        }
+
+        #[cfg(feature = "wordlevel")]
+        {
+            use crate::models::wordlevel::WordLevelBuilder;
+            use crate::vocab::bucket_added_vocabulary::AddedToken;
+
+            for pp in [template_pp(&[], &[], 1), template_pp(&[BOS], &[EOS], 0)] {
+                let mut added = BucketAddedVocabulary::new();
+                added
+                    .add_tokens(
+                        [AddedToken::from("<s>", true)],
+                        1,
+                        |_| None,
+                        None::<&Normalizer>,
+                    )
+                    .unwrap();
+                let wl = WordLevelBuilder::default()
+                    .vocab([("hello".to_owned(), 0)])
+                    .build()
+                    .unwrap();
+                let tok = Tokenizer::from_parts(
+                    added,
+                    Vec::new(),
+                    None,
+                    PreTokenizer::None,
+                    Model::WordLevel(wl),
+                    pp,
+                    None,
+                    Default::default(),
+                    None,
+                    None,
+                );
+                let mut out = tokens([991, 992]);
+                assert!(
+                    tok.encode_into("<s>unknown", &EncodeOptions::default(), &mut out)
+                        .is_err()
+                );
+                assert_eq!(out, [991, 992]);
+            }
+        }
     }
 
     const CLS: u32 = 101;
