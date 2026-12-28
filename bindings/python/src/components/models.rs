@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use pyo3::PyClass;
 use pyo3::prelude::*;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::components::component_spec::ComponentSpec;
@@ -96,6 +98,21 @@ impl Merges {
     }
 }
 
+/// Returns the id of the `unk_token` of `model`, whose vocab is a `{token: id}` object. It returns
+/// `None` when the model has no `unk_token`, or the vocab doesn't hold it.
+fn unk_id<C: PyClass<BaseType = Model>>(model: &Bound<'_, C>) -> PyResult<Option<u32>> {
+    let Some(unk_token) = model.field::<Option<String>>("unk_token")? else {
+        return Ok(None);
+    };
+    let json = Model::spec(model.as_super()).json();
+    let Some(id) = json.get("vocab").and_then(|vocab| vocab.get(&unk_token)) else {
+        return Ok(None);
+    };
+    u32::deserialize(id)
+        .map(Some)
+        .map_err(|e| err(format!("`vocab`: id of {unk_token:?}: {e}")))
+}
+
 /// A byte-pair encoding model.
 #[pyclass(frozen, extends = Model, name = "BPE", module = "tokenizers.models")]
 pub struct Bpe;
@@ -153,6 +170,13 @@ impl Bpe {
     #[getter]
     fn unk_token(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
         slf.field("unk_token")
+    }
+
+    /// The id of `unk_token` in the vocab, or `None` when the model has no `unk_token` or
+    /// the vocab doesn't hold it.
+    #[getter]
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<u32>> {
+        unk_id(slf)
     }
 
     #[getter]
@@ -214,6 +238,12 @@ impl WordPiece {
     #[getter]
     fn unk_token(slf: &Bound<'_, Self>) -> PyResult<String> {
         slf.field("unk_token")
+    }
+
+    /// The id of `unk_token` in the vocab, or `None` when the vocab doesn't hold it.
+    #[getter]
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<u32>> {
+        unk_id(slf)
     }
 
     #[getter]
@@ -294,6 +324,12 @@ impl WordLevel {
     #[getter]
     fn unk_token(slf: &Bound<'_, Self>) -> PyResult<String> {
         slf.field("unk_token")
+    }
+
+    /// The id of `unk_token` in the vocab, or `None` when the vocab doesn't hold it.
+    #[getter]
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<u32>> {
+        unk_id(slf)
     }
 }
 

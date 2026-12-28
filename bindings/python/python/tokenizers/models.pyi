@@ -39,6 +39,12 @@ class BPE(Model):
     @ignore_merges.setter
     def ignore_merges(self, /, ignore_merges: bool) -> None: ...
     @property
+    def unk_id(self, /) -> int | None:
+        """
+        The id of `unk_token` in the vocab, or `None` when the model has no `unk_token` or
+        the vocab doesn't hold it.
+        """
+    @property
     def unk_token(self, /) -> str | None: ...
 
 class Model(Component):
@@ -80,6 +86,11 @@ class WordLevel(Model):
         cls, /, vocab: dict[str, int] | str | PathLike[str] | None = None, unk_token: str | None = None
     ) -> WordLevel: ...
     @property
+    def unk_id(self, /) -> int | None:
+        """
+        The id of `unk_token` in the vocab, or `None` when the vocab doesn't hold it.
+        """
+    @property
     def unk_token(self, /) -> str: ...
 
 @final
@@ -99,5 +110,10 @@ class WordPiece(Model):
     ) -> WordPiece: ...
     @property
     def continuing_subword_prefix(self, /) -> str | None: ...
+    @property
+    def unk_id(self, /) -> int | None:
+        """
+        The id of `unk_token` in the vocab, or `None` when the vocab doesn't hold it.
+        """
     @property
     def unk_token(self, /) -> str: ...

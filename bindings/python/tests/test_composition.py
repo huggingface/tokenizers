@@ -247,6 +247,21 @@ def test_unigram_unk_id_outside_the_vocab(state):
 
 def test_unk_token_of_a_loaded_tokenizer(bert_spec):
     assert bert_spec.model.unk_token == "[UNK]"
+    assert bert_spec.model.unk_id == json.loads(bert_spec.to_str())["model"]["vocab"]["[UNK]"]
+
+
+@pytest.mark.parametrize("model", [models.BPE, models.WordPiece, models.WordLevel])
+def test_unk_id(model):
+    assert model({"a": 0, "b": 7}, unk_token="b").unk_id == 7
+    assert model({"a": 0}, unk_token="b").unk_id is None
+    assert model().unk_id is None
+
+
+def test_unk_id_that_is_not_an_id():
+    model = models.Model._unpickle(b'{"type": "WordLevel", "unk_token": "a", "vocab": {"a": "x"}}')
+    assert isinstance(model, models.WordLevel)
+    with pytest.raises(ValueError, match="`vocab`: id of"):
+        model.unk_id
 
 
 def test_wordpiece_from_a_vocab_txt(bert_spec, tmp_path):
