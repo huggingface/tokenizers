@@ -749,16 +749,42 @@ impl Tokenizer {
     pub fn decode_tokens(&self, ids: &[u32], options: &DecodeOptions) -> Vec<String> {
         let skip_special_tokens = options.skip_special_tokens;
         ids.iter()
-            .filter_map(|&id| {
-                if id >= self.inner.added_id_min
-                    && let Some((bytes, flags)) = self.inner.added_vocabulary.id_to_token_bytes(id)
-                {
-                    return (!skip_special_tokens || !flags.special)
-                        .then(|| String::from_utf8_lossy(bytes).into_owned());
-                }
-                self.inner.model.id_to_token(id)
-            })
+            .filter_map(|&id| self.decode_token(id, skip_special_tokens))
             .collect()
+    }
+
+    fn decode_token(&self, id: u32, skip_special_tokens: bool) -> Option<String> {
+        if id >= self.inner.added_id_min
+            && let Some((bytes, flags)) = self.inner.added_vocabulary.id_to_token_bytes(id)
+        {
+            return (!skip_special_tokens || !flags.special)
+                .then(|| String::from_utf8_lossy(bytes).into_owned());
+        }
+        self.inner.model.id_to_token(id)
+    }
+
+    fn decode_token_strings(&self, tokens: Vec<String>) -> Result<String> {
+        match &self.inner.decoder {
+            Some(decoder) => decoder.decode(tokens),
+            None => Ok(tokens.join(" ")),
+        }
+    }
+
+    fn byte_level_token_bytes<'a>(
+        &'a self,
+        bpe: &'a BPE,
+        id: u32,
+        skip_special_tokens: bool,
+    ) -> Option<&'a [u8]> {
+        let added = if id >= self.inner.added_id_min {
+            self.inner.added_vocabulary.id_to_token_bytes(id)
+        } else {
+            None
+        };
+        if skip_special_tokens && added.is_some_and(|(_, flags)| flags.special) {
+            return None;
+        }
+        bpe.id_to_token_bytes(id).or(added.map(|(bytes, _)| bytes))
     }
 
     /// Pick the template the input shape calls for and let it add the specials.
@@ -950,18 +976,7 @@ impl Tokenizer {
         // Byte-level tokens average ~4 bytes
         let mut out: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
-            // Fetch added token metadata
-            let added = if id >= self.inner.added_id_min {
-                self.inner.added_vocabulary.id_to_token_bytes(id)
-            } else {
-                None
-            };
-            if skip_special_tokens && added.is_some_and(|(_, flags)| flags.special) {
-                continue;
-            }
-            // Prefer the model vocab's bytes over the added token bytes
-            let bytes = bpe.id_to_token_bytes(id).or(added.map(|(bytes, _)| bytes));
-            if let Some(bytes) = bytes {
+            if let Some(bytes) = self.byte_level_token_bytes(bpe, id, skip_special_tokens) {
                 out.extend_from_slice(bytes);
             }
         }
@@ -1007,25 +1022,60 @@ impl Tokenizer {
 pub struct DecodeStream {
     tokenizer: Tokenizer,
     options: DecodeOptions,
-    ids: Vec<u32>,
-    /// The text of `ids[..prefix_index]`. Each decode of `ids` must start with it, and the
-    /// text after it is new.
-    prefix: String,
-    /// How many ids at the front of `ids` make up `prefix`
-    prefix_index: usize,
+    state: StreamState,
+}
+
+#[derive(Clone)]
+enum StreamState {
+    /// Incremental UTF-8 streaming for byte-level BPE models (matching `Tokenizer::decode`).
+    ByteLevel {
+        prompt: Vec<u32>,
+        prompt_processed: bool,
+        pending_text: String,
+        carry: [u8; 4],
+        carry_len: u8,
+    },
+    /// Cached-token sliding window for all other models and decoders.
+    General {
+        prompt: Vec<u32>,
+        prompt_processed: bool,
+        tokens: Vec<String>,
+        prefix: String,
+        prefix_index: usize,
+        last_id: Option<u32>,
+    },
 }
 
 impl DecodeStream {
     /// Creates a stream bound to `tokenizer` that continues `prompt`.
     ///
-    /// The first steps decode the prompt ids as context, but never return their text.
+    /// The first steps decode `prompt` as context, without returning its text.
     pub fn new(tokenizer: Tokenizer, prompt: Vec<u32>, options: DecodeOptions) -> Self {
+        #[allow(irrefutable_let_patterns)]
+        let is_byte_level_bpe =
+            matches!(&tokenizer.inner.model, Model::BPE(bpe) if bpe.is_byte_level());
+        let state = if is_byte_level_bpe {
+            StreamState::ByteLevel {
+                prompt,
+                prompt_processed: false,
+                pending_text: String::new(),
+                carry: [0; 4],
+                carry_len: 0,
+            }
+        } else {
+            StreamState::General {
+                prompt,
+                prompt_processed: false,
+                tokens: Vec::new(),
+                prefix: String::new(),
+                prefix_index: 0,
+                last_id: None,
+            }
+        };
         Self {
             tokenizer,
             options,
-            ids: prompt,
-            prefix: String::new(),
-            prefix_index: 0,
+            state,
         }
     }
 
@@ -1034,34 +1084,211 @@ impl DecodeStream {
     /// Returns `None` while the text ends with an incomplete character. Fails when the decode
     /// changes text that an earlier step already returned.
     pub fn step(&mut self, ids: &[u32]) -> Result<Option<String>> {
-        // Decode the prompt lazily on the first step so construction stays infallible.
-        if self.prefix.is_empty() && !self.ids.is_empty() {
-            let new_prefix = self.tokenizer.decode(&self.ids, &self.options)?;
-            if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
-                self.prefix = new_prefix;
-                self.prefix_index = self.ids.len();
+        let skip_special_tokens = self.options.skip_special_tokens;
+        match &mut self.state {
+            StreamState::ByteLevel {
+                prompt,
+                prompt_processed,
+                pending_text,
+                carry,
+                carry_len,
+            } => {
+                #[allow(irrefutable_let_patterns)]
+                let Model::BPE(bpe) = &self.tokenizer.inner.model else {
+                    unreachable!("ByteLevel stream state requires a byte-level BPE model");
+                };
+
+                if !*prompt_processed {
+                    *prompt_processed = true;
+                    for id in std::mem::take(prompt) {
+                        if let Some(bytes) =
+                            self.tokenizer
+                                .byte_level_token_bytes(bpe, id, skip_special_tokens)
+                        {
+                            push_utf8_lossy_incremental(pending_text, carry, carry_len, bytes);
+                        }
+                    }
+                    if *carry_len == 0 && !pending_text.ends_with(char::REPLACEMENT_CHARACTER) {
+                        pending_text.clear();
+                    }
+                }
+
+                // Fast path: single valid UTF-8 token with no buffered carry.
+                if ids.len() == 1 && *carry_len == 0 && pending_text.is_empty() {
+                    let Some(bytes) =
+                        self.tokenizer
+                            .byte_level_token_bytes(bpe, ids[0], skip_special_tokens)
+                    else {
+                        return Ok(None);
+                    };
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    if let Ok(s) = std::str::from_utf8(bytes) {
+                        if !s.ends_with(char::REPLACEMENT_CHARACTER) {
+                            return Ok(Some(s.to_owned()));
+                        }
+                        pending_text.push_str(s);
+                        return Ok(None);
+                    }
+                    push_utf8_lossy_incremental(pending_text, carry, carry_len, bytes);
+                } else {
+                    for &id in ids {
+                        if let Some(bytes) =
+                            self.tokenizer
+                                .byte_level_token_bytes(bpe, id, skip_special_tokens)
+                        {
+                            push_utf8_lossy_incremental(pending_text, carry, carry_len, bytes);
+                        }
+                    }
+                }
+
+                if *carry_len > 0
+                    || pending_text.is_empty()
+                    || pending_text.ends_with(char::REPLACEMENT_CHARACTER)
+                {
+                    Ok(None)
+                } else {
+                    Ok(Some(std::mem::take(pending_text)))
+                }
+            }
+            StreamState::General {
+                prompt,
+                prompt_processed,
+                tokens,
+                prefix,
+                prefix_index,
+                last_id,
+            } => {
+                if !*prompt_processed {
+                    *prompt_processed = true;
+                    let prompt_ids = std::mem::take(prompt);
+                    if let Some(&last) = prompt_ids.last() {
+                        *last_id = Some(last);
+                    }
+                    for id in prompt_ids {
+                        if let Some(tok) = self.tokenizer.decode_token(id, skip_special_tokens) {
+                            tokens.push(tok);
+                        }
+                    }
+                    if !tokens.is_empty() {
+                        let new_prefix = self.tokenizer.decode_token_strings(tokens.clone())?;
+                        if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
+                            *prefix = new_prefix;
+                            *prefix_index = tokens.len();
+                        }
+                    }
+                }
+
+                if let Some(&last) = ids.last() {
+                    *last_id = Some(last);
+                }
+
+                let prev_len = tokens.len();
+                for &id in ids {
+                    if let Some(tok) = self.tokenizer.decode_token(id, skip_special_tokens) {
+                        tokens.push(tok);
+                    }
+                }
+                if tokens.len() == prev_len {
+                    return Ok(None);
+                }
+
+                let decoded = self.tokenizer.decode_token_strings(tokens.clone())?;
+                if decoded.len() <= prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
+                    if decoded.is_empty() && prefix.is_empty() {
+                        *prefix_index = tokens.len();
+                    }
+                    return Ok(None);
+                }
+
+                let Some(new_text) = decoded.strip_prefix(prefix.as_str()) else {
+                    // vLLM resets its stream when an error message starts with these words.
+                    return Err(format!(
+                        "Invalid prefix encountered while decoding stream. Token ID: {}, Expected prefix: '{}', Actual string: '{decoded}'",
+                        last_id.expect("a non-empty decode has at least one id"),
+                        prefix,
+                    )
+                    .into());
+                };
+                let new_text = new_text.to_owned();
+                if *prefix_index == 0 {
+                    *prefix = decoded;
+                } else {
+                    tokens.drain(..*prefix_index);
+                    *prefix = self.tokenizer.decode_token_strings(tokens.clone())?;
+                }
+                *prefix_index = tokens.len();
+                Ok(Some(new_text))
             }
         }
+    }
+}
 
-        self.ids.extend_from_slice(ids);
-        let decoded = self.tokenizer.decode(&self.ids, &self.options)?;
-        if decoded.len() <= self.prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
-            Ok(None)
-        } else {
-            let Some(new_text) = decoded.strip_prefix(self.prefix.as_str()) else {
-                // vLLM resets its stream when an error message starts with these words.
-                return Err(format!(
-                    "Invalid prefix encountered while decoding stream. Token ID: {}, Expected prefix: '{}', Actual string: '{decoded}'",
-                    self.ids.last().expect("a non-empty decode has at least one id"),
-                    self.prefix,
-                )
-                .into());
-            };
-            let new_text = new_text.to_owned();
-            self.ids.drain(..self.prefix_index);
-            self.prefix = self.tokenizer.decode(&self.ids, &self.options)?;
-            self.prefix_index = self.ids.len();
-            Ok(Some(new_text))
+/// Incrementally appends `bytes` to `out` with `String::from_utf8_lossy` semantics,
+/// buffering only a trailing incomplete UTF-8 prefix (1..=3 bytes) in `carry[..carry_len]`.
+fn push_utf8_lossy_incremental(
+    out: &mut String,
+    carry: &mut [u8; 4],
+    carry_len: &mut u8,
+    mut bytes: &[u8],
+) {
+    while *carry_len > 0 && !bytes.is_empty() {
+        let old_len = *carry_len as usize;
+        let take = (4 - old_len).min(bytes.len());
+        carry[old_len..old_len + take].copy_from_slice(&bytes[..take]);
+        let total = old_len + take;
+
+        match std::str::from_utf8(&carry[..total]) {
+            Ok(s) => {
+                out.push_str(s);
+                *carry_len = 0;
+                bytes = &bytes[take..];
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&carry[..valid]).unwrap());
+                    *carry_len = 0;
+                    bytes = &bytes[valid - old_len..];
+                } else if let Some(err_len) = err.error_len() {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    if err_len >= old_len {
+                        *carry_len = 0;
+                        bytes = &bytes[err_len - old_len..];
+                    } else {
+                        carry.copy_within(err_len..old_len, 0);
+                        *carry_len = (old_len - err_len) as u8;
+                    }
+                } else {
+                    *carry_len = total as u8;
+                    return;
+                }
+            }
+        }
+    }
+
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => {
+                out.push_str(s);
+                return;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&bytes[..valid]).unwrap());
+                    bytes = &bytes[valid..];
+                }
+                if let Some(err_len) = err.error_len() {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    bytes = &bytes[err_len..];
+                } else {
+                    carry[..bytes.len()].copy_from_slice(bytes);
+                    *carry_len = bytes.len() as u8;
+                    return;
+                }
+            }
         }
     }
 }
@@ -2156,5 +2383,141 @@ mod tests {
 
     fn hello_pipeline_with_truncation(truncation: TruncationParams) -> Tokenizer {
         hello_pipeline_with(PostProcessor::default(), None, Some(truncation))
+    }
+
+    fn reference_step(
+        tokenizer: &Tokenizer,
+        options: &DecodeOptions,
+        ids: &mut Vec<u32>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        next: &[u32],
+    ) -> Result<Option<String>> {
+        if prefix.is_empty() && !ids.is_empty() {
+            let new_prefix = tokenizer.decode(ids, options)?;
+            if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
+                *prefix = new_prefix;
+                *prefix_index = ids.len();
+            }
+        }
+        ids.extend_from_slice(next);
+        let decoded = tokenizer.decode(ids, options)?;
+        if decoded.len() <= prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
+            Ok(None)
+        } else {
+            let Some(new_text) = decoded.strip_prefix(prefix.as_str()) else {
+                return Err(format!(
+                    "Invalid prefix encountered while decoding stream. Token ID: {}, Expected prefix: '{}', Actual string: '{decoded}'",
+                    ids.last().unwrap(),
+                    prefix,
+                )
+                .into());
+            };
+            let new_text = new_text.to_owned();
+            ids.drain(..*prefix_index);
+            *prefix = tokenizer.decode(ids, options)?;
+            *prefix_index = ids.len();
+            Ok(Some(new_text))
+        }
+    }
+
+    fn assert_stream_matches_reference(
+        tokenizer: &Tokenizer,
+        prompt: Vec<u32>,
+        steps: &[&[u32]],
+        options: DecodeOptions,
+    ) {
+        let mut stream = DecodeStream::new(tokenizer.clone(), prompt.clone(), options.clone());
+        let mut ref_ids = prompt;
+        let mut ref_prefix = String::new();
+        let mut ref_prefix_idx = 0usize;
+        for &chunk in steps {
+            let got = stream.step(chunk);
+            let want = reference_step(
+                tokenizer,
+                &options,
+                &mut ref_ids,
+                &mut ref_prefix,
+                &mut ref_prefix_idx,
+                chunk,
+            );
+            match (got, want) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "step mismatch on {chunk:?}"),
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                (a, b) => panic!("result mismatch on {chunk:?}: got {a:?}, want {b:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn decode_stream_byte_level_utf8_and_invalid_bytes_match_reference() {
+        use crate::models::bpe::{BpeConfig, Vocab};
+        use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
+        use crate::vocab::bucket_added_vocabulary::AddedToken;
+
+        // Build a byte-level BPE vocab with single bytes 0..256 plus multi-byte tokens.
+        let mut vocab: Vocab = (0u8..=255)
+            .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
+            .collect();
+        vocab.insert("hello".to_string(), 256);
+        let bpe = BPE::from_config(BpeConfig {
+            vocab,
+            byte_level: true,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let mut added = BucketAddedVocabulary::new();
+        added
+            .add_tokens(
+                [AddedToken::from("<|eot|>", true)],
+                257,
+                |_| None,
+                None::<&Normalizer>,
+            )
+            .unwrap();
+        let tok = Tokenizer::from_parts(
+            added,
+            Vec::new(),
+            None,
+            PreTokenizer::None,
+            Model::BPE(bpe),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+
+        // 4-byte emoji U+1F600 = [F0, 9F, 98, 80]; maximal subpart [F0, 9F, 'a']; 0xFF run; skipped specials.
+        let steps: &[&[u32]] = &[
+            &[256],
+            &[257],
+            &[257],
+            &[0xF0],
+            &[0x9F],
+            &[0x98],
+            &[0x80],
+            &[0xF0, 0x9F],
+            &[b'a' as u32],
+            &[0xFF],
+            &[0xFF],
+            &[b'!' as u32],
+            &[0xEF, 0xBF, 0xBD],
+            &[b'z' as u32],
+        ];
+        for prompt in [vec![], vec![256], vec![0xE2], vec![0xFF], vec![257]] {
+            assert_stream_matches_reference(&tok, prompt.clone(), steps, DecodeOptions::default());
+            assert_stream_matches_reference(&tok, prompt, steps, DecodeOptions::keep_specials());
+        }
+    }
+
+    #[test]
+    fn decode_stream_general_skips_specials_and_matches_reference() {
+        let tok = hello_pipeline_with_special("<s>");
+        let steps: &[&[u32]] = &[&[8], &[8], &[7], &[8], &[8], &[4], &[999], &[7]];
+        for prompt in [vec![], vec![8], vec![7]] {
+            assert_stream_matches_reference(&tok, prompt.clone(), steps, DecodeOptions::default());
+            assert_stream_matches_reference(&tok, prompt, steps, DecodeOptions::keep_specials());
+        }
     }
 }
