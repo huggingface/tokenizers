@@ -360,10 +360,14 @@ fn classifier_matches_onig_categories() {
         // o200k / tekken / kimi read the case refinement of `Letter`
         (r"[\p{Lu}\p{Lt}]", |t| t.atom() == UpperLetter),
         (r"\p{Ll}", |t| t.atom() == LowerLetter),
-        (r"[\p{Lm}\p{Lo}]", |t| matches!(t.atom(), Letter | HanLetter)),
+        (r"[\p{Lm}\p{Lo}]", |t| {
+            matches!(t.atom(), Letter | HanLetter)
+        }),
         // kimi's `[\p{Han}]+`
         (r"\p{Han}", |t| t.is_han()),
-        (r"\p{N}", |t| matches!(t.atom(), NumWord | NumOther | HanNum)),
+        (r"\p{N}", |t| {
+            matches!(t.atom(), NumWord | NumOther | HanNum)
+        }),
         (r"\p{M}", |t| matches!(t.atom(), Mark | HanMark)),
         (r"[\p{P}\p{S}]", |t| {
             matches!(

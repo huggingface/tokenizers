@@ -42,7 +42,7 @@ fn atom(c: char, onig: &mut Onig) -> u8 {
 
     // \p{L}: lo = 0 (Lu∪Lt), 1 (Ll), 2 (Lm∪Lo); all have WORD.
     if char_matches(r"[\p{Lu}\p{Lt}]") {
-        return WORD | 0;
+        return WORD;
     }
     if char_matches(r"\p{Ll}") {
         return WORD | 1;

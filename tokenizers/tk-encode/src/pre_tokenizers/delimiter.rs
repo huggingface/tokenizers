@@ -29,7 +29,12 @@ unsafe impl pipeline::PreTokenize for CharDelimiterSplit {
         // native bitcannon FSM (memchr-backed single-byte scan); `Removed` — drops the delimiter,
         // keeps the runs between, no empty spans. Byte-exact with the char-predicate split.
         // It keys on the delimiter's own bytes rather than on an atom class, so it needs no tags.
-        pipeline::split_with(&bitcannon::CharDelimiterSplit(self.delimiter), text, scratch, out);
+        pipeline::split_with(
+            &bitcannon::CharDelimiterSplit(self.delimiter),
+            text,
+            scratch,
+            out,
+        );
         Ok(())
     }
 }

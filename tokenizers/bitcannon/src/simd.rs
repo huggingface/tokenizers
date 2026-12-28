@@ -326,18 +326,50 @@ fn extract_planes(cd: &[u8; 64], mask: u8) -> (u64, u64, u64, u64, u64, u64, u64
             planes4_lo(cd)
         } else {
             (
-                if mask & 0x01 != 0 { plane64(cd, 0x01) } else { 0 },
-                if mask & 0x02 != 0 { plane64(cd, 0x02) } else { 0 },
-                if mask & 0x04 != 0 { plane64(cd, 0x04) } else { 0 },
-                if mask & 0x08 != 0 { plane64(cd, 0x08) } else { 0 },
+                if mask & 0x01 != 0 {
+                    plane64(cd, 0x01)
+                } else {
+                    0
+                },
+                if mask & 0x02 != 0 {
+                    plane64(cd, 0x02)
+                } else {
+                    0
+                },
+                if mask & 0x04 != 0 {
+                    plane64(cd, 0x04)
+                } else {
+                    0
+                },
+                if mask & 0x08 != 0 {
+                    plane64(cd, 0x08)
+                } else {
+                    0
+                },
             )
         }
         #[cfg(not(target_arch = "aarch64"))]
         (
-            if mask & 0x01 != 0 { plane64(cd, 0x01) } else { 0 },
-            if mask & 0x02 != 0 { plane64(cd, 0x02) } else { 0 },
-            if mask & 0x04 != 0 { plane64(cd, 0x04) } else { 0 },
-            if mask & 0x08 != 0 { plane64(cd, 0x08) } else { 0 },
+            if mask & 0x01 != 0 {
+                plane64(cd, 0x01)
+            } else {
+                0
+            },
+            if mask & 0x02 != 0 {
+                plane64(cd, 0x02)
+            } else {
+                0
+            },
+            if mask & 0x04 != 0 {
+                plane64(cd, 0x04)
+            } else {
+                0
+            },
+            if mask & 0x08 != 0 {
+                plane64(cd, 0x08)
+            } else {
+                0
+            },
         )
     };
     (
@@ -345,9 +377,21 @@ fn extract_planes(cd: &[u8; 64], mask: u8) -> (u64, u64, u64, u64, u64, u64, u64
         p1,
         p2,
         p3,
-        if mask & 0x10 != 0 { plane64(cd, 0x10) } else { 0 },
-        if mask & 0x20 != 0 { plane64(cd, 0x20) } else { 0 },
-        if mask & 0x40 != 0 { plane64(cd, 0x40) } else { 0 },
+        if mask & 0x10 != 0 {
+            plane64(cd, 0x10)
+        } else {
+            0
+        },
+        if mask & 0x20 != 0 {
+            plane64(cd, 0x20)
+        } else {
+            0
+        },
+        if mask & 0x40 != 0 {
+            plane64(cd, 0x40)
+        } else {
+            0
+        },
     )
 }
 
@@ -398,7 +442,17 @@ pub(crate) fn build64_tags_arr<const NEED_CJK: bool>(
             cd[off..off + 16].copy_from_slice(&filled);
         }
         let (p0, p1, p2, p3, p4, p5, p6) = extract_planes(&cd, mask);
-        (eq64_arr(tag_chunk, CONT), p0, p1, p2, p3, p4, p5, p6, prev_1)
+        (
+            eq64_arr(tag_chunk, CONT),
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            prev_1,
+        )
     };
 
     let aux = build_aux64::<NEED_CJK>(text, base, cont, cur_aux);

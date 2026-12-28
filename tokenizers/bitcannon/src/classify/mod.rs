@@ -7,7 +7,7 @@ mod atom_tables;
 mod scan;
 mod tables;
 
-pub(crate) use scan::{classify_ascii64, classify_ascii_byte, classify_block_into};
+pub(crate) use scan::{classify_ascii_byte, classify_ascii64, classify_block_into};
 
 use atom_tables::ATOM_TABLES;
 

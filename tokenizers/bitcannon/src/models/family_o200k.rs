@@ -173,7 +173,12 @@ fn has_later_l_or_cm<const HAN: bool>(text: &[u8], start: usize) -> bool {
 }
 
 /// Run the o200k-family grammar (`o200k`, `tekken`, `kimi`), populating `starts`.
-pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize, const HAN: bool>(
+pub(crate) fn run<
+    const SLASH_TAIL: bool,
+    const CONTR: bool,
+    const DIGITS: usize,
+    const HAN: bool,
+>(
     text: &[u8],
     starts: &mut [u64],
 ) {
@@ -281,15 +286,10 @@ pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize
             let bk_letter = shl1(letter, cy.pv.letter);
 
             let ws_start = ws & lead & !bk_ws;
-            let (steal, steal_patch) =
-                to_lead(ws & !nl & x.lb & !x.eof & !fw_ws, cont, x.pv_cont);
+            let (steal, steal_patch) = to_lead(ws & !nl & x.lb & !x.eof & !fw_ws, cont, x.pv_cont);
             let after_nl = after_last_nl(bk_nl, nl, ws, lead);
 
-            let l_start = letter
-                & lead
-                & !bk_letter
-                & !(bk_ws & !bk_nl)
-                & !shl1(osf, cy.prev_osf);
+            let l_start = letter & lead & !bk_letter & !(bk_ws & !bk_nl) & !shl1(osf, cy.prev_osf);
             // ── the contraction suffix `(?i:'s|'t|'re|'ve|'m|'ll|'d)?`, resolved FIRST because its
             // letters belong to the token before it.
             let (sfx, sfx_open) = if CONTR {
@@ -336,11 +336,7 @@ pub(crate) fn run<const SLASH_TAIL: bool, const CONTR: bool, const DIGITS: usize
                 let groups = cy.dig.starts(DIGITS, n, lead, cont, cy.pv.n);
                 (groups, han)
             } else {
-                let han_in = if cy.han_open {
-                    lead_run(han, valid)
-                } else {
-                    0
-                };
+                let han_in = if cy.han_open { lead_run(han, valid) } else { 0 };
                 let n_all = n & !han_in;
                 let mut groups = cy.dig.starts(DIGITS, n_all, lead, cont, cy.pv.n);
                 let hnum = n & dual;

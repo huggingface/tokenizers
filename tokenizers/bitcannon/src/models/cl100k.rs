@@ -84,8 +84,7 @@ fn cl100k<const INCLUDE_MARK: bool>(text: &[u8], starts: &mut [u64], digit_cap: 
             // a token is swallowed by a following letter run (`x!abc` → `x`, `!abc`), while one in
             // mid-run is not (`x!!abc` → `x`, `!!`, `abc`).
             let osf = fill_to_last(shl1(o_start, prev_osf) & cont, cont) | o_start;
-            let l_start =
-                l & lead & !shl1(l, pv.l) & !(bk_ws & !bk_nl) & !shl1(osf, prev_osf);
+            let l_start = l & lead & !shl1(l, pv.l) & !(bk_ws & !bk_nl) & !shl1(osf, prev_osf);
 
             // ── rule 3 `\p{N}{1,digit_cap}`
             let groups = dig.starts(digit_cap, n, lead, cont, pv.n);

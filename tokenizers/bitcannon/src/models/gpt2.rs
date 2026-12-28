@@ -33,15 +33,13 @@ pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
         Tag::CONT,
         |base, len, seed| build_block::<false, false>(text, base, len, seed),
         |x, _| {
-            let (l, n, sp, ws, apo, cont) = (
-                x.cur.l, x.cur.n, x.cur.sp, x.cur.ws, x.cur.apo, x.cur.cont,
-            );
+            let (l, n, sp, ws, apo, cont) =
+                (x.cur.l, x.cur.n, x.cur.sp, x.cur.ws, x.cur.apo, x.cur.cont);
             let other = x.valid & !(l | n | ws);
 
             let nx_ws = (x.nx.ws & 1) != 0;
             let bk_sp = shl1(sp, pv.sp);
-            let (steal, patch) =
-                to_lead(ws & x.lb & !x.eof & !shr1(ws, nx_ws), cont, x.pv_cont);
+            let (steal, patch) = to_lead(ws & x.lb & !x.eof & !shr1(ws, nx_ws), cont, x.pv_cont);
             let mut st = ((l & !shl1(l, pv.l) & !bk_sp)
                 | (n & !shl1(n, pv.n) & !bk_sp)
                 | (other & !shl1(other, pv.other) & !bk_sp)

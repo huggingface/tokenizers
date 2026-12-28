@@ -231,8 +231,7 @@ fn classify_chunk_into<const N: usize>(text: &[u8], i: usize, dst: &mut [u8; N])
             let c2 = b2[j];
 
             // Han: E4..=E9 minus E4 B7 xx (U+4DC0..U+4DFF Yijing Hexagram Symbols)
-            let han =
-                (c0.wrapping_sub(0xE4) <= (0xE9 - 0xE4)) & !((c0 == 0xE4) & (c1 == 0xB7));
+            let han = (c0.wrapping_sub(0xE4) <= (0xE9 - 0xE4)) & !((c0 == 0xE4) & (c1 == 0xB7));
 
             // Hangul Syllables: EB..=EC, or (EA && c1 >= B0), or (ED && c1 <= 9D)
             let hangul = (c0.wrapping_sub(0xEB) <= 1)

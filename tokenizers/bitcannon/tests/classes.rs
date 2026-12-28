@@ -69,13 +69,62 @@ fn check(
 /// Every live instantiation across `tk-encode`'s pre-tokenizers.
 fn all_combos(name: &str, t: &str) {
     let none = ClassMask::NONE;
-    check(name, ClassSplit::WhitespaceSplit, ClassMask::WS, none, none, t);
-    check(name, ClassSplit::Punctuation { isolated: true }, none, ClassMask::PUNCT, none, t);
-    check(name, ClassSplit::Punctuation { isolated: false }, ClassMask::PUNCT, none, none, t);
-    check(name, ClassSplit::Digits { individual: false }, none, none, ClassMask::NUMERIC, t);
-    check(name, ClassSplit::Digits { individual: true }, none, ClassMask::NUMERIC, none, t);
-    check(name, ClassSplit::Whitespace, ClassMask::WS, none, ClassMask::WORD, t);
-    check(name, ClassSplit::Bert, ClassMask::WS, ClassMask::PUNCT, none, t);
+    check(
+        name,
+        ClassSplit::WhitespaceSplit,
+        ClassMask::WS,
+        none,
+        none,
+        t,
+    );
+    check(
+        name,
+        ClassSplit::Punctuation { isolated: true },
+        none,
+        ClassMask::PUNCT,
+        none,
+        t,
+    );
+    check(
+        name,
+        ClassSplit::Punctuation { isolated: false },
+        ClassMask::PUNCT,
+        none,
+        none,
+        t,
+    );
+    check(
+        name,
+        ClassSplit::Digits { individual: false },
+        none,
+        none,
+        ClassMask::NUMERIC,
+        t,
+    );
+    check(
+        name,
+        ClassSplit::Digits { individual: true },
+        none,
+        ClassMask::NUMERIC,
+        none,
+        t,
+    );
+    check(
+        name,
+        ClassSplit::Whitespace,
+        ClassMask::WS,
+        none,
+        ClassMask::WORD,
+        t,
+    );
+    check(
+        name,
+        ClassSplit::Bert,
+        ClassMask::WS,
+        ClassMask::PUNCT,
+        none,
+        t,
+    );
 }
 
 /// Mixed enough that every branch is live, and long enough to span several blocks.

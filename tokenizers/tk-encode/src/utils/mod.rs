@@ -6,9 +6,9 @@ pub use regex::SysRegex;
 
 // Recognize known GPT pre-tokenization regexes and route them to bitcannon's native (unrolled) FSM.
 mod unrolled_regex;
+pub(crate) use bitcannon::Grammar;
 #[cfg(test)]
 pub(crate) use unrolled_regex::DEEPSEEK_PATTERNS;
-pub(crate) use bitcannon::Grammar;
 pub(crate) use unrolled_regex::{is_deepseek, recognize};
 
 pub(crate) mod byte_level;

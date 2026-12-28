@@ -172,8 +172,8 @@ pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
             let ws_start = ws & lead & !shl1(ws, pv.ws);
             let gap_start = gap & lead & !shl1(gap, pv.gap);
             let ps_start = ps & lead & !bk_ps & !shl1(sp, pv.sp);
-            let cjk_start = (cjk_l & lead & !shl1(cjk_l, pv.cjk_l))
-                | (cjk_p & lead & !shl1(cjk_p, pv.cjk_p));
+            let cjk_start =
+                (cjk_l & lead & !shl1(cjk_l, pv.cjk_l)) | (cjk_p & lead & !shl1(cjk_p, pv.cjk_p));
 
             // ── Split-1 `\p{N}{1,3}`
             let groups = cy.dig.starts(3, num, lead, cont, pv.num);
@@ -218,16 +218,8 @@ pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
             cy.aa_run = aa_e >> 64 != 0;
             cy.nl_run = nl_e >> 64 != 0;
             cy.dig.commit(3, groups, num, lead, valid, len, nx_num);
-            cy.anl.commit(
-                x.base,
-                after_nl,
-                ws,
-                valid,
-                len,
-                nl_e as u64,
-                nx_ws,
-                pv.ws,
-            );
+            cy.anl
+                .commit(x.base, after_nl, ws, valid, len, nl_e as u64, nx_ws, pv.ws);
             cy.pv = PrevEdge {
                 lm: bit63(lm),
                 prefix: bit63(prefix),
