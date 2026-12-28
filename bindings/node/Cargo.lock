@@ -1312,6 +1312,7 @@ name = "tk-convert"
 version = "0.1.2-dev.0"
 dependencies = [
  "bitcannon",
+ "serde_core",
  "serde_json",
  "thiserror",
 ]

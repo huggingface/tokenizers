@@ -25,6 +25,7 @@ name = "tk_convert"
 path = "src/lib.rs"
 
 [dependencies]
+serde_core = "1.0.220"
 serde_json = "1.0"
 thiserror = "2"
 # The GPT-2 pattern a `ByteLevel` lowers to. `bitcannon::regexes` is the single source of truth for

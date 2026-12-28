@@ -2,10 +2,16 @@
 //! `tk-serialize` needs no backwards-compatibility branch of its own. It edits a
 //! `serde_json::Value`; it builds no component and names no wrapper enum.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::slice;
 
-use serde_json::{Map, Value};
+use serde_core::de::{
+    self, Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
+use serde_json::{Map, Number, Value};
 
 use crate::regex;
 
@@ -117,10 +123,298 @@ fn in_backticks(keys: &[String]) -> String {
 
 /// Canonicalise a `tokenizer.json` held as a string. Pretty-printed, because a human usually reads
 /// the result next.
+///
+/// A model's `vocab` and `merges` are most of a large file, and the pass reads neither beyond
+/// rewriting `"a b"` merges into `["a", "b"]` pairs. So they are written out as they are parsed,
+/// without becoming a `Value`, and streamed vocab objects keep their input key order. The
+/// result is the same config [`canonicalize_value`] makes, and a file it refuses is refused with
+/// the same error.
 pub fn canonicalize_str(json: &str) -> Result<String, ConvertError> {
+    if let Some(canonical) = try_stream(json) {
+        return Ok(canonical);
+    }
     let mut value: Value = serde_json::from_str(json)?;
     canonicalize_value(&mut value)?;
     Ok(serde_json::to_string_pretty(&value)?)
+}
+
+/// [`canonicalize_str`] with the model's `vocab` and `merges` written out while they are parsed,
+/// or `None` for what that cannot take; [`canonicalize_str`] then parses the whole `Value`, which
+/// also reports every error.
+///
+/// In the tree [`canonicalize_value`] sees, each stands as an empty object or array of the same
+/// shape, and every step answers the same for those as for the real ones: [`fill_model_type`]
+/// only asks whether they exist and whether the vocab is an array, and [`canonicalize_merges`]
+/// is done while the merges are written out. The one step that reads the vocab's tokens,
+/// [`vocab_joins_across_numeric_bytes`], gets the real vocab (see [`needs_vocab`]).
+fn try_stream(json: &str) -> Option<String> {
+    let mut parts = Parts::default();
+    let mut de = serde_json::Deserializer::from_str(json);
+    let mut value = Read::Root(&mut parts).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+
+    // With model first, only the vocab needs to be read again. Its streamed
+    // object values are u32, so their decimal representations round-trip.
+    if parts.vocab.starts_with('{') && needs_vocab(value.get("pre_tokenizer")) {
+        let vocab = value.get_mut("model")?.get_mut("vocab")?;
+        *vocab = serde_json::from_str(&parts.vocab).ok()?;
+        parts.vocab = String::new();
+    }
+    canonicalize_value(&mut value).ok()?;
+    let mut out = String::with_capacity(parts.vocab.len() + parts.merges.len() + 4096);
+    write_object(&mut out, value.as_object()?, &parts, false)?;
+    Some(out)
+}
+
+/// Whether [`vocab_joins_across_numeric_bytes`] can run: only for a `Digits` after the first
+/// `ByteLevel` of a `Sequence`, which [`lower_byte_level_pre_tokenizer`] moves before the byte map.
+/// The `Metaspace` lowering that runs first keeps their order.
+fn needs_vocab(pretok: Option<&Value>) -> bool {
+    let Some(p) = pretok.filter(|p| component_type(p) == Some("Sequence")) else {
+        return false;
+    };
+    let Some(items) = p.get("pretokenizers").and_then(Value::as_array) else {
+        return false;
+    };
+    items
+        .iter()
+        .skip_while(|m| component_type(m) != Some("ByteLevel"))
+        .any(|m| component_type(m) == Some("Digits"))
+}
+
+/// `serde_json::to_string_pretty` of the root, or of the model when `in_model`, with the model's
+/// `vocab` and `merges` taken from `parts` where they were written out. Every other value is
+/// printed by serde_json and indented to its depth, which is safe because no printed JSON string
+/// holds a newline.
+fn write_object(
+    out: &mut String,
+    fields: &Map<String, Value>,
+    parts: &Parts,
+    in_model: bool,
+) -> Option<()> {
+    let indent = if in_model { "    " } else { "  " };
+    out.push('{');
+    for (i, (key, value)) in fields.iter().enumerate() {
+        out.push_str(if i == 0 { "\n" } else { ",\n" });
+        out.push_str(indent);
+        push_json_str(out, key);
+        out.push_str(": ");
+        let fragment = match (in_model, key.as_str()) {
+            (false, "model") => {
+                write_object(out, value.as_object()?, parts, true)?;
+                continue;
+            }
+            (true, "vocab") => parts.vocab.as_str(),
+            (true, "merges") => parts.merges.as_str(),
+            _ => "",
+        };
+        if fragment.is_empty() {
+            let pretty = serde_json::to_string_pretty(value).ok()?;
+            for line in pretty.split_inclusive('\n') {
+                out.push_str(line);
+                if line.ends_with('\n') {
+                    out.push_str(indent);
+                }
+            }
+        } else {
+            // Fall back if a future conversion changes a placeholder.
+            match value {
+                Value::Object(m) if m.is_empty() && fragment.starts_with('{') => {}
+                Value::Array(a) if a.is_empty() && fragment.starts_with('[') => {}
+                _ => return None,
+            }
+            out.push_str(fragment);
+        }
+    }
+    out.push_str(if in_model { "\n  }" } else { "\n}" });
+    Some(())
+}
+
+/// `s` as a JSON string. serde_json escapes only `"`, `\` and control characters, which almost
+/// no token holds, so the rest are written between quotes without a trip through serde_json.
+fn push_json_str(out: &mut String, s: &str) {
+    if s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(&Value::from(s).to_string());
+    } else {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    }
+}
+
+/// The model's `vocab` and `merges` as written out, empty where they were parsed into the tree.
+#[derive(Default)]
+struct Parts {
+    vocab: String,
+    merges: String,
+}
+
+/// Where the parse is. The root and the model are read into `Value`s, except the model's `vocab`
+/// and `merges`, which are written into [`Parts`] in `to_string_pretty`'s layout. A shape this
+/// does not take is an error, and [`canonicalize_str`] falls back to the whole `Value`.
+enum Read<'a> {
+    Root(&'a mut Parts),
+    Model {
+        parts: &'a mut Parts,
+        keep_vocab: bool,
+    },
+    Vocab(&'a mut String),
+    Merges(&'a mut String),
+    Pair(&'a mut String),
+}
+
+impl<'de> DeserializeSeed<'de> for Read<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Read<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a supported tokenizer field")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
+        if let Read::Vocab(out) = self {
+            // A full parse keeps a repeated token's last id; the reader would see each one.
+            let mut seen = HashSet::new();
+            out.push('{');
+            while let Some((Str(token), id)) = map.next_entry::<Str, u32>()? {
+                if !seen.is_empty() {
+                    out.push(',');
+                }
+                out.push_str("\n      ");
+                push_json_str(out, &token);
+                write!(out, ": {id}").map_err(de::Error::custom)?;
+                if !seen.insert(token) {
+                    return Err(de::Error::custom("duplicate token"));
+                }
+            }
+            out.push_str(if seen.is_empty() { "}" } else { "\n    }" });
+            return Ok(Value::Object(Map::new()));
+        }
+        if !matches!(self, Read::Root(_) | Read::Model { .. }) {
+            return Err(de::Error::custom("unexpected object"));
+        }
+        let mut fields = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            // Do not keep a stale side buffer when the last key wins.
+            if fields.contains_key(&key) {
+                return Err(de::Error::custom("duplicate field"));
+            }
+            let value = match (&mut self, key.as_str()) {
+                (Read::Root(parts), "model") => map.next_value_seed(Read::Model {
+                    parts,
+                    keep_vocab: needs_vocab(fields.get("pre_tokenizer")),
+                })?,
+                (Read::Model { parts, keep_vocab }, "vocab") if !*keep_vocab => {
+                    map.next_value_seed(Read::Vocab(&mut parts.vocab))?
+                }
+                (Read::Model { parts, .. }, "merges") => {
+                    map.next_value_seed(Read::Merges(&mut parts.merges))?
+                }
+                _ => map.next_value()?,
+            };
+            fields.insert(key, value);
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        match self {
+            Read::Merges(_) => Ok(Value::Null),
+            _ => Err(E::custom("unexpected null")),
+        }
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        match self {
+            Read::Vocab(out) => {
+                out.push('[');
+                while let Some((Str(token), score)) = seq.next_element::<(Str, Number)>()? {
+                    start_pair(out, &token);
+                    write!(out, "{score}\n      ]").map_err(de::Error::custom)?;
+                }
+                finish_array(out);
+            }
+            Read::Merges(out) => {
+                out.push('[');
+                while seq.next_element_seed(Read::Pair(out))?.is_some() {}
+                finish_array(out);
+            }
+            Read::Pair(out) => {
+                let (Some(Str(a)), Some(Str(b))) = (seq.next_element()?, seq.next_element()?)
+                else {
+                    return Err(de::Error::custom("expected two strings"));
+                };
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("extra item in pair"));
+                }
+                write_merge(out, &a, &b);
+                return Ok(Value::Null);
+            }
+            _ => return Err(de::Error::custom("unexpected array")),
+        }
+        Ok(Value::Array(Vec::new()))
+    }
+
+    fn visit_str<E: de::Error>(self, line: &str) -> Result<Value, E> {
+        let Read::Pair(out) = self else {
+            return Err(E::custom("unexpected string"));
+        };
+        if let Some((a, b)) = merge_line(line).map_err(E::custom)? {
+            write_merge(out, a, b);
+        }
+        Ok(Value::Null)
+    }
+}
+
+/// Opens a `[first, …]` pair in an array that is the value of a model field.
+fn start_pair(out: &mut String, first: &str) {
+    if out.len() > 1 {
+        out.push(',');
+    }
+    out.push_str("\n      [\n        ");
+    push_json_str(out, first);
+    out.push_str(",\n        ");
+}
+
+/// Writes the merge `[a, b]`.
+fn write_merge(out: &mut String, a: &str, b: &str) {
+    start_pair(out, a);
+    push_json_str(out, b);
+    out.push_str("\n      ]");
+}
+
+/// Closes an array opened with `[`.
+fn finish_array(out: &mut String) {
+    out.push_str(if out.len() == 1 { "]" } else { "\n    ]" });
+}
+
+/// A JSON string, borrowed from the input where it holds no escape.
+struct Str<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for Str<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl<'de> Visitor<'de> for Text {
+            type Value = Str<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<Str<'de>, E> {
+                Ok(Str(Cow::Borrowed(s)))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Str<'de>, E> {
+                Ok(Str(Cow::Owned(s.to_owned())))
+            }
+        }
+        deserializer.deserialize_str(Text)
+    }
 }
 
 /// Canonicalise a `tokenizer.json` read from a file.
@@ -291,6 +585,23 @@ fn fill_model_type(model: &mut Map<String, Value>) {
     model.insert("type".to_string(), Value::String(kind.to_string()));
 }
 
+/// A `"a b"` merge as its two tokens, or `None` for the `#version` header.
+fn merge_line(line: &str) -> Result<Option<(&str, &str)>, ConvertError> {
+    // Dropped, not rewritten: the config path filters it before numbering the ranks.
+    if line.starts_with("#version") {
+        return Ok(None);
+    }
+    // Exactly two parts, never `split_once`: a merge whose token contains a space has
+    // never loaded, and guessing would produce a different tokenizer rather than an error.
+    let mut parts = line.split(' ');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), None) => Ok(Some((a, b))),
+        _ => Err(ConvertError::BadMerge {
+            merge: line.to_owned(),
+        }),
+    }
+}
+
 /// Rewrite `merges` from the `merges.txt` spelling into pairs.
 fn canonicalize_merges(model: &mut Map<String, Value>) -> Result<(), ConvertError> {
     let Some(merges) = model.get_mut("merges") else {
@@ -313,20 +624,9 @@ fn canonicalize_merges(model: &mut Map<String, Value>) -> Result<(), ConvertErro
             }
             Value::Array(_) => return Err(ConvertError::BadMergeShape),
             Value::String(s) => {
-                // Dropped, not rewritten: the config path filters it before numbering the ranks.
-                if s.starts_with("#version") {
-                    continue;
+                if let Some((a, b)) = merge_line(&s)? {
+                    out.push(Value::Array(vec![Value::from(a), Value::from(b)]));
                 }
-                // Exactly two parts, never `split_once`: a merge whose token contains a space has
-                // never loaded, and guessing would produce a different tokenizer rather than an error.
-                let parts: Vec<&str> = s.split(' ').collect();
-                if parts.len() != 2 {
-                    return Err(ConvertError::BadMerge { merge: s });
-                }
-                out.push(Value::Array(vec![
-                    Value::String(parts[0].to_string()),
-                    Value::String(parts[1].to_string()),
-                ]));
             }
             _ => return Err(ConvertError::BadMergeShape),
         }
