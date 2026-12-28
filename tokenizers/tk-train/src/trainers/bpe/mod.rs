@@ -528,7 +528,12 @@ impl BpeTrainer {
         // 4. Count pairs in words
         //
         self.update_progress(&progress, words.len(), "Count pairs");
-        let (mut pair_counts, mut where_to_update) = self.count_pairs(&words, &counts, &progress);
+        // Initial pairs span two characters. Word::merge checks the length of later pairs.
+        let (mut pair_counts, mut where_to_update) = if max_token_length < 2 {
+            (AHashMap::new(), AHashMap::new())
+        } else {
+            self.count_pairs(&words, &counts, &progress)
+        };
         // Insert them in the queue
         let mut queue = OctonaryHeap::with_capacity(pair_counts.len());
         where_to_update.drain().for_each(|(pair, pos)| {
@@ -799,6 +804,32 @@ mod tests {
         ];
         assert_eq!(merges, expected_merges);
     }
+
+    #[test]
+    fn max_token_length_one_keeps_only_the_alphabet() {
+        let trainer = BpeTrainer::builder().max_token_length(Some(1)).build();
+        let words = [(CompactString::from("hello world"), 1)]
+            .into_iter()
+            .collect();
+        let (vocab, merges, _) = trainer.do_train(&words).unwrap();
+        assert!(merges.is_empty());
+        assert_eq!(vocab.len(), 8);
+        assert!(vocab.keys().all(|token| token.chars().count() == 1));
+    }
+
+    #[test]
+    fn max_token_length_includes_the_limit() {
+        let trainer = BpeTrainer::builder().max_token_length(Some(3)).build();
+        // "ab" merges first, so both its left and right neighbors can reach the limit.
+        let words = [("猫ab".into(), 1), ("ab犬".into(), 1), ("abcd".into(), 1)]
+            .into_iter()
+            .collect();
+        let (vocab, _, _) = trainer.do_train(&words).unwrap();
+        assert!(vocab.contains_key("猫ab"));
+        assert!(vocab.contains_key("ab犬"));
+        assert!(!vocab.contains_key("abcd"));
+    }
+
     #[test]
     fn bpe_test_max_token_length_16() {
         /* bpe_test_max_token_length series of tests test the max_token_length flag of bpetrainer

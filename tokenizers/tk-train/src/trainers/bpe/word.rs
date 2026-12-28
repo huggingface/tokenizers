@@ -127,7 +127,7 @@ impl Word {
                 // If there are other characters before the pair
                 if i > 0 {
                     changes.push(((self.symbols[i - 1].c, first.c), -1));
-                    if self.symbols[i - 1].len + new_s.len < max_length {
+                    if self.symbols[i - 1].len + new_s.len <= max_length {
                         changes.push(((self.symbols[i - 1].c, replacement), 1));
                     }
                 }
@@ -139,7 +139,7 @@ impl Word {
                 // If there are other characters after the pair
                 if i < self.symbols.len() - 1 {
                     changes.push(((second.c, self.symbols[i + 1].c), -1));
-                    if self.symbols[i + 1].len + new_s.len < max_length {
+                    if self.symbols[i + 1].len + new_s.len <= max_length {
                         changes.push(((replacement, self.symbols[i + 1].c), 1));
                     }
                 }
