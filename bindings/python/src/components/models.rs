@@ -4,8 +4,7 @@ use std::path::PathBuf;
 
 use pyo3::PyClass;
 use pyo3::prelude::*;
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::components::component_spec::ComponentSpec;
 use crate::error::err;
@@ -101,16 +100,28 @@ impl Merges {
 /// Returns the id of the `unk_token` of `model`, whose vocab is a `{token: id}` object. It returns
 /// `None` when the model has no `unk_token`, or the vocab doesn't hold it.
 fn unk_id<C: PyClass<BaseType = Model>>(model: &Bound<'_, C>) -> PyResult<Option<u32>> {
-    let Some(unk_token) = model.field::<Option<String>>("unk_token")? else {
-        return Ok(None);
-    };
+    // Snapshot once so `unk_token` and `vocab` are read consistently.
     let json = Model::spec(model.as_super()).json();
-    let Some(id) = json.get("vocab").and_then(|vocab| vocab.get(&unk_token)) else {
+    let unk_token = match json.get("unk_token") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(token)) => token.as_str(),
+        Some(other) => {
+            return Err(err(format!(
+                "`unk_token`: invalid type: expected a string, got {other}"
+            )));
+        }
+    };
+    let Some(id) = json.get("vocab").and_then(|vocab| vocab.get(unk_token)) else {
         return Ok(None);
     };
-    u32::deserialize(id)
+    id.as_u64()
+        .and_then(|id| u32::try_from(id).ok())
         .map(Some)
-        .map_err(|e| err(format!("`vocab`: id of {unk_token:?}: {e}")))
+        .ok_or_else(|| {
+            err(format!(
+                "`vocab`: id of {unk_token:?}: expected a u32, got {id}"
+            ))
+        })
 }
 
 /// A byte-pair encoding model.
@@ -279,20 +290,25 @@ impl Unigram {
 
     /// The index of the unknown token in the vocab, or `None`.
     #[getter]
-    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<usize>> {
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<u32>> {
         slf.field("unk_id")
     }
 
     /// The vocab entry at `unk_id`, or `None` when the model has no `unk_id`.
     #[getter]
     fn unk_token(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
-        let Some(unk_id) = slf.field::<Option<usize>>("unk_id")? else {
-            return Ok(None);
-        };
+        // Snapshot once so `unk_id` and `vocab` are read consistently.
         let json = Model::spec(slf.as_super()).json();
+        let unk_id = match json.get("unk_id") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(value) => value
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| err(format!("`unk_id`: expected a u32, got {value}")))?,
+        };
         let token = json
             .get("vocab")
-            .and_then(|vocab| vocab.get(unk_id)?.get(0)?.as_str());
+            .and_then(|vocab| vocab.get(unk_id as usize)?.get(0)?.as_str());
         match token {
             Some(token) => Ok(Some(token.to_owned())),
             None => Err(err(format!(
