@@ -1,17 +1,18 @@
-use super::unsupported;
+use super::{LoadLimits, check_count, check_token_bytes, check_token_id, unsupported};
 use crate::json::Json;
 use tk_encode::Result;
 use tk_encode::models::bpe::{BpeConfig, Merges, Vocab};
 #[cfg(feature = "wordpiece")]
 use tk_encode::models::wordpiece::WordPieceConfig;
 
-pub(super) fn read_bpe(cfg: &Json<'_>) -> Result<(Vocab, Merges, BpeConfig)> {
+pub(super) fn read_bpe(cfg: &Json<'_>, limits: &LoadLimits) -> Result<(Vocab, Merges, BpeConfig)> {
     // Stated on the model, not inferred from a `ByteLevel` pre-tokenizer: it describes how the
     // vocabulary is encoded, which is the model's business.
     let byte_level = cfg.need("BPE model", "byte_level", Json::as_bool)?;
-    let vocab = read_vocab_object(cfg)?;
+    let vocab = read_vocab_object(cfg, limits)?;
 
     let merges_arr = cfg.need("BPE model", "merges", Json::as_array)?;
+    check_count("max_merges", merges_arr.len(), limits.max_merges)?;
     let mut merges: Merges = Vec::with_capacity(merges_arr.len());
     for entry in merges_arr {
         let pair = entry
@@ -22,7 +23,11 @@ pub(super) fn read_bpe(cfg: &Json<'_>) -> Result<(Vocab, Merges, BpeConfig)> {
             pair.first().and_then(Json::as_str),
             pair.get(1).and_then(Json::as_str),
         ) {
-            (2, Some(a), Some(b)) => merges.push((a.to_string(), b.to_string())),
+            (2, Some(a), Some(b)) => {
+                check_token_bytes(limits, a)?;
+                check_token_bytes(limits, b)?;
+                merges.push((a.to_string(), b.to_string()));
+            }
             _ => return Err("a merge pair is not a pair of strings".into()),
         }
     }
@@ -61,25 +66,28 @@ pub(super) fn read_bpe(cfg: &Json<'_>) -> Result<(Vocab, Merges, BpeConfig)> {
     Ok((vocab, merges, options))
 }
 
-fn read_vocab_object(cfg: &Json<'_>) -> Result<Vocab> {
+fn read_vocab_object(cfg: &Json<'_>, limits: &LoadLimits) -> Result<Vocab> {
     let entries = cfg
         .field("vocab")
         .and_then(Json::entries)
         .ok_or_else(|| -> tk_encode::Error { "model has no `vocab` object".into() })?;
+    check_count("max_vocab_entries", entries.len(), limits.max_vocab_entries)?;
     let mut vocab = Vocab::with_capacity(entries.len());
     for (token, id) in entries {
         let id = id.as_u32().ok_or_else(|| -> tk_encode::Error {
             format!("vocab entry {token:?} has a bad id").into()
         })?;
+        check_token_id(limits, id as usize)?;
+        check_token_bytes(limits, token)?;
         vocab.insert(token.to_string(), id);
     }
     Ok(vocab)
 }
 
 #[cfg(feature = "wordpiece")]
-pub(super) fn read_wordpiece(cfg: &Json<'_>) -> Result<WordPieceConfig> {
+pub(super) fn read_wordpiece(cfg: &Json<'_>, limits: &LoadLimits) -> Result<WordPieceConfig> {
     let mut config = WordPieceConfig::default();
-    config.vocab = read_vocab_object(cfg)?;
+    config.vocab = read_vocab_object(cfg, limits)?;
     let max_chars = cfg
         .get("max_input_chars_per_word")
         .ok_or_else(|| -> tk_encode::Error {
@@ -111,10 +119,15 @@ pub(super) fn read_wordpiece(cfg: &Json<'_>) -> Result<WordPieceConfig> {
 /// file is exactly an `f32` widened to `f64`, so `from_str` would land *on* it and this lands next
 /// to it -- deliberately, because the ids that ship today came from `serde_json`'s arithmetic.
 #[cfg(feature = "unigram")]
-pub(super) fn read_unigram(cfg: &Json<'_>) -> Result<tk_encode::models::unigram::Unigram> {
+pub(super) fn read_unigram(
+    cfg: &Json<'_>,
+    limits: &LoadLimits,
+) -> Result<tk_encode::models::unigram::Unigram> {
     let entries = cfg.need("Unigram model", "vocab", Json::as_array)?;
+    check_count("max_vocab_entries", entries.len(), limits.max_vocab_entries)?;
     let mut vocab = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for (id, entry) in entries.iter().enumerate() {
+        check_token_id(limits, id)?;
         let pair =
             entry
                 .as_array()
@@ -125,6 +138,7 @@ pub(super) fn read_unigram(cfg: &Json<'_>) -> Result<tk_encode::models::unigram:
         let token = pair[0].as_str().ok_or_else(|| -> tk_encode::Error {
             "a Unigram vocab token is not a string".into()
         })?;
+        check_token_bytes(limits, token)?;
         let score = pair[1].as_f64().ok_or_else(|| -> tk_encode::Error {
             "a Unigram vocab score is not a number".into()
         })?;
@@ -145,8 +159,11 @@ pub(super) fn read_unigram(cfg: &Json<'_>) -> Result<tk_encode::models::unigram:
 }
 
 #[cfg(feature = "wordlevel")]
-pub(super) fn read_wordlevel(cfg: &Json<'_>) -> Result<tk_encode::models::wordlevel::WordLevel> {
-    let vocab = read_vocab_object(cfg)?;
+pub(super) fn read_wordlevel(
+    cfg: &Json<'_>,
+    limits: &LoadLimits,
+) -> Result<tk_encode::models::wordlevel::WordLevel> {
+    let vocab = read_vocab_object(cfg, limits)?;
     let unk_token = cfg.need("WordLevel model", "unk_token", Json::as_str)?;
     tk_encode::models::wordlevel::WordLevel::builder()
         .vocab(vocab)

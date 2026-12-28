@@ -4,7 +4,7 @@
 #[cfg(not(feature = "normalizers"))]
 use super::needs_feature;
 use super::pre_tokenizers::read_regex;
-use super::unsupported;
+use super::{LoadLimits, unsupported};
 use crate::json::Json;
 #[cfg(feature = "normalizers")]
 use base64::Engine as _;
@@ -23,10 +23,13 @@ use tk_encode::normalizers::{
     BertNormalizer, NFC, NFD, NFKC, NFKD, Nmt, PrecompiledNormalizer, StripAccents,
 };
 
-pub(super) fn read_normalizers(cfg: Option<&Json<'_>>) -> Result<Vec<Normalizer>> {
+pub(super) fn read_normalizers(
+    cfg: Option<&Json<'_>>,
+    limits: &LoadLimits,
+) -> Result<Vec<Normalizer>> {
     let mut out = Vec::new();
     if let Some(cfg) = cfg {
-        push_normalizer(cfg, &mut out)?;
+        push_normalizer(cfg, limits, &mut out)?;
     }
     Ok(out)
 }
@@ -68,7 +71,7 @@ fn read_whitespace_match(cfg: &Json<'_>, owner: &str) -> Result<WhitespaceMatch>
     }
 }
 
-fn push_normalizer(cfg: &Json<'_>, out: &mut Vec<Normalizer>) -> Result<()> {
+fn push_normalizer(cfg: &Json<'_>, limits: &LoadLimits, out: &mut Vec<Normalizer>) -> Result<()> {
     let kind = cfg
         .type_tag()
         .ok_or_else(|| unsupported("a normalizer with no `type`"))?;
@@ -80,7 +83,7 @@ fn push_normalizer(cfg: &Json<'_>, out: &mut Vec<Normalizer>) -> Result<()> {
                 .and_then(Json::as_array)
                 .unwrap_or(&[])
             {
-                push_normalizer(member, out)?;
+                push_normalizer(member, limits, out)?;
             }
         }
         "Replace" => out.push(Normalizer::Replace(read_replace(cfg)?)),
@@ -132,11 +135,25 @@ fn push_normalizer(cfg: &Json<'_>, out: &mut Vec<Normalizer>) -> Result<()> {
                 .ok_or_else(|| -> tk_encode::Error {
                     "Precompiled has no `precompiled_charsmap`".into()
                 })?;
-            let bytes = crate::BASE64
-                .decode(charsmap)
-                .map_err(|e| -> tk_encode::Error {
-                    format!("`precompiled_charsmap` is not valid base64: {e}").into()
-                })?;
+            // Bound the decoded size before allocating the buffer: the base64 text is
+            // untrusted and a three-byte estimate per four input bytes is an upper bound.
+            let estimate = charsmap.len().saturating_mul(3) / 4 + 3;
+            let cap = estimate.min(limits.max_charsmap_bytes);
+            let mut bytes = vec![0u8; cap];
+            let written = match crate::BASE64.decode_slice(charsmap, &mut bytes) {
+                Ok(n) => n,
+                Err(base64::DecodeSliceError::OutputSliceTooSmall) => {
+                    return Err(format!(
+                        "tokenizer.json exceeds the `max_charsmap_bytes` limit: decoded charsmap is larger than {}",
+                        limits.max_charsmap_bytes
+                    )
+                    .into());
+                }
+                Err(base64::DecodeSliceError::DecodeError(e)) => {
+                    return Err(format!("`precompiled_charsmap` is not valid base64: {e}").into());
+                }
+            };
+            bytes.truncate(written);
             // The bytes go in beside the parsed value: they are the whole of this normalizer's
             // configuration, and `spm_precompiled` publishes them only through serde.
             out.push(Normalizer::Precompiled(

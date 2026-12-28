@@ -1,3 +1,4 @@
+use super::{LoadLimits, check_count, check_token_bytes, check_token_id};
 use crate::json::Json;
 use tk_encode::Result;
 use tk_encode::vocab::AddedToken as BucketAddedToken;
@@ -6,20 +7,26 @@ use tk_encode::vocab::AddedToken as BucketAddedToken;
 ///
 /// That order gives the ids, not the `id` each token declares: `add_tokens` numbers the tokens the
 /// model lacks as they come.
-pub(super) fn read_added_tokens(cfg: Option<&Json<'_>>) -> Result<Vec<BucketAddedToken>> {
+pub(super) fn read_added_tokens(
+    cfg: Option<&Json<'_>>,
+    limits: &LoadLimits,
+) -> Result<Vec<BucketAddedToken>> {
     let Some(arr) = cfg.and_then(Json::as_array) else {
         return Ok(Vec::new());
     };
+    check_count("max_added_tokens", arr.len(), limits.max_added_tokens)?;
     let mut out: Vec<BucketAddedToken> = Vec::with_capacity(arr.len());
     for entry in arr {
-        entry
+        let id = entry
             .get("id")
             .and_then(Json::as_u32)
             .ok_or_else(|| -> tk_encode::Error { "an added token has no usable `id`".into() })?;
+        check_token_id(limits, id as usize)?;
         let content = entry
             .get("content")
             .and_then(Json::as_str)
             .ok_or_else(|| -> tk_encode::Error { "an added token has no `content`".into() })?;
+        check_token_bytes(limits, content)?;
         // `AddedToken` has no serde defaults on the config path either: all six flags are required.
         let owner = format!("added token {content:?}");
         let mut token = BucketAddedToken::default();

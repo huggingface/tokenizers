@@ -27,7 +27,8 @@ mod from_json;
 
 #[cfg(feature = "deserialize")]
 pub use from_json::{
-    from_json, from_json_file, padding_from_json, post_processor_from_json, truncation_from_json,
+    LoadLimits, from_json, from_json_file, from_json_with_limits, padding_from_json,
+    post_processor_from_json, truncation_from_json,
 };
 
 #[cfg(any(feature = "serialize", all(test, feature = "deserialize")))]
