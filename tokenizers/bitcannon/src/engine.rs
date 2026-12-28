@@ -393,3 +393,197 @@ pub(crate) fn emit_spans_masked_vec(
         out.push(Span::new(open, n as u32));
     }
 }
+
+/// Lazy iterator over token [`Span`]s yielded directly from a [`crate::Scratch`] bitmap.
+///
+/// Returned by [`crate::Splitter::spans`]. Avoids materializing an intermediate `Vec<Span>` when
+/// the consumer can process tokens in a single pass.
+///
+/// # Example
+/// ```
+/// use bitcannon::{Grammar, Scratch, Splitter};
+///
+/// let mut scratch = Scratch::new();
+/// let text = "Hello, world!";
+/// let tokens: Vec<&str> = Grammar::O200k
+///     .spans(text, &mut scratch)
+///     .map(|s| s.as_str(text))
+///     .collect();
+/// assert_eq!(tokens, ["Hello", ",", " world", "!"]);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Spans<'a>(SpansInner<'a>);
+
+#[derive(Debug, Clone)]
+enum SpansInner<'a> {
+    Empty,
+    Contiguous {
+        starts: &'a [u64],
+        bi: usize,
+        word: u64,
+        open: u32,
+        end: u32,
+    },
+    Masked {
+        starts: &'a [u64],
+        fake: &'a [u64],
+        bi: usize,
+        word: u64,
+        fw: u64,
+        open: u32,
+        end: u32,
+        done: bool,
+    },
+    Slice(core::slice::Iter<'a, Span>),
+}
+
+impl<'a> Spans<'a> {
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self(SpansInner::Empty)
+    }
+
+    #[inline]
+    pub(crate) fn from_contiguous(starts: &'a [u64], n: usize) -> Self {
+        if n == 0 {
+            return Self::empty();
+        }
+        let nblk = n.div_ceil(64);
+        let starts = &starts[..nblk];
+        Self(SpansInner::Contiguous {
+            starts,
+            bi: 0,
+            word: starts[0] & !1,
+            open: 0,
+            end: n as u32,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn from_masked(starts: &'a [u64], fake: &'a [u64], n: usize) -> Self {
+        if n == 0 {
+            return Self::empty();
+        }
+        let nblk = n.div_ceil(64);
+        let starts = &starts[..nblk];
+        let fake = &fake[..nblk];
+        Self(SpansInner::Masked {
+            starts,
+            fake,
+            bi: 0,
+            word: starts[0],
+            fw: fake[0],
+            open: u32::MAX,
+            end: n as u32,
+            done: false,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(spans: &'a [Span]) -> Self {
+        Self(SpansInner::Slice(spans.iter()))
+    }
+}
+
+impl Iterator for Spans<'_> {
+    type Item = Span;
+
+    #[inline]
+    fn next(&mut self) -> Option<Span> {
+        match &mut self.0 {
+            SpansInner::Empty => None,
+            SpansInner::Contiguous {
+                starts,
+                bi,
+                word,
+                open,
+                end,
+            } => {
+                if *open == u32::MAX {
+                    return None;
+                }
+                while *word == 0 {
+                    *bi += 1;
+                    if *bi >= starts.len() {
+                        let span = Span::new(*open, *end);
+                        *open = u32::MAX;
+                        return Some(span);
+                    }
+                    *word = starts[*bi];
+                }
+                let pos = ((*bi * 64) as u32) + word.trailing_zeros();
+                *word &= *word - 1;
+                let span = Span::new(*open, pos);
+                *open = pos;
+                Some(span)
+            }
+            SpansInner::Masked {
+                starts,
+                fake,
+                bi,
+                word,
+                fw,
+                open,
+                end,
+                done,
+            } => {
+                if *done {
+                    return None;
+                }
+                loop {
+                    while *word != 0 {
+                        let t = word.trailing_zeros();
+                        *word &= *word - 1;
+                        let pos = ((*bi * 64) as u32) + t;
+                        let prev_open = *open;
+                        *open = if (*fw >> t) & 1 != 0 { u32::MAX } else { pos };
+                        if prev_open != u32::MAX {
+                            return Some(Span::new(prev_open, pos));
+                        }
+                    }
+                    *bi += 1;
+                    if *bi >= starts.len() {
+                        *done = true;
+                        if *open != u32::MAX {
+                            let span = Span::new(*open, *end);
+                            *open = u32::MAX;
+                            return Some(span);
+                        }
+                        return None;
+                    }
+                    *word = starts[*bi];
+                    *fw = fake[*bi];
+                }
+            }
+            SpansInner::Slice(iter) => iter.next().copied(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.0 {
+            SpansInner::Empty => (0, Some(0)),
+            SpansInner::Contiguous { open, end, .. } => {
+                if *open == u32::MAX {
+                    (0, Some(0))
+                } else {
+                    (1, Some((*end - *open) as usize))
+                }
+            }
+            SpansInner::Masked {
+                done, open, end, ..
+            } => {
+                if *done {
+                    (0, Some(0))
+                } else if *open != u32::MAX {
+                    (1, Some((*end - *open) as usize))
+                } else {
+                    (0, Some(*end as usize))
+                }
+            }
+            SpansInner::Slice(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl core::iter::FusedIterator for Spans<'_> {}

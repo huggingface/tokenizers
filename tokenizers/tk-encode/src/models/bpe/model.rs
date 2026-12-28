@@ -291,15 +291,58 @@ impl pipeline::Tokenize for BPE {
         scratch: &mut Self::Scratch,
         output: &mut Vec<Token>,
     ) -> Result<()> {
+        let chunk = pre_tokens.chunk();
+        let hint = pre_tokens.spans().len();
+        self.tokenize_span_stream(chunk, hint, pre_tokens.iter(), scratch, output)
+    }
+
+    #[inline(always)]
+    fn tokenize_span_iter(
+        &self,
+        chunk: &str,
+        spans: bitcannon::Spans<'_>,
+        scratch: &mut Self::Scratch,
+        output: &mut Vec<Token>,
+    ) -> Result<()> {
+        let hint = (chunk.len() / 4).max(16);
+        let iter = spans.map(|span| {
+            debug_assert!(
+                span.start <= span.end
+                    && chunk.is_char_boundary(span.start as usize)
+                    && chunk.is_char_boundary(span.end as usize)
+            );
+            // SAFETY: `bitcannon::Spans` guarantees every span is a valid UTF-8 char-boundary range of `chunk`.
+            (span, unsafe { chunk.get_unchecked(span.range()) })
+        });
+        self.tokenize_span_stream(chunk, hint, iter, scratch, output)
+    }
+
+    fn init_scratch(&self) -> Self::Scratch {
+        Self::Scratch {
+            symbols: Vec::with_capacity(64),
+            queue: QueueScratch::default(),
+            word_cache: self.cache_capacity.map(WordCache::new),
+        }
+    }
+}
+
+impl BPE {
+    #[inline(always)]
+    fn tokenize_span_stream<'a>(
+        &self,
+        chunk: &'a str,
+        reserve_hint: usize,
+        spans: impl Iterator<Item = (bitcannon::Span, &'a str)>,
+        scratch: &mut BpeScratch,
+        output: &mut Vec<Token>,
+    ) -> Result<()> {
         let BpeScratch {
             symbols,
             queue,
             word_cache,
         } = scratch;
-        let chunk = pre_tokens.chunk();
-        let spans = pre_tokens.spans();
 
-        output.reserve(spans.len() + MAX_INLINE_IDS);
+        output.reserve(reserve_hint + MAX_INLINE_IDS);
         let mut capacity = output.capacity();
         let mut cursor = output.len();
         // A raw write cursor held across the chunk: `output.as_mut_ptr()` inside the loop had to
@@ -314,7 +357,7 @@ impl pipeline::Tokenize for BPE {
         // local keeps that test in a register.
         let mut cache_slot = word_cache.as_mut();
 
-        for (span, sequence) in pre_tokens.iter() {
+        for (span, sequence) in spans {
             if sequence.is_empty() {
                 continue;
             }
@@ -322,7 +365,7 @@ impl pipeline::Tokenize for BPE {
             if cursor + MAX_INLINE_IDS > capacity {
                 // SAFETY: `cursor` counts what has been written so far.
                 unsafe { output.set_len(cursor) };
-                output.reserve(spans.len() + MAX_INLINE_IDS);
+                output.reserve(reserve_hint + MAX_INLINE_IDS);
                 capacity = output.capacity();
                 // `reserve` may have moved the buffer.
                 // SAFETY: `cursor` is what was written so far, so it is within the new allocation.
@@ -397,13 +440,5 @@ impl pipeline::Tokenize for BPE {
         // SAFETY: `cursor` counts every token written, by the fast paths and the slow one alike.
         unsafe { output.set_len(cursor) };
         Ok(())
-    }
-
-    fn init_scratch(&self) -> Self::Scratch {
-        Self::Scratch {
-            symbols: Vec::with_capacity(64),
-            queue: QueueScratch::default(),
-            word_cache: self.cache_capacity.map(WordCache::new),
-        }
     }
 }

@@ -16,6 +16,27 @@ impl Sequence {
         &self.pre_tokenizers
     }
 
+    /// If this `Sequence` collapses to a single native `bitcannon` pass (DeepSeek 3-stage or a
+    /// single non-`None` child), return its lazy [`bitcannon::Spans`] iterator directly.
+    pub(crate) fn bitcannon_spans<'s>(
+        &self,
+        text: &'s str,
+        scratch: &'s mut pipeline::PreTokenizerScratch,
+    ) -> Option<bitcannon::Spans<'s>> {
+        use bitcannon::Splitter;
+        if self.is_deepseek() {
+            return Some(bitcannon::Grammar::DeepSeek.spans(text, scratch.bitcannon_mut()));
+        }
+        let mut work = self
+            .pre_tokenizers
+            .iter()
+            .filter(|c| !matches!(c, PreTokenizer::None));
+        if let (Some(only), None) = (work.next(), work.next()) {
+            return only.bitcannon_spans(text, scratch);
+        }
+        None
+    }
+
     /// Same recognition as [`crate::utils::is_deepseek`], on the converted children: the first three are
     /// Isolated, non-inverted `Split`s carrying deepseek's `[\p{N}{1,3}, CJK, big]` regexes (the trailing
     /// byte-map `ByteLevel` converts to `PreTokenizer::None`). Routes the whole split to one

@@ -6,7 +6,7 @@
 use crate::classify::{ClassMask, Tag, classify_ascii_byte};
 use crate::simd::{ascii_letter64_arr, eq64_arr, is_all_ascii64, range64_arr};
 use crate::{
-    Scratch, Span, Splitter, TagBlk, bit63, build_block_tags, emit_spans_masked,
+    Scratch, Span, Spans, Splitter, TagBlk, bit63, build_block_tags, emit_spans_masked,
     emit_spans_masked_vec, plane, shl1,
 };
 
@@ -98,6 +98,18 @@ impl Splitter for ClassSplit {
         let (starts, fake) = scratch.starts_and_fake(n);
         self.mark_starts(bytes, starts, fake);
         emit_spans_masked_vec(starts, fake, n.div_ceil(64), n, out);
+    }
+
+    #[inline]
+    fn spans<'s>(&self, text: &'s str, scratch: &'s mut Scratch) -> Spans<'s> {
+        if text.is_empty() {
+            return Spans::empty();
+        }
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let (starts, fake) = scratch.starts_and_fake(n);
+        self.mark_starts(bytes, starts, fake);
+        Spans::from_masked(starts, fake, n)
     }
 }
 

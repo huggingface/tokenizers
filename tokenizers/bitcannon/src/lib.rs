@@ -53,6 +53,7 @@ mod simd;
 mod state;
 
 pub use classes::{CharDelimiterSplit, ClassSplit};
+pub use engine::Spans;
 pub use literal::{EmptyPattern, Literal, Matches};
 
 pub(crate) use bitops::{
@@ -146,6 +147,8 @@ impl Scratch {
 /// Uniform splitting interface implemented by every `bitcannon` pre-tokenizer:
 /// [`Grammar`], [`ClassSplit`], [`CharDelimiterSplit`], and [`Literal`].
 ///
+/// - [`Splitter::spans`]: lazy [`Spans`] iterator directly over [`Scratch`] (zero `Vec<Span>`
+///   materialization for [`Grammar`] and [`ClassSplit`]).
 /// - [`Splitter::split`]: zero-boilerplate splitting into reusable [`Scratch`] storage.
 /// - [`Splitter::split_append`]: append spans directly into a caller-owned `Vec<Span>` (zero
 ///   intermediate DRAM copy, 100% safe).
@@ -182,6 +185,14 @@ pub trait Splitter {
         self.split_append(text, scratch, &mut spans);
         scratch.spans = spans;
         &scratch.spans
+    }
+
+    /// Split `text` and yield token [`Span`]s lazily from [`Scratch`] without materializing an
+    /// intermediate `Vec<Span>` when backed by a bitstream ([`Grammar`], [`ClassSplit`]).
+    #[inline]
+    #[must_use]
+    fn spans<'s>(&self, text: &'s str, scratch: &'s mut Scratch) -> Spans<'s> {
+        Spans::from_slice(self.split(text, scratch))
     }
 }
 
@@ -261,6 +272,18 @@ impl Splitter for Grammar {
         self.mark_starts(bytes, starts);
         emit_spans_vec(starts, n.div_ceil(64), n, out);
     }
+
+    #[inline]
+    fn spans<'s>(&self, text: &'s str, scratch: &'s mut Scratch) -> Spans<'s> {
+        if text.is_empty() {
+            return Spans::empty();
+        }
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let starts = scratch.starts(n);
+        self.mark_starts(bytes, starts);
+        Spans::from_contiguous(starts, n)
+    }
 }
 
 /// A token span: byte offsets `[start, end)` into the input. `#[repr(C)]` so the output buffer has a
@@ -330,5 +353,69 @@ impl From<(u32, u32)> for Span {
     #[inline]
     fn from((start, end): (u32, u32)) -> Self {
         Self { start, end }
+    }
+}
+
+#[cfg(test)]
+mod spans_tests {
+    use super::*;
+
+    const INPUTS: &[&str] = &[
+        "",
+        "a",
+        " ",
+        "   \t\r\n  ",
+        "Hello, world! Don't stop 12345.",
+        "東京の天気は晴れです。カタカナとひらがな、漢字（日本語・中文测试）が混ざっています！",
+        // >128 bytes spanning multiple 64-byte blocks with contractions, CJK, digits, and trailing ws
+        "We're building a fast, portable pre-tokenizer in 2026: 1234567890, café naïve résumé, \
+         日本語1234テスト, path/to//file!\r\n\r\n   trailing spaces   ",
+    ];
+
+    fn assert_spans_match(splitter: &impl Splitter) {
+        let mut s1 = Scratch::new();
+        let mut s2 = Scratch::new();
+        for &text in INPUTS {
+            let expected = splitter.split(text, &mut s1);
+            let mut iter = splitter.spans(text, &mut s2);
+            let actual: Vec<Span> = iter.by_ref().collect();
+            assert_eq!(actual, expected, "text={text:?}");
+            // FusedIterator: stays None after exhaustion.
+            assert_eq!(iter.next(), None);
+        }
+    }
+
+    #[test]
+    fn spans_iterator_matches_split_for_all_grammars() {
+        for g in [
+            Grammar::ByteLevel,
+            Grammar::Cl100k,
+            Grammar::Qwen,
+            Grammar::Qwen35,
+            Grammar::O200k,
+            Grammar::Tekken,
+            Grammar::Kimi,
+            Grammar::DeepSeek,
+        ] {
+            assert_spans_match(&g);
+        }
+    }
+
+    #[test]
+    fn spans_iterator_matches_split_for_all_class_splits_and_literals() {
+        for c in [
+            ClassSplit::WhitespaceSplit,
+            ClassSplit::Whitespace,
+            ClassSplit::Bert,
+            ClassSplit::Punctuation { isolated: true },
+            ClassSplit::Punctuation { isolated: false },
+            ClassSplit::Digits { individual: true },
+            ClassSplit::Digits { individual: false },
+        ] {
+            assert_spans_match(&c);
+        }
+        assert_spans_match(&CharDelimiterSplit(' '));
+        assert_spans_match(&Literal::new(" ").unwrap());
+        assert_spans_match(&Literal::new("--").unwrap());
     }
 }

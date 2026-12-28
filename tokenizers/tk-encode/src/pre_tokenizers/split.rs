@@ -138,6 +138,14 @@ impl Split {
         })
     }
 
+    /// Returns the native `bitcannon::Grammar` when this `Split` is eligible for direct bitstream
+    /// execution (`Isolated`, non-inverted, recognized regex).
+    #[inline]
+    pub(crate) fn native_grammar(&self) -> Option<Grammar> {
+        self.fsm
+            .filter(|_| !self.invert && self.behavior == SplitDelimiterBehavior::Isolated)
+    }
+
     /// Pipeline canonicalization. A recognized whole-covering GPT regex shipped
     /// as `(invert=true, behavior=Removed)` — the tiktoken-conversion convention
     /// used by cl100k/o200k — is byte-exactly equivalent to `(invert=false,

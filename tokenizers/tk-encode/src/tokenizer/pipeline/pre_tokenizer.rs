@@ -95,6 +95,12 @@ pub struct PreTokenizerScratch {
 }
 
 impl PreTokenizerScratch {
+    /// Mutable access to the underlying `bitcannon` workspace buffer.
+    #[inline]
+    pub(crate) fn bitcannon_mut(&mut self) -> &mut bitcannon::Scratch {
+        &mut self.bitcannon
+    }
+
     /// Take the sequence's two buffers, leaving empty ones behind.
     pub(crate) fn take_pair(&mut self) -> [Vec<Span>; 2] {
         std::mem::take(&mut self.pair)
@@ -140,6 +146,53 @@ pub enum PreTokenizer {
 // SAFETY: every arm but `None` forwards to another `PreTokenize` impl, which upholds the contract itself.
 // `None` emits the single span covering all of `text`, whose ends are `0` and `text.len()`.
 impl PreTokenizer {
+    /// If this pre-tokenizer runs as a single native `bitcannon` pass, return its lazy
+    /// [`bitcannon::Spans`] iterator directly over `scratch` — avoiding `Vec<Span>` materialization.
+    #[inline]
+    pub(crate) fn bitcannon_spans<'s>(
+        &self,
+        text: &'s str,
+        scratch: &'s mut PreTokenizerScratch,
+    ) -> Option<bitcannon::Spans<'s>> {
+        use bitcannon::Splitter;
+        match self {
+            Self::Bert(_) => Some(bitcannon::ClassSplit::Bert.spans(text, &mut scratch.bitcannon)),
+            Self::Whitespace(_) => {
+                Some(bitcannon::ClassSplit::Whitespace.spans(text, &mut scratch.bitcannon))
+            }
+            Self::WhitespaceSplit(_) => {
+                Some(bitcannon::ClassSplit::WhitespaceSplit.spans(text, &mut scratch.bitcannon))
+            }
+            Self::Digits(d) => Some(
+                bitcannon::ClassSplit::Digits {
+                    individual: d.individual_digits,
+                }
+                .spans(text, &mut scratch.bitcannon),
+            ),
+            Self::Punctuation(p)
+                if matches!(
+                    p.behavior,
+                    SplitDelimiterBehavior::Isolated | SplitDelimiterBehavior::Removed
+                ) =>
+            {
+                Some(
+                    bitcannon::ClassSplit::Punctuation {
+                        isolated: p.behavior == SplitDelimiterBehavior::Isolated,
+                    }
+                    .spans(text, &mut scratch.bitcannon),
+                )
+            }
+            Self::Delimiter(d) => {
+                Some(bitcannon::CharDelimiterSplit(d.delimiter).spans(text, &mut scratch.bitcannon))
+            }
+            Self::Split(s) => s
+                .native_grammar()
+                .map(|g| g.spans(text, &mut scratch.bitcannon)),
+            Self::Sequence(seq) => seq.bitcannon_spans(text, scratch),
+            _ => None,
+        }
+    }
+
     /// Splits `text` into pre-tokens.
     pub(crate) fn pre_tokens<'a>(
         &self,

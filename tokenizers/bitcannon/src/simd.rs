@@ -79,15 +79,16 @@ pub(crate) fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
 }
 
 /// Test whether any byte in a 64-byte array equals `b`.
-// Why: non-short-circuiting bitwise OR over all 64 lanes avoids early-exit branches and lowers to
-// vector compare + horizontal `umaxv` (aarch64) / `vpmovmskb` (x86_64).
+// Why: non-short-circuiting `bool` bitwise OR over all 64 lanes avoids early-exit branches and
+// lowers to `umaxv` (aarch64), `vpmovmskb`/`kortestq` (x86_64), and direct `vmv.x.s` (riscv64 RVV,
+// 8–12 insns vs 18 insns for a `u8` `vredor.vs` loop).
 #[inline(always)]
 pub(crate) fn any64_arr(chunk: &[u8; 64], b: u8) -> bool {
-    let mut found = 0u8;
+    let mut found = false;
     for &x in chunk {
-        found |= u8::from(x == b);
+        found |= x == b;
     }
-    found != 0
+    found
 }
 
 /// Test whether any byte in `text[base..base + 64]` equals `b`.
