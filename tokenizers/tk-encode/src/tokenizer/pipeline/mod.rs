@@ -731,13 +731,13 @@ impl Tokenizer {
     ) -> Result<Encoding> {
         match input {
             Input::Single(seq) => {
-                let toks = self.encode_sequence_with(&seq, 0, options, scratch)?;
+                let toks = self.encode_sequence_with(&seq, options, scratch)?;
                 Ok(self.post_process(toks, None, options)?)
             }
             // Each side of a pair is a sequence of its own, so both start at offset 0.
             Input::Pair(s1, s2) => {
-                let a = self.encode_sequence_with(&s1, 0, options, scratch)?;
-                let b = self.encode_sequence_with(&s2, 0, options, scratch)?;
+                let a = self.encode_sequence_with(&s1, options, scratch)?;
+                let b = self.encode_sequence_with(&s2, options, scratch)?;
                 Ok(self.post_process(a, Some(b), options)?)
             }
         }
@@ -790,24 +790,31 @@ impl Tokenizer {
     ///
     /// Takes the buffer rather than returning one, so a caller that already owns somewhere to put
     /// the ids -- [`Self::encode_into`] -- pays neither an allocation nor a copy for them.
-    ///
-    /// `offset` is where `input` starts in its sequence: the parallel encoder hands over slices of
-    /// a longer sequence, and `PrependScheme::First` needs to know which slice opens it.
     fn encode_sequence_into(
         &self,
         input: &str,
-        offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
         output: &mut Vec<Token>,
     ) -> Result<()> {
         // First, we extract all special tokens from the non-normalized input
-        for segment in SpecialSegmentIterator::new(
+        let segments = SpecialSegmentIterator::new(
             input,
             &self.inner.added_vocabulary,
             false,
             options.encode_special_tokens,
-        ) {
+        );
+        self.encode_segments_into(segments, options, scratch, output)
+    }
+
+    fn encode_segments_into<'a>(
+        &self,
+        segments: impl Iterator<Item = Segment<'a>>,
+        options: &EncodeOptions,
+        scratch: &mut EncodeScratch,
+        output: &mut Vec<Token>,
+    ) -> Result<()> {
+        for segment in segments {
             match segment {
                 Segment::SpecialToken(token) => {
                     output.push(Token::from(token));
@@ -842,8 +849,7 @@ impl Tokenizer {
                                 let piece = match &self.inner.piece_normalizer {
                                     None => piece,
                                     Some(piece_normalizer) => {
-                                        let opens_sequence =
-                                            offset == 0 && input_offset == 0 && piece_offset == 0;
+                                        let opens_sequence = input_offset == 0 && piece_offset == 0;
                                         normalized_piece.clear();
                                         // The pre-tokenizer's buffers are free until it runs on the result.
                                         piece_normalizer.normalize_into(
@@ -882,12 +888,11 @@ impl Tokenizer {
     fn encode_sequence_with(
         &self,
         input: &str,
-        offset: usize,
         options: &EncodeOptions,
         scratch: &mut EncodeScratch,
     ) -> Result<Vec<Token>> {
         let mut output = Vec::with_capacity(input.len() / 4);
-        self.encode_sequence_into(input, offset, options, scratch, &mut output)?;
+        self.encode_sequence_into(input, options, scratch, &mut output)?;
         Ok(output)
     }
 
@@ -911,7 +916,7 @@ impl Tokenizer {
             && !template.has_type_ids()
             && (!options.add_special_tokens || template.n_special() == 0);
         if reproduces_sequence {
-            return self.encode_sequence_into(input, 0, options, &mut scratch, out);
+            return self.encode_sequence_into(input, options, &mut scratch, out);
         }
         let encoding = self.encode_one(Input::Single(input.to_owned()), options, &mut scratch)?;
         out.extend_from_slice(&encoding.ids);
