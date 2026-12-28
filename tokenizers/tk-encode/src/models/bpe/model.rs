@@ -198,6 +198,10 @@ impl BPE {
             // conversion writes the entries and cold keys directly: no intermediate symbol array
             self.convert_queue(sequence, symbols, queue_scratch);
             merge_with_queue(&self.tables, symbols, queue_scratch);
+            if sequence.len() > pipeline::MAX_REUSED_LEN {
+                // Before the ids are written out, to lower the peak
+                *queue_scratch = QueueScratch::default();
+            }
         } else {
             let first_merge = self.convert_multipass(sequence, symbols);
             merge_multipass(&self.tables, symbols, first_merge);

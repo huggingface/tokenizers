@@ -36,6 +36,8 @@ pub(crate) mod encode_options;
 mod parallel;
 mod scratch_pool;
 
+pub(crate) use scratch_pool::MAX_REUSED_LEN;
+
 // Public for tk-serialize's encode bench, which runs the pre-tokenizer on its own.
 #[doc(hidden)]
 pub use bitcannon::Span;
@@ -856,6 +858,7 @@ impl Tokenizer {
                                         normalized_piece.as_str()
                                     }
                                 };
+                                let is_oversized = piece.len() > MAX_REUSED_LEN;
                                 // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
                                 // so the length limit of `pre_tokens` applies to the normalized chunk.
                                 let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
@@ -869,6 +872,9 @@ impl Tokenizer {
                                     model_scratch,
                                     output,
                                 )?;
+                                if is_oversized {
+                                    scratch.free_buffers();
+                                }
                             }
                         }
                     }

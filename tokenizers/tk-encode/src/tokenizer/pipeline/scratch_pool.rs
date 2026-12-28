@@ -11,6 +11,10 @@ use crate::pipeline::{Model, ModelScratch, PreTokenizerScratch, Tokenize};
 
 const SCRATCH_POOL_SIZE: usize = 256;
 
+/// Longest text, in bytes, whose buffers a scratch keeps for the next one. The BPE merge queue alone
+/// takes 32 bytes per byte of text.
+pub(crate) const MAX_REUSED_LEN: usize = 1 << 16;
+
 thread_local! {
     /// Per-thread slot hint, initialized to a monotonic id. Updated when taking or putting a Slot
     /// to a different index in the [`ScratchPool`].
@@ -34,6 +38,19 @@ pub(crate) struct EncodeScratch {
     pub(crate) pre_tokens: Vec<Span>,
     /// The piece of text being encoded, after the piece normalizers.
     pub(crate) normalized_piece: String,
+}
+
+impl EncodeScratch {
+    /// Frees the buffers that grow with the text. The word cache stays, and `BPE::merge_word` frees
+    /// the merge queue.
+    pub(crate) fn free_buffers(&mut self) {
+        self.split = PreTokenizerScratch::default();
+        self.pre_tokens = Vec::new();
+        self.normalized_piece = String::new();
+        if let ModelScratch::BPE(bpe) = &mut self.model {
+            bpe.symbols = Vec::new();
+        }
+    }
 }
 
 /// Bounded, lock-free pool of [`EncodeScratch`] buffers
@@ -600,6 +617,28 @@ mod tests {
             warm,
             "a warm sequence encode allocated a span buffer instead of reusing the pooled ones"
         );
+    }
+
+    // A pooled scratch lives as long as the tokenizer, so it must not keep the buffers of a long text.
+    #[test]
+    fn a_long_text_frees_its_buffers() {
+        let pipeline = hello_pipeline_sequence();
+        let input = "o".repeat(4 * MAX_REUSED_LEN);
+        pipeline
+            .encode_into(&input, &EncodeOptions::no_specials(), &mut Vec::new())
+            .unwrap();
+
+        let scratch = pipeline.inner.scratch_pool.get(&pipeline.inner.model);
+        let ModelScratch::BPE(bpe) = &scratch.model else {
+            panic!("a BPE pipeline encodes with a BPE scratch");
+        };
+        let [first, second] = &scratch.split.pair;
+        assert_eq!(
+            [&scratch.pre_tokens, first, second].map(Vec::capacity),
+            [0; 3]
+        );
+        assert_eq!(bpe.symbols.capacity(), 0);
+        assert_eq!(bpe.queue.entries.capacity(), 0);
     }
 
     // "helo" and not "hello": only words reaching the merge engine land in the word cache.
