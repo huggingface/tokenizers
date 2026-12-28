@@ -1,5 +1,7 @@
 import pytest
 
+from tokenizers import Tokenizer, decoders, models
+
 
 @pytest.mark.parametrize(
     "text",
@@ -28,6 +30,20 @@ def test_decode_skip_special_tokens(llama3):
 
     assert llama3.decode(ids) == "Hello there"
     assert llama3.decode(ids, skip_special_tokens=False) == "<|begin_of_text|>Hello there"
+
+
+@pytest.mark.parametrize("as_sequence", [False, True])
+def test_ctc_special_blank_separates_repeated_letters(as_sequence):
+    spec = Tokenizer(models.WordLevel({"_": 0, "L": 1, "<s>": 2}, unk_token="<s>"))
+    spec.add_special_tokens(["_", "<s>"])
+    ctc = decoders.CTC(pad_token="_")
+    spec.decoder = decoders.Sequence([ctc, decoders.Fuse()]) if as_sequence else ctc
+    tokenizer = spec.compile()
+
+    ids = [2, 1, 1, 0, 0, 1, 1]
+    assert tokenizer.decode(ids) == "LL"
+    assert tokenizer.decode(ids, skip_special_tokens=False) == "<s>LL"
+    assert tokenizer.decode_tokens(ids, skip_special_tokens=True) == ["L"] * 4
 
 
 def test_decode_tokens(gpt2):

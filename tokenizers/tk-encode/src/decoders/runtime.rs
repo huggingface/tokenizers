@@ -26,6 +26,16 @@ pub enum Decoder {
     ByteFallback(ByteFallback),
 }
 
+impl Decoder {
+    /// The first decoder that sees the original token strings.
+    pub(crate) fn first_stage(&self) -> Option<&Self> {
+        match self {
+            Self::Sequence(members) => members.iter().find_map(Self::first_stage),
+            _ => Some(self),
+        }
+    }
+}
+
 impl Decode for Decoder {
     fn decode_chain(&self, mut tokens: Vec<String>) -> Result<Vec<String>> {
         match self {

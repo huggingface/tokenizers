@@ -747,14 +747,24 @@ impl Tokenizer {
     ///
     /// Ids not in the vocabulary are dropped. See [`DecodeOptions`] for special tokens.
     pub fn decode_tokens(&self, ids: &[u32], options: &DecodeOptions) -> Vec<String> {
-        let skip_special_tokens = options.skip_special_tokens;
+        self.decode_tokens_preserving(ids, options, None)
+    }
+
+    fn decode_tokens_preserving(
+        &self,
+        ids: &[u32],
+        options: &DecodeOptions,
+        keep_special: Option<&[u8]>,
+    ) -> Vec<String> {
         ids.iter()
             .filter_map(|&id| {
                 if id >= self.inner.added_id_min
                     && let Some((bytes, flags)) = self.inner.added_vocabulary.id_to_token_bytes(id)
                 {
-                    return (!skip_special_tokens || !flags.special)
-                        .then(|| String::from_utf8_lossy(bytes).into_owned());
+                    return (!options.skip_special_tokens
+                        || !flags.special
+                        || keep_special == Some(bytes))
+                    .then(|| String::from_utf8_lossy(bytes).into_owned());
                 }
                 self.inner.model.id_to_token(id)
             })
@@ -937,7 +947,12 @@ impl Tokenizer {
         {
             return Ok(self.decode_byte_level(bpe, ids, options));
         }
-        let tokens = self.decode_tokens(ids, options);
+        // CTC uses blanks to separate repeated labels, then removes the blanks itself.
+        let keep_special = match self.inner.decoder.as_ref().and_then(Decoder::first_stage) {
+            Some(Decoder::CTC(ctc)) => Some(ctc.pad_token.as_bytes()),
+            _ => None,
+        };
+        let tokens = self.decode_tokens_preserving(ids, options, keep_special);
         match &self.inner.decoder {
             Some(decoder) => decoder.decode(tokens),
             None => Ok(tokens.join(" ")),
