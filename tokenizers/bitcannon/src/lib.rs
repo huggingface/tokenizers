@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 //! `bitcannon` — GPT-family pre-tokenization as a **bitstream program**, replacing the scalar FSMs.

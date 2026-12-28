@@ -11,6 +11,69 @@
 use crate::classify::{CONT, Tag};
 use crate::{TagBlk, lead_run};
 
+/// Zero-intrinsic `x86_64` runtime dispatch (`AVX-512BW` → `AVX2` → baseline `SSE2`).
+///
+/// Reuses the exact same pure-safe-Rust kernel body inside `#[target_feature]` wrappers so default
+/// `SSE2` builds (e.g. Python wheels with `RUSTFLAGS=""`) automatically emit 256-bit YMM / 512-bit
+/// ZMM instructions at runtime without hand-written intrinsics. On non-`x86_64` targets, expands
+/// directly to the plain safe function with zero `unsafe` and zero dispatch overhead.
+#[cfg(target_arch = "x86_64")]
+macro_rules! x86_kernel {
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident $(< $(const $c:ident : $cty:ty),* >)? (
+            $($arg:ident : $ty:ty),* $(,)?
+        ) $(-> $ret:ty)? $body:block
+    ) => {
+        #[inline]
+        $vis fn $name $(< $(const $c : $cty),* >)? ($($arg : $ty),*) $(-> $ret)? {
+            #[inline(always)]
+            fn inner $(< $(const $c : $cty),* >)? ($($arg : $ty),*) $(-> $ret)? $body
+
+            #[target_feature(enable = "avx512f,avx512bw")]
+            fn avx512 $(< $(const $c : $cty),* >)? ($($arg : $ty),*) $(-> $ret)? {
+                inner $(::< $($c),* >)? ($($arg),*)
+            }
+            #[target_feature(enable = "avx2")]
+            fn avx2 $(< $(const $c : $cty),* >)? ($($arg : $ty),*) $(-> $ret)? {
+                inner $(::< $($c),* >)? ($($arg),*)
+            }
+            #[inline(never)]
+            fn sse2 $(< $(const $c : $cty),* >)? ($($arg : $ty),*) $(-> $ret)? {
+                inner $(::< $($c),* >)? ($($arg),*)
+            }
+
+            // SAFETY: `is_x86_feature_detected!` verifies CPU support before calling the
+            // matching `#[target_feature]` wrapper; `inner` itself contains zero `unsafe`.
+            #[allow(unsafe_code)]
+            if std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512f")
+            {
+                unsafe { avx512 $(::< $($c),* >)? ($($arg),*) }
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { avx2 $(::< $($c),* >)? ($($arg),*) }
+            } else {
+                sse2 $(::< $($c),* >)? ($($arg),*)
+            }
+        }
+    };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! x86_kernel {
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident $(< $(const $c:ident : $cty:ty),* >)? (
+            $($arg:ident : $ty:ty),* $(,)?
+        ) $(-> $ret:ty)? $body:block
+    ) => {
+        $(#[$meta])*
+        $vis fn $name $(< $(const $c : $cty),* >)? ($($arg : $ty),*) $(-> $ret)? $body
+    };
+}
+
+pub(crate) use x86_kernel;
+
 /// Pack a 64-byte predicate into a `u64` bitmask.
 // Why:
 // - On `wasm32`, four 16-byte `u16` loops trigger native `4× i8x16.bitmask` (35–55 insns vs
@@ -55,43 +118,53 @@ fn pack64(chunk: &[u8; 64], pred: impl Fn(u8) -> bool) -> u64 {
     }
 }
 
-/// Compare 64 bytes against `b`, returning one bit per byte.
-// Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
-#[inline(never)]
-pub(crate) fn eq64_arr(chunk: &[u8; 64], b: u8) -> u64 {
-    pack64(chunk, |x| x == b)
+x86_kernel! {
+    /// Compare 64 bytes against `b`, returning one bit per byte.
+    // Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
+    #[inline(never)]
+    pub(crate) fn eq64_arr(chunk: &[u8; 64], b: u8) -> u64 {
+        pack64(chunk, |x| x == b)
+    }
 }
 
-/// Range-compare 64 bytes (`b.wrapping_sub(lo) <= span`), returning one bit per byte.
-// Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
-#[inline(never)]
-pub(crate) fn range64_arr(chunk: &[u8; 64], lo: u8, span: u8) -> u64 {
-    pack64(chunk, |x| x.wrapping_sub(lo) <= span)
+x86_kernel! {
+    /// Range-compare 64 bytes (`b.wrapping_sub(lo) <= span`), returning one bit per byte.
+    // Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
+    #[inline(never)]
+    pub(crate) fn range64_arr(chunk: &[u8; 64], lo: u8, span: u8) -> u64 {
+        pack64(chunk, |x| x.wrapping_sub(lo) <= span)
+    }
 }
 
-/// ASCII letter predicate (`(b | 0x20).wrapping_sub(b'a') <= 25`), returning one bit per byte.
-// Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
-#[inline(never)]
-pub(crate) fn ascii_letter64_arr(chunk: &[u8; 64]) -> u64 {
-    pack64(chunk, |x| (x | 0x20).wrapping_sub(b'a') <= 25)
+x86_kernel! {
+    /// ASCII letter predicate (`(b | 0x20).wrapping_sub(b'a') <= 25`), returning one bit per byte.
+    // Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
+    #[inline(never)]
+    pub(crate) fn ascii_letter64_arr(chunk: &[u8; 64]) -> u64 {
+        pack64(chunk, |x| (x | 0x20).wrapping_sub(b'a') <= 25)
+    }
 }
 
-/// Newline predicate (`b == b'\n' || b == b'\r'`), returning one bit per byte.
-// Why: `#[inline(never)]` (see `pack64`), plus bitwise `|` on `bool`s instead of `||` to avoid
-// short-circuit branches so LLVM emits straight-line SIMD compares.
-#[inline(never)]
-pub(crate) fn nl64_arr(chunk: &[u8; 64]) -> u64 {
-    pack64(chunk, |x| (x == b'\n') | (x == b'\r'))
+x86_kernel! {
+    /// Newline predicate (`b == b'\n' || b == b'\r'`), returning one bit per byte.
+    // Why: `#[inline(never)]` (see `pack64`), plus bitwise `|` on `bool`s instead of `||` to avoid
+    // short-circuit branches so LLVM emits straight-line SIMD compares.
+    #[inline(never)]
+    pub(crate) fn nl64_arr(chunk: &[u8; 64]) -> u64 {
+        pack64(chunk, |x| (x == b'\n') | (x == b'\r'))
+    }
 }
 
-/// Non-whitespace ASCII control predicate (`0x00..=0x08`, `0x0E..=0x1F`, `0x7F`).
-// Why: `#[inline(never)]` (see `pack64`), plus bitwise `&` on `bool`s instead of `&&` to keep
-// the predicate branchless for SIMD auto-vectorization.
-#[inline(never)]
-pub(crate) fn ascii_gap64_arr(chunk: &[u8; 64]) -> u64 {
-    pack64(chunk, |b| {
-        (b.wrapping_sub(0x20) >= 0x5F) & !(b.wrapping_sub(0x09) <= 4)
-    })
+x86_kernel! {
+    /// Non-whitespace ASCII control predicate (`0x00..=0x08`, `0x0E..=0x1F`, `0x7F`).
+    // Why: `#[inline(never)]` (see `pack64`), plus bitwise `&` on `bool`s instead of `&&` to keep
+    // the predicate branchless for SIMD auto-vectorization.
+    #[inline(never)]
+    pub(crate) fn ascii_gap64_arr(chunk: &[u8; 64]) -> u64 {
+        pack64(chunk, |b| {
+            (b.wrapping_sub(0x20) >= 0x5F) & !(b.wrapping_sub(0x09) <= 4)
+        })
+    }
 }
 
 /// Compare 64 bytes of `text[base..base + 64]` against `b`, returning one bit per byte.
@@ -101,17 +174,19 @@ pub(crate) fn eq64(text: &[u8], base: usize, b: u8) -> u64 {
     eq64_arr(chunk, b)
 }
 
-/// Test whether any byte in a 64-byte array equals `b`.
-// Why: non-short-circuiting `bool` bitwise OR over all 64 lanes avoids early-exit branches and
-// lowers to `umaxv` (aarch64), `vpmovmskb`/`kortestq` (x86_64), and direct `vmv.x.s` (riscv64 RVV,
-// 8–12 insns vs 18 insns for a `u8` `vredor.vs` loop).
-#[inline(always)]
-pub(crate) fn any64_arr(chunk: &[u8; 64], b: u8) -> bool {
-    let mut found = false;
-    for &x in chunk {
-        found |= x == b;
+x86_kernel! {
+    /// Test whether any byte in a 64-byte array equals `b`.
+    // Why: non-short-circuiting `bool` bitwise OR over all 64 lanes avoids early-exit branches and
+    // lowers to `umaxv` (aarch64), `vpmovmskb`/`kortestq` (x86_64), and direct `vmv.x.s` (riscv64 RVV,
+    // 8–12 insns vs 18 insns for a `u8` `vredor.vs` loop).
+    #[inline(always)]
+    pub(crate) fn any64_arr(chunk: &[u8; 64], b: u8) -> bool {
+        let mut found = false;
+        for &x in chunk {
+            found |= x == b;
+        }
+        found
     }
-    found
 }
 
 /// Test whether any byte in `text[base..base + 64]` equals `b`.
@@ -133,17 +208,21 @@ pub(crate) fn is_all_ascii<const N: usize>(chunk: &[u8; N]) -> bool {
     !non_ascii
 }
 
-/// Check if all 64 bytes are ASCII (`< 0x80`).
-#[inline(always)]
-pub(crate) fn is_all_ascii64(chunk: &[u8; 64]) -> bool {
-    is_all_ascii(chunk)
+x86_kernel! {
+    /// Check if all 64 bytes are ASCII (`< 0x80`).
+    #[inline(always)]
+    pub(crate) fn is_all_ascii64(chunk: &[u8; 64]) -> bool {
+        is_all_ascii(chunk)
+    }
 }
 
-/// Extract one bit-plane `(cd[i] & bit) != 0` across 64 bytes into a `u64` bitmask.
-// Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
-#[inline(never)]
-fn plane64(cd: &[u8; 64], bit: u8) -> u64 {
-    pack64(cd, |x| (x & bit) != 0)
+x86_kernel! {
+    /// Extract one bit-plane `(cd[i] & bit) != 0` across 64 bytes into a `u64` bitmask.
+    // Why: `#[inline(never)]` prevents LLVM SROA scalarization — see `pack64`.
+    #[inline(never)]
+    fn plane64(cd: &[u8; 64], bit: u8) -> u64 {
+        pack64(cd, |x| (x & bit) != 0)
+    }
 }
 
 /// Propagate UTF-8 lead tags across `CONT` bytes on one 16-byte chunk, carrying `prev_1`/`prev_2`.

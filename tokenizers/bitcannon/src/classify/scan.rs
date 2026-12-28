@@ -7,7 +7,7 @@
 
 use super::atom_tables::ATOM_TABLES;
 use super::{Atom, CONT, Tag, char_len};
-use crate::simd::is_all_ascii;
+use crate::simd::{is_all_ascii, x86_kernel};
 
 const CJK_TAG: u8 = Atom::Letter as u8;
 const HAN_TAG: u8 = Atom::HanLetter as u8;
@@ -57,10 +57,12 @@ fn classify_ascii_arr<const N: usize>(blk: &[u8; N], out: &mut [u8; N]) {
     }
 }
 
-/// Classify a known pure-ASCII 64-byte block into `out` (branchless SIMD).
-#[inline(always)]
-pub(crate) fn classify_ascii64(blk: &[u8; 64], out: &mut [u8; 64]) {
-    classify_ascii_arr(blk, out);
+x86_kernel! {
+    /// Classify a known pure-ASCII 64-byte block into `out` (branchless SIMD).
+    #[inline(always)]
+    pub(crate) fn classify_ascii64(blk: &[u8; 64], out: &mut [u8; 64]) {
+        classify_ascii_arr(blk, out);
+    }
 }
 
 /// Copy `N` raw tag bytes into a `#[repr(transparent)]` `[Tag; N]` slice (zero-cost in IR).
@@ -93,101 +95,105 @@ fn classify_tail(text: &[u8], start: usize, end: usize, mut write: impl FnMut(us
     }
 }
 
-/// Pure safe Rust whole-buffer classifier. Byte-exact with `classify_scalar`.
-pub(crate) fn classify(text: &[u8], tags: &mut [Tag]) {
-    assert!(
-        tags.len() >= text.len(),
-        "bitcannon::classify: `tags` shorter than `text`"
-    );
+x86_kernel! {
+    /// Pure safe Rust whole-buffer classifier. Byte-exact with `classify_scalar`.
+    pub(crate) fn classify(text: &[u8], tags: &mut [Tag]) {
+        assert!(
+            tags.len() >= text.len(),
+            "bitcannon::classify: `tags` shorter than `text`"
+        );
 
-    let n = text.len();
-    let tags = &mut tags[..n];
-    let mut i = 0usize;
+        let n = text.len();
+        let tags = &mut tags[..n];
+        let mut i = 0usize;
 
-    // ── 64-byte fast path (both pure-ASCII and full-width 64B multibyte/CJK) ──
-    while i + 64 <= n {
-        let blk64: &[u8; 64] = text[i..i + 64].try_into().unwrap();
-        let mut tmp64 = [0u8; 64];
-        if is_all_ascii(blk64) {
-            classify_ascii_arr(blk64, &mut tmp64);
-            write_tags((&mut tags[i..i + 64]).try_into().unwrap(), &tmp64);
-            i += 64;
-            continue;
+        // ── 64-byte fast path (both pure-ASCII and full-width 64B multibyte/CJK) ──
+        while i + 64 <= n {
+            let blk64: &[u8; 64] = text[i..i + 64].try_into().unwrap();
+            let mut tmp64 = [0u8; 64];
+            if is_all_ascii(blk64) {
+                classify_ascii_arr(blk64, &mut tmp64);
+                write_tags((&mut tags[i..i + 64]).try_into().unwrap(), &tmp64);
+                i += 64;
+                continue;
+            }
+            if i + 66 <= n {
+                classify_chunk_into::<64>(text, i, &mut tmp64);
+                write_tags((&mut tags[i..i + 64]).try_into().unwrap(), &tmp64);
+                i += 64;
+                continue;
+            }
+            // Final 64–65 byte mixed block: process three 16B chunks and let the tail loop handle the rest.
+            for _ in 0..3 {
+                let mut tmp16 = [0u8; 16];
+                classify_chunk_into::<16>(text, i, &mut tmp16);
+                write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
+                i += 16;
+            }
         }
-        if i + 66 <= n {
-            classify_chunk_into::<64>(text, i, &mut tmp64);
-            write_tags((&mut tags[i..i + 64]).try_into().unwrap(), &tmp64);
-            i += 64;
-            continue;
-        }
-        // Final 64–65 byte mixed block: process three 16B chunks and let the tail loop handle the rest.
-        for _ in 0..3 {
+
+        // ── 32-byte ASCII fast path + 16-byte general multibyte chunk loop ──
+        while i + 32 <= n {
+            let blk32: &[u8; 32] = text[i..i + 32].try_into().unwrap();
+            if is_all_ascii(blk32) {
+                let mut tmp32 = [0u8; 32];
+                classify_ascii_arr(blk32, &mut tmp32);
+                write_tags((&mut tags[i..i + 32]).try_into().unwrap(), &tmp32);
+                i += 32;
+                continue;
+            }
+
+            // First 16-byte half: `i + 18 <= i + 32 <= n` always holds.
             let mut tmp16 = [0u8; 16];
             classify_chunk_into::<16>(text, i, &mut tmp16);
             write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
             i += 16;
-        }
-    }
-
-    // ── 32-byte ASCII fast path + 16-byte general multibyte chunk loop ──
-    while i + 32 <= n {
-        let blk32: &[u8; 32] = text[i..i + 32].try_into().unwrap();
-        if is_all_ascii(blk32) {
-            let mut tmp32 = [0u8; 32];
-            classify_ascii_arr(blk32, &mut tmp32);
-            write_tags((&mut tags[i..i + 32]).try_into().unwrap(), &tmp32);
-            i += 32;
-            continue;
+            // Second 16-byte half: needs `i + 18 <= n` for b1/b2 lookahead.
+            if i + 18 <= n {
+                classify_chunk_into::<16>(text, i, &mut tmp16);
+                write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
+                i += 16;
+            }
         }
 
-        // First 16-byte half: `i + 18 <= i + 32 <= n` always holds.
-        let mut tmp16 = [0u8; 16];
-        classify_chunk_into::<16>(text, i, &mut tmp16);
-        write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
-        i += 16;
-        // Second 16-byte half: needs `i + 18 <= n` for b1/b2 lookahead.
+        // One more 16-byte chunk if `18 <= n - i < 32`.
         if i + 18 <= n {
-            classify_chunk_into::<16>(text, i, &mut tmp16);
+            let blk16: &[u8; 16] = text[i..i + 16].try_into().unwrap();
+            let mut tmp16 = [0u8; 16];
+            if is_all_ascii(blk16) {
+                classify_ascii_arr(blk16, &mut tmp16);
+            } else {
+                classify_chunk_into::<16>(text, i, &mut tmp16);
+            }
             write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
             i += 16;
         }
-    }
 
-    // One more 16-byte chunk if `18 <= n - i < 32`.
-    if i + 18 <= n {
-        let blk16: &[u8; 16] = text[i..i + 16].try_into().unwrap();
-        let mut tmp16 = [0u8; 16];
-        if is_all_ascii(blk16) {
-            classify_ascii_arr(blk16, &mut tmp16);
-        } else {
-            classify_chunk_into::<16>(text, i, &mut tmp16);
-        }
-        write_tags((&mut tags[i..i + 16]).try_into().unwrap(), &tmp16);
-        i += 16;
+        // ── scalar tail (< 18 bytes) ──
+        classify_tail(text, i, n, |off, tag| tags[i + off] = tag);
     }
-
-    // ── scalar tail (< 18 bytes) ──
-    classify_tail(text, i, n, |off, tag| tags[i + off] = tag);
 }
 
-/// Classify `text[base..base+len]` (`len <= 64`) into a stack `[u8; 64]` buffer for fused
-/// block-at-a-time pre-tokenization. Byte-exact with `classify(text, tags)[base..base+len]`.
-#[inline]
-pub(crate) fn classify_block_into(text: &[u8], base: usize, len: usize, out: &mut [u8; 64]) {
-    let n = text.len();
-    if len == 64 && base + 66 <= n {
-        classify_chunk_into::<64>(text, base, out);
-        return;
+x86_kernel! {
+    /// Classify `text[base..base+len]` (`len <= 64`) into a stack `[u8; 64]` buffer for fused
+    /// block-at-a-time pre-tokenization. Byte-exact with `classify(text, tags)[base..base+len]`.
+    #[inline]
+    pub(crate) fn classify_block_into(text: &[u8], base: usize, len: usize, out: &mut [u8; 64]) {
+        let n = text.len();
+        if len == 64 && base + 66 <= n {
+            classify_chunk_into::<64>(text, base, out);
+            return;
+        }
+        let end = base + len;
+        let mut i = base;
+        let mut o = 0usize;
+        while i + 18 <= n && o + 16 <= len {
+            classify_chunk_into::<16>(text, i, (&mut out[o..o + 16]).try_into().unwrap());
+            i += 16;
+            o += 16;
+        }
+        classify_tail(text, i, end, |off, tag| out[o + off] = tag.to_u8());
     }
-    let end = base + len;
-    let mut i = base;
-    let mut o = 0usize;
-    while i + 18 <= n && o + 16 <= len {
-        classify_chunk_into::<16>(text, i, (&mut out[o..o + 16]).try_into().unwrap());
-        i += 16;
-        o += 16;
-    }
-    classify_tail(text, i, end, |off, tag| out[o + off] = tag.to_u8());
 }
 
 /// Classify `N` bytes (16 or 64) at `text[i..i+N]` when `i + N + 2 <= text.len()` (so `b1` and
