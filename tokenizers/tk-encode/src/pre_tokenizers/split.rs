@@ -3,10 +3,7 @@ use crate::pipeline;
 use crate::utils::{Grammar, SysRegex, recognize};
 use bitcannon::literal::Literal;
 
-use crate::tokenizer::{
-    Result, SplitDelimiterBehavior,
-    pattern::{Invert, Pattern},
-};
+use crate::tokenizer::{Result, SplitDelimiterBehavior};
 
 /// Represents the different patterns that `Split` can use
 ///
@@ -157,11 +154,12 @@ impl Split {
 }
 
 // SAFETY: both routes cut only at character boundaries of `text`. The native route is a `bitcannon`
-// grammar, see "What the spans guarantee" in its docs. The search route forwards the offsets of
-// `Pattern::find_matches` through `pipeline::split_matches`, and every `Pattern` here reports
-// boundaries: a regex matches on a `&str`, and `Literal` holds the bytes of a `&str` pattern, which
-// well-formed UTF-8 can only contain starting and ending on a boundary. No span is reversed:
-// `SysRegex::find_iter` errors on a match that is reversed or overlaps the previous one.
+// grammar, see "What the spans guarantee" in its docs. The search route streams offsets from
+// `Literal::matches` or `SysRegex::find_iter` directly into `out`, and every source reports char
+// boundaries: a regex matches on a `&str`, and `Literal` holds the bytes of a non-empty `&str`
+// pattern, which well-formed UTF-8 can only contain starting and ending on a boundary. No span is
+// reversed or out of bounds: `Literal::matches` yields strictly non-overlapping in-bounds offsets,
+// and `SysRegex::find_iter` errors on any reversed or overlapping match.
 unsafe impl pipeline::PreTokenize for Split {
     fn pre_tokenize(
         &self,
@@ -185,21 +183,200 @@ unsafe impl pipeline::PreTokenize for Split {
             );
             return Ok(());
         }
-        // Not a natively-routed GPT regex: fall-back to Literal or Regex search
-        let matches = match (&self.search, self.invert) {
-            (Search::Literal(literal), false) => literal.find_matches(text)?,
-            (Search::Literal(literal), true) => Invert(literal).find_matches(text)?,
-            (Search::Regex(regex), false) => regex.find_matches(text)?,
-            (Search::Regex(regex), true) => Invert(regex).find_matches(text)?,
-            (Search::Unavailable, _) => {
-                return Err(
-                    "this `Split` pattern needs a system-regex backend; enable the `fancy-regex` feature"
-                        .into(),
-                );
+        // Not a natively-routed GPT regex: stream Literal or Regex matches straight into `out`.
+        match &self.search {
+            Search::Literal(literal) if !self.invert => {
+                split_literal(text, literal, self.behavior, out);
+                Ok(())
             }
-        };
-        pipeline::split_matches(out, matches, self.behavior);
-        Ok(())
+            Search::Literal(literal) => match literal.pattern() {
+                &[byte] => pipeline::split_matches(
+                    out,
+                    text.len(),
+                    memchr::memchr_iter(byte, text.as_bytes()).map(|start| Ok((start, start + 1))),
+                    self.behavior,
+                    true,
+                ),
+                pattern => {
+                    let width = pattern.len();
+                    pipeline::split_matches(
+                        out,
+                        text.len(),
+                        literal
+                            .matches(text.as_bytes())
+                            .map(|start| Ok((start, start + width))),
+                        self.behavior,
+                        true,
+                    )
+                }
+            },
+            Search::Regex(regex) => pipeline::split_matches(
+                out,
+                text.len(),
+                regex.find_iter(text),
+                self.behavior,
+                self.invert,
+            ),
+            Search::Unavailable => Err(
+                "this `Split` pattern needs a system-regex backend; enable the `fancy-regex` feature"
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// Non-inverted `Literal` fast path: every match is infallible and non-empty (`width >= 1`), so
+/// each [`SplitDelimiterBehavior`] streams match offsets directly into `out`.
+fn split_literal(
+    text: &str,
+    literal: &Literal,
+    behavior: SplitDelimiterBehavior,
+    out: &mut Vec<pipeline::Span>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    match literal.pattern() {
+        &[byte] => split_literal_offsets(
+            text.len(),
+            1,
+            memchr::memchr_iter(byte, text.as_bytes()),
+            behavior,
+            out,
+        ),
+        pattern => split_literal_offsets(
+            text.len(),
+            pattern.len(),
+            literal.matches(text.as_bytes()),
+            behavior,
+            out,
+        ),
+    }
+}
+
+fn split_literal_offsets(
+    len: usize,
+    width: usize,
+    offsets: impl Iterator<Item = usize>,
+    behavior: SplitDelimiterBehavior,
+    out: &mut Vec<pipeline::Span>,
+) {
+    use SplitDelimiterBehavior::*;
+
+    match behavior {
+        MergedWithNext => {
+            let mut start = 0usize;
+            for pos in offsets {
+                if pos > start {
+                    out.push(pipeline::Span {
+                        start: start as u32,
+                        end: pos as u32,
+                    });
+                }
+                start = pos;
+            }
+            if start < len {
+                out.push(pipeline::Span {
+                    start: start as u32,
+                    end: len as u32,
+                });
+            }
+        }
+        MergedWithPrevious => {
+            let mut start = 0usize;
+            for pos in offsets {
+                let end = pos + width;
+                out.push(pipeline::Span {
+                    start: start as u32,
+                    end: end as u32,
+                });
+                start = end;
+            }
+            if start < len {
+                out.push(pipeline::Span {
+                    start: start as u32,
+                    end: len as u32,
+                });
+            }
+        }
+        Removed => {
+            let mut start = 0usize;
+            for pos in offsets {
+                if pos > start {
+                    out.push(pipeline::Span {
+                        start: start as u32,
+                        end: pos as u32,
+                    });
+                }
+                start = pos + width;
+            }
+            if start < len {
+                out.push(pipeline::Span {
+                    start: start as u32,
+                    end: len as u32,
+                });
+            }
+        }
+        Isolated => {
+            let mut start = 0usize;
+            for pos in offsets {
+                let end = pos + width;
+                if pos > start {
+                    out.push(pipeline::Span {
+                        start: start as u32,
+                        end: pos as u32,
+                    });
+                }
+                out.push(pipeline::Span {
+                    start: pos as u32,
+                    end: end as u32,
+                });
+                start = end;
+            }
+            if start < len {
+                out.push(pipeline::Span {
+                    start: start as u32,
+                    end: len as u32,
+                });
+            }
+        }
+        Contiguous => {
+            let mut start = 0usize;
+            let mut run: Option<(usize, usize)> = None;
+            for pos in offsets {
+                let end = pos + width;
+                if pos > start {
+                    if let Some((rs, re)) = run.take() {
+                        out.push(pipeline::Span {
+                            start: rs as u32,
+                            end: re as u32,
+                        });
+                    }
+                    out.push(pipeline::Span {
+                        start: start as u32,
+                        end: pos as u32,
+                    });
+                    run = Some((pos, end));
+                } else if let Some((_, re)) = &mut run {
+                    *re = end;
+                } else {
+                    run = Some((pos, end));
+                }
+                start = end;
+            }
+            if let Some((rs, re)) = run {
+                out.push(pipeline::Span {
+                    start: rs as u32,
+                    end: re as u32,
+                });
+            }
+            if start < len {
+                out.push(pipeline::Span {
+                    start: start as u32,
+                    end: len as u32,
+                });
+            }
+        }
     }
 }
 
@@ -370,5 +547,281 @@ mod tests {
             pipeline_split("-".into(), Isolated, false, "a-b"),
             vec![("a", (0, 1)), ("-", (1, 2)), ("b", (2, 3))],
         );
+    }
+
+    /// Independent reference implementation of the legacy materialized
+    /// `Pattern::find_matches` + `Invert` + `NormalizedString::split` fold.
+    fn oracle_split_from_matches(
+        text_len: usize,
+        raw_matches: &[(usize, usize)],
+        behavior: SplitDelimiterBehavior,
+        invert: bool,
+    ) -> Vec<pipeline::Span> {
+        let mut segs: Vec<((usize, usize), bool)> = if text_len == 0 {
+            vec![((0, 0), false)]
+        } else {
+            let mut prev = 0usize;
+            let mut v = Vec::new();
+            for &(start, end) in raw_matches {
+                if prev != start {
+                    v.push(((prev, start), false));
+                }
+                v.push(((start, end), true));
+                prev = end;
+            }
+            if prev != text_len {
+                v.push(((prev, text_len), false));
+            }
+            v
+        };
+        if invert {
+            for (_, flag) in &mut segs {
+                *flag = !*flag;
+            }
+        }
+        let folded: Vec<((usize, usize), bool)> = match behavior {
+            Isolated => segs.into_iter().map(|(o, _)| (o, false)).collect(),
+            Removed => segs,
+            Contiguous => {
+                let mut prev_match = false;
+                segs.into_iter()
+                    .fold(Vec::new(), |mut acc, (offsets, is_match)| {
+                        if is_match == prev_match {
+                            if let Some(((_, end), _)) = acc.last_mut() {
+                                *end = offsets.1;
+                            } else {
+                                acc.push((offsets, false));
+                            }
+                        } else {
+                            acc.push((offsets, false));
+                        }
+                        prev_match = is_match;
+                        acc
+                    })
+            }
+            MergedWithPrevious => {
+                let mut prev_match = false;
+                segs.into_iter()
+                    .fold(Vec::new(), |mut acc, (offsets, is_match)| {
+                        if is_match && !prev_match {
+                            if let Some(((_, end), _)) = acc.last_mut() {
+                                *end = offsets.1;
+                            } else {
+                                acc.push((offsets, false));
+                            }
+                        } else {
+                            acc.push((offsets, false));
+                        }
+                        prev_match = is_match;
+                        acc
+                    })
+            }
+            MergedWithNext => {
+                let mut prev_match = false;
+                let mut v =
+                    segs.into_iter()
+                        .rev()
+                        .fold(Vec::new(), |mut acc, (offsets, is_match)| {
+                            if is_match && !prev_match {
+                                if let Some(((start, _), _)) = acc.last_mut() {
+                                    *start = offsets.0;
+                                } else {
+                                    acc.push((offsets, false));
+                                }
+                            } else {
+                                acc.push((offsets, false));
+                            }
+                            prev_match = is_match;
+                            acc
+                        });
+                v.reverse();
+                v
+            }
+        };
+        folded
+            .into_iter()
+            .filter_map(|((start, end), should_remove)| {
+                (!should_remove && start != end).then_some(pipeline::Span {
+                    start: start as u32,
+                    end: end as u32,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn streaming_literal_split_matches_oracle_across_all_behaviors_and_inversions() {
+        let behaviors = [
+            Removed,
+            Isolated,
+            MergedWithPrevious,
+            MergedWithNext,
+            Contiguous,
+        ];
+        let patterns = ["-", "▁", "aa", "ab", "▁▁", "zzz"];
+
+        let mut inputs: Vec<String> = vec![
+            "".into(),
+            "a".into(),
+            "-".into(),
+            "--".into(),
+            "---".into(),
+            "▁".into(),
+            "▁▁".into(),
+            "▁a".into(),
+            "a▁".into(),
+            "▁▁a▁▁b▁▁".into(),
+            "aaaaa".into(),
+            "xababy".into(),
+            "xab".into(),
+            "ab".into(),
+            "xyz".into(),
+            "café▁naïve▁日本語▁😀👍🏽".into(),
+            format!("{}▁w{}", "q".repeat(63), "z".repeat(70)),
+            format!("{}▁{}▁▁{}", "a".repeat(64), "b".repeat(63), "c".repeat(65)),
+        ];
+
+        // Seeded randomized strings mixing ASCII, multi-byte `▁`, and overlapping tokens.
+        let mut seed = 0x5EED_CAFE_1234_5678_u64;
+        let atoms = ["a", "b", "-", "▁", "x", "é", "日"];
+        for _ in 0..80 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let len = (seed as usize) % 24;
+            let mut s = String::new();
+            for _ in 0..len {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                s.push_str(atoms[(seed >> 32) as usize % atoms.len()]);
+            }
+            inputs.push(s);
+        }
+
+        let mut scratch = pipeline::PreTokenizerScratch::default();
+        let mut got = Vec::new();
+        for pat in patterns {
+            let lit = Literal::new(pat.as_bytes()).unwrap();
+            let width = pat.len();
+            for text in &inputs {
+                let raw: Vec<(usize, usize)> = lit
+                    .matches(text.as_bytes())
+                    .map(|s| (s, s + width))
+                    .collect();
+                for behavior in behaviors {
+                    for invert in [false, true] {
+                        let pretok = Split::new(pat, behavior, invert).unwrap();
+                        got.clear();
+                        pipeline::PreTokenize::pre_tokenize(&pretok, text, &mut scratch, &mut got)
+                            .unwrap();
+                        let expected =
+                            oracle_split_from_matches(text.len(), &raw, behavior, invert);
+                        assert_eq!(
+                            got, expected,
+                            "pat={pat:?} behavior={behavior:?} invert={invert} text={text:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "fancy-regex")]
+    #[test]
+    fn streaming_regex_split_matches_oracle_including_zero_width_matches() {
+        let behaviors = [
+            Removed,
+            Isolated,
+            MergedWithPrevious,
+            MergedWithNext,
+            Contiguous,
+        ];
+        let patterns = [
+            r"\w+|[^\w\s]+",
+            r"\s+",
+            r"(?=[A-Z])",
+            r"\b",
+            r"a*",
+            r"\p{N}+",
+            r"(?:ab)+",
+        ];
+        let inputs = [
+            "",
+            "a",
+            "   ",
+            "How are you doing?",
+            "CamelCaseHTTPServer",
+            "aaabbaa",
+            "123abc456 789",
+            "café naïve 日本語 42!",
+            "ababxab",
+        ];
+
+        let mut scratch = pipeline::PreTokenizerScratch::default();
+        let mut got = Vec::new();
+        for pat in patterns {
+            let regex = SysRegex::new(&pat.into()).unwrap();
+            for text in inputs {
+                let raw: Vec<(usize, usize)> = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    regex.find_iter(text).map(Result::unwrap).collect()
+                };
+                for behavior in behaviors {
+                    for invert in [false, true] {
+                        let pretok =
+                            Split::new(SplitPattern::Regex(pat.into()), behavior, invert).unwrap();
+                        got.clear();
+                        pipeline::PreTokenize::pre_tokenize(&pretok, text, &mut scratch, &mut got)
+                            .unwrap();
+                        let expected =
+                            oracle_split_from_matches(text.len(), &raw, behavior, invert);
+                        assert_eq!(
+                            got, expected,
+                            "pat={pat:?} behavior={behavior:?} invert={invert} text={text:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "fancy-regex")]
+    #[test]
+    fn regex_error_leaves_existing_output_spans_untouched() {
+        // `\K` inside a look-behind moves match 1 back into match 0 after match 0 succeeds.
+        let behaviors = [
+            Removed,
+            Isolated,
+            MergedWithPrevious,
+            MergedWithNext,
+            Contiguous,
+        ];
+        let sentinel = pipeline::Span {
+            start: 99,
+            end: 100,
+        };
+        let mut scratch = pipeline::PreTokenizerScratch::default();
+
+        for behavior in behaviors {
+            for invert in [false, true] {
+                let pretok =
+                    Split::new(SplitPattern::Regex(r"(?<=\K.).|.".into()), behavior, invert)
+                        .unwrap();
+                let mut out = vec![sentinel];
+                let err =
+                    pipeline::PreTokenize::pre_tokenize(&pretok, "Hello", &mut scratch, &mut out);
+                assert!(
+                    err.is_err(),
+                    "expected overlap error for behavior={behavior:?} invert={invert}"
+                );
+                assert_eq!(
+                    out,
+                    vec![sentinel],
+                    "partial spans leaked on error for behavior={behavior:?} invert={invert}"
+                );
+            }
+        }
     }
 }
