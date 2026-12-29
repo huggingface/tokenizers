@@ -1117,14 +1117,20 @@ pub trait Tokenize {
     fn tokenize_span_iter(
         &self,
         chunk: &str,
-        spans: bitcannon::Spans<'_>,
+        mut spans: bitcannon::Spans<'_>,
         scratch: &mut Self::Scratch,
         output: &mut Vec<Token>,
     ) -> Result<()> {
-        for span in spans {
-            self.tokenize(span.as_str(chunk), scratch, output)?;
-        }
-        Ok(())
+        spans.try_for_each(|span| {
+            debug_assert!(
+                span.start <= span.end
+                    && chunk.is_char_boundary(span.start as usize)
+                    && chunk.is_char_boundary(span.end as usize)
+            );
+            // SAFETY: `bitcannon::Spans` guarantees every span is a valid UTF-8 char-boundary range of `chunk`.
+            let sequence = unsafe { chunk.get_unchecked(span.range()) };
+            self.tokenize(sequence, scratch, output)
+        })
     }
 
     fn init_scratch(&self) -> Self::Scratch;

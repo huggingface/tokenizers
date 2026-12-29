@@ -375,11 +375,50 @@ mod spans_tests {
         let mut s2 = Scratch::new();
         for &text in INPUTS {
             let expected = splitter.split(text, &mut s1);
+            // 1. `next()` external iteration + FusedIterator check
             let mut iter = splitter.spans(text, &mut s2);
             let actual: Vec<Span> = iter.by_ref().collect();
-            assert_eq!(actual, expected, "text={text:?}");
-            // FusedIterator: stays None after exhaustion.
+            assert_eq!(actual, expected, "next() text={text:?}");
             assert_eq!(iter.next(), None);
+
+            // 2. `for_each()` internal iteration
+            let mut via_for_each = Vec::new();
+            splitter
+                .spans(text, &mut s2)
+                .for_each(|span| via_for_each.push(span));
+            assert_eq!(via_for_each, expected, "for_each() text={text:?}");
+
+            // 3. `try_for_each()` internal iteration + partial next() + early Err short-circuit
+            let mut iter = splitter.spans(text, &mut s2);
+            let mut via_try = Vec::new();
+            if let Some(first) = iter.next() {
+                via_try.push(first);
+            }
+            let stop_after = expected.len() / 2;
+            let res: Result<(), usize> = iter.try_for_each(|span| {
+                if via_try.len() == stop_after {
+                    return Err(via_try.len());
+                }
+                via_try.push(span);
+                Ok(())
+            });
+            if via_try.len() < expected.len() {
+                assert_eq!(res, Err(stop_after));
+                // Resume after early Err: remaining spans must still match!
+                let mut rest = Vec::new();
+                iter.try_for_each::<()>(|span| {
+                    rest.push(span);
+                    Ok(())
+                })
+                .unwrap();
+                // The span that triggered Err was consumed; the rest follow it.
+                assert_eq!(via_try.len() + 1 + rest.len(), expected.len());
+                assert_eq!(&via_try[..], &expected[..via_try.len()]);
+                assert_eq!(&rest[..], &expected[via_try.len() + 1..]);
+            } else {
+                assert_eq!(res, Ok(()));
+                assert_eq!(via_try, expected);
+            }
         }
     }
 

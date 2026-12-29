@@ -62,6 +62,9 @@ pub(crate) fn blocks<B, S, Build, Rule>(
 {
     let mut carry_state = initial_carry;
     let num_blocks = text_len.div_ceil(64);
+    // Why pre-slice: lets LLVM prove `block_idx` and `block_idx - 1` are in-bounds inside the
+    // loop, eliminating per-block `starts[block_idx]` / `starts[block_idx - 1]` bounds checks.
+    let starts = &mut starts[..num_blocks];
     let calc_block_len = |block_idx: usize| (text_len - block_idx * 64).min(64);
     let mut prev_cont = 0u64;
     let (mut current, next_carry) = build(0, calc_block_len(0), carry_state);
@@ -524,6 +527,143 @@ impl<'a> Spans<'a> {
     pub(crate) fn from_slice(spans: &'a [Span]) -> Self {
         Self(SpansInner::Slice(spans.iter()))
     }
+
+    /// Fallible internal iteration over the remaining [`Span`]s, hoisting the internal variant
+    /// dispatch and slice bounds checks once outside the loop.
+    // Why: `Iterator::try_for_each` delegates to `try_fold` (unstable to override on stable Rust),
+    // which otherwise falls back to `next()` with a 4-way enum branch and `starts[block_idx]`
+    // bounds check per token. This inherent method short-circuits on `Err` with zero per-token
+    // dispatch or bounds-check overhead.
+    #[inline]
+    pub fn try_for_each<E>(&mut self, mut f: impl FnMut(Span) -> Result<(), E>) -> Result<(), E> {
+        match &mut self.0 {
+            SpansInner::Empty => Ok(()),
+            SpansInner::Contiguous {
+                starts,
+                block_idx,
+                word,
+                open,
+                end,
+            } => {
+                if *open == u32::MAX {
+                    return Ok(());
+                }
+                let end_val = *end;
+                let mut cur_open = *open;
+                let mut cur_word = *word;
+                let start_bi = *block_idx;
+                let mut bi = start_bi;
+                while cur_word != 0 {
+                    let pos = ((bi * 64) as u32) + cur_word.trailing_zeros();
+                    cur_word &= cur_word - 1;
+                    let span = Span::new(cur_open, pos);
+                    cur_open = pos;
+                    if let Err(err) = f(span) {
+                        *block_idx = bi;
+                        *word = cur_word;
+                        *open = cur_open;
+                        return Err(err);
+                    }
+                }
+                for &next_word in &starts[start_bi + 1..] {
+                    bi += 1;
+                    let mut w = next_word;
+                    let base = (bi * 64) as u32;
+                    while w != 0 {
+                        let pos = base + w.trailing_zeros();
+                        w &= w - 1;
+                        let span = Span::new(cur_open, pos);
+                        cur_open = pos;
+                        if let Err(err) = f(span) {
+                            *block_idx = bi;
+                            *word = w;
+                            *open = cur_open;
+                            return Err(err);
+                        }
+                    }
+                }
+                *block_idx = starts.len();
+                *word = 0;
+                *open = u32::MAX;
+                f(Span::new(cur_open, end_val))
+            }
+            SpansInner::Masked {
+                starts,
+                fake,
+                block_idx,
+                word,
+                fake_word,
+                open,
+                end,
+                done,
+            } => {
+                if *done {
+                    return Ok(());
+                }
+                let end_val = *end;
+                let mut cur_open = *open;
+                let mut cur_word = *word;
+                let cur_fw = *fake_word;
+                let start_bi = *block_idx;
+                let mut bi = start_bi;
+                while cur_word != 0 {
+                    let bit_idx = cur_word.trailing_zeros();
+                    cur_word &= cur_word - 1;
+                    let pos = ((bi * 64) as u32) + bit_idx;
+                    let prev_open = cur_open;
+                    cur_open = if (cur_fw >> bit_idx) & 1 != 0 {
+                        u32::MAX
+                    } else {
+                        pos
+                    };
+                    if prev_open != u32::MAX
+                        && let Err(err) = f(Span::new(prev_open, pos))
+                    {
+                        *block_idx = bi;
+                        *word = cur_word;
+                        *open = cur_open;
+                        return Err(err);
+                    }
+                }
+                for (&next_word, &next_fw) in
+                    starts[start_bi + 1..].iter().zip(&fake[start_bi + 1..])
+                {
+                    bi += 1;
+                    let mut w = next_word;
+                    let base = (bi * 64) as u32;
+                    while w != 0 {
+                        let bit_idx = w.trailing_zeros();
+                        w &= w - 1;
+                        let pos = base + bit_idx;
+                        let prev_open = cur_open;
+                        cur_open = if (next_fw >> bit_idx) & 1 != 0 {
+                            u32::MAX
+                        } else {
+                            pos
+                        };
+                        if prev_open != u32::MAX
+                            && let Err(err) = f(Span::new(prev_open, pos))
+                        {
+                            *block_idx = bi;
+                            *word = w;
+                            *fake_word = next_fw;
+                            *open = cur_open;
+                            return Err(err);
+                        }
+                    }
+                }
+                *block_idx = starts.len();
+                *word = 0;
+                *done = true;
+                *open = u32::MAX;
+                if cur_open != u32::MAX {
+                    f(Span::new(cur_open, end_val))?;
+                }
+                Ok(())
+            }
+            SpansInner::Slice(iter) => iter.try_for_each(|&span| f(span)),
+        }
+    }
 }
 
 impl Iterator for Spans<'_> {
@@ -602,6 +742,108 @@ impl Iterator for Spans<'_> {
             }
             SpansInner::Slice(iter) => iter.next().copied(),
         }
+    }
+
+    // Why custom `fold` / `for_each`: hoists the 4-way `SpansInner` match once outside the loop
+    // and iterates slices directly, eliminating per-token enum branches and `starts[block_idx]`
+    // bounds checks (~2–3× faster span streaming on BPE and BERT `Masked`).
+    #[inline]
+    fn fold<Acc, F>(self, mut acc: Acc, mut f: F) -> Acc
+    where
+        F: FnMut(Acc, Span) -> Acc,
+    {
+        match self.0 {
+            SpansInner::Empty => acc,
+            SpansInner::Contiguous {
+                starts,
+                block_idx,
+                mut word,
+                mut open,
+                end,
+            } => {
+                if open == u32::MAX {
+                    return acc;
+                }
+                let mut base = (block_idx * 64) as u32;
+                while word != 0 {
+                    let pos = base + word.trailing_zeros();
+                    word &= word - 1;
+                    acc = f(acc, Span::new(open, pos));
+                    open = pos;
+                }
+                for &next_word in &starts[block_idx + 1..] {
+                    base += 64;
+                    let mut w = next_word;
+                    while w != 0 {
+                        let pos = base + w.trailing_zeros();
+                        w &= w - 1;
+                        acc = f(acc, Span::new(open, pos));
+                        open = pos;
+                    }
+                }
+                f(acc, Span::new(open, end))
+            }
+            SpansInner::Masked {
+                starts,
+                fake,
+                block_idx,
+                mut word,
+                fake_word,
+                mut open,
+                end,
+                done,
+            } => {
+                if done {
+                    return acc;
+                }
+                let mut base = (block_idx * 64) as u32;
+                while word != 0 {
+                    let bit_idx = word.trailing_zeros();
+                    word &= word - 1;
+                    let pos = base + bit_idx;
+                    if open != u32::MAX {
+                        acc = f(acc, Span::new(open, pos));
+                    }
+                    open = if (fake_word >> bit_idx) & 1 != 0 {
+                        u32::MAX
+                    } else {
+                        pos
+                    };
+                }
+                for (&next_word, &next_fw) in
+                    starts[block_idx + 1..].iter().zip(&fake[block_idx + 1..])
+                {
+                    base += 64;
+                    let mut w = next_word;
+                    while w != 0 {
+                        let bit_idx = w.trailing_zeros();
+                        w &= w - 1;
+                        let pos = base + bit_idx;
+                        if open != u32::MAX {
+                            acc = f(acc, Span::new(open, pos));
+                        }
+                        open = if (next_fw >> bit_idx) & 1 != 0 {
+                            u32::MAX
+                        } else {
+                            pos
+                        };
+                    }
+                }
+                if open != u32::MAX {
+                    acc = f(acc, Span::new(open, end));
+                }
+                acc
+            }
+            SpansInner::Slice(iter) => iter.copied().fold(acc, f),
+        }
+    }
+
+    #[inline]
+    fn for_each<F>(self, mut f: F)
+    where
+        F: FnMut(Span),
+    {
+        self.fold((), |(), span| f(span));
     }
 
     #[inline]

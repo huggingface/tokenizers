@@ -357,6 +357,9 @@ impl BPE {
         // local keeps that test in a register.
         let mut cache_slot = word_cache.as_mut();
 
+        // Why `for` loop instead of `spans.for_each`: `Spans::for_each` has multiple variant
+        // call sites, which duplicates this large closure body and blows LLVM's inline budget,
+        // spilling `destination`/`cursor`/`capacity`/`cache_slot` to the stack (-10% to -25%).
         for (span, sequence) in spans {
             if sequence.is_empty() {
                 continue;

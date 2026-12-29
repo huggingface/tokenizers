@@ -169,7 +169,9 @@ fn mark_class_runs<const DROP: u16, const ISOLATE: u16, const KEEP_A: u16>(
 ) {
     let text_len = text.len();
     let num_blocks = text_len.div_ceil(64);
-    assert!(starts.len() >= num_blocks && fake.len() >= num_blocks);
+    // Why pre-slice: lets LLVM prove `block_idx` is in-bounds for `starts` and `fake`.
+    let starts = &mut starts[..num_blocks];
+    let fake = &mut fake[..num_blocks];
     let needed_planes = plane_mask(DROP) | plane_mask(ISOLATE) | plane_mask(KEEP_A);
     let mut prev_tag = Tag::CONT;
     let (mut prev_keep_a, mut prev_other, mut prev_dropped) = (false, false, false);
