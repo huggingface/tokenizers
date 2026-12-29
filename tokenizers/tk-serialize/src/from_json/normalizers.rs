@@ -75,11 +75,7 @@ fn push_normalizer(cfg: &Json<'_>, out: &mut Vec<Normalizer>) -> Result<()> {
     let owner = format!("the `{kind}` normalizer");
     match kind {
         "Sequence" => {
-            for member in cfg
-                .field("normalizers")
-                .and_then(Json::as_array)
-                .unwrap_or(&[])
-            {
+            for member in cfg.need(&owner, "normalizers", Json::as_array)? {
                 push_normalizer(member, out)?;
             }
         }
