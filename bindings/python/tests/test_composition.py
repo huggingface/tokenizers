@@ -216,6 +216,54 @@ def test_bpe_getters():
     assert models.BPE().unk_token is None
 
 
+def test_unk_getters():
+    assert models.WordPiece().unk_token == "[UNK]"
+    assert models.WordPiece(unk_token="a").unk_token == "a"
+    assert models.WordLevel().unk_token == "<unk>"
+    assert models.WordLevel(unk_token="a").unk_token == "a"
+    unigram = models.Unigram([("a", -1.0), ("<unk>", 0.0)], unk_id=1)
+    assert (unigram.unk_id, unigram.unk_token) == (1, "<unk>")
+
+
+def test_unigram_without_unk():
+    unigram = models.Unigram([("a", -1.0)])
+    assert unigram.unk_id is None
+    assert unigram.unk_token is None
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        b'{"type": "Unigram", "unk_id": 1, "vocab": [["a", 0.0]]}',
+        b'{"type": "Unigram", "unk_id": 0}',
+    ],
+)
+def test_unigram_unk_id_outside_the_vocab(state):
+    unigram = models.Model._unpickle(state)
+    assert isinstance(unigram, models.Unigram)
+    with pytest.raises(ValueError, match="`unk_id`: no token at index"):
+        unigram.unk_token
+
+
+def test_unk_token_of_a_loaded_tokenizer(bert_spec):
+    assert bert_spec.model.unk_token == "[UNK]"
+    assert bert_spec.model.unk_id == json.loads(bert_spec.to_str())["model"]["vocab"]["[UNK]"]
+
+
+@pytest.mark.parametrize("model", [models.BPE, models.WordPiece, models.WordLevel])
+def test_unk_id(model):
+    assert model({"a": 0, "b": 7}, unk_token="b").unk_id == 7
+    assert model({"a": 0}, unk_token="b").unk_id is None
+    assert model().unk_id is None
+
+
+def test_unk_id_that_is_not_an_id():
+    model = models.Model._unpickle(b'{"type": "WordLevel", "unk_token": "a", "vocab": {"a": "x"}}')
+    assert isinstance(model, models.WordLevel)
+    with pytest.raises(ValueError, match="`vocab`: id of"):
+        model.unk_id
+
+
 def test_wordpiece_from_a_vocab_txt(bert_spec, tmp_path):
     declared = json.loads(bert_spec.to_str())["model"]
     vocab = tmp_path / "vocab.txt"

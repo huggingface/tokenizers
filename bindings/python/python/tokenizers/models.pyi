@@ -39,6 +39,12 @@ class BPE(Model):
     @ignore_merges.setter
     def ignore_merges(self, /, ignore_merges: bool) -> None: ...
     @property
+    def unk_id(self, /) -> int | None:
+        """
+        The id of `unk_token` in the vocab, or `None` when the model has no `unk_token` or
+        the vocab doesn't hold it.
+        """
+    @property
     def unk_token(self, /) -> str | None: ...
 
 class Model(Component):
@@ -60,6 +66,16 @@ class Unigram(Model):
     def __new__(
         cls, /, vocab: Sequence[tuple[str, float]], unk_id: int | None = None, byte_fallback: bool = False
     ) -> Unigram: ...
+    @property
+    def unk_id(self, /) -> int | None:
+        """
+        The index of the unknown token in the vocab, or `None`.
+        """
+    @property
+    def unk_token(self, /) -> str | None:
+        """
+        The vocab entry at `unk_id`, or `None` when the model has no `unk_id`.
+        """
 
 @final
 class WordLevel(Model):
@@ -69,6 +85,13 @@ class WordLevel(Model):
     def __new__(
         cls, /, vocab: dict[str, int] | str | PathLike[str] | None = None, unk_token: str | None = None
     ) -> WordLevel: ...
+    @property
+    def unk_id(self, /) -> int | None:
+        """
+        The id of `unk_token` in the vocab, or `None` when the vocab doesn't hold it.
+        """
+    @property
+    def unk_token(self, /) -> str: ...
 
 @final
 class WordPiece(Model):
@@ -87,3 +110,10 @@ class WordPiece(Model):
     ) -> WordPiece: ...
     @property
     def continuing_subword_prefix(self, /) -> str | None: ...
+    @property
+    def unk_id(self, /) -> int | None:
+        """
+        The id of `unk_token` in the vocab, or `None` when the vocab doesn't hold it.
+        """
+    @property
+    def unk_token(self, /) -> str: ...
