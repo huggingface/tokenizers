@@ -54,6 +54,7 @@ pub(crate) const INLINE_KEY_BYTES: usize = 7;
 /// the cheap path paid for the expensive one's size. Splitting them lets the pack inline into the
 /// span loop while the hash stays a call -- which is also the shape it wants, since the long arm is
 /// already dominated by hashing rather than by call overhead.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn key_and_hash_readable(word: &[u8], readable: usize) -> (u64, u64) {
     let len = word.len();
@@ -171,6 +172,7 @@ impl Default for Entry {
 /// The layout `key_and_hash` builds, spelled out for the tests to check against: the low `len` bytes
 /// of the word (`KEY_MASK[len]` of them), with `len` itself in the top byte.
 #[cfg(test)]
+#[cfg(test)]
 static KEY_MASK: [u64; 8] = [
     0x0000_0000_0000_0000,
     0x0000_0000_0000_00FF,
@@ -181,6 +183,7 @@ static KEY_MASK: [u64; 8] = [
     0x0000_FFFF_FFFF_FFFF,
     0x00FF_FFFF_FFFF_FFFF,
 ];
+#[cfg(test)]
 #[cfg(test)]
 static LEN_TAG: [u64; 8] = [
     0 << 56,
@@ -438,6 +441,22 @@ impl BucketVocabStore {
     /// answer rebuilds the same table, and if any does not, the flag was off.
     pub(crate) fn all_foldable(&self) -> bool {
         self.occupied().all(|e| e.id & FOLD_BIT != 0)
+    }
+
+    /// Iterate `(bytes, id)` for every occupied vocabulary entry carrying `FOLD_BIT`.
+    pub(crate) fn iter_foldable_bytes(&self) -> impl Iterator<Item = (&[u8], u32)> {
+        self.entries
+            .iter()
+            .zip(self.spans.iter())
+            .filter_map(|(e, sp)| {
+                if e.key != VACANT_KEY && sp.len > 0 && (e.id & FOLD_BIT != 0) {
+                    let start = sp.start as usize;
+                    let bytes = &self.bytes[start..start + sp.len as usize];
+                    Some((bytes, e.id & VOCAB_ID_MASK))
+                } else {
+                    None
+                }
+            })
     }
 
     /// The slots that hold a token, in slot order.
