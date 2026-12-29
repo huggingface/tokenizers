@@ -6,6 +6,12 @@
 pip install tokenizers
 ```
 
+Prebuilt wheels for less common architectures (`i686`, `armv7`, `ppc64le`, `s390x`, `riscv64`, `win32`) are hosted on the Hugging Face Hub PEP 503 index:
+
+```
+pip install tokenizers --extra-index-url https://tokenizers-community-tokenizers-wheels.static.hf.space/simple/
+```
+
 
 ## Usage
 
