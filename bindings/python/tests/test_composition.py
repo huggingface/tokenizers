@@ -357,6 +357,14 @@ def test_loads_each_kinds_sequence(gpt2_spec, field, items_key, item, sequence_c
     assert type(getattr(loaded, field)) is sequence_class
 
 
+# A Sequence whose items are not a list of objects stays as it is, without the Sequence class.
+def test_malformed_sequence_loads_as_its_kind():
+    state = b'{"type": "Sequence", "normalizers": [1]}'
+    component = normalizers.Normalizer._unpickle(state)
+    assert type(component) is normalizers.Normalizer
+    assert json.loads(component.__getstate__()) == json.loads(state)
+
+
 def test_sequence_iter():
     sequence = normalizers.Sequence([normalizers.Prepend("a"), normalizers.Prepend("b")])
     assert len(sequence) == 2
