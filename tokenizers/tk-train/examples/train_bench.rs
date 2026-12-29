@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     };
 
     println!(
-        "{:<10} {:<16} {:>9} {:>8} {:>10} {:>10} {:>18}  {}",
+        "{:<10} {:<16} {:>9} {:>8} {:>10} {:>10} {:>18}  ids_hash",
         "trainer",
         "corpus",
         "sentences",
@@ -96,7 +96,6 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         "feed (s)",
         "train (s)",
         "train MB/s",
-        "ids_hash"
     );
 
     let mut results = Vec::with_capacity(sources.len());
@@ -332,6 +331,7 @@ const PUBLIC_CORPORA: &[&str] = &[
 /// file, and/or the synthetic corpus. Sources combine — pass several to
 /// sweep them all. No source at all means the synthetic corpus.
 #[cfg(feature = "unigram")]
+#[allow(clippy::type_complexity)]
 fn load_sources(args: &Args) -> Result<Vec<(String, Vec<String>)>, Box<dyn Error + Send + Sync>> {
     let mut names = args.corpus_names.clone();
     if args.all_corpora {
