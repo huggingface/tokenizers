@@ -650,41 +650,35 @@ impl UnigramTrainer {
         // first means the alternatives never have to be stored: each
         // piece's are used and dropped inside its own outcome. One lattice
         // is reused per chunk instead of one fresh lattice per piece.
-        let outcomes: Vec<PruneOutcome> = if pieces.len() > 1 {
+        let mut outcomes: Vec<PruneOutcome> = vec![PruneOutcome::Drop; pieces.len().saturating_sub(1)];
+        if !outcomes.is_empty() {
             let seg_chunk = std::cmp::max(pieces.len() / (rayon::current_num_threads() * 16), 1);
-            pieces[1..]
-                .par_chunks(seg_chunk)
+            outcomes
+                .par_chunks_mut(seg_chunk)
+                .zip(pieces[1..].par_chunks(seg_chunk))
                 .enumerate()
-                .map(|(chunk_index, chunk)| {
+                .for_each(|(chunk_index, (out_chunk, chunk))| {
                     let mut lattice = Lattice::from(chunk[0].0.as_str(), bos_id, eos_id);
                     let mut ids: Vec<usize> = Vec::new();
-                    chunk
-                        .iter()
-                        .enumerate()
-                        .map(|(offset, (token, score))| {
-                            let id = chunk_index * seg_chunk + offset + 1;
-                            Self::prune_piece_outcome(
-                                model,
-                                &mut lattice,
-                                &mut ids,
-                                token,
-                                *score,
-                                id,
-                                &freq,
-                                sum,
-                                logsum,
-                                vsum,
-                            )
-                        })
-                        .collect::<Vec<PruneOutcome>>()
-                })
-                .collect::<Vec<Vec<PruneOutcome>>>()
-                .into_iter()
-                .flatten()
-                .collect()
-        } else {
-            Vec::new()
-        };
+                    for (offset, ((token, score), out)) in
+                        chunk.iter().zip(out_chunk.iter_mut()).enumerate()
+                    {
+                        let id = chunk_index * seg_chunk + offset + 1;
+                        *out = Self::prune_piece_outcome(
+                            model,
+                            &mut lattice,
+                            &mut ids,
+                            token,
+                            *score,
+                            id,
+                            &freq,
+                            sum,
+                            logsum,
+                            vsum,
+                        );
+                    }
+                });
+        }
 
         let desired_vocab_size: usize = (self.vocab_size as usize * 11) / 10; // * 1.1
         let pruned_size: usize = ((pieces.len() as f64) * self.shrinking_factor) as usize;
@@ -1013,14 +1007,16 @@ impl Trainer for UnigramTrainer {
     {
         let words: Result<AHashMap<String, u32>> = iterator
             .par_bridge()
-            .map(|sequence| {
-                let words = process(sequence.as_ref())?;
-                let mut map = AHashMap::new();
-                for word in words {
-                    *map.entry(word).or_default() += 1;
-                }
-                Ok(map)
-            })
+            .fold(
+                || Ok(AHashMap::new()),
+                |acc, sequence| {
+                    let mut acc = acc?;
+                    for word in process(sequence.as_ref())? {
+                        *acc.entry(word).or_default() += 1;
+                    }
+                    Ok(acc)
+                },
+            )
             .reduce(
                 || Ok(AHashMap::new()),
                 |acc, ws| {
