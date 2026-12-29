@@ -306,7 +306,7 @@ impl Unigram {
             let mut token = String::new();
             for node in path.iter() {
                 let item = lattice.piece(&node.borrow());
-                if node.borrow().id == self.unk_id.ok_or(UnigramError::MissingUnkId)? as usize {
+                if self.unk_id.is_some_and(|id| node.borrow().id == id as usize) {
                     token.push_str(&item);
                 } else {
                     if !token.is_empty() {
