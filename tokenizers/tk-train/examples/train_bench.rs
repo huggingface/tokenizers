@@ -597,6 +597,9 @@ impl Args {
                     if !tol.is_finite() {
                         return Err("--score-tolerance must be finite".into());
                     }
+                    if tol<0.0 {
+                        return Err("--score-tolerance must be non-negative".into());
+                    }
                     args.score_tolerance = Some(tol);
                 }
                 other => return Err(format!("unknown argument {other} (try --help)").into()),
