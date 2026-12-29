@@ -563,7 +563,8 @@ impl ParityBpeTrainer {
             .unwrap_or(0);
 
         if to_remove > 0 {
-            kept.sort_unstable_by_key(|k| *k.1);
+            // Drop the larger code point first when counts tie at the cutoff.
+            kept.sort_unstable_by_key(|&(c, count)| (*count, std::cmp::Reverse(*c)));
             kept.drain(..to_remove);
         }
 
@@ -585,6 +586,7 @@ impl ParityBpeTrainer {
         w2id: &mut AHashMap<CompactString, u32>,
         id2w: &mut Vec<CompactString>,
     ) -> (Vec<Word>, Vec<u64>) {
+        let start = id2w.len();
         let mut words: Vec<Word> = Vec::with_capacity(wc.len());
         let mut counts: Vec<u64> = Vec::with_capacity(wc.len());
 
@@ -612,6 +614,7 @@ impl ParityBpeTrainer {
             words.push(current_word);
         }
 
+        super::order_affixed_symbols(start, w2id, id2w, &mut words);
         (words, counts)
     }
 
@@ -1542,6 +1545,27 @@ mod tests {
             .map(|(a, b)| format!("{a} {b}"))
             .collect();
         (vocab, merges)
+    }
+
+    #[test]
+    fn affix_ids_preserve_earlier_languages() {
+        let mut trainer = ParityBpeTrainer::builder()
+            .show_progress(false)
+            .num_merges(0)
+            .continuing_subword_prefix("##".into())
+            .special_tokens(vec![AddedToken::from("[UNK]", true)])
+            .build();
+        trainer.feed_language(0, [("az".into(), 1)].into_iter().collect());
+        trainer.feed_language(
+            1,
+            [("ac".into(), 1), ("ab".into(), 1)].into_iter().collect(),
+        );
+
+        let (vocab, _) = train(&trainer);
+        assert_eq!(vocab["[UNK]"], 0);
+        assert_eq!(vocab["##z"], 5);
+        assert_eq!(vocab["##b"], 6);
+        assert_eq!(vocab["##c"], 7);
     }
 
     #[test]
