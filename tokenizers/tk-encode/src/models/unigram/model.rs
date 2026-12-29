@@ -660,9 +660,7 @@ impl Unigram {
             }
             output.truncate(start);
         }
-        output.push(Token::from(
-            self.unk_id.ok_or(UnigramError::MissingUnkId)? as u32
-        ));
+        output.push(Token::from(self.unk_id.ok_or(UnigramError::MissingUnkId)?));
         Ok(())
     }
 

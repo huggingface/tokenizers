@@ -67,8 +67,10 @@ impl<'a> TrieBuilder<'a> {
             }
         });
 
-        let mut trie = Trie::default();
-        trie.had_duplicates = self.entries.len() < before_dedup;
+        let mut trie = Trie {
+            had_duplicates: self.entries.len() < before_dedup,
+            ..Trie::default()
+        };
         if !self.entries.is_empty() {
             trie.build_root(&self.entries);
             let root = trie.nodes[0];

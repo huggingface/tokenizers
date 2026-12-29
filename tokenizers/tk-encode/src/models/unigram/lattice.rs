@@ -451,6 +451,7 @@ impl<'a> Lattice<'a> {
         self.begin_nodes.at(pos)
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn end_nodes_at(&self, pos: usize) -> &[u32] {
         self.end_nodes.at(pos)
@@ -659,6 +660,7 @@ impl<'a> Lattice<'a> {
     pub(crate) fn bos_node(&self) -> &Node {
         &self.nodes[0]
     }
+    #[allow(dead_code)]
     pub(crate) fn eos_node(&self) -> &Node {
         &self.nodes[1]
     }

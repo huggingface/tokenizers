@@ -650,7 +650,8 @@ impl UnigramTrainer {
         // first means the alternatives never have to be stored: each
         // piece's are used and dropped inside its own outcome. One lattice
         // is reused per chunk instead of one fresh lattice per piece.
-        let mut outcomes: Vec<PruneOutcome> = vec![PruneOutcome::Drop; pieces.len().saturating_sub(1)];
+        let mut outcomes: Vec<PruneOutcome> =
+            vec![PruneOutcome::Drop; pieces.len().saturating_sub(1)];
         if !outcomes.is_empty() {
             let seg_chunk = std::cmp::max(pieces.len() / (rayon::current_num_threads() * 16), 1);
             outcomes
