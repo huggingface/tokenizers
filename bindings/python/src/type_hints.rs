@@ -13,10 +13,10 @@ use crate::added_token::AddedToken;
 use crate::encoding::Encoding;
 
 /// The `ids` argument of `Tokenizer.decode` and `Tokenizer.decode_tokens`, typed
-/// `Encoding | Sequence[int]`.
+/// `Encoding | Sequence[int] | DLPackInput`.
 ///
 /// An `Encoding` is read in place, no copy.
-/// A sequence, such as a list or a numpy array, is copied into a `Vec<u32>` one element at a time.
+/// Sequences and CPU DLPack tensors are copied into an owned `Vec<u32>`.
 pub enum TokenIds<'py> {
     Encoding(Bound<'py, Encoding>),
     Copied(Vec<u32>),
@@ -30,12 +30,16 @@ impl<'py> FromPyObject<'_, 'py> for TokenIds<'py> {
         type_hint_subscript!(
             type_hint_identifier!("collections.abc", "Sequence"),
             type_hint_identifier!("builtins", "int")
-        )
+        ),
+        type_hint_identifier!("tokenizers._typing", "DLPackInput")
     );
 
     fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         if let Ok(encoding) = obj.extract::<Bound<'py, Encoding>>() {
             return Ok(Self::Encoding(encoding));
+        }
+        if obj.hasattr("__dlpack__")? {
+            return crate::dlpack::import_ids(obj, false).map(Self::Copied);
         }
         obj.extract::<Vec<u32>>().map(Self::Copied)
     }

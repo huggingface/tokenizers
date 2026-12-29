@@ -11,6 +11,7 @@ from . import normalizers as normalizers
 from . import piece_normalizers as piece_normalizers
 from . import pre_tokenizers as pre_tokenizers
 from . import processors as processors
+from ._typing import DLPackInput
 from .decoders import Decoder, DecodeStream
 from .models import Model
 from .normalizers import Normalizer
@@ -136,13 +137,16 @@ class CompiledTokenizer:
         """
         The added tokens, indexed by their token id, in ascending id order.
         """
-    def decode(self, /, ids: Encoding | Sequence[int], skip_special_tokens: bool = True) -> str:
+    def decode(self, /, ids: Encoding | Sequence[int] | DLPackInput, skip_special_tokens: bool = True) -> str:
         """
         Decodes token ids back into text
 
         Args:
             ids:
-                The ids to decode, an `Encoding`, a numpy array or any sequence of ints.
+                An `Encoding`, a sequence of ints, or a contiguous one-dimensional
+                CPU DLPack integer tensor. Tensor ids are copied into Rust-owned
+                storage, without converting through Python integers. Wait for any
+                asynchronous writes to host tensors before calling decode.
             skip_special_tokens: bool
                 Whether special tokens should not be added to the decoded text.
 
@@ -150,7 +154,7 @@ class CompiledTokenizer:
             str
         """
     def decode_stream(
-        self, /, ids: Encoding | Sequence[int] | None = None, skip_special_tokens: bool = False
+        self, /, ids: Encoding | Sequence[int] | DLPackInput | None = None, skip_special_tokens: bool = False
     ) -> DecodeStream:
         """
         Creates a `DecodeStream` bound to this tokenizer.
@@ -165,13 +169,17 @@ class CompiledTokenizer:
         Returns:
             DecodeStream
         """
-    def decode_tokens(self, /, ids: Encoding | Sequence[int], skip_special_tokens: bool = False) -> list[str]:
+    def decode_tokens(
+        self, /, ids: Encoding | Sequence[int] | DLPackInput, skip_special_tokens: bool = False
+    ) -> list[str]:
         """
         Converts token ids to their string representation. This does NOT apply the decoder.
 
         Args:
             ids:
-                The ids to convert, an `Encoding`, a numpy array or any sequence of ints.
+                An `Encoding`, a sequence of ints, or a contiguous one-dimensional
+                CPU DLPack integer tensor. Wait for any asynchronous writes to host
+                tensors before calling decode_tokens.
             skip_special_tokens: bool
                 Whether to skip special tokens
 

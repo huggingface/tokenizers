@@ -5,6 +5,7 @@ from collections.abc import Sequence as Sequence2
 from typing import final
 
 from . import CompiledTokenizer, Component, Encoding, Regex
+from ._typing import DLPackInput
 
 @final
 class BPEDecoder(Decoder):
@@ -84,16 +85,18 @@ class DecodeStream:
         cls,
         /,
         tokenizer: CompiledTokenizer,
-        ids: Encoding | Sequence2[int] | None = None,
+        ids: Encoding | Sequence2[int] | DLPackInput | None = None,
         skip_special_tokens: bool = False,
     ) -> DecodeStream: ...
-    def step(self, /, id: int | Sequence2[int]) -> str | None:
+    def step(self, /, id: int | Encoding | Sequence2[int] | DLPackInput) -> str | None:
         """
         Adds the next id, or several ids, to the stream and returns the new text.
 
         Args:
-            id: int | list[int]
-                The next id, or a list of the next ids.
+            id:
+                The next id, or several ids as a sequence, Encoding or contiguous
+                one-dimensional CPU DLPack integer tensor. Wait for any asynchronous
+                writes to host tensors to finish before calling step.
 
         Returns:
             str | None

@@ -288,6 +288,48 @@ for next_id in generated_ids:
         print(chunk, end="", flush=True)
 ```
 
+### Decode tensor inputs in Python
+
+Pass a contiguous, one-dimensional integer tensor directly to `compiled.decode`,
+`compiled.decode_tokens` or `stream.step`. The Python bindings read host memory
+through DLPack and copy the values into a Rust-owned buffer, checking that each
+ID fits in a `u32`. A tensor of IDs can be reused after the call returns.
+
+For CUDA generation, copy generated IDs into pinned host memory first. This
+example reuses two slots and reads them in order. Each event must be recorded on
+the stream that performed the copy. The CPU waits for that event before reading
+a slot and finishes decoding before scheduling another write to the same slot.
+
+```python
+from collections import deque
+
+import torch
+
+
+def decode_cuda_ids(compiled, generated_ids):
+    # The generator yields one CUDA integer ID at a time on the current stream.
+    decoder = compiled.decode_stream()
+    slots = [torch.empty(1, dtype=torch.int64, pin_memory=True) for _ in range(2)]
+    events = [torch.cuda.Event() for _ in slots]
+    pending = deque()
+
+    def read_oldest():
+        i = pending.popleft()
+        events[i].synchronize()
+        return decoder.step(slots[i]) or ""
+
+    for step, token_id in enumerate(generated_ids):
+        if len(pending) == len(slots):
+            yield read_oldest()
+        i = step % len(slots)
+        slots[i].copy_(token_id.reshape(1), non_blocking=True)
+        events[i].record()
+        pending.append(i)
+
+    while pending:
+        yield read_oldest()
+```
+
 ## Next steps
 
 - Configure padding, truncation, and DLPack tensors in [Encoding, padding, and truncation](encoding).
