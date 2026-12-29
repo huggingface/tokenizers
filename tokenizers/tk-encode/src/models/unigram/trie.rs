@@ -26,18 +26,29 @@ fn trie_byte(byte: u8) -> u8 {
 const TERMINAL: u8 = 1;
 const BRANCHING: u8 = 2;
 
-#[derive(Default)]
-pub struct TrieBuilder {
-    entries: Vec<(Vec<u8>, u32)>,
+/// Lexicographic comparison over mapped bytes (`trie_byte`), without
+/// materialising the mapped copy the old owning builder stored per key.
+fn cmp_mapped(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+    left.iter()
+        .map(|&b| trie_byte(b))
+        .cmp(right.iter().map(|&b| trie_byte(b)))
 }
 
-impl TrieBuilder {
-    pub fn push_with_value(&mut self, element: &[u8], value: u32) {
+/// Borrowed-key builder: entries reference the caller's key bytes (the
+/// model being built outlives the build), so building the seed model's
+/// million-piece trie allocates no per-key byte vec. The `trie_byte`
+/// mapping is applied on the fly in comparisons and edge labels.
+#[derive(Default)]
+pub struct TrieBuilder<'a> {
+    entries: Vec<(&'a [u8], u32)>,
+}
+
+impl<'a> TrieBuilder<'a> {
+    pub fn push_with_value(&mut self, element: &'a [u8], value: u32) {
         if element.is_empty() {
             return;
         }
-        self.entries
-            .push((element.iter().copied().map(trie_byte).collect(), value));
+        self.entries.push((element, value));
     }
 
     pub fn build(mut self) -> Trie {
@@ -45,10 +56,10 @@ impl TrieBuilder {
         // deterministically retains the last-pushed value for a duplicate key
         // (`sort_unstable_by` would leave that choice arbitrary).
         self.entries
-            .sort_by(|(left, _), (right, _)| left.cmp(right));
+            .sort_by(|(left, _), (right, _)| cmp_mapped(left, right));
         let before_dedup = self.entries.len();
         self.entries.dedup_by(|right, left| {
-            if left.0 == right.0 {
+            if cmp_mapped(left.0, right.0) == std::cmp::Ordering::Equal {
                 left.1 = right.1;
                 true
             } else {
@@ -105,9 +116,15 @@ pub struct Trie {
     /// Root children by first byte, so the widest node needs no search.
     root: [u32; 256],
     /// Reused traversal buffers for `retain`, kept between calls because a
-    /// training loop retains the same trie dozens of times.
+    /// training loop retains the same trie dozens of times. The spare
+    /// node/edge buffers hold the previous call's taken allocations, so a
+    /// retain swaps buffers instead of allocating fresh arrays each time.
     scratch_order: Vec<u32>,
     scratch_new_id: Vec<u32>,
+    scratch_survives: Vec<bool>,
+    scratch_stack: Vec<u32>,
+    scratch_nodes: Vec<TrieNode>,
+    scratch_edges: Vec<Edge>,
 }
 
 impl Default for Trie {
@@ -119,6 +136,10 @@ impl Default for Trie {
             root: [u32::MAX; 256],
             scratch_order: Vec::new(),
             scratch_new_id: Vec::new(),
+            scratch_survives: Vec::new(),
+            scratch_stack: Vec::new(),
+            scratch_nodes: Vec::new(),
+            scratch_edges: Vec::new(),
         }
     }
 }
@@ -142,7 +163,7 @@ impl Trie {
     /// return the frame that walks its child groups.
     fn enter_node(
         &mut self,
-        entries: &[(Vec<u8>, u32)],
+        entries: &[(&[u8], u32)],
         begin: usize,
         end: usize,
         depth: usize,
@@ -193,7 +214,7 @@ impl Trie {
     /// Build the whole trie iteratively. Depth is the longest key, which is
     /// unbounded, so the work stack lives on the heap instead of the call
     /// stack.
-    fn build_root(&mut self, entries: &[(Vec<u8>, u32)]) {
+    fn build_root(&mut self, entries: &[(&[u8], u32)]) {
         let mut stack = vec![self.enter_node(entries, 0, entries.len(), 0)];
         while let Some(frame) = stack.last() {
             if frame.cursor >= frame.end {
@@ -209,7 +230,7 @@ impl Trie {
                 frame.branching,
                 frame.group_index,
             );
-            let label = entries[begin].0[depth];
+            let label = trie_byte(entries[begin].0[depth]);
             let group_end = group_end(entries, begin, end, depth);
             let top = stack.last_mut().unwrap();
             top.cursor = group_end;
@@ -239,15 +260,20 @@ impl Trie {
         if self.nodes.is_empty() {
             return;
         }
-        let mut survives = vec![false; self.nodes.len()];
+        let mut survives = std::mem::take(&mut self.scratch_survives);
+        survives.clear();
+        survives.resize(self.nodes.len(), false);
         let mut order = std::mem::take(&mut self.scratch_order);
-        self.mark_surviving(remap, &mut survives, &mut order);
+        let mut stack = std::mem::take(&mut self.scratch_stack);
+        self.mark_surviving(remap, &mut survives, &mut order, &mut stack);
         self.root = [u32::MAX; 256];
         if !survives[0] {
             // Nothing survived: the trie is empty and the root table stays clear.
             self.nodes.clear();
             self.edges.clear();
             self.scratch_order = order;
+            self.scratch_survives = survives;
+            self.scratch_stack = stack;
             return;
         }
 
@@ -257,7 +283,8 @@ impl Trie {
         new_id.clear();
         new_id.resize(self.nodes.len(), u32::MAX);
         order.clear();
-        let mut stack = vec![0u32];
+        stack.clear();
+        stack.push(0);
         while let Some(old_id) = stack.pop() {
             if new_id[old_id as usize] != u32::MAX {
                 continue;
@@ -282,10 +309,21 @@ impl Trie {
             }
         }
 
-        let mut nodes = Vec::with_capacity(order.len());
-        let mut edges = Vec::with_capacity(self.edges.len());
+        // Build into the spare buffers taken from the previous retain (or
+        // empty on the first call) while reading the current arrays: the
+        // old allocations become next call's spares instead of being freed
+        // and reallocated. Peak memory is the same two arrays the fresh
+        // allocation built alongside the old ones before.
+        let old_nodes = std::mem::take(&mut self.nodes);
+        let mut nodes = std::mem::take(&mut self.scratch_nodes);
+        nodes.clear();
+        nodes.reserve(order.len());
+        let old_edges = std::mem::take(&mut self.edges);
+        let mut edges = std::mem::take(&mut self.scratch_edges);
+        edges.clear();
+        edges.reserve(old_edges.len());
         for &old_id in &order {
-            let old = self.nodes[old_id as usize];
+            let old = old_nodes[old_id as usize];
             let terminal = old.flags & TERMINAL != 0 && remap[old.value as usize] != u32::MAX;
             let mut node = TrieNode {
                 value: if terminal {
@@ -304,13 +342,13 @@ impl Trie {
             } else {
                 let start = old.child as usize;
                 let end = start + old.num_children as usize;
-                let kept = self.edges[start..end]
+                let kept = old_edges[start..end]
                     .iter()
                     .filter(|edge| survives[edge.child as usize])
                     .count();
                 if kept == 1 {
                     // Canonical single-child form, as a fresh build would produce.
-                    let edge = self.edges[start..end]
+                    let edge = old_edges[start..end]
                         .iter()
                         .find(|edge| survives[edge.child as usize])
                         .unwrap();
@@ -320,7 +358,7 @@ impl Trie {
                     let first_edge = edges.len() as u32;
                     edges.resize(first_edge as usize + kept, Edge::default());
                     let mut slot = first_edge as usize;
-                    for edge in &self.edges[start..end] {
+                    for edge in &old_edges[start..end] {
                         if !survives[edge.child as usize] {
                             continue;
                         }
@@ -339,8 +377,16 @@ impl Trie {
         }
         self.nodes = nodes;
         self.edges = edges;
+        let mut old_nodes = old_nodes;
+        old_nodes.clear();
+        self.scratch_nodes = old_nodes;
+        let mut old_edges = old_edges;
+        old_edges.clear();
+        self.scratch_edges = old_edges;
         self.scratch_order = order;
         self.scratch_new_id = new_id;
+        self.scratch_survives = survives;
+        self.scratch_stack = stack;
 
         let root = self.nodes[0];
         if root.flags & BRANCHING == 0 {
@@ -357,9 +403,16 @@ impl Trie {
 
     /// Mark every node that leads to a kept terminal, deepest first, without
     /// recursing along the longest key.
-    fn mark_surviving(&self, remap: &[u32], survives: &mut [bool], order: &mut Vec<u32>) {
+    fn mark_surviving(
+        &self,
+        remap: &[u32],
+        survives: &mut [bool],
+        order: &mut Vec<u32>,
+        stack: &mut Vec<u32>,
+    ) {
         order.clear();
-        let mut stack = vec![0u32];
+        stack.clear();
+        stack.push(0);
         while let Some(id) = stack.pop() {
             order.push(id);
             let node = self.nodes[id as usize];
@@ -453,10 +506,13 @@ impl Trie {
 /// End of the run of `entries[begin..end]` that shares `entries[begin]`'s
 /// `depth`-th byte. Sorted keys make each run contiguous.
 #[inline]
-fn group_end(entries: &[(Vec<u8>, u32)], begin: usize, end: usize, depth: usize) -> usize {
-    let label = entries[begin].0[depth];
+fn group_end(entries: &[(&[u8], u32)], begin: usize, end: usize, depth: usize) -> usize {
+    let label = trie_byte(entries[begin].0[depth]);
     let mut index = begin + 1;
-    while index < end && entries[index].0.len() > depth && entries[index].0[depth] == label {
+    while index < end
+        && entries[index].0.len() > depth
+        && trie_byte(entries[index].0[depth]) == label
+    {
         index += 1;
     }
     index
@@ -594,7 +650,8 @@ mod tests {
     #[test]
     fn nul_is_mapped_without_colliding_with_utf8() {
         let mut builder = TrieBuilder::default();
-        builder.push_with_value(&[0, b'a'], 3);
+        let key = [0, b'a'];
+        builder.push_with_value(&key, 3);
         let trie = builder.build();
 
         assert_eq!(values(&trie, &[0, b'a', b'b']), [(2, 3)]);

@@ -292,6 +292,106 @@ impl Unigram {
         Ok(())
     }
 
+    /// [`Self::retrain`] for a caller that keeps a subset of the current
+    /// pieces with new scores: the kept pieces' strings are *moved* out of
+    /// the current vocabulary instead of being cloned by the caller and
+    /// dropped here. `old_ids` must therefore be distinct (each old piece
+    /// kept at most once), and `scores[i]` is the new score of piece
+    /// `old_ids[i]`.
+    pub fn retrain_scores(&mut self, old_ids: &[u32], scores: Vec<f64>) -> Result<()> {
+        assert_eq!(
+            old_ids.len(),
+            scores.len(),
+            "retrain_scores: one score per kept piece"
+        );
+        let mut remap = vec![u32::MAX; self.vocab.len()];
+        // Validate bounds and distinctness while building the remap, before
+        // the trie, vocab or unk id are touched: a duplicate or out-of-range
+        // kept id panics here instead of corrupting the model mid-move.
+        for (new_id, &old_id) in old_ids.iter().enumerate() {
+            let slot = remap
+                .get_mut(old_id as usize)
+                .expect("retrain_scores: old id out of range");
+            assert_eq!(*slot, u32::MAX, "retrain_scores: old id kept twice");
+            *slot = new_id as u32;
+        }
+        // Same duplicate-winner check as `retrain`, against the current
+        // table before any string moves.
+        let winner_changed = self.trie.had_duplicates()
+            && old_ids.iter().any(|&old_id| {
+                let token = &self.vocab[old_id as usize].0;
+                self.trie.exact_value(token.as_bytes()) != Some(old_id)
+            });
+        if winner_changed {
+            let mut builder = TrieBuilder::default();
+            for (new_id, &old_id) in old_ids.iter().enumerate() {
+                let token = &self.vocab[old_id as usize].0;
+                builder.push_with_value(token.as_bytes(), new_id as u32);
+            }
+            self.trie = builder.build();
+        } else {
+            self.trie.retain(&remap);
+        }
+        self.unk_id = self.unk_id.and_then(|old_id| {
+            let new_id = remap[old_id as usize];
+            (new_id != u32::MAX).then_some(new_id)
+        });
+
+        // Ascending kept ids (the M-step's shape) compact in place: each
+        // source id is >= its destination index, sources are consumed in
+        // increasing order, and a destination slot's displaced string is
+        // never a future source, so swapping the kept string down and
+        // truncating afterwards needs no auxiliary buffer. Other orders
+        // (pruning appends candidates by loss) take the slots path.
+        let ascending = old_ids.windows(2).all(|w| w[0] < w[1]);
+        if ascending {
+            for (new_id, (&old_id, &score)) in old_ids.iter().zip(&scores).enumerate() {
+                let old_id = old_id as usize;
+                if old_id != new_id {
+                    self.vocab.swap(new_id, old_id);
+                }
+                self.vocab[new_id].1 = score;
+            }
+            self.vocab.truncate(old_ids.len());
+        } else {
+            let old_vocab = std::mem::take(&mut self.vocab);
+            let mut slots: Vec<Option<String>> =
+                old_vocab.into_iter().map(|(s, _)| Some(s)).collect();
+            self.vocab = old_ids
+                .iter()
+                .zip(&scores)
+                .map(|(&old_id, &score)| {
+                    let s = slots[old_id as usize]
+                        .take()
+                        .expect("retrain_scores: old id kept twice");
+                    (s, score)
+                })
+                .collect();
+        }
+
+        if !self.token_to_ids.is_empty() {
+            let pairs: Vec<(Vec<u8>, u32)> = self
+                .vocab
+                .iter()
+                .enumerate()
+                .map(|(id, (token, _))| (token.as_bytes().to_vec(), id as u32))
+                .collect();
+            self.token_to_ids = BucketVocabStore::build(pairs)?;
+        }
+
+        let mut min_score = f64::INFINITY;
+        for &score in &scores {
+            if score < min_score {
+                min_score = score;
+            }
+        }
+        self.min_score = min_score;
+        self.scores = scores;
+        self.bos_id = self.vocab.len() + 1;
+        self.eos_id = self.vocab.len() + 2;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn set_fuse_unk(&mut self, fuse_unk: bool) {
         self.fuse_unk = fuse_unk;
@@ -314,9 +414,28 @@ impl Unigram {
     // Public for tk-train, which fills its own lattices.
     #[doc(hidden)]
     pub fn populate_nodes(&self, lattice: &mut Lattice) {
+        let _ = self.populate_nodes_inner(lattice, None);
+    }
+
+    /// Like [`Self::populate_nodes`], but the piece with id `exclude_id` gets
+    /// no node, exactly as if that one trie entry were absent — including
+    /// suppressing the unknown node at a position where the excluded piece
+    /// is the single character, so no unknown path appears that the full
+    /// lattice does not have. Returns whether the excluded piece matched
+    /// anywhere (false for a duplicate token whose trie winner is another
+    /// id, which callers must not mistake for the excluded piece gone).
+    // Public for tk-train, which segments pieces with one piece removed.
+    #[doc(hidden)]
+    pub fn populate_nodes_excluding(&self, lattice: &mut Lattice, exclude_id: usize) -> bool {
+        self.populate_nodes_inner(lattice, Some(exclude_id))
+    }
+
+    fn populate_nodes_inner(&self, lattice: &mut Lattice, exclude: Option<usize>) -> bool {
         let sentence_len = lattice.sentence.len();
         let unk_score = self.min_score - K_UNK_PENALTY;
         lattice.nodes.reserve(sentence_len * 2 + 4);
+        lattice.begin_fill();
+        let mut seen_excluded = false;
         let mut begin_pos = 0;
         while begin_pos < sentence_len {
             let mblen = utf8_char_width(lattice.sentence.as_bytes()[begin_pos]);
@@ -328,21 +447,32 @@ impl Unigram {
             self.trie.for_each_common_prefix_value(
                 &lattice.sentence.as_bytes()[begin_pos..],
                 |n, id| {
+                    if exclude == Some(id as usize) {
+                        seen_excluded = true;
+                        if !has_single_node && n == mblen {
+                            has_single_node = true;
+                        }
+                        return;
+                    }
                     let score: f64 = self.scores[id as usize];
-                    lattice.insert(begin_pos, n, score, id as usize);
+                    lattice.insert_for_fill(begin_pos, n, score, id as usize);
                     if !has_single_node && n == mblen {
                         has_single_node = true;
                     }
                 },
             );
 
-            if !has_single_node && let Some(unk_id) = self.unk_id {
-                lattice.insert(begin_pos, mblen, unk_score, unk_id as usize);
+            if !has_single_node
+                && let Some(unk_id) = self.unk_id
+                && exclude != Some(unk_id as usize)
+            {
+                lattice.insert_for_fill(begin_pos, mblen, unk_score, unk_id as usize);
             }
 
             begin_pos += mblen;
         }
         lattice.finish_begin_positions();
+        seen_excluded
     }
 
     /// Whether [`Unigram::alpha`] asks for a tokenization drawn at random from the
