@@ -73,10 +73,10 @@ fn matches_bytes<'t>(needle: &'t [u8], text: &'t [u8]) -> Matches<'t> {
     Matches {
         needle,
         text,
-        base: 0,
+        block_start: 0,
         word: 0,
         next_block: 0,
-        min: 0,
+        min_next_start: 0,
     }
 }
 
@@ -84,36 +84,36 @@ fn matches_bytes<'t>(needle: &'t [u8], text: &'t [u8]) -> Matches<'t> {
 #[inline]
 pub(crate) fn split_bytes(needle: &[u8], text: &[u8], out: &mut [Span]) -> usize {
     debug_assert!(!needle.is_empty() && out.len() >= text.len());
-    let (n, dl) = (text.len(), needle.len());
-    let (mut start, mut w) = (0usize, 0usize);
-    for m in matches_bytes(needle, text) {
-        if m > start {
-            out[w] = Span::new(start as u32, m as u32);
-            w += 1;
+    let (text_len, needle_len) = (text.len(), needle.len());
+    let (mut start, mut written) = (0usize, 0usize);
+    for match_pos in matches_bytes(needle, text) {
+        if match_pos > start {
+            out[written] = Span::new(start as u32, match_pos as u32);
+            written += 1;
         }
-        start = m + dl;
+        start = match_pos + needle_len;
     }
-    if start < n {
-        out[w] = Span::new(start as u32, n as u32);
-        w += 1;
+    if start < text_len {
+        out[written] = Span::new(start as u32, text_len as u32);
+        written += 1;
     }
-    w
+    written
 }
 
 /// Zero-allocation literal split appending directly into `out` (`Removed` behavior).
 #[inline]
 pub(crate) fn split_bytes_vec(needle: &[u8], text: &[u8], out: &mut Vec<Span>) {
     debug_assert!(!needle.is_empty());
-    let (n, dl) = (text.len(), needle.len());
+    let (text_len, needle_len) = (text.len(), needle.len());
     let mut start = 0usize;
-    for m in matches_bytes(needle, text) {
-        if m > start {
-            out.push(Span::new(start as u32, m as u32));
+    for match_pos in matches_bytes(needle, text) {
+        if match_pos > start {
+            out.push(Span::new(start as u32, match_pos as u32));
         }
-        start = m + dl;
+        start = match_pos + needle_len;
     }
-    if start < n {
-        out.push(Span::new(start as u32, n as u32));
+    if start < text_len {
+        out.push(Span::new(start as u32, text_len as u32));
     }
 }
 
@@ -131,59 +131,57 @@ impl Splitter for Literal {
     }
 }
 
-/// Match positions of `needle` in `text[base..base + 64]`, as a bitmap. A match at bit `i` means
-/// `text[base + i..][..needle.len()] == needle`, so the last `needle.len() - 1` bits of the block
-/// depend on bytes past it — the shift-and simply reads them from `text`, which is why this takes
-/// the whole slice rather than a block.
-fn match_bits(text: &[u8], needle: &[u8], base: usize) -> u64 {
-    let last = text.len().saturating_sub(needle.len() - 1); // one past the last possible start
-    let room = last.saturating_sub(base).min(64);
+/// Match positions of `needle` in `text[block_start..block_start + 64]`, as a bitmap. A match at
+/// bit `i` means `text[block_start + i..][..needle.len()] == needle`, so the last
+/// `needle.len() - 1` bits of the block depend on bytes past it — the shift-and reads them from
+/// `text`, which is why this takes the whole slice rather than a block.
+fn match_bits(text: &[u8], needle: &[u8], block_start: usize) -> u64 {
+    let last_possible = text.len().saturating_sub(needle.len() - 1);
+    let room = last_possible.saturating_sub(block_start).min(64);
     if room == 0 {
         return 0;
     }
-    // The bitmap of `needle[k]` at position `i + k` is just the compare taken at `base + k`, so a
-    // multi-byte needle is k folds AND-ed together -- no shifts, and no per-candidate byte check.
-    // That is what makes it constant-time in the number of candidates: this used to test the first
-    // byte in SIMD and then scalar-verify every survivor, which grinds when `needle[0]` is a common
-    // byte (`'the'` stopped at every `'t'` in the text).
-    let mut m = if room == 64 {
+    // The bitmap of `needle[offset]` at position `i + offset` is just the compare taken at
+    // `block_start + offset`, so a multi-byte needle is `needle.len()` folds AND-ed together —
+    // no shifts and no per-candidate byte check.
+    let mut match_mask = if room == 64 {
         !0u64
     } else {
         (1u64 << room) - 1
     };
-    for (k, &b) in needle.iter().enumerate() {
-        m &= eq_bits(text, base + k, b);
-        if m == 0 {
+    for (offset, &needle_byte) in needle.iter().enumerate() {
+        match_mask &= eq_bits(text, block_start + offset, needle_byte);
+        if match_mask == 0 {
             break;
         }
     }
-    m
+    match_mask
 }
 
-/// Cheap "is `b` in this block at all", the gate in front of [`match_bits`]. Answers `true` on a
-/// ragged tail -- it may only ever be pessimistic, never miss.
+/// Cheap "is `needle_byte` in this block at all", the gate in front of [`match_bits`]. Answers
+/// `true` on a ragged tail — it may only ever be pessimistic, never miss.
 #[inline]
-fn any_bits(text: &[u8], base: usize, b: u8) -> bool {
-    if base + 64 <= text.len() {
-        return crate::simd::any64(text, base, b);
+fn any_bits(text: &[u8], block_start: usize, needle_byte: u8) -> bool {
+    if block_start + 64 <= text.len() {
+        return crate::simd::any64(text, block_start, needle_byte);
     }
     true
 }
 
-/// `text[base..base + 64] == b`, as a bitmap. Falls back to a byte loop on a ragged tail, which is
-/// correct everywhere and only pays on the last block.
+/// `text[block_start..block_start + 64] == needle_byte`, as a bitmap. Falls back to a byte loop
+/// on a ragged tail, which is correct everywhere and only pays on the last block.
 #[inline]
-fn eq_bits(text: &[u8], base: usize, b: u8) -> u64 {
-    if base + 64 <= text.len() {
-        return crate::simd::eq64(text, base, b);
+fn eq_bits(text: &[u8], block_start: usize, needle_byte: u8) -> u64 {
+    if block_start + 64 <= text.len() {
+        return crate::simd::eq64(text, block_start, needle_byte);
     }
-    let mut m = 0u64;
-    for i in 0..(text.len() - base).min(64) {
-        if text[base + i] == b {
-            m |= 1u64 << i;
+    let mut mask = 0u64;
+    for lane in 0..(text.len() - block_start).min(64) {
+        if text[block_start + lane] == needle_byte {
+            mask |= 1u64 << lane;
         }
     }
-    m
+    mask
 }
 
 /// Iterator over non-overlapping match offsets.
@@ -191,10 +189,10 @@ fn eq_bits(text: &[u8], base: usize, b: u8) -> u64 {
 pub struct Matches<'t> {
     needle: &'t [u8],
     text: &'t [u8],
-    base: usize,
+    block_start: usize,
     word: u64,
     next_block: usize,
-    min: usize, // matches before this would overlap the one just returned
+    min_next_start: usize, // matches before this would overlap the one just returned
 }
 
 impl core::iter::FusedIterator for Matches<'_> {}
@@ -206,23 +204,23 @@ impl Iterator for Matches<'_> {
     fn next(&mut self) -> Option<usize> {
         loop {
             while self.word != 0 {
-                let i = self.word.trailing_zeros() as usize;
+                let bit_idx = self.word.trailing_zeros() as usize;
                 self.word &= self.word - 1;
-                let at = self.base + i;
-                if at >= self.min {
-                    self.min = at + self.needle.len();
-                    return Some(at);
+                let match_pos = self.block_start + bit_idx;
+                if match_pos >= self.min_next_start {
+                    self.min_next_start = match_pos + self.needle.len();
+                    return Some(match_pos);
                 }
             }
             if self.next_block >= self.text.len() {
                 return None;
             }
-            self.base = self.next_block;
+            self.block_start = self.next_block;
             self.next_block += 64;
             // A match can only start where `needle[0]` is, so a block without it needs no bitmap.
             // For 1-byte needles, skip the redundant `any_bits` scan and build the bitmap directly.
-            if self.needle.len() == 1 || any_bits(self.text, self.base, self.needle[0]) {
-                self.word = match_bits(self.text, self.needle, self.base);
+            if self.needle.len() == 1 || any_bits(self.text, self.block_start, self.needle[0]) {
+                self.word = match_bits(self.text, self.needle, self.block_start);
             }
         }
     }

@@ -24,8 +24,8 @@ unsafe impl pipeline::PreTokenize for WhitespaceSplit {
         scratch: &mut PreTokenizerScratch,
         out: &mut Vec<pipeline::Span>,
     ) -> Result<()> {
-        // drop whitespace runs, keep everything else as runs — bitcannon SIMD classify + class-runs FSM.
-        // atom `WS` == `char::is_whitespace`, so byte-exact with the scalar path.
+        // Drop whitespace runs, keep everything else as runs via `bitcannon::ClassSplit::WhitespaceSplit`
+        // (`ClassMask::WS` == `char::is_whitespace`).
         pipeline::split_with(&ClassSplit::WhitespaceSplit, text, scratch, out);
         Ok(())
     }
@@ -55,8 +55,8 @@ unsafe impl pipeline::PreTokenize for Whitespace {
         scratch: &mut PreTokenizerScratch,
         out: &mut Vec<pipeline::Span>,
     ) -> Result<()> {
-        // `\w+|[^\w\s]+`: drop whitespace, cut at the word↔symbol boundary, each run one token —
-        // bitcannon classify + class-runs FSM (`WORD` = `\w`; keep-A = word, keep-B = symbol).
+        // `\w+|[^\w\s]+`: drop whitespace, cut at the word↔symbol boundary via
+        // `bitcannon::ClassSplit::Whitespace` (`ClassMask::WORD` = `\w`).
         pipeline::split_with(&ClassSplit::Whitespace, text, scratch, out);
         Ok(())
     }

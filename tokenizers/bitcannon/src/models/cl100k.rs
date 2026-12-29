@@ -10,18 +10,18 @@
 use super::family_gpt::{ContractionCarry, build_block};
 use crate::classify::Tag;
 use crate::{
-    DigitRun, Out, TrailingNewline, after_last_nl, bit63, blocks, fill_to_last, scanthru, shl1,
-    shr1, to_lead,
+    BlockOut, DigitRun, TrailingNewline, after_last_nl, bit63, blocks, fill_to_last, scanthru,
+    shl1, shr1, to_lead,
 };
 
 #[derive(Clone, Copy, Default)]
 struct PrevEdge {
-    l: bool,
-    n: bool,
+    letter: bool,
+    digit: bool,
     other: bool,
-    ws: bool,
-    nl: bool,
-    sp: bool,
+    whitespace: bool,
+    newline: bool,
+    space: bool,
 }
 
 /// cl100k_base / Llama-3 / GLM-4.6 — rule 3 is `\p{N}{1,3}`.
@@ -40,88 +40,139 @@ pub(crate) fn mark_qwen35(text: &[u8], starts: &mut [u64]) {
 }
 
 fn cl100k<const INCLUDE_MARK: bool>(text: &[u8], starts: &mut [u64], digit_cap: usize) {
-    let ntext = text.len();
-    let nblk = ntext.div_ceil(64);
-    assert!(starts.len() >= nblk);
-    let mut nl_run = false;
-    let mut dig = DigitRun::default();
-    let mut prev_osf = false; // previous block's last byte belonged to a token-opening "other" char
-    let mut anl = TrailingNewline::default();
+    let text_len = text.len();
+    let num_blocks = text_len.div_ceil(64);
+    assert!(starts.len() >= num_blocks);
+    let mut nl_tail_open = false;
+    let mut digit_run = DigitRun::default();
+    let mut prev_other_start_smeared = false;
+    let mut trailing_nl = TrailingNewline::default();
     let mut contr = ContractionCarry::default();
-    let mut pv = PrevEdge::default();
+    let mut prev_edge = PrevEdge::default();
 
     blocks(
-        ntext,
+        text_len,
         starts,
         Tag::CONT,
-        |base, len, seed| build_block::<INCLUDE_MARK, true>(text, base, len, seed),
-        |x, starts| {
-            let (valid, len, lead) = (x.valid, x.len, x.lead);
-            let (l, n, nl, sp, ws, apo, cont) = (
-                x.cur.l, x.cur.n, x.cur.nl, x.cur.sp, x.cur.ws, x.cur.apo, x.cur.cont,
+        |block_start, block_len, prev_tag| {
+            build_block::<INCLUDE_MARK, true>(text, block_start, block_len, prev_tag)
+        },
+        |ctx, starts| {
+            let (valid_mask, block_len, lead_mask) = (ctx.valid_mask, ctx.block_len, ctx.lead_mask);
+            let (letter, digit, newline, space, whitespace, apostrophe, cont) = (
+                ctx.current.letter,
+                ctx.current.digit,
+                ctx.current.newline,
+                ctx.current.space,
+                ctx.current.whitespace,
+                ctx.current.apostrophe,
+                ctx.current.cont,
             );
-            let other = valid & !(l | n | ws);
+            let other = valid_mask & !(letter | digit | whitespace);
 
-            let nx_n = (x.nx.n & 1) != 0;
-            let nx_ws = (x.nx.ws & 1) != 0;
+            let next_first_digit = (ctx.next.digit & 1) != 0;
+            let next_first_ws = (ctx.next.whitespace & 1) != 0;
 
-            let bk_other = shl1(other, pv.other);
-            let bk_ws = shl1(ws, pv.ws);
-            let bk_nl = shl1(nl, pv.nl);
+            let prev_other = shl1(other, prev_edge.other);
+            let prev_ws = shl1(whitespace, prev_edge.whitespace);
+            let prev_nl = shl1(newline, prev_edge.newline);
 
             // ── run starts ─────────────────────────────────────────────────────────────────────
-            let o_start = other & lead & !bk_other & !shl1(sp, pv.sp); // ` ?[^\s\p{L}\p{N}]+`
-            let ws_start = ws & lead & !bk_ws;
+            let other_start = other & lead_mask & !prev_other & !shl1(space, prev_edge.space);
+            let whitespace_start = whitespace & lead_mask & !prev_ws;
             // `\s+(?!\S)`: the run's last char opens a token — but not a newline, which
             // `\s*[\r\n]+` has already swallowed.
-            let (steal, steal_patch) =
-                to_lead(ws & !nl & x.lb & !x.eof & !shr1(ws, nx_ws), cont, x.pv_cont);
-            // `\s*[\r\n]+` runs through the run's LAST newline, so a token opens right after it
-            // unless a further newline still follows inside the run (backward scan → reversal).
-            let after_nl = after_last_nl(bk_nl, nl, ws, lead);
+            let (steal, steal_patch) = to_lead(
+                whitespace
+                    & !newline
+                    & ctx.last_byte_mask
+                    & !ctx.eof_mask
+                    & !shr1(whitespace, next_first_ws),
+                cont,
+                ctx.prev_cont,
+            );
+            let after_nl = after_last_nl(prev_nl, newline, whitespace, lead_mask);
 
             // ── `[^\r\n\p{L}\p{N}]?\p{L}+`: any non-newline non-letter non-digit char that opens
             // a token is swallowed by a following letter run (`x!abc` → `x`, `!abc`), while one in
             // mid-run is not (`x!!abc` → `x`, `!!`, `abc`).
-            let osf = fill_to_last(shl1(o_start, prev_osf) & cont, cont) | o_start;
-            let l_start = l & lead & !shl1(l, pv.l) & !(bk_ws & !bk_nl) & !shl1(osf, prev_osf);
+            let other_start_smeared =
+                fill_to_last(shl1(other_start, prev_other_start_smeared) & cont, cont)
+                    | other_start;
+            let letter_start = letter
+                & lead_mask
+                & !shl1(letter, prev_edge.letter)
+                & !(prev_ws & !prev_nl)
+                & !shl1(other_start_smeared, prev_other_start_smeared);
 
             // ── rule 3 `\p{N}{1,digit_cap}`
-            let groups = dig.starts(digit_cap, n, lead, cont, pv.n);
+            let digit_groups = digit_run.starts(digit_cap, digit, lead_mask, cont, prev_edge.digit);
 
             // ── the other-run's `[\r\n]*` tail swallows the newlines directly behind it.
-            let nl_m = ((bk_other & nl & lead) as u128) | u128::from(nl_run);
-            let nl_e = scanthru(nl_m, nl as u128);
-            let nl_span = nl_e.wrapping_sub(nl_m);
+            let nl_tail_start =
+                ((prev_other & newline & lead_mask) as u128) | u128::from(nl_tail_open);
+            let nl_tail_end = scanthru(nl_tail_start, newline as u128);
+            let nl_tail_span = nl_tail_end.wrapping_sub(nl_tail_start);
 
-            anl.retract(starts, pv.ws, ws, nl, valid);
+            trailing_nl.retract(
+                starts,
+                prev_edge.whitespace,
+                whitespace,
+                newline,
+                valid_mask,
+            );
 
-            let mut st = groups | l_start | o_start | ws_start | after_nl | steal;
-            st &= !(nl_span as u64);
-            st |= nl_e as u64;
+            let mut block_starts =
+                digit_groups | letter_start | other_start | whitespace_start | after_nl | steal;
+            block_starts &= !(nl_tail_span as u64);
+            block_starts |= nl_tail_end as u64;
 
             // ── carries ────────────────────────────────────────────────────────────────────────
-            nl_run = nl_e >> 64 != 0;
-            dig.commit(digit_cap, groups, n, lead, valid, len, nx_n);
-            anl.commit(x.base, after_nl, ws, valid, len, nl_e as u64, nx_ws, pv.ws);
-            prev_osf = bit63(osf);
-            pv = PrevEdge {
-                l: bit63(l),
-                n: bit63(n),
+            nl_tail_open = nl_tail_end >> 64 != 0;
+            digit_run.commit(
+                digit_cap,
+                digit_groups,
+                digit,
+                lead_mask,
+                valid_mask,
+                block_len,
+                next_first_digit,
+            );
+            trailing_nl.commit(
+                ctx.block_start,
+                after_nl,
+                whitespace,
+                valid_mask,
+                block_len,
+                nl_tail_end as u64,
+                next_first_ws,
+                prev_edge.whitespace,
+            );
+            prev_other_start_smeared = bit63(other_start_smeared);
+            prev_edge = PrevEdge {
+                letter: bit63(letter),
+                digit: bit63(digit),
                 other: bit63(other),
-                ws: bit63(ws),
-                nl: bit63(nl),
-                sp: bit63(sp),
+                whitespace: bit63(whitespace),
+                newline: bit63(newline),
+                space: bit63(space),
             };
 
-            st &= lead;
-            if x.bi == 0 {
-                st |= 1;
+            block_starts &= lead_mask;
+            if ctx.block_idx == 0 {
+                block_starts |= 1;
             }
-            st = contr.apply(text, st, apo, x.base, ntext, true);
-            Out {
-                st,
-                patch: steal_patch,
+            block_starts = contr.apply(
+                text,
+                block_starts,
+                apostrophe,
+                ctx.block_start,
+                text_len,
+                true,
+            );
+            BlockOut {
+                starts: block_starts,
+                prev_block_patch: steal_patch,
             }
         },
     );

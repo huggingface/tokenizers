@@ -16,9 +16,9 @@ unsafe impl pipeline::PreTokenize for BertPreTokenizer {
         scratch: &mut PreTokenizerScratch,
         out: &mut Vec<pipeline::Span>,
     ) -> Result<()> {
-        // Bert pre-tokenization = drop whitespace runs, isolate each punctuation char, keep every other
-        // run. One `bitcannon` SIMD classify (bytes → atom tags) + the class-runs FSM, byte-exact with
-        // the legacy `char::is_whitespace` / `is_punc` split above (see the tests).
+        // Bert pre-tokenization = drop whitespace runs, isolate each punctuation char, keep every
+        // other run. Fused `bitcannon::ClassSplit::Bert` bitstream, byte-exact with the legacy
+        // `char::is_whitespace` / `is_punc` split.
         pipeline::split_with(&ClassSplit::Bert, text, scratch, out);
         Ok(())
     }

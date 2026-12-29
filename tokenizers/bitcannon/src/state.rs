@@ -1,16 +1,24 @@
 //! Explicit `Copy` cross-block state machines and shared grammar helpers.
 
-use crate::bitops::{adv, last_pos, lead_run, trail_run};
+use crate::bitops::{advance_char, last_pos, lead_run, trail_run};
 
 /// `\p{N}{1,cap}` across a block edge: how many digits of the current group the run has consumed by
 /// the time it leaves this block (`cap` is always in `2..64`, enforced by `DigitRun::commit`).
 #[inline]
-fn digits_since(groups: u64, tn: u64, n: u64, lead: u64, since: u32, cap: usize) -> u32 {
-    let g = groups & tn;
-    let counted = if g == 0 {
-        since + (n & lead & tn).count_ones()
+fn digits_since(
+    group_starts: u64,
+    trailing_digits: u64,
+    digit_mask: u64,
+    lead_mask: u64,
+    prev_consumed: u32,
+    cap: usize,
+) -> u32 {
+    let trailing_groups = group_starts & trailing_digits;
+    let counted = if trailing_groups == 0 {
+        prev_consumed + (digit_mask & lead_mask & trailing_digits).count_ones()
     } else {
-        (n & lead & tn & !((1u64 << (63 - g.leading_zeros())) - 1)).count_ones()
+        let from_last_group = !((1u64 << (63 - trailing_groups.leading_zeros())) - 1);
+        (digit_mask & lead_mask & trailing_digits & from_last_group).count_ones()
     };
     counted % cap as u32
 }
@@ -36,56 +44,56 @@ impl DigitRun {
     pub(crate) fn starts(
         self,
         cap: usize,
-        n: u64,
-        lead: u64,
-        cont: u64,
+        digit_mask: u64,
+        lead_mask: u64,
+        cont_mask: u64,
         prev_is_digit: bool,
     ) -> u64 {
-        if n == 0 {
+        if digit_mask == 0 {
             return 0;
         }
         if cap == 1 {
-            return n & lead;
+            return digit_mask & lead_mask;
         }
-        let mut m = n & lead & !((n << 1) | u64::from(prev_is_digit));
+        let mut markers = digit_mask & lead_mask & !((digit_mask << 1) | u64::from(prev_is_digit));
         if cap == 0 || cap >= 64 {
-            return m; // an unbounded `\p{N}+`: the run is one token
+            return markers; // an unbounded `\p{N}+`: the run is one token
         }
-        let capu = cap as u32;
+        let cap_u32 = cap as u32;
         if let Self::Open { consumed } = self
             && prev_is_digit
         {
-            let mut s = lead & lead.wrapping_neg() & n; // first lead of the block
-            for _ in 0..((capu - consumed % capu) % capu) {
-                s = adv(s, cont) & n & lead;
+            let mut carried_start = lead_mask & lead_mask.wrapping_neg() & digit_mask;
+            for _ in 0..((cap_u32 - consumed % cap_u32) % cap_u32) {
+                carried_start = advance_char(carried_start, cont_mask) & digit_mask & lead_mask;
             }
-            m |= s;
+            markers |= carried_start;
         }
-        let mut groups = m;
-        if n & cont == 0 {
-            // Fast path: every digit here is single-byte, so "CAP chars on" is a plain shift
+        let mut groups = markers;
+        if digit_mask & cont_mask == 0 {
+            // Fast path: every digit here is single-byte, so "cap chars on" is a plain shift
             // against a mask asking that the skipped positions were digits too.
-            let mut nk = n;
-            let mut k = 1;
-            while k < cap {
-                nk &= n << k;
-                k += 1;
+            let mut consecutive_digits = digit_mask;
+            let mut offset = 1;
+            while offset < cap {
+                consecutive_digits &= digit_mask << offset;
+                offset += 1;
             }
-            while m != 0 {
-                m = (m << cap) & nk;
-                groups |= m;
+            while markers != 0 {
+                markers = (markers << cap) & consecutive_digits;
+                groups |= markers;
             }
         } else {
-            while m != 0 {
-                let mut e = m;
+            while markers != 0 {
+                let mut next_marker = markers;
                 for _ in 0..cap {
-                    e = adv(e, cont) & n & lead;
+                    next_marker = advance_char(next_marker, cont_mask) & digit_mask & lead_mask;
                 }
-                if e == 0 {
+                if next_marker == 0 {
                     break;
                 }
-                groups |= e;
-                m = e;
+                groups |= next_marker;
+                markers = next_marker;
             }
         }
         groups
@@ -98,19 +106,19 @@ impl DigitRun {
     pub(crate) fn commit(
         &mut self,
         cap: usize,
-        groups: u64,
-        n: u64,
-        lead: u64,
-        valid: u64,
-        len: usize,
+        group_starts: u64,
+        digit_mask: u64,
+        lead_mask: u64,
+        valid_mask: u64,
+        block_len: usize,
         next_is_digit: bool,
     ) {
         if !next_is_digit || cap <= 1 || cap >= 64 {
             *self = Self::Idle;
             return;
         }
-        let tn = trail_run(n, valid, len);
-        if tn == 0 {
+        let trailing_digits = trail_run(digit_mask, valid_mask, block_len);
+        if trailing_digits == 0 {
             *self = Self::Idle;
         } else {
             let prev_consumed = match *self {
@@ -118,7 +126,14 @@ impl DigitRun {
                 Self::Open { consumed } => consumed,
             };
             *self = Self::Open {
-                consumed: digits_since(groups, tn, n, lead, prev_consumed, cap),
+                consumed: digits_since(
+                    group_starts,
+                    trailing_digits,
+                    digit_mask,
+                    lead_mask,
+                    prev_consumed,
+                    cap,
+                ),
             };
         }
     }
@@ -143,15 +158,15 @@ impl TrailingNewline {
     pub(crate) fn retract(
         &mut self,
         starts: &mut [u64],
-        prev_ws: bool,
-        ws: u64,
-        nl: u64,
-        valid: u64,
+        prev_ended_ws: bool,
+        whitespace: u64,
+        newline: u64,
+        valid_mask: u64,
     ) {
         if let Self::PendingRetract { pos } = *self
-            && prev_ws
-            && ws & 1 != 0
-            && nl & lead_run(ws, valid) != 0
+            && prev_ended_ws
+            && whitespace & 1 != 0
+            && newline & lead_run(whitespace, valid_mask) != 0
         {
             starts[pos / 64] &= !(1u64 << (pos % 64));
             *self = Self::None;
@@ -164,53 +179,63 @@ impl TrailingNewline {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit(
         &mut self,
-        base: usize,
+        block_start: usize,
         after_nl: u64,
-        ws: u64,
-        valid: u64,
-        len: usize,
+        whitespace: u64,
+        valid_mask: u64,
+        block_len: usize,
         absorbed: u64,
-        ws_next: bool,
-        prev_ws: bool,
+        next_starts_ws: bool,
+        prev_ended_ws: bool,
     ) {
-        if !ws_next {
+        if !next_starts_ws {
             *self = Self::None;
             return;
         }
-        let tws = trail_run(ws, valid, len);
-        if tws == 0 {
+        let trailing_ws = trail_run(whitespace, valid_mask, block_len);
+        if trailing_ws == 0 {
             *self = Self::None;
             return;
         }
-        let a = after_nl & tws & !absorbed;
-        if a != 0 {
+        let retractable_starts = after_nl & trailing_ws & !absorbed;
+        if retractable_starts != 0 {
             *self = Self::PendingRetract {
-                pos: last_pos(base, a),
+                pos: last_pos(block_start, retractable_starts),
             };
-        } else if !(tws & 1 != 0 && prev_ws) {
+        } else if !(trailing_ws & 1 != 0 && prev_ended_ws) {
             *self = Self::None; // a fresh run with no newline yet — nothing left to retract
         }
     }
 }
 
-/// Byte length of the contraction at `i` (2 or 3), or 0. `ci` picks cl100k/o200k's `(?i:)` form
-/// over GPT-2's case-sensitive one.
+/// Byte length of the contraction at `pos` (2 or 3), or 0. `case_insensitive` picks
+/// cl100k/o200k's `(?i:)` form over GPT-2's case-sensitive one.
 #[inline]
-pub(crate) fn contr_len(text: &[u8], i: usize, ci: bool) -> usize {
+pub(crate) fn contr_len(text: &[u8], pos: usize, case_insensitive: bool) -> usize {
     // Unicode case folding also maps long s (U+017F) to s.
-    if ci && text.get(i..i + 3) == Some(b"'\xC5\xBF".as_slice()) {
+    if case_insensitive && text.get(pos..pos + 3) == Some(b"'\xC5\xBF".as_slice()) {
         return 3;
     }
-    let n = text.len();
-    if i + 1 >= n || text[i] != b'\'' || text[i + 1] >= 0x80 {
+    let text_len = text.len();
+    if pos + 1 >= text_len || text[pos] != b'\'' || text[pos + 1] >= 0x80 {
         return 0;
     }
-    let c1 = if ci { text[i + 1] | 0x20 } else { text[i + 1] };
-    match c1 {
+    let second = if case_insensitive {
+        text[pos + 1] | 0x20
+    } else {
+        text[pos + 1]
+    };
+    match second {
         b's' | b't' | b'm' | b'd' => 2,
-        b'r' | b'v' | b'l' if i + 2 < n && text[i + 2] < 0x80 => {
-            let c2 = if ci { text[i + 2] | 0x20 } else { text[i + 2] };
-            usize::from((matches!(c1, b'r' | b'v') && c2 == b'e') || (c1 == b'l' && c2 == b'l')) * 3
+        b'r' | b'v' | b'l' if pos + 2 < text_len && text[pos + 2] < 0x80 => {
+            let third = if case_insensitive {
+                text[pos + 2] | 0x20
+            } else {
+                text[pos + 2]
+            };
+            let is_three_byte = (matches!(second, b'r' | b'v') && third == b'e')
+                || (second == b'l' && third == b'l');
+            usize::from(is_three_byte) * 3
         }
         _ => 0,
     }

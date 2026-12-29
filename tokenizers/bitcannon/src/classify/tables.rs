@@ -27,49 +27,52 @@ pub struct Tables {
 
 impl Tables {
     /// Scalar reader over the dense tables — returns the typed [`Tag`] for the UTF-8 character
-    /// starting at `text[i]`. Byte-exact with the SIMD scanner (same tables).
+    /// starting at `text[pos]`. Byte-exact with the SIMD scanner (same tables).
     #[inline]
-    pub fn classify_char(&self, text: &[u8], i: usize) -> Tag {
-        Tag::from_raw(self.classify_char_raw(text, i))
+    pub fn classify_char(&self, text: &[u8], pos: usize) -> Tag {
+        Tag::from_raw(self.classify_char_raw(text, pos))
     }
 
     #[inline]
-    fn classify_char_raw(&self, text: &[u8], i: usize) -> u8 {
-        let b0 = text[i];
-        if b0 < 0x80 {
-            return if b0 < 64 {
-                self.ascii_lo[b0 as usize]
+    fn classify_char_raw(&self, text: &[u8], pos: usize) -> u8 {
+        let byte0 = text[pos];
+        if byte0 < 0x80 {
+            return if byte0 < 64 {
+                self.ascii_lo[byte0 as usize]
             } else {
-                self.ascii_hi[(b0 - 64) as usize]
+                self.ascii_hi[(byte0 - 64) as usize]
             };
         }
-        if b0 < 0xE0 {
-            // 110xxxzz 10yyyyyy -> xxx is the group, zz is the sub group, yyyyyy the index into
-            // the table (cont)
-            // 2-byte: group_tables[(lead>>2)&7][lead&3][cont&0x3F]
-            let cont = text[i + 1] & 0x3F;
-            return self.group_tables[((b0 >> 2) & 7) as usize][(b0 & 3) as usize][cont as usize];
+        if byte0 < 0xE0 {
+            // 110xxxyy 10zzzzzz -> group_tables[xxx][yy][zzzzzz]
+            let cont_idx = text[pos + 1] & 0x3F;
+            return self.group_tables[((byte0 >> 2) & 7) as usize][(byte0 & 3) as usize]
+                [cont_idx as usize];
         }
-        if b0 < 0xF0 {
-            // 3-byte: block = (b0 - 0xE0) * 32 + ((b1 >> 1) & 0x1F).
+        if byte0 < 0xF0 {
+            // 3-byte: block = (byte0 - 0xE0) * 32 + ((byte1 >> 1) & 0x1F).
             // `entry < 0x80` is a uniform tag; otherwise `entry & 0x7F` indexes `fast3_mixed`
-            // where `b1 & 1` picks `lo` vs `hi` and `b2 & 0x3F` indexes the 64-byte slice.
-            let b1 = text[i + 1];
-            let c = (text[i + 2] & 0x3F) as usize;
-            let block = (b0 - 0xE0) as usize * 32 + ((b1 >> 1) & 0x1F) as usize;
+            // where `byte1 & 1` picks `lo` vs `hi` and `byte2 & 0x3F` indexes the 64-byte slice.
+            let byte1 = text[pos + 1];
+            let cont_idx = (text[pos + 2] & 0x3F) as usize;
+            let block = (byte0 - 0xE0) as usize * 32 + ((byte1 >> 1) & 0x1F) as usize;
             let entry = self.fast3_idx[block];
             if entry < 0x80 {
                 return entry;
             }
             let (lo, hi) = &self.fast3_mixed[(entry & 0x7F) as usize];
-            return if b1 & 1 == 0 { lo[c] } else { hi[c] };
+            return if byte1 & 1 == 0 {
+                lo[cont_idx]
+            } else {
+                hi[cont_idx]
+            };
         }
         // 4-byte astral
-        let cp = ((b0 as u32 & 0x07) << 18)
-            | ((text[i + 1] as u32 & 0x3F) << 12)
-            | ((text[i + 2] as u32 & 0x3F) << 6)
-            | (text[i + 3] as u32 & 0x3F);
-        let key = (cp << 8) | 0xFF;
-        (self.astral[self.astral.partition_point(|&e| e <= key) - 1] & 0xFF) as u8
+        let codepoint = ((byte0 as u32 & 0x07) << 18)
+            | ((text[pos + 1] as u32 & 0x3F) << 12)
+            | ((text[pos + 2] as u32 & 0x3F) << 6)
+            | (text[pos + 3] as u32 & 0x3F);
+        let key = (codepoint << 8) | 0xFF;
+        (self.astral[self.astral.partition_point(|&entry| entry <= key) - 1] & 0xFF) as u8
     }
 }

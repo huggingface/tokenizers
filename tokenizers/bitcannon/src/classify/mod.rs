@@ -202,7 +202,7 @@ impl Tag {
 
     /// Low 4-bit primary category (`0..=12`, or `15` for `CONT`).
     #[inline]
-    pub(crate) const fn lo4(self) -> u8 {
+    pub(crate) const fn code_nibble(self) -> u8 {
         self.0 & 0x0F
     }
 }
@@ -266,9 +266,9 @@ impl core::ops::BitOr for ClassMask {
 /// `in_mask(t, !m) == !in_mask(t, m)` holds identically.
 #[inline]
 const fn coarse_bit(tag: u8) -> u16 {
-    let lo = tag & 0x0F;
-    match lo {
-        0..=3 => lo as u16, // Letters & Mark (WORD only)
+    let low_nibble = tag & 0x0F;
+    match low_nibble {
+        0..=3 => low_nibble as u16, // Letters & Mark (WORD only)
         4 => {
             if tag & FLAG_WORD != 0 {
                 4 // NumWord / HanNum (WORD | NUMERIC)
@@ -276,7 +276,7 @@ const fn coarse_bit(tag: u8) -> u16 {
                 12 // NumOther (NUMERIC only)
             }
         }
-        5..=8 => lo as u16, // Newline(5), Space(6), WsOther(7), Apostrophe(8)
+        5..=8 => low_nibble as u16, // Newline(5), Space(6), WsOther(7), Apostrophe(8)
         9 => {
             if tag & FLAG_WORD != 0 {
                 13 // Connector (PUNCT | WORD)
@@ -307,12 +307,12 @@ const fn coarse_bit(tag: u8) -> u16 {
 
 /// UTF-8 char length from the lead byte. Width is a pure function of the lead — no classification.
 #[inline(always)]
-pub(crate) const fn char_len(b: u8) -> usize {
-    if b < 0x80 {
+pub(crate) const fn char_len(lead_byte: u8) -> usize {
+    if lead_byte < 0x80 {
         1
-    } else if b < 0xE0 {
+    } else if lead_byte < 0xE0 {
         2
-    } else if b < 0xF0 {
+    } else if lead_byte < 0xF0 {
         3
     } else {
         4
@@ -333,24 +333,24 @@ pub fn classify(text: &str, tags: &mut [Tag]) {
 #[doc(hidden)]
 pub fn classify_scalar(text: &str, tags: &mut [Tag]) {
     let text = text.as_bytes();
-    let n = text.len();
-    let mut i = 0;
-    while i < n {
-        let b = text[i];
+    let text_len = text.len();
+    let mut pos = 0;
+    while pos < text_len {
+        let lead = text[pos];
         // 0xC0 is 0b1100 0000, the utf8 continuation header byte.
-        if b & 0xC0 == 0x80 {
-            tags[i] = Tag::CONT; // stray continuation byte
-            i += 1;
+        if lead & 0xC0 == 0x80 {
+            tags[pos] = Tag::CONT; // stray continuation byte
+            pos += 1;
             continue;
         }
-        tags[i] = ATOM_TABLES.classify_char(text, i);
-        let w = char_len(b);
-        let mut j = 1;
-        while j < w && i + j < n {
-            tags[i + j] = Tag::CONT;
-            j += 1;
+        tags[pos] = ATOM_TABLES.classify_char(text, pos);
+        let width = char_len(lead);
+        let mut cont_idx = 1;
+        while cont_idx < width && pos + cont_idx < text_len {
+            tags[pos + cont_idx] = Tag::CONT;
+            cont_idx += 1;
         }
-        i += w;
+        pos += width;
     }
 }
 

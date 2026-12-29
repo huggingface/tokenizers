@@ -31,8 +31,8 @@ unsafe impl pipeline::PreTokenize for Digits {
         scratch: &mut PreTokenizerScratch,
         out: &mut Vec<pipeline::Span>,
     ) -> Result<()> {
-        // isolate each numeric char (`individual_digits`) or keep numeric runs — bitcannon classify +
-        // class-runs FSM. atom `NUMERIC` == `char::is_numeric`, so byte-exact with the scalar path.
+        // Isolate each numeric char (`individual_digits`) or keep numeric runs via
+        // `bitcannon::ClassSplit::Digits` (`ClassMask::NUMERIC` == `char::is_numeric`).
         pipeline::split_with(
             &ClassSplit::Digits {
                 individual: self.individual_digits,

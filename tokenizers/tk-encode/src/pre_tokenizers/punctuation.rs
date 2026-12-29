@@ -37,8 +37,8 @@ unsafe impl pipeline::PreTokenize for Punctuation {
         scratch: &mut PreTokenizerScratch,
         out: &mut Vec<pipeline::Span>,
     ) -> Result<()> {
-        // atom `PUNCT` == `is_punc` (ASCII-punct ∪ \p{P}), so Isolated/Removed map to the class-runs FSM
-        // byte-exactly. The merge/contiguous behaviors aren't a class-runs shape → keep the scalar split.
+        // `ClassMask::PUNCT` == `is_punc` (ASCII-punct ∪ \p{P}), so Isolated/Removed map to
+        // `bitcannon::ClassSplit::Punctuation` byte-exactly. Merge/contiguous keep the scalar path.
         if matches!(self.behavior, Isolated | Removed) {
             pipeline::split_with(
                 &ClassSplit::Punctuation {

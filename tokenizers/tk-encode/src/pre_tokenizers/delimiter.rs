@@ -26,9 +26,8 @@ unsafe impl pipeline::PreTokenize for CharDelimiterSplit {
         scratch: &mut PreTokenizerScratch,
         out: &mut Vec<pipeline::Span>,
     ) -> Result<()> {
-        // native bitcannon FSM (memchr-backed single-byte scan); `Removed` — drops the delimiter,
-        // keeps the runs between, no empty spans. Byte-exact with the char-predicate split.
-        // It keys on the delimiter's own bytes rather than on an atom class, so it needs no tags.
+        // `bitcannon::CharDelimiterSplit` (`Removed`): drops the delimiter, keeps runs between,
+        // no empty spans, byte-exact with the char-predicate split.
         pipeline::split_with(
             &bitcannon::CharDelimiterSplit(self.delimiter),
             text,

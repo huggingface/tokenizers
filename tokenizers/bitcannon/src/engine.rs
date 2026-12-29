@@ -7,324 +7,357 @@ use crate::classify::Tag;
 /// A grammar's compact per-block bit-planes passed through [`blocks`].
 ///
 /// Storing only compact bit-planes (5–8 `u64`s) instead of 15–16 derived class streams, and
-/// keeping only `pv_cont` + scalar edge bits instead of a full previous-block struct, cuts live
+/// keeping only `prev_cont` + scalar edge bits instead of a full previous-block struct, cuts live
 /// register state across block builders by >75% (eliminating stack spills on aarch64 and x86_64).
 pub(crate) trait Block: Copy + Default {
     fn cont(&self) -> u64;
 }
 
-/// Everything a rule needs about one block, prepared once by [`blocks`] instead of re-derived by
-/// every grammar: the current and next compact planes, the previous block's continuation bits, and
-/// the block geometry.
-pub(crate) struct Ctx<C> {
-    pub cur: C,
-    /// the next block's compact planes (all-zero past the last)
-    pub nx: C,
-    /// previous block's continuation bits (only the top 3 bits are read by `to_lead`)
-    pub pv_cont: u64,
-    pub bi: usize,
-    pub base: usize,
-    pub len: usize,
-    /// bits inside this block (`!0` for a full one)
-    pub valid: u64,
-    pub last_blk: bool,
-    /// lead bytes inside this block (`valid & !cur.cont()`)
-    pub lead: u64,
-    /// this position is the LAST byte of its char (the input's final byte counts)
-    pub lb: u64,
-    /// the input's final byte as a bit, else 0
-    pub eof: u64,
+/// Everything a rule needs about one 64-byte block, prepared once by [`blocks`] instead of
+/// re-derived by every grammar: the current and next compact planes, the previous block's
+/// continuation bits, and the block geometry.
+pub(crate) struct BlockCtx<B> {
+    pub current: B,
+    /// The next block's compact planes (all-zero past the last block).
+    pub next: B,
+    /// Previous block's continuation bits (only the top 3 bits are read by `to_lead`).
+    pub prev_cont: u64,
+    pub block_idx: usize,
+    pub block_start: usize,
+    pub block_len: usize,
+    /// Bits inside this block (`!0` for a full 64-byte block).
+    pub valid_mask: u64,
+    pub is_last_block: bool,
+    /// Lead bytes inside this block (`valid_mask & !current.cont()`).
+    pub lead_mask: u64,
+    /// This position is the LAST byte of its UTF-8 char (the input's final byte counts).
+    pub last_byte_mask: u64,
+    /// The input's final byte as a bit, else 0.
+    pub eof_mask: u64,
 }
 
 /// What a rule returns for its block: the token-start bitmap and a patch OR-ed into the *previous*
 /// block (a char straddling the edge lands its lead in the word already written).
-pub(crate) struct Out {
-    pub st: u64,
-    pub patch: u64,
+pub(crate) struct BlockOut {
+    pub starts: u64,
+    pub prev_block_patch: u64,
 }
 
 /// Drive a grammar block by block with one block of lookahead.
 ///
-/// This owns everything that is *not* grammar — block geometry, the fill-seed threading, the
-/// current/next rotation, `lead`, `lb`, the eof bit, and the starts assembly. `rule` also gets
-/// `starts` because `anl` retracts a start it committed in an earlier block.
+/// Owns everything that is *not* grammar — block geometry, carry-state threading, current/next
+/// rotation, `lead_mask`, `last_byte_mask`, `eof_mask`, and starts assembly. `rule` also gets
+/// `starts` because `TrailingNewline` retracts a start committed in an earlier block.
 #[inline]
-pub(crate) fn blocks<C, S, B, R>(
-    ntext: usize,
+pub(crate) fn blocks<B, S, Build, Rule>(
+    text_len: usize,
     starts: &mut [u64],
-    seed0: S,
-    mut build: B,
-    mut rule: R,
+    initial_carry: S,
+    mut build: Build,
+    mut rule: Rule,
 ) where
-    C: Block,
-    B: FnMut(usize, usize, S) -> (C, S),
-    R: FnMut(&Ctx<C>, &mut [u64]) -> Out,
+    B: Block,
+    Build: FnMut(usize, usize, S) -> (B, S),
+    Rule: FnMut(&BlockCtx<B>, &mut [u64]) -> BlockOut,
 {
-    let mut seed = seed0;
-    let nblk = ntext.div_ceil(64);
-    let blen = |bi: usize| (ntext - bi * 64).min(64);
-    let mut pv_cont = 0u64;
-    let (mut cur, s) = build(0, blen(0), seed);
-    seed = s;
+    let mut carry_state = initial_carry;
+    let num_blocks = text_len.div_ceil(64);
+    let calc_block_len = |block_idx: usize| (text_len - block_idx * 64).min(64);
+    let mut prev_cont = 0u64;
+    let (mut current, next_carry) = build(0, calc_block_len(0), carry_state);
+    carry_state = next_carry;
 
-    for bi in 0..nblk {
-        let base = bi * 64;
-        let len = blen(bi);
-        let last_blk = base + len == ntext;
-        // built BEFORE this block is processed, which is what makes `nx` bit-0 lookahead exact
-        let nx = if last_blk {
-            C::default()
+    for block_idx in 0..num_blocks {
+        let block_start = block_idx * 64;
+        let block_len = calc_block_len(block_idx);
+        let is_last_block = block_start + block_len == text_len;
+        // Built BEFORE this block is processed, which makes `next` bit-0 lookahead exact.
+        let next = if is_last_block {
+            B::default()
         } else {
-            let (c, s) = build(base + 64, blen(bi + 1), seed);
-            seed = s;
-            c
+            let (next_block, next_carry) =
+                build(block_start + 64, calc_block_len(block_idx + 1), carry_state);
+            carry_state = next_carry;
+            next_block
         };
-        let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-        let eof = if last_blk { 1u64 << (len - 1) } else { 0 };
-        let lead = valid & !cur.cont();
-        let nx_lead0 = !last_blk && (nx.cont() & 1 == 0);
-        let lb = (shr1(lead, nx_lead0) & valid) | eof;
-        let ctx = Ctx {
-            cur,
-            nx,
-            pv_cont,
-            bi,
-            base,
-            len,
-            valid,
-            last_blk,
-            lead,
-            lb,
-            eof,
+        let valid_mask = if block_len == 64 {
+            !0u64
+        } else {
+            (1u64 << block_len) - 1
         };
-        let o = rule(&ctx, starts);
-        let mut st = o.st & lead;
-        if bi == 0 {
-            st |= 1; // position 0 always opens a token
+        let eof_mask = if is_last_block {
+            1u64 << (block_len - 1)
+        } else {
+            0
+        };
+        let lead_mask = valid_mask & !current.cont();
+        let next_is_lead0 = !is_last_block && (next.cont() & 1 == 0);
+        let last_byte_mask = (shr1(lead_mask, next_is_lead0) & valid_mask) | eof_mask;
+        let ctx = BlockCtx {
+            current,
+            next,
+            prev_cont,
+            block_idx,
+            block_start,
+            block_len,
+            valid_mask,
+            is_last_block,
+            lead_mask,
+            last_byte_mask,
+            eof_mask,
+        };
+        let out = rule(&ctx, starts);
+        let mut block_starts = out.starts & lead_mask;
+        if block_idx == 0 {
+            block_starts |= 1; // position 0 always opens a token
         }
-        starts[bi] = st;
-        if bi > 0 {
-            starts[bi - 1] |= o.patch;
+        starts[block_idx] = block_starts;
+        if block_idx > 0 {
+            starts[block_idx - 1] |= out.prev_block_patch;
         }
-        pv_cont = cur.cont();
-        cur = nx;
+        prev_cont = current.cont();
+        current = next;
     }
 }
 
 /// Named bit-plane selection masks for [`build_block_tags`].
 pub(crate) mod plane {
-    /// Low 4 bits (`p0..p3`, the `lo4` atom discriminant).
+    /// Low 4 bits (`code_bit0..code_bit3`, the `code_nibble` atom discriminant).
     pub const LO4: u8 = 0x0F;
-    /// Planes `p1` and `p3` (sufficient for `ClassMask::PUNCT = p3 & !p1`).
+    /// Planes `code_bit1` and `code_bit3` (sufficient for `ClassMask::PUNCT = code_bit3 & !code_bit1`).
     pub const PUNCT: u8 = 0x0A;
-    /// Plane `p4` (`FLAG_NUMERIC`).
+    /// Plane `is_numeric` (`FLAG_NUMERIC`).
     pub const NUMERIC: u8 = 0x10;
-    /// Plane `p5` (`FLAG_WORD`).
+    /// Plane `is_word` (`FLAG_WORD`).
     pub const WORD: u8 = 0x20;
-    /// Plane `p6` (`FLAG_HAN`).
+    /// Plane `is_han` (`FLAG_HAN`).
     pub const HAN: u8 = 0x40;
 }
 
 /// Bit-planes extracted directly from filled bit-field tags (zero dynamic LUT).
-/// `p0..p3` = bits 0..3 (`lo4`), `p4` = `FLAG_NUMERIC`, `p5` = `FLAG_WORD`, `p6` = `FLAG_HAN`.
+/// `code_bit0..code_bit3` = bits 0..3 (`code_nibble`), `is_numeric` = `FLAG_NUMERIC`,
+/// `is_word` = `FLAG_WORD`, `is_han` = `FLAG_HAN`.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TagBlk {
-    pub cont: u64,
-    pub p0: u64,
-    pub p1: u64,
-    pub p2: u64,
-    pub p3: u64,
-    pub p4: u64,
-    pub p5: u64,
-    pub p6: u64,
-    pub aux: u64,
+pub(crate) struct TagPlanes {
+    pub is_cont: u64,
+    pub code_bit0: u64,
+    pub code_bit1: u64,
+    pub code_bit2: u64,
+    pub code_bit3: u64,
+    pub is_numeric: u64,
+    pub is_word: u64,
+    pub is_han: u64,
+    pub cjk_mask: u64,
 }
 
-/// Fused LUT-free block builder: classifies `text[base..base+len]` into a stack `[u8; 64]` on the
-/// fly (zero heap `tags` buffer), skipping `any64`/`fill_cont16`/CJK checks on pure-ASCII 64B blocks.
+/// Fused LUT-free block builder: classifies `text[block_start..block_start+block_len]` into a
+/// stack `[u8; 64]` on the fly (zero heap `tags` buffer), skipping `any64`/`fill_cont16`/CJK
+/// checks on pure-ASCII 64B blocks.
 #[inline]
 pub(crate) fn build_block_tags<const NEED_CJK: bool>(
     text: &[u8],
-    base: usize,
-    len: usize,
-    mask: u8,
-    cur_tag: Tag,
-    cur_aux: bool,
-) -> (TagBlk, Tag) {
+    block_start: usize,
+    block_len: usize,
+    plane_mask: u8,
+    prev_tag: Tag,
+    prev_cjk: bool,
+) -> (TagPlanes, Tag) {
     let mut local_tags = [0u8; 64];
-    if len == 64 {
-        let chunk: &[u8; 64] = text[base..base + 64].try_into().unwrap();
+    if block_len == 64 {
+        let chunk: &[u8; 64] = text[block_start..block_start + 64].try_into().unwrap();
         if crate::simd::is_all_ascii64(chunk) {
             crate::classify::classify_ascii64(chunk, &mut local_tags);
-            return crate::simd::build64_tags_ascii(&local_tags, mask);
+            return crate::simd::build64_tags_ascii(&local_tags, plane_mask);
         }
-        crate::classify::classify_block_into(text, base, 64, &mut local_tags);
+        crate::classify::classify_block_into(text, block_start, 64, &mut local_tags);
         return crate::simd::build64_tags_arr::<NEED_CJK>(
             text,
-            base,
+            block_start,
             &local_tags,
-            mask,
-            cur_tag,
-            cur_aux,
+            plane_mask,
+            prev_tag,
+            prev_cjk,
         );
     }
-    crate::classify::classify_block_into(text, base, len, &mut local_tags);
-    build_block_tags_slice::<NEED_CJK>(text, &local_tags[..len], base, mask, cur_tag, cur_aux)
+    crate::classify::classify_block_into(text, block_start, block_len, &mut local_tags);
+    build_block_tags_slice::<NEED_CJK>(
+        text,
+        &local_tags[..block_len],
+        block_start,
+        plane_mask,
+        prev_tag,
+        prev_cjk,
+    )
 }
 
 #[inline]
 fn build_block_tags_slice<const NEED_CJK: bool>(
     text: &[u8],
     tag_slice: &[u8],
-    base: usize,
-    mask: u8,
-    cur_tag: Tag,
-    cur_aux: bool,
-) -> (TagBlk, Tag) {
-    let mut b = TagBlk::default();
-    let mut tag = cur_tag.to_u8();
-    let mut aux = cur_aux;
-    for (i, &t) in tag_slice.iter().enumerate() {
-        let p = base + i;
-        let bit = 1u64 << i;
-        if t == Tag::CONT.to_u8() {
-            b.cont |= bit;
+    block_start: usize,
+    plane_mask: u8,
+    prev_tag: Tag,
+    prev_cjk: bool,
+) -> (TagPlanes, Tag) {
+    let mut planes = TagPlanes::default();
+    let mut tag = prev_tag.to_u8();
+    let mut is_cjk = prev_cjk;
+    for (lane, &raw_tag) in tag_slice.iter().enumerate() {
+        let byte_pos = block_start + lane;
+        let bit = 1u64 << lane;
+        if raw_tag == Tag::CONT.to_u8() {
+            planes.is_cont |= bit;
         } else {
-            tag = t;
-            aux = NEED_CJK && is_cjk_at(text, p);
+            tag = raw_tag;
+            is_cjk = NEED_CJK && is_cjk_at(text, byte_pos);
         }
-        if mask & 0x01 != 0 {
-            b.p0 |= bit * u64::from(tag & 0x01 != 0);
+        if plane_mask & 0x01 != 0 {
+            planes.code_bit0 |= bit * u64::from(tag & 0x01 != 0);
         }
-        if mask & 0x02 != 0 {
-            b.p1 |= bit * u64::from(tag & 0x02 != 0);
+        if plane_mask & 0x02 != 0 {
+            planes.code_bit1 |= bit * u64::from(tag & 0x02 != 0);
         }
-        if mask & 0x04 != 0 {
-            b.p2 |= bit * u64::from(tag & 0x04 != 0);
+        if plane_mask & 0x04 != 0 {
+            planes.code_bit2 |= bit * u64::from(tag & 0x04 != 0);
         }
-        if mask & 0x08 != 0 {
-            b.p3 |= bit * u64::from(tag & 0x08 != 0);
+        if plane_mask & 0x08 != 0 {
+            planes.code_bit3 |= bit * u64::from(tag & 0x08 != 0);
         }
-        if mask & 0x10 != 0 {
-            b.p4 |= bit * u64::from(tag & 0x10 != 0);
+        if plane_mask & 0x10 != 0 {
+            planes.is_numeric |= bit * u64::from(tag & 0x10 != 0);
         }
-        if mask & 0x20 != 0 {
-            b.p5 |= bit * u64::from(tag & 0x20 != 0);
+        if plane_mask & 0x20 != 0 {
+            planes.is_word |= bit * u64::from(tag & 0x20 != 0);
         }
-        if mask & 0x40 != 0 {
-            b.p6 |= bit * u64::from(tag & 0x40 != 0);
+        if plane_mask & 0x40 != 0 {
+            planes.is_han |= bit * u64::from(tag & 0x40 != 0);
         }
         if NEED_CJK {
-            b.aux |= bit * u64::from(aux);
+            planes.cjk_mask |= bit * u64::from(is_cjk);
         }
     }
-    (b, Tag::from_raw(tag))
+    (planes, Tag::from_raw(tag))
 }
 
 /// DeepSeek Split-2's isolated range: Han U+4E00..9FA5 ∪ Hiragana/Katakana U+3040..30FF
 /// (all 3-byte UTF-8, lead bytes `0xE3..=0xE9`).
 #[inline]
-pub(crate) fn is_cjk_at(text: &[u8], p: usize) -> bool {
-    let b = text[p];
-    if !(0xE3..=0xE9).contains(&b) || p + 2 >= text.len() {
+pub(crate) fn is_cjk_at(text: &[u8], byte_pos: usize) -> bool {
+    let lead = text[byte_pos];
+    if !(0xE3..=0xE9).contains(&lead) || byte_pos + 2 >= text.len() {
         return false;
     }
-    let cp = ((b as u32 & 0x0F) << 12)
-        | ((text[p + 1] as u32 & 0x3F) << 6)
-        | (text[p + 2] as u32 & 0x3F);
-    (0x4E00..=0x9FA5).contains(&cp) || (0x3040..=0x30FF).contains(&cp)
+    let codepoint = ((lead as u32 & 0x0F) << 12)
+        | ((text[byte_pos + 1] as u32 & 0x3F) << 6)
+        | (text[byte_pos + 2] as u32 & 0x3F);
+    (0x4E00..=0x9FA5).contains(&codepoint) || (0x3040..=0x30FF).contains(&codepoint)
 }
 
 /// Emit `dst.len()` spans for one 64-byte block's non-zero `starts` word using a 4-way unrolled
 /// `trailing_zeros` loop with an exact 0..3 remainder switch.
 ///
-/// Why `chunks_exact_mut(4)` + exact `match` tail: 4-way unrolling exposes `trailing_zeros` ILP
-/// (`m0..m3` clear sequentially while `tzcnt` executes in parallel), and the exact remainder switch
-/// eliminates data-dependent loop-exit branch mispredicts (+24–69%).
+/// Why `as_chunks_mut::<4>()` + exact `match` tail: 4-way unrolling exposes `trailing_zeros` ILP
+/// (`mask0..mask3` clear sequentially while `tzcnt` executes in parallel), and the exact remainder
+/// switch eliminates data-dependent loop-exit branch mispredicts (+24–69%).
 #[inline(always)]
-fn emit_word(mut m: u64, base: u32, open: &mut u32, dst: &mut [Span]) {
-    let mut cur = *open;
+fn emit_word(mut mask: u64, block_start: u32, open: &mut u32, dst: &mut [Span]) {
+    let mut token_start = *open;
     let (chunks, rem) = dst.as_chunks_mut::<4>();
-    for c in chunks {
-        let m0 = m;
-        let m1 = m0 & (m0 - 1);
-        let m2 = m1 & (m1 - 1);
-        let m3 = m2 & (m2 - 1);
-        m = m3 & (m3 - 1);
-        let p0 = base + m0.trailing_zeros();
-        let p1 = base + m1.trailing_zeros();
-        let p2 = base + m2.trailing_zeros();
-        let p3 = base + m3.trailing_zeros();
-        c[0] = Span::new(cur, p0);
-        c[1] = Span::new(p0, p1);
-        c[2] = Span::new(p1, p2);
-        c[3] = Span::new(p2, p3);
-        cur = p3;
+    for chunk in chunks {
+        let mask0 = mask;
+        let mask1 = mask0 & (mask0 - 1);
+        let mask2 = mask1 & (mask1 - 1);
+        let mask3 = mask2 & (mask2 - 1);
+        mask = mask3 & (mask3 - 1);
+        let pos0 = block_start + mask0.trailing_zeros();
+        let pos1 = block_start + mask1.trailing_zeros();
+        let pos2 = block_start + mask2.trailing_zeros();
+        let pos3 = block_start + mask3.trailing_zeros();
+        chunk[0] = Span::new(token_start, pos0);
+        chunk[1] = Span::new(pos0, pos1);
+        chunk[2] = Span::new(pos1, pos2);
+        chunk[3] = Span::new(pos2, pos3);
+        token_start = pos3;
     }
     match rem {
-        [r0] => {
-            let p0 = base + m.trailing_zeros();
-            *r0 = Span::new(cur, p0);
-            cur = p0;
+        [slot0] => {
+            let pos0 = block_start + mask.trailing_zeros();
+            *slot0 = Span::new(token_start, pos0);
+            token_start = pos0;
         }
-        [r0, r1] => {
-            let m1 = m & (m - 1);
-            let p0 = base + m.trailing_zeros();
-            let p1 = base + m1.trailing_zeros();
-            *r0 = Span::new(cur, p0);
-            *r1 = Span::new(p0, p1);
-            cur = p1;
+        [slot0, slot1] => {
+            let mask1 = mask & (mask - 1);
+            let pos0 = block_start + mask.trailing_zeros();
+            let pos1 = block_start + mask1.trailing_zeros();
+            *slot0 = Span::new(token_start, pos0);
+            *slot1 = Span::new(pos0, pos1);
+            token_start = pos1;
         }
-        [r0, r1, r2] => {
-            let m1 = m & (m - 1);
-            let m2 = m1 & (m1 - 1);
-            let p0 = base + m.trailing_zeros();
-            let p1 = base + m1.trailing_zeros();
-            let p2 = base + m2.trailing_zeros();
-            *r0 = Span::new(cur, p0);
-            *r1 = Span::new(p0, p1);
-            *r2 = Span::new(p1, p2);
-            cur = p2;
+        [slot0, slot1, slot2] => {
+            let mask1 = mask & (mask - 1);
+            let mask2 = mask1 & (mask1 - 1);
+            let pos0 = block_start + mask.trailing_zeros();
+            let pos1 = block_start + mask1.trailing_zeros();
+            let pos2 = block_start + mask2.trailing_zeros();
+            *slot0 = Span::new(token_start, pos0);
+            *slot1 = Span::new(pos0, pos1);
+            *slot2 = Span::new(pos1, pos2);
+            token_start = pos2;
         }
         _ => {}
     }
-    *open = cur;
+    *open = token_start;
 }
 
 /// Convert a `starts` bitmap into contiguous `[start, end)` token spans (used by all 8 regex
 /// grammars, where every start opens a real token and bit 0 is always set).
-pub(crate) fn emit_spans(starts: &[u64], nblk: usize, n: usize, out: &mut [Span]) -> usize {
-    let (mut w, mut open) = (0usize, 0u32);
-    for (bi, &word) in starts.iter().enumerate().take(nblk) {
-        let m = if bi == 0 { word & !1 } else { word };
-        if m == 0 {
+pub(crate) fn emit_spans(
+    starts: &[u64],
+    num_blocks: usize,
+    text_len: usize,
+    out: &mut [Span],
+) -> usize {
+    let (mut written, mut open) = (0usize, 0u32);
+    for (block_idx, &word) in starts.iter().enumerate().take(num_blocks) {
+        let mask = if block_idx == 0 { word & !1 } else { word };
+        if mask == 0 {
             continue;
         }
-        let cnt = m.count_ones() as usize;
-        emit_word(m, (bi * 64) as u32, &mut open, &mut out[w..w + cnt]);
-        w += cnt;
+        let count = mask.count_ones() as usize;
+        emit_word(
+            mask,
+            (block_idx * 64) as u32,
+            &mut open,
+            &mut out[written..written + count],
+        );
+        written += count;
     }
-    out[w] = Span::new(open, n as u32);
-    w + 1
+    out[written] = Span::new(open, text_len as u32);
+    written + 1
 }
 
 /// Append contiguous `[start, end)` token spans from `starts` directly into `out`, staging each
 /// 64-byte block in an L1-resident `[Span; 64]` buffer (100% safe, zero full-buffer memset,
 /// zero intermediate DRAM copy).
-pub(crate) fn emit_spans_vec(starts: &[u64], nblk: usize, n: usize, out: &mut Vec<Span>) {
-    out.reserve(n);
+pub(crate) fn emit_spans_vec(
+    starts: &[u64],
+    num_blocks: usize,
+    text_len: usize,
+    out: &mut Vec<Span>,
+) {
+    out.reserve(text_len);
     let mut buf = [Span::default(); 64];
     let mut open = 0u32;
-    for (bi, &word) in starts.iter().enumerate().take(nblk) {
-        let m = if bi == 0 { word & !1 } else { word };
-        if m == 0 {
+    for (block_idx, &word) in starts.iter().enumerate().take(num_blocks) {
+        let mask = if block_idx == 0 { word & !1 } else { word };
+        if mask == 0 {
             continue;
         }
-        let cnt = m.count_ones() as usize;
-        emit_word(m, (bi * 64) as u32, &mut open, &mut buf[..cnt]);
-        out.extend_from_slice(&buf[..cnt]);
+        let count = mask.count_ones() as usize;
+        emit_word(mask, (block_idx * 64) as u32, &mut open, &mut buf[..count]);
+        out.extend_from_slice(&buf[..count]);
     }
-    out.push(Span::new(open, n as u32));
+    out.push(Span::new(open, text_len as u32));
 }
 
 /// Convert a `starts` bitmap into spans where bits also set in `fake` close the previous token
@@ -332,65 +365,73 @@ pub(crate) fn emit_spans_vec(starts: &[u64], nblk: usize, n: usize, out: &mut Ve
 pub(crate) fn emit_spans_masked(
     starts: &[u64],
     fake: &[u64],
-    nblk: usize,
-    n: usize,
+    num_blocks: usize,
+    text_len: usize,
     out: &mut [Span],
 ) -> usize {
-    let (mut w, mut open) = (0usize, u32::MAX);
-    for (bi, &word) in starts.iter().enumerate().take(nblk) {
-        let mut m = word;
-        let fw = fake[bi];
-        let base = (bi * 64) as u32;
-        while m != 0 {
-            let t = m.trailing_zeros();
-            let pos = base + t;
+    let (mut written, mut open) = (0usize, u32::MAX);
+    for (block_idx, &word) in starts.iter().enumerate().take(num_blocks) {
+        let mut mask = word;
+        let fake_word = fake[block_idx];
+        let block_start = (block_idx * 64) as u32;
+        while mask != 0 {
+            let bit_idx = mask.trailing_zeros();
+            let pos = block_start + bit_idx;
             if open != u32::MAX {
-                out[w] = Span::new(open, pos);
-                w += 1;
+                out[written] = Span::new(open, pos);
+                written += 1;
             }
-            open = if (fw >> t) & 1 != 0 { u32::MAX } else { pos };
-            m &= m - 1;
+            open = if (fake_word >> bit_idx) & 1 != 0 {
+                u32::MAX
+            } else {
+                pos
+            };
+            mask &= mask - 1;
         }
     }
     if open != u32::MAX {
-        out[w] = Span::new(open, n as u32);
-        w += 1;
+        out[written] = Span::new(open, text_len as u32);
+        written += 1;
     }
-    w
+    written
 }
 
 /// Append masked spans from `(starts, fake)` directly into `out` (100% safe, zero DRAM copy).
 pub(crate) fn emit_spans_masked_vec(
     starts: &[u64],
     fake: &[u64],
-    nblk: usize,
-    n: usize,
+    num_blocks: usize,
+    text_len: usize,
     out: &mut Vec<Span>,
 ) {
-    out.reserve(n);
+    out.reserve(text_len);
     let mut buf = [Span::default(); 64];
     let mut open = u32::MAX;
-    for (bi, &word) in starts.iter().enumerate().take(nblk) {
-        let mut m = word;
-        let fw = fake[bi];
-        let base = (bi * 64) as u32;
-        let mut k = 0usize;
-        while m != 0 {
-            let t = m.trailing_zeros();
-            let pos = base + t;
+    for (block_idx, &word) in starts.iter().enumerate().take(num_blocks) {
+        let mut mask = word;
+        let fake_word = fake[block_idx];
+        let block_start = (block_idx * 64) as u32;
+        let mut buffered = 0usize;
+        while mask != 0 {
+            let bit_idx = mask.trailing_zeros();
+            let pos = block_start + bit_idx;
             if open != u32::MAX {
-                buf[k] = Span::new(open, pos);
-                k += 1;
+                buf[buffered] = Span::new(open, pos);
+                buffered += 1;
             }
-            open = if (fw >> t) & 1 != 0 { u32::MAX } else { pos };
-            m &= m - 1;
+            open = if (fake_word >> bit_idx) & 1 != 0 {
+                u32::MAX
+            } else {
+                pos
+            };
+            mask &= mask - 1;
         }
-        if k != 0 {
-            out.extend_from_slice(&buf[..k]);
+        if buffered != 0 {
+            out.extend_from_slice(&buf[..buffered]);
         }
     }
     if open != u32::MAX {
-        out.push(Span::new(open, n as u32));
+        out.push(Span::new(open, text_len as u32));
     }
 }
 
@@ -419,7 +460,7 @@ enum SpansInner<'a> {
     Empty,
     Contiguous {
         starts: &'a [u64],
-        bi: usize,
+        block_idx: usize,
         word: u64,
         open: u32,
         end: u32,
@@ -427,9 +468,9 @@ enum SpansInner<'a> {
     Masked {
         starts: &'a [u64],
         fake: &'a [u64],
-        bi: usize,
+        block_idx: usize,
         word: u64,
-        fw: u64,
+        fake_word: u64,
         open: u32,
         end: u32,
         done: bool,
@@ -444,37 +485,37 @@ impl<'a> Spans<'a> {
     }
 
     #[inline]
-    pub(crate) fn from_contiguous(starts: &'a [u64], n: usize) -> Self {
-        if n == 0 {
+    pub(crate) fn from_contiguous(starts: &'a [u64], text_len: usize) -> Self {
+        if text_len == 0 {
             return Self::empty();
         }
-        let nblk = n.div_ceil(64);
-        let starts = &starts[..nblk];
+        let num_blocks = text_len.div_ceil(64);
+        let starts = &starts[..num_blocks];
         Self(SpansInner::Contiguous {
             starts,
-            bi: 0,
+            block_idx: 0,
             word: starts[0] & !1,
             open: 0,
-            end: n as u32,
+            end: text_len as u32,
         })
     }
 
     #[inline]
-    pub(crate) fn from_masked(starts: &'a [u64], fake: &'a [u64], n: usize) -> Self {
-        if n == 0 {
+    pub(crate) fn from_masked(starts: &'a [u64], fake: &'a [u64], text_len: usize) -> Self {
+        if text_len == 0 {
             return Self::empty();
         }
-        let nblk = n.div_ceil(64);
-        let starts = &starts[..nblk];
-        let fake = &fake[..nblk];
+        let num_blocks = text_len.div_ceil(64);
+        let starts = &starts[..num_blocks];
+        let fake = &fake[..num_blocks];
         Self(SpansInner::Masked {
             starts,
             fake,
-            bi: 0,
+            block_idx: 0,
             word: starts[0],
-            fw: fake[0],
+            fake_word: fake[0],
             open: u32::MAX,
-            end: n as u32,
+            end: text_len as u32,
             done: false,
         })
     }
@@ -494,7 +535,7 @@ impl Iterator for Spans<'_> {
             SpansInner::Empty => None,
             SpansInner::Contiguous {
                 starts,
-                bi,
+                block_idx,
                 word,
                 open,
                 end,
@@ -503,15 +544,15 @@ impl Iterator for Spans<'_> {
                     return None;
                 }
                 while *word == 0 {
-                    *bi += 1;
-                    if *bi >= starts.len() {
+                    *block_idx += 1;
+                    if *block_idx >= starts.len() {
                         let span = Span::new(*open, *end);
                         *open = u32::MAX;
                         return Some(span);
                     }
-                    *word = starts[*bi];
+                    *word = starts[*block_idx];
                 }
-                let pos = ((*bi * 64) as u32) + word.trailing_zeros();
+                let pos = ((*block_idx * 64) as u32) + word.trailing_zeros();
                 *word &= *word - 1;
                 let span = Span::new(*open, pos);
                 *open = pos;
@@ -520,9 +561,9 @@ impl Iterator for Spans<'_> {
             SpansInner::Masked {
                 starts,
                 fake,
-                bi,
+                block_idx,
                 word,
-                fw,
+                fake_word,
                 open,
                 end,
                 done,
@@ -532,17 +573,21 @@ impl Iterator for Spans<'_> {
                 }
                 loop {
                     while *word != 0 {
-                        let t = word.trailing_zeros();
+                        let bit_idx = word.trailing_zeros();
                         *word &= *word - 1;
-                        let pos = ((*bi * 64) as u32) + t;
+                        let pos = ((*block_idx * 64) as u32) + bit_idx;
                         let prev_open = *open;
-                        *open = if (*fw >> t) & 1 != 0 { u32::MAX } else { pos };
+                        *open = if (*fake_word >> bit_idx) & 1 != 0 {
+                            u32::MAX
+                        } else {
+                            pos
+                        };
                         if prev_open != u32::MAX {
                             return Some(Span::new(prev_open, pos));
                         }
                     }
-                    *bi += 1;
-                    if *bi >= starts.len() {
+                    *block_idx += 1;
+                    if *block_idx >= starts.len() {
                         *done = true;
                         if *open != u32::MAX {
                             let span = Span::new(*open, *end);
@@ -551,8 +596,8 @@ impl Iterator for Spans<'_> {
                         }
                         return None;
                     }
-                    *word = starts[*bi];
-                    *fw = fake[*bi];
+                    *word = starts[*block_idx];
+                    *fake_word = fake[*block_idx];
                 }
             }
             SpansInner::Slice(iter) => iter.next().copied(),

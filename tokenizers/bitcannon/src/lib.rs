@@ -61,7 +61,7 @@ pub(crate) use bitops::{
     trail_run,
 };
 pub(crate) use engine::{
-    Block, Out, TagBlk, blocks, build_block_tags, emit_spans, emit_spans_masked,
+    Block, BlockOut, TagPlanes, blocks, build_block_tags, emit_spans, emit_spans_masked,
     emit_spans_masked_vec, emit_spans_vec, plane,
 };
 pub(crate) use state::{DigitRun, TrailingNewline, contr_len};
@@ -96,6 +96,9 @@ impl Scratch {
     }
 
     /// Create a scratch buffer pre-sized for inputs up to `bytes` bytes without reallocating.
+    ///
+    /// Note: `spans` is only populated by [`Splitter::split`] (not [`Splitter::spans`] or
+    /// [`Splitter::split_append`]), so it stays empty until needed.
     #[inline]
     #[must_use]
     pub fn with_capacity(bytes: usize) -> Self {
@@ -103,7 +106,7 @@ impl Scratch {
         Self {
             starts: Vec::with_capacity(words),
             fake: Vec::new(),
-            spans: Vec::with_capacity(bytes),
+            spans: Vec::new(),
         }
     }
 
@@ -116,8 +119,8 @@ impl Scratch {
     }
 
     #[inline]
-    pub(crate) fn starts(&mut self, ntext: usize) -> &mut [u64] {
-        let words = ntext.div_ceil(64) + 1;
+    pub(crate) fn starts(&mut self, text_len: usize) -> &mut [u64] {
+        let words = text_len.div_ceil(64) + 1;
         if self.starts.len() < words {
             self.starts.resize(words, 0);
         }
@@ -125,8 +128,8 @@ impl Scratch {
     }
 
     #[inline]
-    pub(crate) fn starts_and_fake(&mut self, ntext: usize) -> (&mut [u64], &mut [u64]) {
-        let words = ntext.div_ceil(64) + 1;
+    pub(crate) fn starts_and_fake(&mut self, text_len: usize) -> (&mut [u64], &mut [u64]) {
+        let words = text_len.div_ceil(64) + 1;
         if self.starts.len() < words {
             self.starts.resize(words, 0);
         }
@@ -134,13 +137,6 @@ impl Scratch {
             self.fake.resize(words, 0);
         }
         (&mut self.starts[..words], &mut self.fake[..words])
-    }
-
-    #[inline]
-    fn ensure_spans(&mut self, ntext: usize) {
-        if self.spans.len() < ntext {
-            self.spans.resize(ntext, Span::default());
-        }
     }
 }
 
@@ -165,10 +161,12 @@ pub trait Splitter {
         if text.is_empty() {
             return;
         }
-        scratch.ensure_spans(text.len());
+        if scratch.spans.len() < text.len() {
+            scratch.spans.resize(text.len(), Span::default());
+        }
         let mut spans = core::mem::take(&mut scratch.spans);
-        let k = self.split_into(text, scratch, &mut spans);
-        out.extend_from_slice(&spans[..k]);
+        let written = self.split_into(text, scratch, &mut spans);
+        out.extend_from_slice(&spans[..written]);
         scratch.spans = spans;
     }
 
@@ -239,9 +237,9 @@ impl Grammar {
             Self::Cl100k => models::cl100k::mark_cl100k(bytes, starts),
             Self::Qwen => models::cl100k::mark_qwen(bytes, starts),
             Self::Qwen35 => models::cl100k::mark_qwen35(bytes, starts),
-            Self::O200k => models::o200k::mark_starts(bytes, starts),
-            Self::Tekken => models::tekken::mark_starts(bytes, starts),
-            Self::Kimi => models::kimi::mark_starts(bytes, starts),
+            Self::O200k => models::family_o200k::mark_o200k(bytes, starts),
+            Self::Tekken => models::family_o200k::mark_tekken(bytes, starts),
+            Self::Kimi => models::family_o200k::mark_kimi(bytes, starts),
             Self::DeepSeek => models::deepseek::mark_starts(bytes, starts),
         }
     }

@@ -8,57 +8,79 @@
 
 use super::family_gpt::{ContractionCarry, build_block};
 use crate::classify::Tag;
-use crate::{Out, bit63, blocks, shl1, shr1, to_lead};
+use crate::{BlockOut, bit63, blocks, shl1, shr1, to_lead};
 
 #[derive(Clone, Copy, Default)]
 struct PrevEdge {
-    l: bool,
-    n: bool,
+    letter: bool,
+    digit: bool,
     other: bool,
-    ws: bool,
-    sp: bool,
+    whitespace: bool,
+    space: bool,
 }
 
 /// GPT-2 / byte-level pre-tokenization. Populates `starts` (len ≥ `div_ceil(64)`).
 pub(crate) fn mark_starts(text: &[u8], starts: &mut [u64]) {
-    let ntext = text.len();
-    let nblk = ntext.div_ceil(64);
-    assert!(starts.len() >= nblk);
+    let text_len = text.len();
+    let num_blocks = text_len.div_ceil(64);
+    assert!(starts.len() >= num_blocks);
     let mut contr = ContractionCarry::default();
-    let mut pv = PrevEdge::default();
+    let mut prev_edge = PrevEdge::default();
 
     blocks(
-        ntext,
+        text_len,
         starts,
         Tag::CONT,
-        |base, len, seed| build_block::<false, false>(text, base, len, seed),
-        |x, _| {
-            let (l, n, sp, ws, apo, cont) =
-                (x.cur.l, x.cur.n, x.cur.sp, x.cur.ws, x.cur.apo, x.cur.cont);
-            let other = x.valid & !(l | n | ws);
+        |block_start, block_len, prev_tag| {
+            build_block::<false, false>(text, block_start, block_len, prev_tag)
+        },
+        |ctx, _| {
+            let (letter, digit, space, whitespace, apostrophe, cont) = (
+                ctx.current.letter,
+                ctx.current.digit,
+                ctx.current.space,
+                ctx.current.whitespace,
+                ctx.current.apostrophe,
+                ctx.current.cont,
+            );
+            let other = ctx.valid_mask & !(letter | digit | whitespace);
 
-            let nx_ws = (x.nx.ws & 1) != 0;
-            let bk_sp = shl1(sp, pv.sp);
-            let (steal, patch) = to_lead(ws & x.lb & !x.eof & !shr1(ws, nx_ws), cont, x.pv_cont);
-            let mut st = ((l & !shl1(l, pv.l) & !bk_sp)
-                | (n & !shl1(n, pv.n) & !bk_sp)
-                | (other & !shl1(other, pv.other) & !bk_sp)
-                | (ws & !shl1(ws, pv.ws))
+            let next_first_ws = (ctx.next.whitespace & 1) != 0;
+            let prev_space = shl1(space, prev_edge.space);
+            let (steal, prev_block_patch) = to_lead(
+                whitespace & ctx.last_byte_mask & !ctx.eof_mask & !shr1(whitespace, next_first_ws),
+                cont,
+                ctx.prev_cont,
+            );
+            let mut block_starts = ((letter & !shl1(letter, prev_edge.letter) & !prev_space)
+                | (digit & !shl1(digit, prev_edge.digit) & !prev_space)
+                | (other & !shl1(other, prev_edge.other) & !prev_space)
+                | (whitespace & !shl1(whitespace, prev_edge.whitespace))
                 | steal)
-                & x.lead;
-            if x.bi == 0 {
-                st |= 1;
+                & ctx.lead_mask;
+            if ctx.block_idx == 0 {
+                block_starts |= 1;
             }
-            st = contr.apply(text, st, apo, x.base, ntext, false);
+            block_starts = contr.apply(
+                text,
+                block_starts,
+                apostrophe,
+                ctx.block_start,
+                text_len,
+                false,
+            );
 
-            pv = PrevEdge {
-                l: bit63(l),
-                n: bit63(n),
+            prev_edge = PrevEdge {
+                letter: bit63(letter),
+                digit: bit63(digit),
                 other: bit63(other),
-                ws: bit63(ws),
-                sp: bit63(sp),
+                whitespace: bit63(whitespace),
+                space: bit63(space),
             };
-            Out { st, patch }
+            BlockOut {
+                starts: block_starts,
+                prev_block_patch,
+            }
         },
     );
 }
