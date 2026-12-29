@@ -39,6 +39,21 @@ fn prompt_ids_are_context_not_output() {
 }
 
 #[test]
+fn a_prompt_that_ends_inside_a_character_is_not_output() {
+    let llama2 = load("llama-2.json");
+    // "▁Hello", then "é" as the bytes <0xC3> <0xA9>; the prompt stops after the first byte
+    let (hello, c3, a9, world) = (15043, 198, 172, 3186);
+    let mut stream = llama2.decode_stream(vec![hello, c3], DecodeOptions::default());
+    assert_eq!(stream.step(&[a9]).unwrap(), Some("é".into()));
+    assert_eq!(stream.step(&[world]).unwrap(), Some(" world".into()));
+
+    // "Hello 삥": "삥" takes two byte-level tokens
+    let llama3 = load("llama-3-tokenizer.json");
+    let mut stream = llama3.decode_stream(vec![9906, 101389], DecodeOptions::default());
+    assert_eq!(stream.step(&[98]).unwrap(), Some("삥".into()));
+}
+
+#[test]
 fn a_rewritten_prefix_is_an_invalid_prefix_error() {
     let llama2 = load("llama-2.json");
     let mut stream = llama2.decode_stream(Vec::new(), DecodeOptions::keep_specials());
