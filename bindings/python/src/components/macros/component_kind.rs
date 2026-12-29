@@ -39,7 +39,9 @@
 //!
 //!     fn from_spec(py: Python<'_>, spec: ComponentSpec) -> PyResult<Py<Self>> {
 //!         let json_type = match &spec {
-//!             ComponentSpec::Single(single) => single.json_type(),
+//!             ComponentSpec::Single(single) => {
+//!                 single.json_type().filter(|json_type| json_type != "Sequence")
+//!             }
 //!             ComponentSpec::Sequence(_) => Some("Sequence".to_owned()),
 //!         };
 //!         match json_type.as_deref() {
@@ -75,7 +77,8 @@
 ///   - `items_key` is the JSON key that holds the items of a normalizer `Sequence`.
 ///     Use `None` if the kind has no `Sequence`.
 ///   - `classes` maps each JSON `"type"` to its Python class.
-///     A `"type"` missing from `classes` gets the plain `Normalizer` class.
+///     A `"type"` missing from `classes` gets the plain `Normalizer` class, and so does a
+///     malformed `Sequence` held in a `SingleSpec`.
 ///
 /// [`ComponentKind`]: crate::components::ComponentKind
 /// [`TokenizerSpec`]: crate::tokenizer::TokenizerSpec
@@ -126,7 +129,11 @@ macro_rules! component_kind {
             ) -> ::pyo3::PyResult<::pyo3::Py<Self>> {
                 use $crate::components::component_spec::ComponentSpec;
                 let json_type = match &spec {
-                    ComponentSpec::Single(single) => single.json_type(),
+                    // A `SingleSpec` tagged `"Sequence"` is a malformed one, which the `Sequence`
+                    // class can't hold, so it gets the plain kind class.
+                    ComponentSpec::Single(single) => {
+                        single.json_type().filter(|json_type| json_type != "Sequence")
+                    }
                     ComponentSpec::Sequence(_) => Some("Sequence".to_owned()),
                 };
                 match json_type.as_deref() {
