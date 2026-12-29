@@ -25,7 +25,9 @@
 //! cargo run --release --example train_bench -p tk-train -- --corpus corpus.txt --vocab-size 8000 --json-out result.json
 //! ```
 
+#[cfg(feature = "unigram")]
 use std::error::Error;
+#[cfg(feature = "unigram")]
 use std::time::Instant;
 
 #[cfg(not(feature = "unigram"))]
@@ -79,13 +81,17 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 if index > 0 {
                     text.push_str(",\n");
                 }
-                text.push_str(&format!("  [{token:?}, {score}]"));
+                text.push_str(&format!("  [\"{}\", {score}]", json_escape(token)));
             }
             text.push_str("\n]\n");
             std::fs::write(path, text)?;
         }
         Ok(rep)
     };
+
+    if args.dump_vocab.is_some() && sources.len() * args.vocab_sizes.len() > 1 {
+        return Err("--dump-vocab supports a single corpus/vocab-size cell".into());
+    }
 
     println!(
         "{:<10} {:<16} {:>9} {:>8} {:>10} {:>10} {:>18}  ids_hash",
