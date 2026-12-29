@@ -651,6 +651,111 @@ fn is_idempotent() {
 
 // ---- end to end ------------------------------------------------------------------------------
 
+#[test]
+fn nested_pre_tokenizer_sequences_keep_the_legacy_order() {
+    let legacy = config(
+        r#"{"type": "WordLevel", "vocab": {"[UNK]": 0, "ok": 1, "1": 2, "2": 3, "x": 4}, "unk_token": "[UNK]"}"#,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "WhitespaceSplit"},
+            {"type": "Sequence", "pretokenizers": [
+                {"type": "Sequence", "pretokenizers": []},
+                {"type": "Sequence", "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "^x"}, "behavior": "Removed", "invert": false}
+                ]},
+                {"type": "Digits", "individual_digits": true}
+            ]}
+        ]}"#,
+    );
+    let legacy = tokenizers_release::Tokenizer::from_bytes(legacy.to_string()).unwrap();
+    // The anchored split removes x only after WhitespaceSplit has started a new span.
+    let text = "ok x12";
+    assert_eq!(legacy.encode(text, false).unwrap().get_ids(), [1, 2, 3]);
+
+    let saved = legacy.to_string(false).unwrap();
+    let canonical = canonicalize_str(&saved).unwrap();
+    let tokenizer = tk_serialize::from_json(&canonical).unwrap();
+    let options = tk_encode::pipeline::EncodeOptions::default();
+    let encodings = tokenizer.encode(text, &options).wait().unwrap();
+    assert_eq!(encodings[0].ids(), [1, 2, 3]);
+}
+
+#[test]
+fn nested_metaspace_is_lowered_after_flattening() {
+    let legacy = config(
+        r#"{"type": "WordLevel", "vocab": {"[UNK]": 0, "▁hello": 1, "▁world": 2}, "unk_token": "[UNK]"}"#,
+        r#", "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "WhitespaceSplit"},
+            {"type": "Sequence", "pretokenizers": [
+                {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true}
+            ]}
+        ]}"#,
+    );
+    let legacy = tokenizers_release::Tokenizer::from_bytes(legacy.to_string()).unwrap();
+    let text = "  hello\tworld ";
+    assert_eq!(legacy.encode(text, false).unwrap().get_ids(), [1, 2]);
+
+    let canonical = canonicalize_str(&legacy.to_string(false).unwrap()).unwrap();
+    let tokenizer = tk_serialize::from_json(&canonical).unwrap();
+    let options = tk_encode::pipeline::EncodeOptions::default();
+    let encodings = tokenizer.encode(text, &options).wait().unwrap();
+    assert_eq!(encodings[0].ids(), [1, 2]);
+}
+
+#[test]
+fn byte_level_prefix_space_does_not_replace_metaspace() {
+    let metaspace = serde_json::json!({
+        "type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": false
+    });
+    let nested = serde_json::json!({"type": "Sequence", "pretokenizers": [metaspace.clone()]});
+    for pre_tokenizer in [metaspace, nested] {
+        let legacy = serde_json::json!({
+            "version": "1.0",
+            "model": {"type": "BPE", "vocab": {"Ġ": 0, "â": 1, "ĸ": 2, "ģ": 3, "h": 4, "i": 5}, "merges": []},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                pre_tokenizer,
+                {"type": "ByteLevel", "use_regex": false, "add_prefix_space": true, "trim_offsets": true}
+            ]}
+        });
+        let legacy = tokenizers_release::Tokenizer::from_bytes(legacy.to_string()).unwrap();
+        assert_eq!(
+            legacy.encode("hi", false).unwrap().get_ids(),
+            [0, 1, 2, 3, 4, 5]
+        );
+        assert!(matches!(
+            canonicalize_str(&legacy.to_string(false).unwrap()),
+            Err(ConvertError::ByteLevelAddPrefixSpace)
+        ));
+    }
+}
+
+#[test]
+fn nested_deepseek_splits_keep_later_pre_tokenizers() {
+    let deepseek: Vec<_> = bitcannon::regexes::DEEPSEEK
+        .iter()
+        // The shipped tokenizer spells CR and LF as literal characters in its third pattern.
+        .map(|pattern| pattern.replace(r"\r\n", "\r\n"))
+        .map(|pattern| serde_json::json!({
+            "type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false
+        }))
+        .collect();
+    let legacy = serde_json::json!({
+        "version": "1.0",
+        "model": {"type": "WordLevel", "vocab": {"[UNK]": 0, "ab": 1, "b": 2}, "unk_token": "[UNK]"},
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Sequence", "pretokenizers": deepseek},
+            {"type": "Split", "pattern": {"String": "a"}, "behavior": "Removed", "invert": false}
+        ]}
+    });
+    let legacy = tokenizers_release::Tokenizer::from_bytes(legacy.to_string()).unwrap();
+    assert_eq!(legacy.encode("ab", false).unwrap().get_ids(), [2]);
+
+    let canonical = canonicalize_str(&legacy.to_string(false).unwrap()).unwrap();
+    let tokenizer = tk_serialize::from_json(&canonical).unwrap();
+    let options = tk_encode::pipeline::EncodeOptions::default();
+    let encodings = tokenizer.encode("ab", &options).wait().unwrap();
+    assert_eq!(encodings[0].ids(), [2]);
+}
+
 /// The test that proves the point of the module: after this pass the *canonical* reader can read
 /// the file. `tk_serialize` is a dev-dependency with every component feature on, so this cannot
 /// silently drop to "read nothing and pass".

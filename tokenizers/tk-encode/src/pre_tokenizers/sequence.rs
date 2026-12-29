@@ -17,9 +17,9 @@ impl Sequence {
     }
 
     /// Same recognition as [`crate::utils::is_deepseek`], on the converted children: the first three are
-    /// Isolated, non-inverted `Split`s carrying deepseek's `[\p{N}{1,3}, CJK, big]` regexes (the trailing
-    /// byte-map `ByteLevel` converts to `PreTokenizer::None`). Routes the whole split to one
-    /// `fsm_deepseek` pass.
+    /// Isolated, non-inverted `Split`s carrying deepseek's `[\p{N}{1,3}, CJK, big]` regexes. The
+    /// byte-map `ByteLevel` converts to `PreTokenizer::None`. A later splitter needs the regular
+    /// sequence path because the fused `fsm_deepseek` pass only runs those three splits.
     fn is_deepseek(&self) -> bool {
         use crate::pre_tokenizers::split::SplitPattern;
         use crate::tokenizer::SplitDelimiterBehavior::Isolated;
@@ -35,7 +35,9 @@ impl Sequence {
         matches!(
             (regex(0), regex(1), regex(2)),
             (Some(a), Some(b), Some(c)) if crate::utils::is_deepseek(a, b, c)
-        )
+        ) && self.pre_tokenizers[3..]
+            .iter()
+            .all(|child| matches!(child, PreTokenizer::None))
     }
 }
 
