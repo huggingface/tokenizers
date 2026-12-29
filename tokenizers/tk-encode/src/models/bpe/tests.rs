@@ -632,6 +632,28 @@ fn byte_level_bpe_without(missing: &[u8], merges: &[(&str, &str)]) -> Result<BPE
 }
 
 #[test]
+fn han_fold_checks_the_finished_symbol_and_the_next_lead() {
+    // 朝 = E6 9C 9D. If the first 朝 were available immediately, rank 0
+    // would take the next E6 before rank 1 joins it to its own 9C.
+    let model = byte_level_bpe_without(&[], &[("æľĿ", "æ"), ("æ", "ľ"), ("æľ", "Ŀ")]).unwrap();
+    assert_eq!(pipeline_ids(&model, "朝朝"), [302, 302]);
+    assert_eq!(pipeline_ids(&model, "朝一"), [302, 0xe4, 0xb8, 0x80]);
+    assert_eq!(pipeline_ids(&model, &"朝".repeat(64)), vec![302; 64]);
+}
+
+#[test]
+fn han_fold_must_not_see_through_dropped_neighbours() {
+    // With the bytes of é or 一 missing, an ASCII symbol becomes adjacent
+    // to 朝 in the merge loop even though the UTF-8 neighbours say otherwise.
+    let left =
+        byte_level_bpe_without(&[0xc3, 0xa9], &[("a", "æ"), ("æ", "ľ"), ("æľ", "Ŀ")]).unwrap();
+    assert_eq!(pipeline_ids(&left, "aé朝"), [300, 0x9c, 0x9d]);
+    let right = byte_level_bpe_without(&[0xe4, 0xb8, 0x80], &[("Ŀ", "x"), ("æ", "ľ"), ("æľ", "Ŀ")])
+        .unwrap();
+    assert_eq!(pipeline_ids(&right, "朝一x"), [301, 300]);
+}
+
+#[test]
 fn byte_level_merges_across_a_dropped_byte() {
     let pipeline = byte_level_bpe_without(b"-", &[("a", "b")]).unwrap();
     let ab = pipeline.vocab.token_to_id("ab").unwrap();
