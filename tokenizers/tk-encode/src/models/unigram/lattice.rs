@@ -525,7 +525,7 @@ impl<'a> Lattice<'a> {
         }
         self.ensure_begin_nodes();
         let len = self.len;
-        if self.backtrace_score.len() < self.nodes.len() {
+        if RECORD_BACKTRACE && self.backtrace_score.len() < self.nodes.len() {
             self.backtrace_score.resize(self.nodes.len(), 0.0);
         }
         if self.forward.len() < len + 1 {
@@ -745,24 +745,26 @@ impl<'a> Lattice<'a> {
         let mut pos = 0;
         loop {
             let flow = self.forward[pos];
-            for beginning_node_id in begin_node_ids(
-                &self.begin_nodes,
-                &self.begin_direct,
-                self.begin_direct_active,
-                pos,
-            ) {
-                let beginning_node_id = beginning_node_id as usize;
-                if beginning_node_id <= 1 {
-                    continue;
+            if self.beta[pos] != f64::NEG_INFINITY {
+                for beginning_node_id in begin_node_ids(
+                    &self.begin_nodes,
+                    &self.begin_direct,
+                    self.begin_direct_active,
+                    pos,
+                ) {
+                    let beginning_node_id = beginning_node_id as usize;
+                    if beginning_node_id <= 1 {
+                        continue;
+                    }
+                    let node = &self.nodes[beginning_node_id];
+                    let end = node.end();
+                    if end <= pos || end > len || self.back[end] == u32::MAX {
+                        continue;
+                    }
+                    let edge_flow = flow * (node.score + self.beta[end] - self.beta[pos]).exp();
+                    expected[node.id] += freq * edge_flow;
+                    self.forward[end] += edge_flow;
                 }
-                let node = &self.nodes[beginning_node_id];
-                let end = node.end();
-                if end <= pos || end > len || self.back[end] == u32::MAX {
-                    continue;
-                }
-                let edge_flow = flow * (node.score + self.beta[end] - self.beta[pos]).exp();
-                expected[node.id] += freq * edge_flow;
-                self.forward[end] += edge_flow;
             }
             if pos == len {
                 break;
@@ -1233,6 +1235,35 @@ mod tests {
         assert_approx_eq!(expected[3], 2.0 * split_path, 0.001);
         assert_approx_eq!(expected[4], 2.0 * split_path, 0.001);
         assert_approx_eq!(expected[5], 2.0 * direct_path, 0.001);
+    }
+
+    #[test]
+    fn marginal_skips_unreachable_suffix_positions() {
+        // a=0, b=-inf, ab=0: partition is finite (ab path) but beta[1] is -inf.
+        // Outgoing edges from pos 1 must not produce NaN (0 * exp(-inf - -inf)).
+        let mut lattice = Lattice::from("ab", 1, 2);
+        lattice.insert(0, 1, 0.0, 3); // a
+        lattice.insert(1, 1, f64::NEG_INFINITY, 4); // b
+        lattice.insert(0, 2, 0.0, 5); // ab
+
+        let mut expected = vec![0.0; 6];
+        let log_z = lattice.populate_marginal(1.0, &mut expected);
+
+        assert_approx_eq!(log_z, 0.0, 0.001);
+        assert_approx_eq!(expected[3], 0.0, 0.001);
+        assert!(expected[4].is_finite());
+        assert_approx_eq!(expected[4], 0.0, 0.001);
+        assert_approx_eq!(expected[5], 1.0, 0.001);
+
+        // All-negative-infinity sentence: no finite path, no NaN.
+        let mut lattice = Lattice::from("ab", 1, 2);
+        lattice.insert(0, 1, f64::NEG_INFINITY, 3);
+        lattice.insert(1, 1, f64::NEG_INFINITY, 4);
+        lattice.insert(0, 2, f64::NEG_INFINITY, 5);
+        let mut expected = vec![0.0; 6];
+        let log_z = lattice.populate_marginal(1.0, &mut expected);
+        assert!(log_z.is_infinite() && log_z.is_sign_negative());
+        assert!(expected.iter().all(|v| v.is_finite() && *v == 0.0));
     }
 
     #[test]

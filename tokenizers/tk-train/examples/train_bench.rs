@@ -89,13 +89,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     println!(
         "{:<10} {:<16} {:>9} {:>8} {:>10} {:>10} {:>18}  ids_hash",
-        "trainer",
-        "corpus",
-        "sentences",
-        "vocab",
-        "feed (s)",
-        "train (s)",
-        "train MB/s",
+        "trainer", "corpus", "sentences", "vocab", "feed (s)", "train (s)", "train MB/s",
     );
 
     let mut results = Vec::with_capacity(sources.len());
