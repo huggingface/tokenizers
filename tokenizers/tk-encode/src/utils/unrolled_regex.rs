@@ -30,9 +30,8 @@ pub(crate) enum Grammar {
 }
 
 impl Grammar {
-    /// Write the token spans into `out`, returning the count. `starts`/`flag` are `u64` scratch
-    /// bitmaps of length >= `text.len().div_ceil(64)`; `later` is 2x that, and only the o200k family
-    /// reads it (it holds the two `later_in_run` streams).
+    /// Write the token spans into `out` and return the count. `starts` and `flag` need at least
+    /// `text.len().div_ceil(64)` words each. The o200k family accepts an empty `later` slice.
     pub fn split(
         self,
         text: &[u8],

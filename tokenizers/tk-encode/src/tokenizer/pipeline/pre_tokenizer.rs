@@ -91,11 +91,9 @@ pub struct PreTokenizerScratch {
     tags: Vec<u8>,
     /// An intermediate buffer in which the FSM writes the Span before they get appended to the output
     spans: Vec<Span>,
-    /// The `u64` bitmaps a bitstream grammar works in: the token starts, the flags its operators
-    /// key on, and the scratch the multi-pass folds carry between blocks. One bit per input byte.
+    /// Token starts and flags, one bit per input byte.
     starts: Vec<u64>,
     flags: Vec<u64>,
-    later: Vec<u64>,
     /// The two buffers a [`Sequence`] reads and writes as each of its children subdivides
     /// the spans the child before it produced. Handed out by [`Self::take_pair`] rather than
     /// borrowed, so the sequence can pass the rest of the scratch to its children while it holds
@@ -122,8 +120,7 @@ impl PreTokenizerScratch {
     }
 
     /// Tag every byte of `bytes` with its [`bitcannon`] atom class, run `split` over the tags, and
-    /// append the spans to `out`. `split` works off bitstreams, so it also gets three `u64` bitmaps:
-    /// token starts, the flags its operators key on, and the fold scratch.
+    /// append the spans to `out`. The unused `later` argument gets an empty slice.
     pub(crate) fn split_on_bits(
         &mut self,
         bytes: &[u8],
@@ -138,7 +135,6 @@ impl PreTokenizerScratch {
             tags,
             starts,
             flags,
-            later,
             ..
         } = self;
         if tags.len() < n {
@@ -148,7 +144,6 @@ impl PreTokenizerScratch {
         if starts.len() < words {
             starts.resize(words, 0);
             flags.resize(words, 0);
-            later.resize(2 * words, 0);
         }
         classify(bytes, &mut tags[..n]);
         let base = out.len();
@@ -161,7 +156,7 @@ impl PreTokenizerScratch {
                 &tags[..n],
                 &mut starts[..words],
                 &mut flags[..words],
-                &mut later[..2 * words],
+                &mut [],
                 std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), n + 1),
             )
         };
