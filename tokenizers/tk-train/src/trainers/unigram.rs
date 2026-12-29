@@ -1048,7 +1048,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let sentences = vec![
+        let sentences = [
             ("This is a".to_string(), 1),
             ("こんにちは友達".to_string(), 1),
         ];
@@ -1102,7 +1102,7 @@ mod tests {
             .seed_size(6)
             .build()
             .unwrap();
-        let sentences = vec![
+        let sentences = [
             ("aaaa".to_string(), 1),
             ("bbbb".to_string(), 1),
             ("cccc".to_string(), 1),
@@ -1125,7 +1125,7 @@ mod tests {
             .show_progress(false)
             .build()
             .unwrap();
-        let sentences = vec![("a".to_string(), 0), ("b".to_string(), 1)];
+        let sentences = [("a".to_string(), 0), ("b".to_string(), 1)];
         let borrowed: Vec<BorrowedSentence> =
             sentences.iter().map(|(s, c)| (s.as_str(), *c)).collect();
         let (table, alphabet, saw_nul) = trainer.make_seed_sentence_pieces(&borrowed, &None);
@@ -1144,7 +1144,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let sentences = vec![("こんにちは友達".to_string(), 1)];
+        let sentences = [("こんにちは友達".to_string(), 1)];
         let borrowed: Vec<BorrowedSentence> =
             sentences.iter().map(|(s, c)| (s.as_str(), *c)).collect();
         let (_, alphabet, saw_nul) = trainer.make_seed_sentence_pieces(&borrowed, &None);
