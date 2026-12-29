@@ -5,7 +5,7 @@
 //! matcher here is what lets those two be genuinely separate types rather than one type wearing
 //! two hats.
 
-use bitcannon::literal::Literal;
+use bitcannon::Literal;
 
 use crate::RegexPattern;
 use crate::tokenizer::Result;

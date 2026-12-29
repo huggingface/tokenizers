@@ -1,129 +1,163 @@
-//! The atom table and class streams shared by **GPT-2 / ByteLevel** and **cl100k_base**.
+//! Shared block builder and contraction state machine for **GPT-2 / ByteLevel** and **cl100k_base**.
 //!
-//! Both grammars fold the 16 atoms into the same dense 3-bit code and decode the same seven class
-//! streams — the tables and the decode were byte-identical in both files. Their *rules* genuinely
-//! differ (cl100k has `\s*[\r\n]+` and a `[^\r\n\p{L}\p{N}]?` letter prefix; GPT-2 has neither, and
-//! treats a newline as ordinary whitespace), so the grammars stay in their own modules.
+//! Both grammars decode the same core character classes (`letter`, `digit`, `space`, `whitespace`,
+//! `apostrophe`, plus `newline` for cl100k). Their rules genuinely differ (cl100k has `\s*[\r\n]+`
+//! and a `[^\r\n\p{L}\p{N}]?` letter prefix; GPT-2 has neither and treats newlines as ordinary
+//! whitespace), so they stay in their own modules while sharing [`build_block`] and
+//! [`ContractionCarry`].
 
-use crate::{AUX_NONE, CODE_CONT, build_block, contr_len};
+use crate::classify::{Tag, classify_ascii_byte};
+use crate::simd::{ascii_letter64_arr, eq64_arr, is_all_ascii64, nl64_arr, range64_arr};
+use crate::{Block, build_block_tags, contr_len, plane};
 
-/// The base table maps `Mark` and `HanMark` to "other". Qwen3.5 and Qwen3.8 override both.
-/// `Apostrophe` has its own 3-bit code for contraction detection. `cls` includes it in "other".
-pub(crate) const LUT: [u8; 64] = {
-    let mut t = [2u8; 64]; // other = [^\s\p{L}\p{N}]
-    t[0x00] = 0;
-    t[0x10] = 0;
-    t[0x20] = 0;
-    t[0x30] = 0; // Letter (+ case refinements; Script=Han is an ordinary letter here)
-    t[0x01] = 1;
-    t[0x02] = 1;
-    t[0x31] = 1; // \p{N} = Nd ∪ Nl ∪ No (Han Nl included)
-    t[0x03] = 3; // Newline
-    t[0x04] = 4; // Space
-    t[0x05] = 5; // WsOther
-    t[0x36] = 2; // Han marks
-    t[0x38] = 2; // Han punctuation
-    t[0x3A] = 2; // Han \p{S} — "other", like every other symbol
-    t[0x09] = 6; // Apostrophe
-    t[0x0F] = CODE_CONT;
-    t
-};
-
-streams!(
-    /// One block's class streams. `other` folds the apostrophe code back in; only `l` needs the
-    /// `valid` mask, since past the block end every plane reads 0, i.e. code 0.
-    Cls {
-        lead,
-        cont,
-        l,
-        n,
-        other,
-        nl,
-        sp,
-        ws,
-        apo
-    }
-);
-
-/// Build one block's streams; returns the fill seed for the block after.
-pub(crate) fn cls(
-    text: &[u8],
-    tags: &[u8],
-    base: usize,
-    len: usize,
-    code: u8,
-    lut: &[u8; 64],
-) -> (Cls, u8) {
-    let valid = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    let (b, last_code) =
-        build_block::<{ AUX_NONE }, false>(text, tags, base, len, lut, code, false);
-    let (p0, p1, p2) = (b.p0, b.p1, b.p2);
-    let a = !p2 & !p1;
-    let nl = !p2 & p1 & p0;
-    let c = Cls {
-        lead: valid & !b.cont,
-        cont: b.cont,
-        l: a & !p0 & valid,
-        n: a & p0,
-        other: p1 & !p0 & valid, // codes 2 and 6 — "other" and the apostrophe
-        nl,
-        sp: p2 & !p1 & !p0,
-        ws: (p2 & !p1) | nl, // Space ∪ WsOther ∪ Newline
-        apo: p2 & p1 & !p0,
-    };
-    (c, last_code)
+/// Compact per-block class streams for GPT-2 / cl100k (`other = valid_mask & !(letter | digit | whitespace)`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GptBlock {
+    pub cont: u64,
+    pub letter: u64,
+    pub digit: u64,
+    pub newline: u64,
+    pub space: u64,
+    pub whitespace: u64,
+    pub apostrophe: u64,
 }
 
-/// The contraction **alternative** `(?i:)?'s|'t|'re|'ve|'m|'ll|'d` — its own token here, unlike
-/// o200k where it is a suffix glued onto the letter before it.
+impl Block for GptBlock {
+    #[inline(always)]
+    fn cont(&self) -> u64 {
+        self.cont
+    }
+}
+
+/// Extract one block's class streams directly from raw bytes on pure-ASCII 64B blocks, or from
+/// orthogonal bit-field tags on non-ASCII / tail blocks.
 ///
-/// An apostrophe that opens a token starts one, which rule 4 already gives us. Two things are left:
-/// the literal is ONE token, so nothing inside it may start another (`'s` must not split into `'`
-/// and `s`), and the token ends after the literal, so the next char opens one. Apostrophes are
-/// 0.1–0.7% of bytes, so the literal is read scalar-side at the few marked positions rather than as
-/// a stream per suffix letter.
-///
-/// Chaining (`'re've`, `y'all'd've`) needs no loop: the char after a contraction is another
-/// apostrophe, whose predecessor is a letter, so it is already a run start in `st`.
-///
-/// Returns `(opens, inner)` for this block; `carry` takes whatever landed past the edge.
-pub(crate) fn contractions(
+/// When `INCLUDE_MARK` is true (Qwen3.5/3.8), `\p{M}` joins `letter` instead of `other`.
+/// When `NEED_NL` is false (GPT-2), `newline` constant-folds to `0`.
+#[inline]
+pub(crate) fn build_block<const INCLUDE_MARK: bool, const NEED_NL: bool>(
     text: &[u8],
-    st: u64,
-    apo: u64,
-    base: usize,
-    ntext: usize,
-    ci: bool,
-    carry: &mut (u64, u64),
-) -> (u64, u64) {
-    let (mut opens, mut inner) = *carry;
-    *carry = (0, 0);
-    let mut a = st & apo;
-    while a != 0 {
-        let j = a.trailing_zeros() as usize;
-        a &= a - 1;
-        let p = base + j;
-        let k = contr_len(text, p, ci);
-        if k == 0 {
-            continue;
-        }
-        let hi = j + k; // one past the literal
-        // the interior `(p, p + k)` opens nothing
-        if j + 1 < 64 {
-            let up = if hi >= 64 { !0u64 } else { (1u64 << hi) - 1 };
-            inner |= up & !((1u64 << (j + 1)) - 1);
-        }
-        if hi > 64 {
-            carry.1 |= (1u64 << (hi - 64)) - 1;
-        }
-        // ...and the char after it starts the next token
-        if p + k < ntext {
-            if hi < 64 {
-                opens |= 1u64 << hi;
-            } else {
-                carry.0 |= 1u64 << (hi - 64);
-            }
+    block_start: usize,
+    block_len: usize,
+    prev_tag: Tag,
+) -> (GptBlock, Tag) {
+    if block_len == 64 {
+        let chunk: &[u8; 64] = text[block_start..block_start + 64].try_into().unwrap();
+        if is_all_ascii64(chunk) {
+            let letter = ascii_letter64_arr(chunk);
+            let digit = range64_arr(chunk, b'0', 9);
+            let space = eq64_arr(chunk, b' ');
+            let whitespace = space | range64_arr(chunk, 0x09, 4);
+            // Why unconditional `nl64_arr` / `eq64_arr`: English prose has `\n` in ~43% and `'`
+            // in ~78% of 64B blocks; gating on `if ws_ctrl != 0` or `if any64_arr` triggers
+            // 50/50 branch mispredicts (-12% to -19% on Apple M3).
+            let newline = if NEED_NL { nl64_arr(chunk) } else { 0 };
+            let apostrophe = eq64_arr(chunk, b'\'');
+            return (
+                GptBlock {
+                    cont: 0,
+                    letter,
+                    digit,
+                    newline,
+                    space,
+                    whitespace,
+                    apostrophe,
+                },
+                classify_ascii_byte(chunk[63]),
+            );
         }
     }
-    (opens, inner)
+    let valid_mask = if block_len == 64 {
+        !0u64
+    } else {
+        (1u64 << block_len) - 1
+    };
+    let (planes, last_tag) =
+        build_block_tags::<false>(text, block_start, block_len, plane::LO4, prev_tag, false);
+    let letter_or_mark = !planes.code_bit3 & !planes.code_bit2 & valid_mask;
+    let mark = letter_or_mark & planes.code_bit1 & planes.code_bit0;
+    let num_or_ws = !planes.code_bit3 & planes.code_bit2;
+    (
+        GptBlock {
+            cont: planes.is_cont,
+            letter: if INCLUDE_MARK {
+                letter_or_mark
+            } else {
+                letter_or_mark & !mark
+            },
+            digit: num_or_ws & !planes.code_bit1 & !planes.code_bit0,
+            newline: if NEED_NL {
+                num_or_ws & !planes.code_bit1 & planes.code_bit0
+            } else {
+                0
+            },
+            space: num_or_ws & planes.code_bit1 & !planes.code_bit0,
+            whitespace: num_or_ws & (planes.code_bit1 | planes.code_bit0),
+            apostrophe: planes.code_bit3
+                & !planes.code_bit2
+                & !planes.code_bit1
+                & !planes.code_bit0,
+        },
+        last_tag,
+    )
+}
+
+/// Cross-block carry for the contraction **alternative** `(?i:)?'s|'t|'re|'ve|'m|'ll|'d`.
+///
+/// When a 2- or 3-byte contraction straddles a 64-byte block boundary, its suppressed interior
+/// positions (`inner`) and the forced token start just past it (`opens`) spill into the next block.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ContractionCarry {
+    opens: u64,
+    inner: u64,
+}
+
+impl ContractionCarry {
+    /// Apply any carried contraction spillover and resolve contractions starting at
+    /// `starts & apostrophe` in this block, returning the updated token-start bitmap.
+    #[inline]
+    pub(crate) fn apply(
+        &mut self,
+        text: &[u8],
+        starts: u64,
+        apostrophe: u64,
+        block_start: usize,
+        text_len: usize,
+        case_insensitive: bool,
+    ) -> u64 {
+        let (mut opens, mut inner) = (self.opens, self.inner);
+        *self = Self::default();
+        let mut candidates = starts & apostrophe;
+        while candidates != 0 {
+            let bit_idx = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            let byte_pos = block_start + bit_idx;
+            let match_len = contr_len(text, byte_pos, case_insensitive);
+            if match_len == 0 {
+                continue;
+            }
+            let match_end = bit_idx + match_len;
+            // The interior `(byte_pos, byte_pos + match_len)` opens nothing.
+            if bit_idx + 1 < 64 {
+                let up = if match_end >= 64 {
+                    !0u64
+                } else {
+                    (1u64 << match_end) - 1
+                };
+                inner |= up & !((1u64 << (bit_idx + 1)) - 1);
+            }
+            if match_end > 64 {
+                self.inner |= (1u64 << (match_end - 64)) - 1;
+            }
+            // The char right after the contraction opens the next token.
+            if byte_pos + match_len < text_len {
+                if match_end < 64 {
+                    opens |= 1u64 << match_end;
+                } else {
+                    self.opens |= 1u64 << (match_end - 64);
+                }
+            }
+        }
+        (starts & !inner) | opens
+    }
 }

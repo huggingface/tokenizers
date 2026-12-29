@@ -550,8 +550,9 @@ mod tests {
             .wait()
             .unwrap();
         let warm = pooled_buffers(&pipeline);
+        // Single-pass `bitcannon` pre-tokenizers stream via `Spans` without allocating `pre_tokens`.
         assert!(
-            warm.pre_tokens.1 >= words && warm.symbols.1 > 0,
+            warm.pre_tokens.1 == 0 && warm.symbols.1 > 0,
             "the encodes left buffers this test cannot compare: {warm:?}"
         );
 

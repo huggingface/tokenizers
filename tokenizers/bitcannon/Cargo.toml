@@ -2,7 +2,7 @@
 name = "bitcannon"
 version = "0.1.2-dev.0"
 edition = "2024"
-rust-version = "1.89" # AVX-512 VBMI intrinsics (simd_avx_classify) are stable only since 1.89
+rust-version = "1.89"
 authors = [
   "Arthur Zucker <arthur@huggingface.co>",
   "Luc Georges <luc@huggingface.co>",
@@ -19,9 +19,16 @@ exclude = ["benches/data/"]
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+default = []
+
 [lib]
 name = "bitcannon"
 path = "src/lib.rs"
+
+[[bench]]
+name = "microbench"
+harness = false
 
 # NOTE: classify tables live in src/classify/atom_tables.rs (committed, generated). Regenerate after any atom
 # scheme change with `cargo run -p bitmap_gen`. No build script / build-dep — bitcannon builds clean.

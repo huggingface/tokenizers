@@ -14,7 +14,6 @@ use crate::pre_tokenizers::{
 };
 use crate::tokenizer::{Result, SplitDelimiterBehavior};
 use bitcannon::Span;
-use bitcannon::classify::classify;
 
 /// Range-based pre-tokenization: yields spans into the input rather than owned
 /// substrings, so the pipeline can pre-tokenize without allocating.
@@ -86,16 +85,8 @@ impl<'a> PreTokens<'a> {
 /// The working buffers a [`PreTokenize`] impl needs to split a text into pre-tokens.
 #[derive(Default)]
 pub struct PreTokenizerScratch {
-    /// One [`bitcannon`] atom tag per input byte, what [`bitcannon::classify::classify`] writes
-    /// and the grammars read.
-    tags: Vec<u8>,
-    /// An intermediate buffer in which the FSM writes the Span before they get appended to the output
-    spans: Vec<Span>,
-    /// The `u64` bitmaps a bitstream grammar works in: the token starts, the flags its operators
-    /// key on, and the scratch the multi-pass folds carry between blocks. One bit per input byte.
-    starts: Vec<u64>,
-    flags: Vec<u64>,
-    later: Vec<u64>,
+    /// Reusable `bitcannon` scratch bitmaps (`starts` + lazy `fake`).
+    bitcannon: bitcannon::Scratch,
     /// The two buffers a [`Sequence`] reads and writes as each of its children subdivides
     /// the spans the child before it produced. Handed out by [`Self::take_pair`] rather than
     /// borrowed, so the sequence can pass the rest of the scratch to its children while it holds
@@ -104,70 +95,10 @@ pub struct PreTokenizerScratch {
 }
 
 impl PreTokenizerScratch {
-    /// Run `fsm` over `bytes` and append the spans it cut to `out`, for an FSM that scans the bytes
-    /// itself and so has no use for the atom tags. Skips the [`classify`]
-    pub(crate) fn split_on_bytes(
-        &mut self,
-        bytes: &[u8],
-        fsm: impl FnOnce(&[u8], &mut [Span]) -> usize,
-        out: &mut Vec<Span>,
-    ) {
-        let n = bytes.len();
-        let spans = &mut self.spans;
-        if spans.len() < n + 1 {
-            spans.resize(n + 1, Span::default());
-        }
-        let k = fsm(bytes, &mut spans[..n + 1]);
-        out.extend_from_slice(&spans[..k]);
-    }
-
-    /// Tag every byte of `bytes` with its [`bitcannon`] atom class, run `split` over the tags, and
-    /// append the spans to `out`. `split` works off bitstreams, so it also gets three `u64` bitmaps:
-    /// token starts, the flags its operators key on, and the fold scratch.
-    pub(crate) fn split_on_bits(
-        &mut self,
-        bytes: &[u8],
-        split: impl FnOnce(&[u8], &[u8], &mut [u64], &mut [u64], &mut [u64], &mut [Span]) -> usize,
-        out: &mut Vec<Span>,
-    ) {
-        let n = bytes.len();
-        if n == 0 {
-            return;
-        }
-        let Self {
-            tags,
-            starts,
-            flags,
-            later,
-            ..
-        } = self;
-        if tags.len() < n {
-            tags.resize(n, 0);
-        }
-        let words = n.div_ceil(64) + 1;
-        if starts.len() < words {
-            starts.resize(words, 0);
-            flags.resize(words, 0);
-            later.resize(2 * words, 0);
-        }
-        classify(bytes, &mut tags[..n]);
-        let base = out.len();
-        out.reserve(n + 1);
-        // SAFETY: `reserve` covers the splitter's worst case of one
-        // span per byte plus one, `Span` has no drop glue, and `set_len` counts only what was written.
-        let k = unsafe {
-            split(
-                bytes,
-                &tags[..n],
-                &mut starts[..words],
-                &mut flags[..words],
-                &mut later[..2 * words],
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), n + 1),
-            )
-        };
-        debug_assert!(k <= n + 1);
-        // SAFETY: the splitter wrote `k <= n + 1` spans from `base`.
-        unsafe { out.set_len(base + k) };
+    /// Mutable access to the underlying `bitcannon` workspace buffer.
+    #[inline]
+    pub(crate) fn bitcannon_mut(&mut self) -> &mut bitcannon::Scratch {
+        &mut self.bitcannon
     }
 
     /// Take the sequence's two buffers, leaving empty ones behind.
@@ -179,6 +110,18 @@ impl PreTokenizerScratch {
     pub(crate) fn put_pair(&mut self, pair: [Vec<Span>; 2]) {
         self.pair = pair;
     }
+}
+
+/// Run any [`bitcannon::Splitter`] (`Grammar`, `ClassSplit`, `CharDelimiterSplit`, `Literal`)
+/// over `text`, appending the resulting spans to `out` (100% safe, reusing `scratch.bitcannon`).
+#[inline]
+pub(crate) fn split_with(
+    splitter: &impl bitcannon::Splitter,
+    text: &str,
+    scratch: &mut PreTokenizerScratch,
+    out: &mut Vec<Span>,
+) {
+    splitter.split_append(text, &mut scratch.bitcannon, out);
 }
 
 /// The pre-tokenizers a [`Tokenizer`](super::Tokenizer) can run.
@@ -203,6 +146,53 @@ pub enum PreTokenizer {
 // SAFETY: every arm but `None` forwards to another `PreTokenize` impl, which upholds the contract itself.
 // `None` emits the single span covering all of `text`, whose ends are `0` and `text.len()`.
 impl PreTokenizer {
+    /// If this pre-tokenizer runs as a single native `bitcannon` pass, return its lazy
+    /// [`bitcannon::Spans`] iterator directly over `scratch` — avoiding `Vec<Span>` materialization.
+    #[inline]
+    pub(crate) fn bitcannon_spans<'s>(
+        &self,
+        text: &'s str,
+        scratch: &'s mut PreTokenizerScratch,
+    ) -> Option<bitcannon::Spans<'s>> {
+        use bitcannon::Splitter;
+        match self {
+            Self::Bert(_) => Some(bitcannon::ClassSplit::Bert.spans(text, &mut scratch.bitcannon)),
+            Self::Whitespace(_) => {
+                Some(bitcannon::ClassSplit::Whitespace.spans(text, &mut scratch.bitcannon))
+            }
+            Self::WhitespaceSplit(_) => {
+                Some(bitcannon::ClassSplit::WhitespaceSplit.spans(text, &mut scratch.bitcannon))
+            }
+            Self::Digits(d) => Some(
+                bitcannon::ClassSplit::Digits {
+                    individual: d.individual_digits,
+                }
+                .spans(text, &mut scratch.bitcannon),
+            ),
+            Self::Punctuation(p)
+                if matches!(
+                    p.behavior,
+                    SplitDelimiterBehavior::Isolated | SplitDelimiterBehavior::Removed
+                ) =>
+            {
+                Some(
+                    bitcannon::ClassSplit::Punctuation {
+                        isolated: p.behavior == SplitDelimiterBehavior::Isolated,
+                    }
+                    .spans(text, &mut scratch.bitcannon),
+                )
+            }
+            Self::Delimiter(d) => {
+                Some(bitcannon::CharDelimiterSplit(d.delimiter).spans(text, &mut scratch.bitcannon))
+            }
+            Self::Split(s) => s
+                .native_grammar()
+                .map(|g| g.spans(text, &mut scratch.bitcannon)),
+            Self::Sequence(seq) => seq.bitcannon_spans(text, scratch),
+            _ => None,
+        }
+    }
+
     /// Splits `text` into pre-tokens.
     pub(crate) fn pre_tokens<'a>(
         &self,

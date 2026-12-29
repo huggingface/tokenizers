@@ -55,7 +55,7 @@ pub use pre_tokenizer::PreTokenizer;
 // Public for tk-serialize's encode bench. `PreTokens` is also in the `Tokenize` signature.
 #[doc(hidden)]
 pub use pre_tokenizer::{PreTokenize, PreTokenizerScratch, PreTokens};
-pub(crate) use pre_tokenizer::{split_delimiter, split_matches};
+pub(crate) use pre_tokenizer::{split_delimiter, split_matches, split_with};
 
 /// An output token. Carries only the vocabulary `id`, since offsets and the token
 /// string are dropped, which is all an encode-only caller needs.
@@ -857,18 +857,32 @@ impl Tokenizer {
                                     }
                                 };
                                 // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
-                                // so the length limit of `pre_tokens` applies to the normalized chunk.
-                                let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
-                                    piece,
-                                    pre_tokenizer_scratch,
-                                    pre_tokens,
-                                )?;
-                                output.reserve(pre_tokens.spans().len());
-                                self.inner.model.tokenize_spans(
-                                    pre_tokens,
-                                    model_scratch,
-                                    output,
-                                )?;
+                                // so the length limit of `Span` applies to the normalized chunk.
+                                if piece.len() <= u32::MAX as usize
+                                    && let Some(spans) = self
+                                        .inner
+                                        .pre_tokenizer
+                                        .bitcannon_spans(piece, pre_tokenizer_scratch)
+                                {
+                                    self.inner.model.tokenize_span_iter(
+                                        piece,
+                                        spans,
+                                        model_scratch,
+                                        output,
+                                    )?;
+                                } else {
+                                    let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
+                                        piece,
+                                        pre_tokenizer_scratch,
+                                        pre_tokens,
+                                    )?;
+                                    output.reserve(pre_tokens.spans().len());
+                                    self.inner.model.tokenize_spans(
+                                        pre_tokens,
+                                        model_scratch,
+                                        output,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -1099,6 +1113,26 @@ pub trait Tokenize {
         Ok(())
     }
 
+    /// Consume a lazy `bitcannon::Spans` iterator directly without materializing a `Vec<Span>`.
+    fn tokenize_span_iter(
+        &self,
+        chunk: &str,
+        mut spans: bitcannon::Spans<'_>,
+        scratch: &mut Self::Scratch,
+        output: &mut Vec<Token>,
+    ) -> Result<()> {
+        spans.try_for_each(|span| {
+            debug_assert!(
+                span.start <= span.end
+                    && chunk.is_char_boundary(span.start as usize)
+                    && chunk.is_char_boundary(span.end as usize)
+            );
+            // SAFETY: `bitcannon::Spans` guarantees every span is a valid UTF-8 char-boundary range of `chunk`.
+            let sequence = unsafe { chunk.get_unchecked(span.range()) };
+            self.tokenize(sequence, scratch, output)
+        })
+    }
+
     fn init_scratch(&self) -> Self::Scratch;
 }
 
@@ -1224,6 +1258,34 @@ impl Tokenize for Model {
             #[cfg(feature = "wordpiece")]
             (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => {
                 model.tokenize_spans(pre_tokens, scratch, output)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn tokenize_span_iter(
+        &self,
+        chunk: &str,
+        spans: bitcannon::Spans<'_>,
+        scratch: &mut Self::Scratch,
+        output: &mut Vec<Token>,
+    ) -> Result<()> {
+        match (self, scratch) {
+            (Self::BPE(model), ModelScratch::BPE(scratch)) => {
+                model.tokenize_span_iter(chunk, spans, scratch, output)
+            }
+            #[cfg(feature = "unigram")]
+            (Self::Unigram(model), ModelScratch::Unigram(scratch)) => {
+                model.tokenize_span_iter(chunk, spans, scratch, output)
+            }
+            #[cfg(feature = "wordlevel")]
+            (Self::WordLevel(model), ModelScratch::WordLevel(scratch)) => {
+                model.tokenize_span_iter(chunk, spans, scratch, output)
+            }
+            #[cfg(feature = "wordpiece")]
+            (Self::WordPiece(model), ModelScratch::WordPiece(scratch)) => {
+                model.tokenize_span_iter(chunk, spans, scratch, output)
             }
             _ => unreachable!(),
         }

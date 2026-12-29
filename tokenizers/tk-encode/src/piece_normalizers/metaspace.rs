@@ -12,8 +12,7 @@
 
 use std::iter;
 
-use bitcannon::classes::class_runs_into;
-use bitcannon::classify::mask;
+use bitcannon::ClassSplit;
 
 use crate::pipeline::{PreTokenizerScratch, Span};
 
@@ -119,13 +118,7 @@ impl Metaspace {
             WhitespaceMatch::AnyUnicode => {
                 words.clear();
                 // bitcannon split
-                scratch.split_on_bits(
-                    piece.as_bytes(),
-                    |text, tags, starts, fake, _, out| {
-                        class_runs_into::<{ mask::WS }, 0, 0>(text, tags, starts, fake, out)
-                    },
-                    words,
-                );
+                crate::pipeline::split_with(&ClassSplit::WhitespaceSplit, piece, scratch, words);
                 for (index, word) in words.iter().enumerate() {
                     let word = &piece[word.range()];
                     let should_prefix = index > 0 || add_prefix;

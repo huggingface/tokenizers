@@ -1,7 +1,7 @@
 use crate::RegexPattern;
 use crate::pipeline;
 use crate::utils::{Grammar, SysRegex, recognize};
-use bitcannon::literal::Literal;
+use bitcannon::Literal;
 
 use crate::tokenizer::{
     Result, SplitDelimiterBehavior,
@@ -138,6 +138,14 @@ impl Split {
         })
     }
 
+    /// Returns the native `bitcannon::Grammar` when this `Split` is eligible for direct bitstream
+    /// execution (`Isolated`, non-inverted, recognized regex).
+    #[inline]
+    pub(crate) fn native_grammar(&self) -> Option<Grammar> {
+        self.fsm
+            .filter(|_| !self.invert && self.behavior == SplitDelimiterBehavior::Isolated)
+    }
+
     /// Pipeline canonicalization. A recognized whole-covering GPT regex shipped
     /// as `(invert=true, behavior=Removed)` — the tiktoken-conversion convention
     /// used by cl100k/o200k — is byte-exactly equivalent to `(invert=false,
@@ -176,13 +184,7 @@ unsafe impl pipeline::PreTokenize for Split {
             .fsm
             .filter(|_| !self.invert && self.behavior == SplitDelimiterBehavior::Isolated)
         {
-            scratch.split_on_bits(
-                text.as_bytes(),
-                |t, tags, starts, flag, later, out| {
-                    grammar.split(t, tags, starts, flag, later, out)
-                },
-                out,
-            );
+            pipeline::split_with(&grammar, text, scratch, out);
             return Ok(());
         }
         // Not a natively-routed GPT regex: fall-back to Literal or Regex search
@@ -249,7 +251,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(gpt2.fsm, Some(Grammar::Gpt2));
+        assert_eq!(gpt2.fsm, Some(Grammar::ByteLevel));
     }
 
     use SplitDelimiterBehavior::*;

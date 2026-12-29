@@ -9,12 +9,12 @@
 //!   gaps; deepseek's three passes do leave gaps, hence `split_iso`.
 #![cfg(not(target_arch = "wasm32"))]
 
-use bitcannon::Span;
 use bitcannon::classify::classify;
 use bitcannon::regexes::{
     CL100K, DEEPSEEK_BIG as DS_BIG, DEEPSEEK_CJK as DS_CJK, DEEPSEEK_NUM as DS_NUM, GPT2, KIMI_K2,
     O200K, QWEN35, TEKKEN,
 };
+use bitcannon::{Grammar, Scratch, Span, Splitter};
 use onig::Regex;
 
 const CORPUS: &str = "The quick brown fox. Don't 12345 numbers, \u{00BD}\u{00B2}\u{00BC} \u{2168}! \
@@ -36,95 +36,9 @@ const UNICODE_17: &str = " \u{1FAEA} \u{1FAEA}\u{1FAEA}a \u{088F}a\u{088F}1 x\u{
      \u{A7CE}\u{A7CF}b \u{A7F1} \u{10ED0}\u{10ED0} \u{11B61}c 4\u{11DE0}5 \u{16FF4}\u{1CEF0}?\r\n\
      \u{1FAEA}\n \u{088F}  \u{1ACF}";
 
-/// A bitstream splitter, normalised to one shape (`starts` + `flag` + `later` scratch; only the
-/// o200k family reads `later`, and deepseek ignores `flag` too).
-type Split = fn(&[u8], &[u8], &mut [u64], &mut [u64], &mut [u64], &mut [Span]) -> usize;
-
-fn bs_deepseek(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    _f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_deepseek(t, g, s, o)
-}
-fn bs_byte_level(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_byte_level(t, g, s, f, o)
-}
-fn bs_cl100k(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_cl100k(t, g, s, f, o)
-}
-fn bs_qwen(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_qwen(t, g, s, f, o)
-}
-fn bs_o200k(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_o200k(t, g, s, f, _l, o)
-}
-fn bs_tekken(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_tekken(t, g, s, f, _l, o)
-}
-fn bs_kimi(
-    t: &[u8],
-    g: &[u8],
-    s: &mut [u64],
-    f: &mut [u64],
-    _l: &mut [u64],
-    o: &mut [Span],
-) -> usize {
-    bitcannon::bitcannon_kimi(t, g, s, f, _l, o)
-}
-
-fn spans(f: Split, s: &str) -> Vec<Span> {
-    if s.is_empty() {
-        return Vec::new();
-    }
-    let b = s.as_bytes();
-    let mut tags = vec![0u8; b.len()];
-    classify(b, &mut tags);
-    let nblk = b.len().div_ceil(64);
-    let (mut starts, mut flag) = (vec![0u64; nblk], vec![0u64; nblk]);
-    let mut later = vec![0u64; 2 * nblk];
-    let mut out = vec![Span::default(); b.len() + 1];
-    let k = f(b, &tags, &mut starts, &mut flag, &mut later, &mut out);
-    out.truncate(k);
-    out
+fn spans(grammar: Grammar, s: &str) -> Vec<Span> {
+    let mut scratch = Scratch::new();
+    grammar.split(s, &mut scratch).to_vec()
 }
 
 fn onig_spans(re: &Regex, s: &str) -> Vec<Span> {
@@ -197,7 +111,7 @@ fn long_corpus() -> String {
 
 /// Both corpora whole, then the block-phase sweep: every char-boundary prefix and suffix of a
 /// >4 KB text, so each rule crosses a block edge in every alignment.
-fn check(name: &str, f: Split, oracle: &Oracle) {
+fn check(name: &str, f: Grammar, oracle: &Oracle) {
     for text in [CORPUS, EDGE, UNICODE_17] {
         assert_eq!(spans(f, text), oracle.spans(text), "{name}: whole {text:?}");
     }
@@ -292,7 +206,7 @@ fn fuzz_texts(n: usize) -> Vec<String> {
         .collect()
 }
 
-fn check_fuzz(name: &str, f: Split, oracle: &Oracle) {
+fn check_fuzz(name: &str, f: Grammar, oracle: &Oracle) {
     for (i, t) in fuzz_texts(4000).iter().enumerate() {
         assert_eq!(spans(f, t), oracle.spans(t), "{name}: fuzz #{i} {t:?}");
     }
@@ -301,15 +215,15 @@ fn check_fuzz(name: &str, f: Split, oracle: &Oracle) {
 #[test]
 fn byte_level_parity() {
     let o = Oracle::Whole(Regex::new(GPT2).unwrap());
-    check("byte_level", bs_byte_level, &o);
-    check_fuzz("byte_level", bs_byte_level, &o);
+    check("byte_level", Grammar::ByteLevel, &o);
+    check_fuzz("byte_level", Grammar::ByteLevel, &o);
 }
 
 #[test]
 fn cl100k_parity() {
     let o = Oracle::Whole(Regex::new(CL100K).unwrap());
-    check("cl100k", bs_cl100k, &o);
-    check_fuzz("cl100k", bs_cl100k, &o);
+    check("cl100k", Grammar::Cl100k, &o);
+    check_fuzz("cl100k", Grammar::Cl100k, &o);
 }
 
 /// Qwen2 / Qwen3: cl100k with a bare `\p{N}`.
@@ -317,22 +231,21 @@ fn cl100k_parity() {
 fn qwen_parity() {
     let qwen = CL100K.replace(r"\p{N}{1,3}", r"\p{N}");
     let o = Oracle::Whole(Regex::new(&qwen).unwrap());
-    check("qwen", bs_qwen, &o);
-    check_fuzz("qwen", bs_qwen, &o);
+    check("qwen", Grammar::Qwen, &o);
+    check_fuzz("qwen", Grammar::Qwen, &o);
 }
 
 #[test]
 fn qwen35_parity() {
-    let split: Split = |t, g, s, _, _, o| bitcannon::bitcannon_qwen35(t, g, s, o);
     let oracle = Oracle::Whole(Regex::new(QWEN35).unwrap());
-    check("qwen35", split, &oracle);
-    check_fuzz("qwen35", split, &oracle);
+    check("qwen35", Grammar::Qwen35, &oracle);
+    check_fuzz("qwen35", Grammar::Qwen35, &oracle);
 }
 
 #[test]
 fn deepseek_parity() {
-    check("deepseek", bs_deepseek, &Oracle::DeepSeek);
-    check_fuzz("deepseek", bs_deepseek, &Oracle::DeepSeek);
+    check("deepseek", Grammar::DeepSeek, &Oracle::DeepSeek);
+    check_fuzz("deepseek", Grammar::DeepSeek, &Oracle::DeepSeek);
 }
 
 /// o200k_base / GPT-4o — and byte-for-byte the regex Llama-4, gpt-oss and MiniMax-M2 ship, so this
@@ -340,15 +253,15 @@ fn deepseek_parity() {
 #[test]
 fn o200k_parity() {
     let o = Oracle::Whole(Regex::new(O200K).unwrap());
-    check("o200k", bs_o200k, &o);
-    check_fuzz("o200k", bs_o200k, &o);
+    check("o200k", Grammar::O200k, &o);
+    check_fuzz("o200k", Grammar::O200k, &o);
 }
 
 #[test]
 fn tekken_parity() {
     let o = Oracle::Whole(Regex::new(TEKKEN).unwrap());
-    check("tekken", bs_tekken, &o);
-    check_fuzz("tekken", bs_tekken, &o);
+    check("tekken", Grammar::Tekken, &o);
+    check_fuzz("tekken", Grammar::Tekken, &o);
 }
 
 #[test]
@@ -370,7 +283,7 @@ fn kimi_han_category_parity() {
             .map(|s| &text[s.start as usize..s.end as usize])
             .collect();
         assert_eq!(oracle, expected, "oracle: {text:?}");
-        let tokens: Vec<_> = spans(bs_kimi, text)
+        let tokens: Vec<_> = spans(Grammar::Kimi, text)
             .iter()
             .map(|s| &text[s.start as usize..s.end as usize])
             .collect();
@@ -398,7 +311,7 @@ fn kimi_han_category_parity() {
         ] {
             let text = format!("{}{tail}", "x".repeat(phase));
             assert_eq!(
-                spans(bs_kimi, &text),
+                spans(Grammar::Kimi, &text),
                 onig_spans(&re, &text),
                 "{phase}: {tail:?}"
             );
@@ -409,8 +322,8 @@ fn kimi_han_category_parity() {
 #[test]
 fn kimi_parity() {
     let o = Oracle::Whole(Regex::new(KIMI_K2).unwrap());
-    check("kimi", bs_kimi, &o);
-    check_fuzz("kimi", bs_kimi, &o);
+    check("kimi", Grammar::Kimi, &o);
+    check_fuzz("kimi", Grammar::Kimi, &o);
 }
 
 /// Negative control: the gate above only means something if it can fail. gpt2 and cl100k disagree
@@ -421,7 +334,7 @@ fn kimi_parity() {
 fn harness_discriminates() {
     check(
         "negative-control",
-        bs_byte_level,
+        Grammar::ByteLevel,
         &Oracle::Whole(Regex::new(CL100K).unwrap()),
     );
 }
@@ -429,33 +342,47 @@ fn harness_discriminates() {
 /// Every tag agrees with onig on the Unicode property it stands for, over the whole code space.
 #[test]
 fn classifier_matches_onig_categories() {
-    use bitcannon::classify::Atom::*;
+    use bitcannon::classify::{Atom::*, Tag};
 
     let chars: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
     let text: String = chars.iter().collect();
-    let mut tags = vec![0u8; text.len()];
-    classify(text.as_bytes(), &mut tags);
+    let mut tags = vec![Tag::CONT; text.len()];
+    classify(&text, &mut tags);
 
     // (oracle property, "is this tag in it?")
-    type Tagged = fn(u8) -> bool;
+    type Tagged = fn(Tag) -> bool;
     let classes: [(&str, Tagged); 10] = [
         // `NumericOther` too: a digit newer than onig's Unicode is still `char::is_numeric`.
-        (r"\p{Cn}", |t| t == Control as u8 || t == NumericOther as u8),
-        (r"\p{L}", |t| t & 0x0F == Letter as u8),
+        (r"\p{Cn}", |t| matches!(t.atom(), Control | NumericOther)),
+        (r"\p{L}", |t| {
+            matches!(t.atom(), UpperLetter | LowerLetter | Letter | HanLetter)
+        }),
         // o200k / tekken / kimi read the case refinement of `Letter`
-        (r"[\p{Lu}\p{Lt}]", |t| t == UpperLetter as u8),
-        (r"\p{Ll}", |t| t == LowerLetter as u8),
+        (r"[\p{Lu}\p{Lt}]", |t| t.atom() == UpperLetter),
+        (r"\p{Ll}", |t| t.atom() == LowerLetter),
         (r"[\p{Lm}\p{Lo}]", |t| {
-            t == Letter as u8 || t == HanLetter as u8
+            matches!(t.atom(), Letter | HanLetter)
         }),
         // kimi's `[\p{Han}]+`
-        (r"\p{Han}", |t| t & 0xF0 == 0x30),
-        (r"\p{N}", |t| matches!(t & 0x0F, 1 | 2)), // NumWord | NumOther
-        (r"\p{M}", |t| t == Mark as u8 || t == HanMark as u8),
-        (r"[\p{P}\p{S}]", |t| {
-            t == AlphaSymMark as u8 || matches!(t & 0x0F, 7..=10) // Connector..=SymOther
+        (r"\p{Han}", |t| t.is_han()),
+        (r"\p{N}", |t| {
+            matches!(t.atom(), NumWord | NumOther | HanNum)
         }),
-        (r"\s", |t| matches!(t & 0x0F, 3..=5)), // Newline | Space | WsOther
+        (r"\p{M}", |t| matches!(t.atom(), Mark | HanMark)),
+        (r"[\p{P}\p{S}]", |t| {
+            matches!(
+                t.atom(),
+                Apostrophe
+                    | Punct
+                    | Connector
+                    | HanPunct
+                    | SymOther
+                    | AlphaSymMark
+                    | HanSym
+                    | Slash
+            )
+        }),
+        (r"\s", |t| matches!(t.atom(), Newline | Space | WsOther)),
     ];
     let mut bad = Vec::new();
     for (prop, tagged) in classes {
@@ -471,7 +398,7 @@ fn classifier_matches_onig_categories() {
             };
             if !ok {
                 bad.push(format!(
-                    "U+{:04X} {prop} oracle={oracle} tag={:#04x}",
+                    "U+{:04X} {prop} oracle={oracle} tag={:?}",
                     c as u32, tags[i]
                 ));
             }
@@ -485,21 +412,21 @@ fn classifier_matches_onig_categories() {
     );
 }
 
-/// The Digits pre-tokenizer splits on `mask::NUMERIC`, which stands for `char::is_numeric`.
+/// The Digits pre-tokenizer splits on `ClassMask::NUMERIC`, which stands for `char::is_numeric`.
 /// `char::is_numeric` follows the Unicode version of the toolchain, so a new rustc can leave the tables stale.
 #[test]
 fn numeric_mask_matches_std_is_numeric() {
-    use bitcannon::classify::{in_mask, mask};
+    use bitcannon::classify::{ClassMask, Tag};
 
     let chars: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
     let text: String = chars.iter().collect();
-    let mut tags = vec![0u8; text.len()];
-    classify(text.as_bytes(), &mut tags);
+    let mut tags = vec![Tag::CONT; text.len()];
+    classify(&text, &mut tags);
 
     let mut bad = Vec::new();
     for (&c, (i, _)) in chars.iter().zip(text.char_indices()) {
-        if in_mask(tags[i], mask::NUMERIC) != c.is_numeric() {
-            bad.push(format!("U+{:04X} tag={:#04x}", c as u32, tags[i]));
+        if tags[i].in_mask(ClassMask::NUMERIC) != c.is_numeric() {
+            bad.push(format!("U+{:04X} tag={:?}", c as u32, tags[i]));
         }
     }
     assert!(
