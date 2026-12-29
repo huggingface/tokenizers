@@ -509,6 +509,7 @@ impl UnigramTrainer {
     /// a score tie (within rounding) between the piece and its best
     /// alternative segmentation, and a piece the trie does not hold under
     /// its own id (a duplicate token whose winner is another id).
+    #[allow(clippy::too_many_arguments)]
     fn prune_outcome_via_nbest<'a>(
         model: &Unigram,
         lattice: &mut Lattice<'a>,
