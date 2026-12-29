@@ -140,12 +140,10 @@ pub struct Lattice<'a> {
     begin_direct_dead: bool,
     /// Viterbi-only state, kept out of [`Node`] so the E-step touches 24 bytes per node.
     backtrace_score: Vec<f64>,
-    /// Per-position forward accumulator (log-sum or max of the paths ending
-    /// there) and the node that achieved the max, filled in one pass over the
-    /// nodes in start order instead of grouping them by end position.
+    /// Per-position forward accumulator (Viterbi score or marginal path
+    /// flow) and the node that achieved the max.
     forward: Vec<f64>,
     back: Vec<u32>,
-    alpha: Vec<f64>,
     beta: Vec<f64>,
     _bos_id: usize,
     _eos_id: usize,
@@ -304,7 +302,6 @@ impl<'a> Lattice<'a> {
             backtrace_score: Vec::new(),
             forward: Vec::new(),
             back: Vec::new(),
-            alpha: Vec::new(),
             beta: Vec::new(),
             _bos_id: bos_id,
             _eos_id: eos_id,
@@ -327,6 +324,9 @@ impl<'a> Lattice<'a> {
             .push(Node::new(self._eos_id, self.len as u32, 0, 0.0));
     }
 
+    // Test-only out-of-fill inserts; the trainer's fill path uses
+    // `insert_for_fill` instead.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn insert(&mut self, pos: usize, length: usize, score: f64, id: usize) {
         self.nodes
@@ -339,6 +339,28 @@ impl<'a> Lattice<'a> {
         }
     }
 
+    /// Drop the built begin/end indexes once, before a fill appends nodes
+    /// via [`Self::insert_for_fill`]: the same invalidation `insert` does
+    /// per node, hoisted out of the per-node path. Direct-range state is
+    /// left to `note_begin_position`/`finish_begin_positions`, exactly as
+    /// with `insert`.
+    #[inline]
+    pub(crate) fn begin_fill(&mut self) {
+        if self.begin_nodes.is_built_for(self.len + 1) {
+            self.begin_nodes.invalidate();
+            self.end_nodes.invalidate();
+        }
+    }
+
+    /// Append a node inside a fill started by [`Self::begin_fill`], whose
+    /// caller manages the begin index (`note_begin_position` /
+    /// `finish_begin_positions`); skips `insert`'s per-node checks.
+    #[inline]
+    pub(crate) fn insert_for_fill(&mut self, pos: usize, length: usize, score: f64, id: usize) {
+        self.nodes
+            .push(Node::new(id, pos as u32, length as u32, score));
+    }
+
     /// Record where the nodes starting at `pos` begin. Callers that insert a
     /// position's nodes together (in ascending `pos`, as `populate_nodes`
     /// does) can then skip building the begin index from the nodes again.
@@ -349,7 +371,9 @@ impl<'a> Lattice<'a> {
             return;
         }
         if pos == 0 {
-            if self.begin_direct_active {
+            // `nodes.len() > 2` (past BOS/EOS) also catches a second fill
+            // after `ensure_nodes` cleared `begin_direct_active`.
+            if self.begin_direct_active || self.nodes.len() > 2 {
                 // A second fill on the same sentence: the recorded ranges
                 // would hide the first fill's nodes. Abandon the direct
                 // index so reads use the arena over every node, as nbest does.
@@ -427,6 +451,7 @@ impl<'a> Lattice<'a> {
         self.begin_nodes.at(pos)
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn end_nodes_at(&self, pos: usize) -> &[u32] {
         self.end_nodes.at(pos)
@@ -451,9 +476,32 @@ impl<'a> Lattice<'a> {
         }
     }
 
+    /// Fill `token_ids` with the vocabulary ids of the best segmentation and
+    /// return its total score (the forward accumulator at the end, summed
+    /// along the path in order), or `None` when no complete path exists.
+    /// The output buffer is cleared and reused, like [`Self::viterbi_token_ids`].
+    pub fn viterbi_with_score(&mut self, token_ids: &mut Vec<usize>) -> Option<f64> {
+        token_ids.clear();
+        if !self.populate_viterbi_backtrace::<false>() {
+            return None;
+        }
+        let score = self.forward[self.len];
+        let mut node_id = self.back[self.len];
+        while node_id != u32::MAX {
+            token_ids.push(self.nodes[node_id as usize].id);
+            let start = self.nodes[node_id as usize].start();
+            if start == 0 {
+                break;
+            }
+            node_id = self.back[start];
+        }
+        token_ids.reverse();
+        Some(score)
+    }
+
     fn viterbi_indices_into(&mut self, results: &mut Vec<usize>) {
         results.clear();
-        if !self.populate_viterbi_backtrace() {
+        if !self.populate_viterbi_backtrace::<false>() {
             return;
         }
         let mut node_id = self.back[self.len];
@@ -468,13 +516,16 @@ impl<'a> Lattice<'a> {
         results.reverse();
     }
 
-    fn populate_viterbi_backtrace(&mut self) -> bool {
+    /// `RECORD_BACKTRACE` is const-generic so the per-node score store
+    /// (only `nbest` reads it) compiles out entirely on the Viterbi-only
+    /// paths instead of costing a branch and a write per node.
+    fn populate_viterbi_backtrace<const RECORD_BACKTRACE: bool>(&mut self) -> bool {
         if self.len == 0 {
             return false;
         }
         self.ensure_begin_nodes();
         let len = self.len;
-        if self.backtrace_score.len() < self.nodes.len() {
+        if RECORD_BACKTRACE && self.backtrace_score.len() < self.nodes.len() {
             self.backtrace_score.resize(self.nodes.len(), 0.0);
         }
         if self.forward.len() < len + 1 {
@@ -505,7 +556,9 @@ impl<'a> Lattice<'a> {
                 ) {
                     let beginning_node_id = beginning_node_id as usize;
                     let candidate = start_score + self.nodes[beginning_node_id].score;
-                    self.backtrace_score[beginning_node_id] = candidate;
+                    if RECORD_BACKTRACE {
+                        self.backtrace_score[beginning_node_id] = candidate;
+                    }
                     let end = self.nodes[beginning_node_id].end();
                     // A zero-length node (EOS in the arena begin index) ends
                     // where it starts; recording it as its own predecessor
@@ -549,7 +602,7 @@ impl<'a> Lattice<'a> {
                 let hypo = Hypothesis::new(eos_id, None, score, score);
                 agenda.push(hypo);
 
-                self.populate_viterbi_backtrace();
+                self.populate_viterbi_backtrace::<true>();
 
                 while !agenda.is_empty() {
                     let top = Rc::new(agenda.pop().unwrap());
@@ -607,55 +660,40 @@ impl<'a> Lattice<'a> {
     pub(crate) fn bos_node(&self) -> &Node {
         &self.nodes[0]
     }
+    #[allow(dead_code)]
     pub(crate) fn eos_node(&self) -> &Node {
         &self.nodes[1]
     }
 
     /// Takes `&mut self` (unlike the old `&self` version) because the
-    /// forward/backward buffers are reused across sentences.
+    /// forward/backward buffers are reused across sentences. The partition
+    /// function is computed backward from the end; expected counts are then
+    /// propagated forward as probability flow through those conditional
+    /// transitions.
     pub fn populate_marginal(&mut self, freq: f64, expected: &mut [f64]) -> f64 {
         self.ensure_begin_nodes();
         let len = self.len();
         let n_positions = len + 1;
-        if self.alpha.len() < n_positions {
-            self.alpha.resize(n_positions, 0.0);
-        }
         if self.beta.len() < n_positions {
             self.beta.resize(n_positions, 0.0);
         }
         if self.forward.len() < n_positions {
-            self.forward.resize(n_positions, f64::NEG_INFINITY);
+            self.forward.resize(n_positions, 0.0);
         }
         if self.back.len() < n_positions {
             self.back.resize(n_positions, u32::MAX);
         }
 
-        self.alpha[0] = 0.0;
+        // The backward log-sum needs only nodes grouped by start position;
+        // building the end index would add work at every sentence length.
+        self.beta[..=len].fill(f64::NEG_INFINITY);
         self.beta[len] = 0.0;
-
-        // Forward: accumulate the log-sum of the paths ending at each position
-        // in one pass over the nodes in start order. The end index is never
-        // needed, and for a given end position the nodes are folded in the same
-        // order as before, so the values are identical.
-        //
-        // Nodes only start and end on character boundaries, so the bytes in
-        // between (two thirds of a Japanese sentence) have nothing to add.
-        // `back` marks which end positions any path reached, so a `-∞`
-        // accumulator from a `-∞` score is not mistaken for an empty one.
-        self.forward[..=len].fill(f64::NEG_INFINITY);
         self.back[..=len].fill(u32::MAX);
-        let bytes = self.sentence.as_bytes();
-        let mut pos = 0;
+        self.back[len] = 0;
+        let mut pos = len;
         loop {
-            if pos > 0 {
-                // An unreachable position contributes nothing, as before.
-                self.alpha[pos] = if self.back[pos] == u32::MAX {
-                    0.0
-                } else {
-                    self.forward[pos]
-                };
-            }
-            let start_score = self.alpha[pos];
+            let mut any = false;
+            let mut backward_score = f64::NEG_INFINITY;
             for beginning_node_id in begin_node_ids(
                 &self.begin_nodes,
                 &self.begin_direct,
@@ -663,51 +701,75 @@ impl<'a> Lattice<'a> {
                 pos,
             ) {
                 let beginning_node_id = beginning_node_id as usize;
-                let node = &self.nodes[beginning_node_id];
-                let candidate_score = node.score + start_score;
-                let end = node.end();
-                if self.back[end] == u32::MAX {
-                    self.back[end] = beginning_node_id as u32;
+                if beginning_node_id <= 1 {
+                    continue;
                 }
-                let target = &mut self.forward[end];
-                *target = log_add(*target, candidate_score);
+                let node = &self.nodes[beginning_node_id];
+                let end = node.end();
+                if end <= pos || end > len || self.back[end] == u32::MAX {
+                    continue;
+                }
+                let candidate_score = node.score + self.beta[end];
+                backward_score = if any {
+                    log_add(backward_score, candidate_score)
+                } else {
+                    candidate_score
+                };
+                any = true;
+            }
+            if any {
+                self.beta[pos] = backward_score;
+                self.back[pos] = 0;
+            }
+            if pos == 0 {
+                break;
+            }
+            pos -= 1;
+            let bytes = self.sentence.as_bytes();
+            while bytes[pos] & 0xC0 == 0x80 {
+                pos -= 1;
+            }
+        }
+
+        if self.back[0] == u32::MAX {
+            return 0.0;
+        }
+        let sentence_log_sum = self.beta[0];
+
+        // Differentiate the backward log-sum in a forward pass. `forward`
+        // stores the probability mass reaching each position; each outgoing
+        // edge distributes that mass according to its conditional posterior.
+        self.forward[..=len].fill(0.0);
+        self.forward[0] = 1.0;
+        let bytes = self.sentence.as_bytes();
+        let mut pos = 0;
+        loop {
+            let flow = self.forward[pos];
+            if self.beta[pos] != f64::NEG_INFINITY {
+                for beginning_node_id in begin_node_ids(
+                    &self.begin_nodes,
+                    &self.begin_direct,
+                    self.begin_direct_active,
+                    pos,
+                ) {
+                    let beginning_node_id = beginning_node_id as usize;
+                    if beginning_node_id <= 1 {
+                        continue;
+                    }
+                    let node = &self.nodes[beginning_node_id];
+                    let end = node.end();
+                    if end <= pos || end > len || self.back[end] == u32::MAX {
+                        continue;
+                    }
+                    let edge_flow = flow * (node.score + self.beta[end] - self.beta[pos]).exp();
+                    expected[node.id] += freq * edge_flow;
+                    self.forward[end] += edge_flow;
+                }
             }
             if pos == len {
                 break;
             }
             pos += utf8_char_width(bytes[pos]);
-        }
-        let sentence_log_sum = self.alpha[len];
-        let mut pos = len;
-        loop {
-            let mut beta = f64::NEG_INFINITY;
-            let mut any = false;
-            let forward_score = self.alpha[pos];
-            for beginning_node_id in begin_node_ids(
-                &self.begin_nodes,
-                &self.begin_direct,
-                self.begin_direct_active,
-                pos,
-            ) {
-                let beginning_node_id = beginning_node_id as usize;
-                let node = &self.nodes[beginning_node_id];
-                let end_score = self.beta[node.end()];
-                let candidate_score = node.score + end_score;
-                beta = log_add(beta, candidate_score);
-                if pos < len {
-                    let total = forward_score + node.score + end_score - sentence_log_sum;
-                    expected[node.id] += freq * total.exp();
-                }
-                any = true;
-            }
-            self.beta[pos] = if any { beta } else { 0.0 };
-            if pos == 0 {
-                break;
-            }
-            pos -= 1;
-            while bytes[pos] & 0xC0 == 0x80 {
-                pos -= 1;
-            }
         }
         freq * sentence_log_sum
     }
@@ -1156,6 +1218,54 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn marginal_backward_log_sum_propagates_expected_path_flow() {
+        let mut lattice = Lattice::from("ab", 1, 2);
+        lattice.insert(0, 1, 0.0, 3); // a
+        lattice.insert(1, 1, 0.0, 4); // b
+        lattice.insert(0, 2, 1.0, 5); // ab
+
+        let mut expected = vec![0.0; 6];
+        let log_z = lattice.populate_marginal(2.0, &mut expected);
+        let direct_path = 1.0f64.exp() / (1.0f64.exp() + 1.0);
+        let split_path = 1.0 / (1.0f64.exp() + 1.0);
+
+        assert_approx_eq!(log_z, 2.0 * (1.0f64.exp() + 1.0).ln(), 0.001);
+        assert_approx_eq!(expected[3], 2.0 * split_path, 0.001);
+        assert_approx_eq!(expected[4], 2.0 * split_path, 0.001);
+        assert_approx_eq!(expected[5], 2.0 * direct_path, 0.001);
+    }
+
+    #[test]
+    fn marginal_skips_unreachable_suffix_positions() {
+        // a=0, b=-inf, ab=0: partition is finite (ab path) but beta[1] is -inf.
+        // Outgoing edges from pos 1 must not produce NaN (0 * exp(-inf - -inf)).
+        let mut lattice = Lattice::from("ab", 1, 2);
+        lattice.insert(0, 1, 0.0, 3); // a
+        lattice.insert(1, 1, f64::NEG_INFINITY, 4); // b
+        lattice.insert(0, 2, 0.0, 5); // ab
+
+        let mut expected = vec![0.0; 6];
+        let log_z = lattice.populate_marginal(1.0, &mut expected);
+
+        assert_approx_eq!(log_z, 0.0, 0.001);
+        assert_approx_eq!(expected[3], 0.0, 0.001);
+        assert!(expected[4].is_finite());
+        assert_approx_eq!(expected[4], 0.0, 0.001);
+        assert_approx_eq!(expected[5], 1.0, 0.001);
+
+        // All-negative-infinity sentence: no finite path, no NaN.
+        let mut lattice = Lattice::from("ab", 1, 2);
+        lattice.insert(0, 1, f64::NEG_INFINITY, 3);
+        lattice.insert(1, 1, f64::NEG_INFINITY, 4);
+        lattice.insert(0, 2, f64::NEG_INFINITY, 5);
+        let mut expected = vec![0.0; 6];
+        let log_z = lattice.populate_marginal(1.0, &mut expected);
+        assert!(log_z.is_infinite() && log_z.is_sign_negative());
+        assert!(expected.iter().all(|v| v.is_finite() && *v == 0.0));
+    }
+
     #[test]
     fn empty_sentence_has_no_viterbi_path() {
         // The begin index holds EOS at position 0, but EOS is not a piece.

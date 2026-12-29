@@ -25,7 +25,9 @@
 //! cargo run --release --example train_bench -p tk-train -- --corpus corpus.txt --vocab-size 8000 --json-out result.json
 //! ```
 
+#[cfg(feature = "unigram")]
 use std::error::Error;
+#[cfg(feature = "unigram")]
 use std::time::Instant;
 
 #[cfg(not(feature = "unigram"))]
@@ -79,7 +81,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 if index > 0 {
                     text.push_str(",\n");
                 }
-                text.push_str(&format!("  [{token:?}, {score}]"));
+                text.push_str(&format!("  [\"{}\", {score}]", json_escape(token)));
             }
             text.push_str("\n]\n");
             std::fs::write(path, text)?;
@@ -87,16 +89,13 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Ok(rep)
     };
 
+    if args.dump_vocab.is_some() && sources.len() * args.vocab_sizes.len() > 1 {
+        return Err("--dump-vocab supports a single corpus/vocab-size cell".into());
+    }
+
     println!(
-        "{:<10} {:<16} {:>9} {:>8} {:>10} {:>10} {:>18}  {}",
-        "trainer",
-        "corpus",
-        "sentences",
-        "vocab",
-        "feed (s)",
-        "train (s)",
-        "train MB/s",
-        "ids_hash"
+        "{:<10} {:<16} {:>9} {:>8} {:>10} {:>10} {:>18}  ids_hash",
+        "trainer", "corpus", "sentences", "vocab", "feed (s)", "train (s)", "train MB/s",
     );
 
     let mut results = Vec::with_capacity(sources.len());
@@ -332,6 +331,7 @@ const PUBLIC_CORPORA: &[&str] = &[
 /// file, and/or the synthetic corpus. Sources combine — pass several to
 /// sweep them all. No source at all means the synthetic corpus.
 #[cfg(feature = "unigram")]
+#[allow(clippy::type_complexity)]
 fn load_sources(args: &Args) -> Result<Vec<(String, Vec<String>)>, Box<dyn Error + Send + Sync>> {
     let mut names = args.corpus_names.clone();
     if args.all_corpora {
@@ -461,6 +461,7 @@ fn token_set_hash(vocab: &[(String, f64)]) -> String {
 
 /// Escape a string for interpolation into the hand-built JSON rows: corpus
 /// labels are file paths and can hold backslashes or quotes.
+#[cfg(feature = "unigram")]
 fn json_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -591,7 +592,16 @@ impl Args {
                 "--expect-hash" => args.expect_hash = Some(value!()),
                 "--json-out" => args.json_out = Some(value!()),
                 "--dump-vocab" => args.dump_vocab = Some(value!()),
-                "--score-tolerance" => args.score_tolerance = Some(value!().parse()?),
+                "--score-tolerance" => {
+                    let tol: f64 = value!().parse()?;
+                    if !tol.is_finite() {
+                        return Err("--score-tolerance must be finite".into());
+                    }
+                    if tol<0.0 {
+                        return Err("--score-tolerance must be non-negative".into());
+                    }
+                    args.score_tolerance = Some(tol);
+                }
                 other => return Err(format!("unknown argument {other} (try --help)").into()),
             }
         }

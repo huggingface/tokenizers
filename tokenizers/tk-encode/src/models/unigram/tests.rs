@@ -94,6 +94,9 @@ fn populating_twice_without_reset_exposes_every_candidate() {
 
     let mut lattice = Lattice::from("ab", model.bos_id(), model.eos_id());
     model.populate_nodes(&mut lattice);
+    // `nbest` builds the full index and clears `begin_direct_active`; the
+    // second fill must still abandon the direct index, not replace it.
+    let _ = lattice.nbest(2);
     model.populate_nodes(&mut lattice);
     lattice.ensure_begin_nodes();
 
@@ -101,6 +104,13 @@ fn populating_twice_without_reset_exposes_every_candidate() {
     let total: usize = (0..=2).map(|pos| lattice.begin_nodes_at(pos).len()).sum();
     assert_eq!(total, 7);
     assert_eq!(lattice.viterbi().len(), 1);
+
+    // Both batches contribute to the marginal: 2 copies of `ab` (e^1) and
+    // 2x2 copies of `a`+`b` (e^0.3).
+    let mut expected = vec![0.0; model.len()];
+    let log_z = lattice.populate_marginal(1.0, &mut expected);
+    let want = (2.0 * f64::exp(1.0) + 4.0 * f64::exp(0.3)).ln();
+    assert!((log_z - want).abs() < 1e-12, "{log_z} vs {want}");
 }
 
 #[test]
@@ -517,4 +527,134 @@ fn id_direct_path_matches_the_string_path_on_unknown_and_duplicate_edges() {
             assert_eq!(actual, string_path_ids(&model, sequence), "{sequence:?}");
         }
     }
+}
+
+#[test]
+fn viterbi_with_score_reports_ids_and_total() {
+    let pieces = vec![
+        ("<unk>".to_string(), 0.0),
+        ("a".to_string(), -1.0),
+        ("b".to_string(), -2.0),
+        ("ab".to_string(), -0.5),
+    ];
+    let model = Unigram::from(pieces, Some(0), false).unwrap();
+    let mut lattice = Lattice::from("ab", model.bos_id(), model.eos_id());
+    model.populate_nodes(&mut lattice);
+    let mut ids = vec![99];
+    assert_eq!(lattice.viterbi_with_score(&mut ids), Some(-0.5));
+    assert_eq!(ids, [3]);
+}
+
+#[test]
+fn excluded_population_removes_only_the_excluded_piece() {
+    let pieces = vec![
+        ("<unk>".to_string(), 0.0),
+        ("a".to_string(), -1.0),
+        ("b".to_string(), -2.0),
+        ("ab".to_string(), -0.5),
+    ];
+    let model = Unigram::from(pieces, Some(0), false).unwrap();
+
+    // Excluding "ab" (id 3) leaves the a+b segmentation at its summed score.
+    let mut lattice = Lattice::from("ab", model.bos_id(), model.eos_id());
+    assert!(model.populate_nodes_excluding(&mut lattice, 3));
+    let mut ids = Vec::new();
+    assert_eq!(lattice.viterbi_with_score(&mut ids), Some(-3.0));
+    assert_eq!(ids, [1, 2]);
+
+    // Excluding single-char "a" (id 1) must not invent an unknown node for
+    // it: the full lattice has no unknown path for "a" either.
+    let mut lattice = Lattice::from("a", model.bos_id(), model.eos_id());
+    assert!(model.populate_nodes_excluding(&mut lattice, 1));
+    assert_eq!(lattice.viterbi_with_score(&mut ids), None);
+
+    // Excluding a duplicate loser ("a" id 1 when the trie winner is id 2)
+    // reports that it never matched, and the winner's path survives.
+    let dup = Unigram::from(
+        vec![
+            ("<unk>".to_string(), 0.0),
+            ("a".to_string(), -1.0),
+            ("a".to_string(), -3.0),
+        ],
+        Some(0),
+        false,
+    )
+    .unwrap();
+    let mut lattice = Lattice::from("a", dup.bos_id(), dup.eos_id());
+    assert!(!dup.populate_nodes_excluding(&mut lattice, 1));
+    assert_eq!(lattice.viterbi_with_score(&mut ids), Some(-3.0));
+    assert_eq!(ids, [2]);
+
+    // Excluding the unk piece itself suppresses the automatic unk nodes.
+    let mut lattice = Lattice::from("z", model.bos_id(), model.eos_id());
+    assert!(!model.populate_nodes_excluding(&mut lattice, 0));
+    assert_eq!(lattice.viterbi_with_score(&mut ids), None);
+}
+
+#[test]
+fn retrain_scores_moves_strings_and_remaps() {
+    let pieces = vec![
+        ("<unk>".to_string(), 0.0),
+        ("a".to_string(), -1.0),
+        ("b".to_string(), -2.0),
+    ];
+    let mut model = Unigram::from(pieces, Some(0), false).unwrap();
+
+    // Keep <unk> and b with a new score for b: b moves 2 -> 1 everywhere.
+    model.retrain_scores(&[0, 2], vec![0.0, -5.0]).unwrap();
+    assert_eq!(
+        model.vocab(),
+        [("<unk>".to_string(), 0.0), ("b".to_string(), -5.0)].as_slice()
+    );
+    assert_eq!(model.unk_id(), Some(0));
+    assert_eq!(model.token_to_id("b"), Some(1));
+    assert_eq!(model.token_to_id("a"), None);
+    assert_eq!(model.encode("ab").unwrap(), ["a", "b"]);
+
+    // Keeping a duplicate whose trie winner was dropped rebuilds the trie.
+    let mut model = Unigram::from(
+        vec![("a".to_string(), 1.0), ("a".to_string(), 2.0)],
+        None,
+        false,
+    )
+    .unwrap();
+    model.retrain_scores(&[0], vec![1.0]).unwrap();
+    assert_eq!(model.token_to_id("a"), Some(0));
+    assert_eq!(model.encode("a").unwrap(), ["a"]);
+
+    // Non-ascending kept ids (the prune shape) take the slots path.
+    let mut model = Unigram::from(
+        vec![
+            ("<unk>".to_string(), 0.0),
+            ("a".to_string(), -1.0),
+            ("b".to_string(), -2.0),
+        ],
+        Some(0),
+        false,
+    )
+    .unwrap();
+    model.retrain_scores(&[2, 0], vec![-5.0, 0.0]).unwrap();
+    assert_eq!(
+        model.vocab(),
+        [("b".to_string(), -5.0), ("<unk>".to_string(), 0.0)].as_slice()
+    );
+    assert_eq!(model.unk_id(), Some(1));
+    assert_eq!(model.token_to_id("b"), Some(0));
+    assert_eq!(model.token_to_id("<unk>"), Some(1));
+    assert_eq!(model.token_to_id("a"), None);
+    assert_eq!(model.encode("ab").unwrap(), ["a", "b"]);
+}
+
+#[test]
+#[should_panic(expected = "retrain_scores: old id kept twice")]
+fn retrain_scores_rejects_a_duplicate_kept_id() {
+    let mut model = Unigram::from(
+        vec![("<unk>".to_string(), 0.0), ("a".to_string(), -1.0)],
+        Some(0),
+        false,
+    )
+    .unwrap();
+    model
+        .retrain_scores(&[0, 1, 1], vec![0.0, -1.0, -2.0])
+        .unwrap();
 }

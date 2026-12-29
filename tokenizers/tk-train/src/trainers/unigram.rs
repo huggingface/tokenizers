@@ -5,8 +5,8 @@ use log::debug;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::convert::Infallible;
-use std::convert::TryInto;
 use tk_encode::Result;
 use tk_encode::models::unigram::{Lattice, Unigram};
 use tk_encode::vocab::AddedToken;
@@ -16,6 +16,20 @@ type SentencePiece = (String, f64);
 
 // A full sentence or word + it's count within the dataset
 type Sentence = (String, u32);
+
+// The same, borrowing the word instead of owning a clone of it. The
+// training loops only ever read the words, so `train` can hand them the
+// trainer's own word table instead of copying every distinct word.
+type BorrowedSentence<'a> = (&'a str, u32);
+
+/// What pruning decides for one piece: drop it, keep it unconditionally, or
+/// keep it only if it ranks within the surviving candidate losses.
+#[derive(Clone, Copy)]
+enum PruneOutcome {
+    Drop,
+    Keep,
+    Candidate(f64),
+}
 
 fn digamma(mut x: f64) -> f64 {
     let mut result = 0.0;
@@ -30,6 +44,25 @@ fn digamma(mut x: f64) -> f64 {
     result += x.ln() + (1.0 / 24.0) * xx2 - 7.0 / 960.0 * xx4 + (31.0 / 8064.0) * xx4 * xx2
         - (127.0 / 30720.0) * xx4 * xx4;
     result
+}
+
+fn is_single_char(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    match bytes.first() {
+        Some(&lead) => {
+            let width = if lead < 0x80 {
+                1
+            } else if lead < 0xE0 {
+                2
+            } else if lead < 0xF0 {
+                3
+            } else {
+                4
+            };
+            width == bytes.len()
+        }
+        None => false,
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -189,25 +222,30 @@ impl UnigramTrainer {
         let min_score_penalty_delta = 0.0001;
 
         let mut pieces: Vec<(String, f64)> = vec![];
-        let mut inserted: AHashSet<String> = AHashSet::new();
+        // Borrowed keys throughout: each token string is cloned once, when
+        // it is pushed into the final pieces, not once per index/set.
+        let mut inserted: AHashSet<&str> = AHashSet::new();
 
         // We don't want to include the <UNK> that was used to train
-        inserted.insert("<UNK>".into());
+        inserted.insert("<UNK>");
 
-        let existing_pieces: AHashMap<String, f64> = model.vocab().iter().cloned().collect();
+        let existing_pieces: AHashMap<&str, f64> = model
+            .vocab()
+            .iter()
+            .map(|(t, s)| (t.as_str(), *s))
+            .collect();
         // Sorted, so the penalised scores below do not depend on the hash
         // seed's iteration order for characters missing from the model.
         let mut required_chars: Vec<String> = required_chars.into_iter().collect();
         required_chars.sort();
-        for c in required_chars {
-            if let Some(t) = existing_pieces.get(&c) {
-                inserted.insert(c.clone());
-                pieces.push((c, *t));
+        for c in &required_chars {
+            inserted.insert(c.as_str());
+            if let Some(t) = existing_pieces.get(c.as_str()) {
+                pieces.push((c.clone(), *t));
             } else {
                 let score = model.min_score() + min_score_penalty;
 
-                inserted.insert(c.clone());
-                pieces.push((c, score));
+                pieces.push((c.clone(), score));
                 min_score_penalty += min_score_penalty_delta;
             }
         }
@@ -234,17 +272,17 @@ impl UnigramTrainer {
             self.vocab_size as usize - self.special_tokens.len()
         };
         for (token, score) in model.vocab().iter() {
-            if inserted.contains::<str>(token) {
+            if inserted.contains(token.as_str()) {
                 continue;
             }
-            inserted.insert(token.to_string());
-            pieces.push((token.to_string(), if score.is_nan() { 0.0 } else { *score }));
+            inserted.insert(token.as_str());
+            pieces.push((token.clone(), if score.is_nan() { 0.0 } else { *score }));
 
             if pieces.len() == vocab_size_without_special_tokens {
                 break;
             }
         }
-        pieces.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap());
+        pieces.sort_by(|(_, a), (_, b)| b.total_cmp(a));
 
         // Insert the necessary tokens
         let mut special_tokens = self
@@ -263,34 +301,44 @@ impl UnigramTrainer {
         )
     }
 
-    fn required_chars(&self, word_counts: &[Sentence]) -> AHashSet<String> {
-        // Dedup as `char` first: mapping every occurrence to an owned String
-        // would allocate once per character in the corpus, not once per
-        // distinct character.
-        word_counts
-            .iter()
-            .flat_map(|(s, _count)| s.chars())
-            .chain(self.initial_alphabet.iter().copied())
-            .collect::<AHashSet<char>>()
-            .into_iter()
-            .map(|c| c.to_string())
-            .collect()
+    /// The required single-character pieces: the distinct characters the
+    /// seed pass counted in the corpus, plus `initial_alphabet`. Dedup
+    /// already happened as `char` during seeding, so owning a String per
+    /// distinct character here is the only allocation.
+    fn required_chars_from(&self, alphabet: &AHashSet<char>, saw_nul: bool) -> AHashSet<String> {
+        let mut required: AHashSet<String> = alphabet.iter().map(|c| c.to_string()).collect();
+        if saw_nul {
+            required.insert('\0'.to_string());
+        }
+        required.extend(self.initial_alphabet.iter().map(|c| c.to_string()));
+        required
     }
+
+    /// Returns the seed pieces, the distinct-character alphabet counted
+    /// while building them (every corpus char except `'\0'`, which the
+    /// boundary uses), and whether `'\0'` occurred in the corpus text.
     fn make_seed_sentence_pieces(
         &self,
-        sentences: &[Sentence],
+        sentences: &[BorrowedSentence],
         _progress: &Option<ProgressBar>,
-    ) -> Vec<SentencePiece> {
-        // Put all sentences in a string, separated by \0
-        let total: usize = sentences
-            .iter()
-            .map(|(s, _)| s.chars().count())
-            .sum::<usize>()
-            + sentences.len();
+    ) -> (Vec<SentencePiece>, AHashSet<char>, bool) {
+        // Put all sentences in a string, separated by \0. Capacity is in
+        // bytes: summing char counts would under-allocate multibyte text
+        // and force regrowth copies of the whole flat string.
+        let total: usize = sentences.iter().map(|(s, _)| s.len()).sum::<usize>() + sentences.len();
         let mut flat_string = String::with_capacity(total);
+        // Non-ASCII counts go through the hash map; ASCII counts use an
+        // inline array, so the common case costs one bounds-checked add
+        // instead of one hash-map entry per character occurrence. Counts
+        // accumulate in u64 and truncate to the map's old u32 values when
+        // merged below, so the totals (and their order) are unchanged.
         let mut all_chars: AHashMap<char, u32> = AHashMap::new();
-        let c_sentence_boundary = '\0';
-        let k_sentence_boundary = '\0'.to_string();
+        let mut ascii_counts = [0u64; 128];
+        // Presence is tracked separately from the counts: a char seen only
+        // in zero-count sentences still belongs to the alphabet and the
+        // seed pieces, as a zero-count non-ASCII map entry does.
+        let mut ascii_seen = [false; 128];
+        let mut saw_nul = false;
         for (string, n) in sentences {
             if string.is_empty() {
                 continue;
@@ -299,66 +347,113 @@ impl UnigramTrainer {
             // XXX
             // Comment suggests we add sentence boundary, but it seems to be missing from actual
             // code in spm.
-            flat_string.push_str(&k_sentence_boundary);
+            flat_string.push('\0');
             for c in string.chars() {
-                if c != c_sentence_boundary {
-                    *all_chars.entry(c).or_insert(0) += n;
+                if c == '\0' {
+                    saw_nul = true;
+                } else if let Some(slot) = ascii_counts.get_mut(c as usize) {
+                    *slot += u64::from(*n);
+                    ascii_seen[c as usize] = true;
+                } else {
+                    *all_chars.entry(c).or_insert(0) += *n;
                 }
             }
         }
-        flat_string.shrink_to_fit();
         #[cfg(feature = "esaxx_fast")]
         let suffix = esaxx_rs::suffix(&flat_string).unwrap();
         #[cfg(not(feature = "esaxx_fast"))]
         let suffix = esaxx_rs::suffix_rs(&flat_string).unwrap();
+        // The suffix structure owns its own copy of the chars; the flat
+        // string is dead weight while the substrings are scanned below.
+        drop(flat_string);
 
         //  Basic chars need to be in sentence pieces.
         let mut seed_sentencepieces: Vec<SentencePiece> = vec![];
 
-        let mut sall_chars: Vec<_> = all_chars.into_iter().map(|(a, b)| (b, a)).collect();
+        let mut alphabet: AHashSet<char> = all_chars.keys().copied().collect();
+        let mut sall_chars: Vec<(u32, char)> = all_chars.into_iter().map(|(a, b)| (b, a)).collect();
+        for (code, &count) in ascii_counts.iter().enumerate() {
+            if ascii_seen[code] {
+                // Code 0 is never seen: '\0' took the boundary branch.
+                let c = char::from_u32(code as u32).unwrap();
+                alphabet.insert(c);
+                sall_chars.push((count as u32, c));
+            }
+        }
         // Reversed order
         sall_chars.sort_by_key(|&a| Reverse(a));
-        let mut substr_index: Vec<_> = suffix
-            .iter()
-            .filter_map(|(string, freq)| {
-                if string.len() <= 1 {
-                    return None;
-                }
-                if string.contains(&c_sentence_boundary) {
-                    return None;
-                }
-                if !self.is_valid_sentencepiece(string) {
-                    return None;
-                }
-                let score = freq * string.len() as u32;
-                // if let Some(p) = &progress {
-                //     p.inc(1);
-                // }
-                Some((score, string))
-            })
-            .collect();
 
         // Fill seed_sentencepieces
         for (count, character) in sall_chars {
             seed_sentencepieces.push((character.to_string(), count.into()));
         }
 
-        // sort by decreasing score
-        //
-        // Only the best `seed_size` entries are kept. The ordering is on the
-        // whole `(score, string)` pair, reversed, so it is total: score ties
-        // break by string. Selecting that prefix therefore keeps exactly the
-        // set a full sort would, without ordering the rest.
+        // First select the score cutoff using only u32s, then rescan the
+        // suffixes to materialize just the winning candidates. This avoids
+        // retaining a slice reference for every valid substring.
         let wanted = self.seed_size.saturating_sub(seed_sentencepieces.len());
-        if substr_index.len() > wanted {
-            substr_index.select_nth_unstable_by(wanted, |a, b| b.cmp(a));
-            substr_index.truncate(wanted);
-        }
-        substr_index.sort_by_key(|&a| Reverse(a));
+        let candidate_score = |string: &[char], freq: u32| {
+            if string.len() <= 1 {
+                return None;
+            }
+            if !self.is_valid_sentencepiece(string) {
+                return None;
+            }
+            if string.contains(&'\0') {
+                return None;
+            }
+            Some(freq * string.len() as u32)
+        };
+        let (cutoff, above_count, ties_needed) = if wanted == 0 {
+            (None, 0, 0)
+        } else {
+            let mut scores: Vec<u32> = suffix
+                .iter()
+                .filter_map(|(string, freq)| candidate_score(string, freq))
+                .collect();
+            let selection = if scores.len() > wanted {
+                scores.select_nth_unstable_by(wanted - 1, |a, b| b.cmp(a));
+                let cutoff = scores[wanted - 1];
+                let above_count = scores.iter().filter(|&&score| score > cutoff).count();
+                (Some(cutoff), above_count, wanted - above_count)
+            } else {
+                (None, scores.len(), 0)
+            };
+            drop(scores);
+            selection
+        };
 
-        for (score, char_string) in substr_index {
-            // Just in case
-            assert!(self.is_valid_sentencepiece(char_string));
+        let mut top = Vec::with_capacity(above_count);
+        let mut tied = BinaryHeap::with_capacity(ties_needed);
+        if wanted > 0 {
+            for (string, freq) in suffix.iter() {
+                let Some(score) = candidate_score(string, freq) else {
+                    continue;
+                };
+                match cutoff {
+                    None => top.push((score, string)),
+                    Some(cutoff) if score > cutoff => top.push((score, string)),
+                    Some(cutoff) if score == cutoff && ties_needed > 0 => {
+                        if tied.len() < ties_needed {
+                            tied.push(Reverse(string));
+                        } else if tied
+                            .peek()
+                            .is_some_and(|Reverse(smallest)| string > *smallest)
+                        {
+                            tied.pop();
+                            tied.push(Reverse(string));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(cutoff) = cutoff {
+            top.extend(tied.into_iter().map(|Reverse(string)| (cutoff, string)));
+        }
+        top.sort_by_key(|&a| Reverse(a));
+
+        for (score, char_string) in top {
             let string: String = char_string.iter().collect();
             seed_sentencepieces.push((string, score.into()));
             if seed_sentencepieces.len() >= self.seed_size {
@@ -368,62 +463,160 @@ impl UnigramTrainer {
 
         to_log_prob(&mut seed_sentencepieces);
 
-        seed_sentencepieces
+        (seed_sentencepieces, alphabet, saw_nul)
     }
+    /// Approximate loss of removing piece `id`, assuming every occurrence
+    /// of it is replaced by `alt` (its second-best segmentation's pieces).
+    fn prune_loss(
+        freq: &[f64],
+        id: usize,
+        alt: &[usize],
+        sum: f64,
+        logsum: f64,
+        vsum: f64,
+    ) -> PruneOutcome {
+        let mut f = freq[id];
+        // TODO: Temporary hack to avoid Nans.
+        if f == 0.0 || f.is_nan() {
+            return PruneOutcome::Drop;
+        }
+        f /= vsum; // normalizes by all sentence frequency.
+        let logprob_sp = freq[id].ln() - logsum;
+
+        // After removing the piece, its frequency is re-assigned to the
+        // alternatives: new_sum = sum + freq[id] * (alternatives - 1).
+        // NOTE: the original code wrote `alternatives.len()` on the outer
+        // per-piece alternatives table — the piece *count*, not this
+        // piece's alternative count (`alt.len()`). Kept bug-compatible
+        // (`freq.len()` is that outer length here) so the losses, the
+        // candidate rankings, and the final vocabulary are unchanged.
+        let logsum_alt = (sum + freq[id] * (freq.len() - 1) as f64).ln();
+        let mut logprob_alt = 0.0;
+        for &n in alt {
+            logprob_alt += (freq[n] + freq[id]).ln() - logsum_alt;
+        }
+
+        // loss: the diff of likelihood after removing the piece.
+        let loss = f * (logprob_sp - logprob_alt);
+        if loss.is_nan() {
+            panic!("");
+        }
+        PruneOutcome::Candidate(loss)
+    }
+
+    /// The original per-piece decision via `nbest(2)` on the full lattice,
+    /// kept for the cases the excluded-piece shortcut cannot reproduce:
+    /// a score tie (within rounding) between the piece and its best
+    /// alternative segmentation, and a piece the trie does not hold under
+    /// its own id (a duplicate token whose winner is another id).
+    #[allow(clippy::too_many_arguments)]
+    fn prune_outcome_via_nbest<'a>(
+        model: &Unigram,
+        lattice: &mut Lattice<'a>,
+        token: &'a str,
+        id: usize,
+        freq: &[f64],
+        sum: f64,
+        logsum: f64,
+        vsum: f64,
+    ) -> PruneOutcome {
+        lattice.set_sentence(token);
+        model.populate_nodes(lattice);
+        let nbests = lattice.nbest(2);
+        if freq[id] == 0.0 {
+            // Kept only when the piece is the one segmentation.
+            return if nbests.len() == 1 {
+                PruneOutcome::Keep
+            } else {
+                PruneOutcome::Drop
+            };
+        }
+        if nbests.len() == 1 || nbests[0].len() >= 2 {
+            // No alternatives, or the piece is not its own best
+            // segmentation: kept unconditionally when used.
+            PruneOutcome::Keep
+        } else {
+            let alt: Vec<usize> = nbests[1].iter().map(|node| node.id).collect();
+            Self::prune_loss(freq, id, &alt, sum, logsum, vsum)
+        }
+    }
+
+    /// Decide one piece's pruning outcome on a reused lattice. The
+    /// second-best segmentation of a piece is the best segmentation with
+    /// the piece itself removed (any path through the piece node is that
+    /// node alone), so one excluded Viterbi replaces the `nbest(2)` heap.
+    /// When several alternative segmentations tie for best, the excluded
+    /// Viterbi picks the first found in position order while the `nbest`
+    /// heap may return a different tied segmentation: the classification
+    /// is unchanged, only the approximate loss differs.
+    #[allow(clippy::too_many_arguments)]
+    fn prune_piece_outcome<'a>(
+        model: &Unigram,
+        lattice: &mut Lattice<'a>,
+        ids: &mut Vec<usize>,
+        token: &'a str,
+        piece_score: f64,
+        id: usize,
+        freq: &[f64],
+        sum: f64,
+        logsum: f64,
+        vsum: f64,
+    ) -> PruneOutcome {
+        // A single-character piece has exactly one segmentation (itself,
+        // under its trie winner's id), so it is always kept.
+        if is_single_char(token) {
+            return PruneOutcome::Keep;
+        }
+        lattice.set_sentence(token);
+        if !model.populate_nodes_excluding(lattice, id) {
+            return Self::prune_outcome_via_nbest(
+                model, lattice, token, id, freq, sum, logsum, vsum,
+            );
+        }
+        let Some(excl_score) = lattice.viterbi_with_score(ids) else {
+            // No alternative segmentation: kept whether used or not.
+            return PruneOutcome::Keep;
+        };
+        if freq[id] == 0.0 {
+            // An alternative exists, so the piece is not the unique
+            // segmentation and removing it is safe.
+            return PruneOutcome::Drop;
+        }
+        let diff = excl_score - piece_score;
+        let scale = piece_score.abs().max(excl_score.abs()).max(1.0);
+        if !diff.is_finite() || diff.abs() <= 1e-9 * scale {
+            return Self::prune_outcome_via_nbest(
+                model, lattice, token, id, freq, sum, logsum, vsum,
+            );
+        }
+        if diff > 0.0 {
+            // The best segmentation splits the piece: no alternatives.
+            PruneOutcome::Keep
+        } else {
+            Self::prune_loss(freq, id, ids, sum, logsum, vsum)
+        }
+    }
+
     fn prune_sentence_pieces(
         &self,
         model: &Unigram,
-        pieces: &[SentencePiece],
-        sentences: &[Sentence],
-    ) -> (Vec<SentencePiece>, Vec<u32>) {
-        // First, segments the current sentencepieces to know
-        // how each sentencepiece is resegmented if this sentencepiece is removed
-        // from the vocabulary.
-        // To do so, we take the second best segmentation of sentencepiece[i].
-        // alternatives[i] stores the sequence of second best sentencepieces.
-        let mut always_keep = vec![true; pieces.len()];
-        let mut alternatives: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
-        always_keep[0] = false;
-
+        sentences: &[BorrowedSentence],
+    ) -> (Vec<u32>, Vec<f64>) {
+        let pieces = model.vocab();
         let bos_id = pieces.len() + 1;
         let eos_id = pieces.len() + 2;
 
-        // Every piece is segmented on its own, which is independent per piece.
-        let segmented: Vec<(usize, bool, Vec<usize>)> = pieces[1..]
-            .par_iter()
-            .enumerate()
-            .map(|(index, (token, _score))| {
-                let id = index + 1;
-                let mut lattice = Lattice::from(token, bos_id, eos_id);
-                model.populate_nodes(&mut lattice);
-
-                let nbests = lattice.nbest(2);
-                let (keep, alt_ids) = if nbests.len() == 1 {
-                    (true, Vec::new())
-                } else if nbests[0].len() >= 2 {
-                    (false, Vec::new())
-                } else {
-                    (true, nbests[1].iter().map(|node| node.id).collect())
-                };
-                (id, keep, alt_ids)
-            })
-            .collect();
-        for (id, keep, alt_ids) in segmented {
-            always_keep[id] = keep;
-            alternatives[id] = alt_ids;
-        }
-
-        // Second, segments all sentences to compute likelihood
+        // First, segments all sentences to compute likelihood
         // with a unigram language model. `freq[i]` is the total count of the
         // sentences whose Viterbi path uses sentencepiece[i], which is also
         // the `f` the loss below needs, so no per-piece sentence lists are kept.
-        let chunk_size = std::cmp::max(sentences.len() / rayon::current_num_threads(), 1);
-        let (vsum, freq): (f64, Vec<f64>) = sentences
-            .par_chunks(chunk_size)
-            .map(|sentences_chunk| {
+        let chunks = Self::balanced_chunks(sentences, rayon::current_num_threads());
+        let (vsum, freq): (f64, Vec<f64>) = chunks
+            .par_iter()
+            .map(|&sentences_chunk| {
                 let mut vsum = 0.0;
                 let mut freq: Vec<f64> = vec![0.0; pieces.len()];
-                let mut lattice = Lattice::from(sentences_chunk[0].0.as_str(), bos_id, eos_id);
+                let mut lattice = Lattice::from(sentences_chunk[0].0, bos_id, eos_id);
                 let mut path = Vec::new();
 
                 for (sentence, count) in sentences_chunk {
@@ -449,76 +642,98 @@ impl UnigramTrainer {
 
         let sum: f64 = freq.iter().sum();
         let logsum = sum.ln();
-        let mut candidates: Vec<(usize, f64)> = vec![];
-        let mut new_pieces: Vec<SentencePiece> = Vec::with_capacity(self.vocab_size as usize);
-        let mut kept_ids: Vec<u32> = Vec::with_capacity(self.vocab_size as usize);
-        new_pieces.push(pieces[0].clone());
-        kept_ids.push(0);
 
-        // Finally, computes how likely the LM likelihood is reduced if
-        // the sentencepiece[i] is removed from the vocabulary.
-        // Since the exact computation of loss is difficult, we compute the
-        // loss approximately by assuming that all sentencepiece[i] in the sentences
-        // are replaced with alternatives[i] when sentencepiece[i] is removed.
-        for (id, (token, score)) in pieces.iter().enumerate() {
-            if id == 0 {
-                continue;
-            }
-            if freq[id] == 0.0 && !always_keep[id] {
-                // not found in Viterbi path. Can remove this entry safely.
-                continue;
-            } else if alternatives[id].is_empty() {
-                // no alternatives. Keeps this entry.
-                new_pieces.push((token.to_string(), *score));
-                kept_ids.push(id as u32);
-            } else {
-                // The frequency of pieces[i] in the Viterbi paths, which the
-                // segmentation pass above accumulated into `freq`.
-                let mut f = freq[id];
-                // TODO: Temporary hack to avoid Nans.
-                if f == 0.0 || f.is_nan() {
-                    // new_pieces.push((token.to_string(), *score));
-                    continue;
-                }
-                f /= vsum; // normalizes by all sentence frequency.
-                let logprob_sp = freq[id].ln() - logsum;
-
-                // After removing the sentencepiece[i], its frequency freq[i] is
-                // re-assigned to alternatives.
-                // new_sum = current_sum - freq[i] + freq[i] * alternatives.size()
-                //         = current_sum + freq[i] (alternatives - 1)
-
-                let logsum_alt = (sum + freq[id] * (alternatives.len() - 1) as f64).ln();
-
-                // The frequencies of alternatives are increased by freq[i].
-                let mut logprob_alt = 0.0;
-                for n in &alternatives[id] {
-                    logprob_alt += (freq[*n] + freq[id]).ln() - logsum_alt;
-                }
-
-                // loss: the diff of likelihood after removing the sentencepieces[i].
-                let loss = f * (logprob_sp - logprob_alt);
-                if loss.is_nan() {
-                    panic!("");
-                }
-
-                candidates.push((id, loss));
-            }
+        // Second, decides every piece: segment it with itself removed (see
+        // `prune_piece_outcome`) and, when that alternative segmentation is
+        // its runner-up, compute how likely the LM likelihood is reduced if
+        // the piece is removed — approximately, by assuming all of its
+        // occurrences are replaced with the alternatives. Knowing `freq`
+        // first means the alternatives never have to be stored: each
+        // piece's are used and dropped inside its own outcome. One lattice
+        // is reused per chunk instead of one fresh lattice per piece.
+        let mut outcomes: Vec<PruneOutcome> =
+            vec![PruneOutcome::Drop; pieces.len().saturating_sub(1)];
+        if !outcomes.is_empty() {
+            let seg_chunk = std::cmp::max(pieces.len() / (rayon::current_num_threads() * 16), 1);
+            outcomes
+                .par_chunks_mut(seg_chunk)
+                .zip(pieces[1..].par_chunks(seg_chunk))
+                .enumerate()
+                .for_each(|(chunk_index, (out_chunk, chunk))| {
+                    let mut lattice = Lattice::from(chunk[0].0.as_str(), bos_id, eos_id);
+                    let mut ids: Vec<usize> = Vec::new();
+                    for (offset, ((token, score), out)) in
+                        chunk.iter().zip(out_chunk.iter_mut()).enumerate()
+                    {
+                        let id = chunk_index * seg_chunk + offset + 1;
+                        *out = Self::prune_piece_outcome(
+                            model,
+                            &mut lattice,
+                            &mut ids,
+                            token,
+                            *score,
+                            id,
+                            &freq,
+                            sum,
+                            logsum,
+                            vsum,
+                        );
+                    }
+                });
         }
+
         let desired_vocab_size: usize = (self.vocab_size as usize * 11) / 10; // * 1.1
         let pruned_size: usize = ((pieces.len() as f64) * self.shrinking_factor) as usize;
         let pruned_size = desired_vocab_size.max(pruned_size);
 
-        candidates.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap());
-        for (id, _score) in candidates {
-            if new_pieces.len() == pruned_size {
-                break;
+        let capacity = pruned_size.min(pieces.len());
+        let mut kept_ids: Vec<u32> = Vec::with_capacity(capacity);
+        let mut scores: Vec<f64> = Vec::with_capacity(capacity);
+        let mut candidates: Vec<(usize, f64)> = Vec::new();
+        kept_ids.push(0);
+        scores.push(pieces[0].1);
+        for (index, outcome) in outcomes.iter().enumerate() {
+            let id = index + 1;
+            match outcome {
+                PruneOutcome::Drop => {}
+                PruneOutcome::Keep => {
+                    kept_ids.push(id as u32);
+                    scores.push(pieces[id].1);
+                }
+                PruneOutcome::Candidate(loss) => candidates.push((id, *loss)),
             }
-            new_pieces.push(pieces[id].clone());
-            kept_ids.push(id as u32);
         }
 
-        (new_pieces, kept_ids)
+        // Only the highest-loss candidates up to `pruned_size` survive.
+        // Selecting that prefix and sorting it by (loss descending, id
+        // ascending) is the order the old stable full sort produced. The
+        // count replicates the old loop exactly, including its quirk:
+        // it stopped only when the size *equalled* `pruned_size`, so if
+        // the unconditional keeps already exceed it, every candidate is
+        // pushed.
+        let take = if kept_ids.len() > pruned_size {
+            candidates.len()
+        } else {
+            (pruned_size - kept_ids.len()).min(candidates.len())
+        };
+        if take < candidates.len() {
+            if take > 0 {
+                candidates.select_nth_unstable_by(take, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+            }
+            candidates.truncate(take);
+        }
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (id, _loss) in candidates {
+            if kept_ids.len() == pruned_size {
+                break;
+            }
+            kept_ids.push(id as u32);
+            scores.push(pieces[id].1);
+        }
+
+        (kept_ids, scores)
     }
 
     /// Update the progress bar with the new provided length and message
@@ -538,24 +753,63 @@ impl UnigramTrainer {
         }
     }
 
-    fn run_e_step(&self, model: &Unigram, sentences: &[Sentence]) -> (f64, u32, Vec<f64>) {
-        let all_sentence_freq: u32 = sentences.iter().map(|(_a, b)| *b).sum();
+    /// Split `sentences` into at most `parts` non-empty contiguous chunks
+    /// of roughly equal total byte length, in order. Work per sentence in
+    /// the E-step and the prune frequency pass scales with its length, so
+    /// equal-count chunks leave the longest sentence's thread as the tail;
+    /// equal-byte chunks keep the chunk count (and therefore the
+    /// vocab-sized reduction merges) at one per thread.
+    fn balanced_chunks<'a>(
+        sentences: &'a [BorrowedSentence<'a>],
+        parts: usize,
+    ) -> Vec<&'a [BorrowedSentence<'a>]> {
+        if sentences.is_empty() || parts == 0 {
+            return Vec::new();
+        }
+        let parts = parts.min(sentences.len());
+        let total: usize = sentences.iter().map(|(s, _)| s.len()).sum();
+        if total == 0 {
+            let chunk = sentences.len().div_ceil(parts);
+            return sentences.chunks(chunk).collect();
+        }
+        let mut bounds = vec![0usize];
+        let mut acc = 0usize;
+        let mut next = 1usize;
+        for (i, (s, _)) in sentences.iter().enumerate() {
+            acc += s.len();
+            let remaining = sentences.len() - (i + 1);
+            let reached = acc as u128 * parts as u128 >= next as u128 * total as u128;
+            // Force the split when exactly enough sentences remain for the
+            // chunks still required, even if the byte threshold was missed:
+            // waiting any longer could not start them all.
+            if next < parts && (remaining == parts - next || (reached && remaining >= parts - next))
+            {
+                bounds.push(i + 1);
+                next += 1;
+            }
+        }
+        bounds.push(sentences.len());
+        bounds.windows(2).map(|w| &sentences[w[0]..w[1]]).collect()
+    }
 
-        let chunk_size = std::cmp::max(sentences.len() / rayon::current_num_threads(), 1);
-        let collected: (f64, u32, Vec<f64>) = sentences
-            .par_chunks(chunk_size)
-            .map(|sentences_chunk| {
+    fn run_e_step(
+        &self,
+        model: &Unigram,
+        sentences: &[BorrowedSentence],
+        all_sentence_freq: u32,
+    ) -> (f64, u32, Vec<f64>) {
+        let chunks = Self::balanced_chunks(sentences, rayon::current_num_threads());
+        let collected: (f64, u32, Vec<f64>) = chunks
+            .par_iter()
+            .map(|&sentences_chunk| {
                 let mut expected: Vec<f64> = vec![0.0; model.len()];
                 let mut objs: f64 = 0.0;
                 let mut ntokens: u32 = 0;
                 // The token count only feeds a debug log; skip its extra
                 // Viterbi pass unless someone is actually listening.
                 let count_tokens = log::log_enabled!(log::Level::Debug);
-                let mut lattice = Lattice::from(
-                    sentences_chunk[0].0.as_str(),
-                    model.bos_id(),
-                    model.eos_id(),
-                );
+                let mut lattice =
+                    Lattice::from(sentences_chunk[0].0, model.bos_id(), model.eos_id());
 
                 for (string, freq) in sentences_chunk {
                     lattice.set_sentence(string);
@@ -584,11 +838,11 @@ impl UnigramTrainer {
 
         collected
     }
-    fn run_m_step(
-        &self,
-        pieces: &[SentencePiece],
-        expected: &[f64],
-    ) -> (Vec<SentencePiece>, Vec<u32>) {
+    /// Returns the kept piece ids and their new scores (expected counts
+    /// first, transformed in place below). The piece strings themselves
+    /// stay in the model: `retrain_scores` moves them, so nothing here
+    /// clones a string.
+    fn run_m_step(&self, pieces: &[SentencePiece], expected: &[f64]) -> (Vec<u32>, Vec<f64>) {
         if pieces.len() != expected.len() {
             panic!(
                 "Those two iterators are supposed to be the same length ({} vs {})",
@@ -596,25 +850,24 @@ impl UnigramTrainer {
                 expected.len()
             );
         }
-        let mut new_pieces: Vec<SentencePiece> =
-            Vec::with_capacity(self.vocab_size.try_into().unwrap());
-        let mut kept_ids: Vec<u32> = Vec::with_capacity(self.vocab_size as usize);
+        let mut kept_ids: Vec<u32> = Vec::with_capacity(pieces.len());
+        let mut scores: Vec<f64> = Vec::with_capacity(pieces.len());
 
         let mut sum = 0.0;
         let expected_frequency_threshold = 0.5;
 
-        for (i, (freq, (piece, _score))) in expected.iter().zip(pieces).enumerate() {
+        for (i, freq) in expected.iter().enumerate() {
             // Always keep unk.
             if i == 0 {
-                new_pieces.push((piece.clone(), f64::NAN));
                 kept_ids.push(0);
+                scores.push(f64::NAN);
                 continue;
             }
             if *freq < expected_frequency_threshold {
                 continue;
             }
-            new_pieces.push((piece.clone(), *freq));
             kept_ids.push(i as u32);
+            scores.push(*freq);
             sum += freq;
         }
         // // Here we do not use the original EM, but use the
@@ -622,15 +875,27 @@ impl UnigramTrainer {
         // // https://cs.stanford.edu/~pliang/papers/tutorial-acl2007-talk.pdf
         // // This modification will act as a sparse prior.
         let logsum = digamma(sum);
-        let new_pieces: Vec<_> = new_pieces
-            .into_iter()
-            .map(|(s, c)| (s, digamma(c) - logsum))
-            .collect();
-        (new_pieces, kept_ids)
+        // Per-element transform (the unk NaN stays NaN), so it parallelizes
+        // without changing any result.
+        scores.par_iter_mut().for_each(|c| {
+            *c = digamma(*c) - logsum;
+        });
+        (kept_ids, scores)
     }
     pub fn do_train(
         &self,
         sentences: Vec<Sentence>,
+        model: &mut Unigram,
+    ) -> Result<Vec<AddedToken>> {
+        let mut borrowed: Vec<BorrowedSentence> =
+            sentences.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+        borrowed.sort_by(|a, b| a.0.cmp(b.0));
+        self.do_train_borrowed(&borrowed, model)
+    }
+
+    fn do_train_borrowed(
+        &self,
+        sentences: &[BorrowedSentence],
         model: &mut Unigram,
     ) -> Result<Vec<AddedToken>> {
         let progress = self.setup_progress();
@@ -638,12 +903,12 @@ impl UnigramTrainer {
         // 1. Compute frequent substrings
         // TODO Should be able to upgrade to u64 when needed
         self.update_progress(&progress, sentences.len(), "Suffix array seeds");
-        let mut pieces: Vec<SentencePiece> =
-            Vec::with_capacity(self.vocab_size.try_into().unwrap());
+        let mut pieces: Vec<SentencePiece> = Vec::with_capacity(self.seed_size + 1);
 
         // We use a UNK token when training, whatever the `self.unk_token`
         pieces.push(("<UNK>".into(), f64::NAN));
-        pieces.extend(self.make_seed_sentence_pieces(&sentences, &progress));
+        let (seed_pieces, alphabet, saw_nul) = self.make_seed_sentence_pieces(sentences, &progress);
+        pieces.extend(seed_pieces);
         self.finalize_progress(&progress, sentences.len());
 
         // Useful to check compatibility with spm.
@@ -665,21 +930,24 @@ impl UnigramTrainer {
             + 1;
         let expected_updates = expected_loops * self.n_sub_iterations as usize;
         self.update_progress(&progress, expected_updates, "EM training");
-        let required_chars = self.required_chars(&sentences);
+        // The seed pass already counted every distinct character; reuse
+        // that alphabet instead of rescanning the corpus to rebuild it.
+        let required_chars = self.required_chars_from(&alphabet, saw_nul);
         if required_chars.len() as u32 > self.vocab_size {
             return Err(Box::new(UnigramTrainerError::VocabularyTooSmall));
         }
+        let all_sentence_freq: u32 = sentences.iter().map(|(_, c)| *c).sum();
         let mut new_model = Unigram::from_for_training(pieces, Some(0))?;
         loop {
             // Sub-EM iteration.
             for _iter in 0..self.n_sub_iterations {
                 // Executes E step
-                let (_objective, _num_tokens, expected) = self.run_e_step(&new_model, &sentences);
+                let (_objective, _num_tokens, expected) =
+                    self.run_e_step(&new_model, sentences, all_sentence_freq);
 
                 // Executes M step.
-                let (pieces, kept_ids) = self.run_m_step(new_model.vocab(), &expected);
-                new_model.retrain(pieces, &kept_ids)?;
-
+                let (kept_ids, scores) = self.run_m_step(new_model.vocab(), &expected);
+                new_model.retrain_scores(&kept_ids, scores)?;
                 // Useful comment for checking compatibility with spm
                 debug!(
                     "Em iter={} size={} obj={} num_tokens={} num_tokens/piece={}",
@@ -701,9 +969,8 @@ impl UnigramTrainer {
             }
 
             // Prunes pieces.
-            let (pieces, kept_ids) =
-                self.prune_sentence_pieces(&new_model, new_model.vocab(), &sentences);
-            new_model.retrain(pieces, &kept_ids)?;
+            let (kept_ids, scores) = self.prune_sentence_pieces(&new_model, sentences);
+            new_model.retrain_scores(&kept_ids, scores)?;
         }
         self.finalize_progress(&progress, expected_updates);
 
@@ -719,8 +986,14 @@ impl Trainer for UnigramTrainer {
 
     /// Train a Unigram model
     fn train(&self, model: &mut Unigram) -> Result<Vec<AddedToken>> {
-        let sentences: Vec<_> = self.words.iter().map(|(s, i)| (s.to_owned(), *i)).collect();
-        self.do_train(sentences, model)
+        // Borrow the word table's strings instead of cloning every
+        // distinct word into a second copy of the corpus. Sorting makes
+        // the sentence order (and so every EM sum) independent of the
+        // word table's hash iteration order, which varied run to run.
+        let mut sentences: Vec<BorrowedSentence> =
+            self.words.iter().map(|(s, i)| (s.as_str(), *i)).collect();
+        sentences.sort_by(|a, b| a.0.cmp(b.0));
+        self.do_train_borrowed(&sentences, model)
     }
 
     /// Whether we should show progress
@@ -736,14 +1009,16 @@ impl Trainer for UnigramTrainer {
     {
         let words: Result<AHashMap<String, u32>> = iterator
             .par_bridge()
-            .map(|sequence| {
-                let words = process(sequence.as_ref())?;
-                let mut map = AHashMap::new();
-                for word in words {
-                    *map.entry(word).or_default() += 1;
-                }
-                Ok(map)
-            })
+            .fold(
+                || Ok(AHashMap::new()),
+                |acc, sequence| {
+                    let mut acc = acc?;
+                    for word in process(sequence.as_ref())? {
+                        *acc.entry(word).or_default() += 1;
+                    }
+                    Ok(acc)
+                },
+            )
             .reduce(
                 || Ok(AHashMap::new()),
                 |acc, ws| {
@@ -773,16 +1048,18 @@ mod tests {
             .build()
             .unwrap();
 
-        let sentences = vec![
+        let sentences = [
             ("This is a".to_string(), 1),
             ("こんにちは友達".to_string(), 1),
         ];
 
-        let required_chars = trainer.required_chars(&sentences);
-        assert_eq!(required_chars.len(), 13);
-
+        let borrowed: Vec<BorrowedSentence> =
+            sentences.iter().map(|(s, c)| (s.as_str(), *c)).collect();
         let progress = None;
-        let table = trainer.make_seed_sentence_pieces(&sentences, &progress);
+        let (table, alphabet, saw_nul) = trainer.make_seed_sentence_pieces(&borrowed, &progress);
+        let required_chars = trainer.required_chars_from(&alphabet, saw_nul);
+        assert_eq!(required_chars.len(), 13);
+        assert!(!saw_nul);
 
         let target_strings = vec![
             "s", "i", " ", "達", "友", "ん", "は", "に", "ち", "こ", "h", "a", "T", "is ", "s ",
@@ -825,15 +1102,38 @@ mod tests {
             .seed_size(6)
             .build()
             .unwrap();
-        let sentences = vec![
+        let sentences = [
             ("aaaa".to_string(), 1),
             ("bbbb".to_string(), 1),
             ("cccc".to_string(), 1),
             ("dddd".to_string(), 1),
         ];
-        let table = trainer.make_seed_sentence_pieces(&sentences, &None);
+        let borrowed: Vec<BorrowedSentence> =
+            sentences.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+        let (table, _, _) = trainer.make_seed_sentence_pieces(&borrowed, &None);
         let strings: Vec<_> = table.iter().map(|(string, _)| string.as_str()).collect();
         assert_eq!(strings, vec!["d", "c", "b", "a", "ddd", "dd"]);
+    }
+
+    #[test]
+    fn seed_pass_keeps_zero_count_ascii_chars() {
+        // A char seen only in a zero-count sentence is still observed: it
+        // belongs in the seed pieces and the alphabet (hence in
+        // `required_chars_from`), exactly like a zero-count non-ASCII char
+        // in the count map.
+        let trainer = UnigramTrainerBuilder::default()
+            .show_progress(false)
+            .build()
+            .unwrap();
+        let sentences = [("a".to_string(), 0), ("b".to_string(), 1)];
+        let borrowed: Vec<BorrowedSentence> =
+            sentences.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+        let (table, alphabet, saw_nul) = trainer.make_seed_sentence_pieces(&borrowed, &None);
+        assert!(alphabet.contains(&'a'));
+        assert!(alphabet.contains(&'b'));
+        assert!(table.iter().any(|(s, _)| s == "a"));
+        let required_chars = trainer.required_chars_from(&alphabet, saw_nul);
+        assert!(required_chars.contains("a"));
     }
 
     #[test]
@@ -844,8 +1144,11 @@ mod tests {
             .build()
             .unwrap();
 
-        let sentences = vec![("こんにちは友達".to_string(), 1)];
-        let required_chars = trainer.required_chars(&sentences);
+        let sentences = [("こんにちは友達".to_string(), 1)];
+        let borrowed: Vec<BorrowedSentence> =
+            sentences.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+        let (_, alphabet, saw_nul) = trainer.make_seed_sentence_pieces(&borrowed, &None);
+        let required_chars = trainer.required_chars_from(&alphabet, saw_nul);
         assert_eq!(
             required_chars,
             vec![
@@ -936,6 +1239,167 @@ mod tests {
         let mut pieces = unigram.vocab().iter();
         assert_eq!(pieces.next(), Some(&("[SEP]".into(), 0.0)));
         assert_eq!(pieces.next(), Some(&("[CLS]".into(), 0.0)));
+    }
+
+    /// The excluded-piece prune shortcut must reproduce the original
+    /// `nbest(2)` classification and loss for every piece.
+    #[test]
+    fn prune_piece_outcome_matches_nbest_classification() {
+        let pieces: Vec<SentencePiece> = vec![
+            ("<UNK>".to_string(), 0.0),
+            ("a".to_string(), -2.0),
+            ("b".to_string(), -3.0),
+            ("c".to_string(), -4.0),
+            ("ab".to_string(), -1.0),   // whole wins over a+b (-5)
+            ("abc".to_string(), -10.0), // split wins over the whole piece
+            ("bc".to_string(), -2.5),   // whole wins over b+c (-7)
+            ("aa".to_string(), -3.0),   // whole wins over a+a (-4)
+            ("x".to_string(), -1.0),    // single char, unused below
+            ("ax".to_string(), -1.5),   // whole wins over a+x (-3)
+        ];
+        let model = Unigram::from_for_training(pieces.clone(), Some(0)).unwrap();
+        // Fabricated Viterbi frequencies: some pieces used, some not.
+        let freq: Vec<f64> = vec![0.0, 5.0, 0.0, 3.0, 7.0, 0.0, 2.0, 0.0, 0.0, 4.0];
+        let sum: f64 = freq.iter().sum();
+        let logsum = sum.ln();
+        let vsum = 100.0;
+
+        let expected = |id: usize, token: &str| -> PruneOutcome {
+            let mut lattice = Lattice::from(token, pieces.len() + 1, pieces.len() + 2);
+            model.populate_nodes(&mut lattice);
+            let nbests = lattice.nbest(2);
+            let (keep, alt): (bool, Vec<usize>) = if nbests.len() == 1 {
+                (true, Vec::new())
+            } else if nbests[0].len() >= 2 {
+                (false, Vec::new())
+            } else {
+                (true, nbests[1].iter().map(|node| node.id).collect())
+            };
+            if freq[id] == 0.0 && !keep {
+                PruneOutcome::Drop
+            } else if alt.is_empty() {
+                PruneOutcome::Keep
+            } else {
+                UnigramTrainer::prune_loss(&freq, id, &alt, sum, logsum, vsum)
+            }
+        };
+
+        // One reused lattice for all pieces, as in the parallel prune.
+        let mut lattice = Lattice::from("a", pieces.len() + 1, pieces.len() + 2);
+        let mut ids: Vec<usize> = Vec::new();
+        for (id, (token, score)) in pieces.iter().enumerate().skip(1) {
+            let got = UnigramTrainer::prune_piece_outcome(
+                &model,
+                &mut lattice,
+                &mut ids,
+                token,
+                *score,
+                id,
+                &freq,
+                sum,
+                logsum,
+                vsum,
+            );
+            let want = expected(id, token);
+            match (got, want) {
+                (PruneOutcome::Drop, PruneOutcome::Drop)
+                | (PruneOutcome::Keep, PruneOutcome::Keep) => {}
+                (PruneOutcome::Candidate(a), PruneOutcome::Candidate(b)) => {
+                    assert!((a - b).abs() < 1e-12, "piece {id} ({token:?}): {a} vs {b}");
+                }
+                _ => panic!("piece {id} ({token:?}): outcome mismatch"),
+            }
+        }
+    }
+
+    #[test]
+    fn prune_piece_outcome_tied_alternatives_pick_first_split() {
+        // "abc" is the best segmentation (-1); its two alternatives tie at
+        // -4 (`a`+`bc` and `ab`+`c`). The shortcut picks `a`+`bc` (first
+        // split found in position order) while `nbest(2)`'s heap returns
+        // `ab`+`c`: both are score-equal second-bests, so the outcome is
+        // still Candidate and only the approximate loss differs.
+        let pieces: Vec<SentencePiece> = vec![
+            ("<UNK>".to_string(), 0.0),
+            ("a".to_string(), -2.0),
+            ("b".to_string(), -2.0),
+            ("c".to_string(), -2.0),
+            ("ab".to_string(), -2.0),
+            ("bc".to_string(), -2.0),
+            ("abc".to_string(), -1.0),
+        ];
+        let model = Unigram::from_for_training(pieces.clone(), Some(0)).unwrap();
+        let freq: Vec<f64> = vec![0.0, 5.0, 1.0, 9.0, 7.0, 3.0, 11.0];
+        let sum: f64 = freq.iter().sum();
+        let logsum = sum.ln();
+
+        let mut lattice = Lattice::from("abc", pieces.len() + 1, pieces.len() + 2);
+        let mut ids: Vec<usize> = Vec::new();
+        let got = UnigramTrainer::prune_piece_outcome(
+            &model,
+            &mut lattice,
+            &mut ids,
+            "abc",
+            -1.0,
+            6,
+            &freq,
+            sum,
+            logsum,
+            100.0,
+        );
+
+        // The shortcut's alternative is `a`+`bc` = [1, 5].
+        assert_eq!(ids, [1, 5]);
+        let want = UnigramTrainer::prune_loss(&freq, 6, &[1, 5], sum, logsum, 100.0);
+        match (got, want) {
+            (PruneOutcome::Candidate(a), PruneOutcome::Candidate(b)) => {
+                assert!((a - b).abs() < 1e-12, "shortcut loss {a} vs expected {b}");
+            }
+            _ => panic!("expected Candidate outcome, shortcut alt {ids:?}"),
+        }
+
+        // Documented divergence: the full-lattice `nbest(2)` heap returns
+        // the other tied alternative (`ab`+`c` = [4, 3]).
+        let mut full = Lattice::from("abc", pieces.len() + 1, pieces.len() + 2);
+        model.populate_nodes(&mut full);
+        let nbests = full.nbest(2);
+        assert_eq!(nbests.len(), 2);
+        let alt: Vec<usize> = nbests[1].iter().map(|node| node.id).collect();
+        assert_eq!(alt, [4, 3]);
+    }
+
+    #[test]
+    fn balanced_chunks_cover_in_order_without_empty_chunks() {
+        let owned: Vec<String> = (0..100)
+            .map(|i| "x".repeat(if i % 10 == 0 { 50 } else { i % 7 + 1 }))
+            .collect();
+        let borrowed: Vec<BorrowedSentence> = owned.iter().map(|s| (s.as_str(), 1)).collect();
+        for parts in [1, 3, 16, 1000] {
+            let chunks = UnigramTrainer::balanced_chunks(&borrowed, parts);
+            assert!(chunks.len() <= parts.min(borrowed.len()));
+            assert!(chunks.iter().all(|c| !c.is_empty()));
+            let joined: Vec<BorrowedSentence> =
+                chunks.iter().flat_map(|c| c.iter().copied()).collect();
+            assert_eq!(joined, borrowed);
+        }
+        // Skewed lengths still balance by bytes, not counts: the single
+        // long sentence forms its own chunk instead of dragging counts.
+        let skewed: Vec<String> = vec!["a".repeat(100), "b".to_string(), "c".to_string()];
+        let skewed_b: Vec<BorrowedSentence> = skewed.iter().map(|s| (s.as_str(), 1)).collect();
+        let chunks = UnigramTrainer::balanced_chunks(&skewed_b, 3);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 1);
+        // Near-equal lengths can miss the first byte threshold just barely
+        // (33 of 100 bytes where a third is 33.33); the split is then
+        // forced while enough sentences remain for the required chunks.
+        let near_equal: Vec<String> = [33, 33, 34].iter().map(|&n| "x".repeat(n)).collect();
+        let near_equal_b: Vec<BorrowedSentence> =
+            near_equal.iter().map(|s| (s.as_str(), 1)).collect();
+        let chunks = UnigramTrainer::balanced_chunks(&near_equal_b, 3);
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|c| c.len() == 1));
+        assert!(UnigramTrainer::balanced_chunks(&[], 4).is_empty());
+        assert!(UnigramTrainer::balanced_chunks(&borrowed, 0).is_empty());
     }
 
     #[test]
