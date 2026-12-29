@@ -58,6 +58,7 @@ struct Config {
     show_progress: bool,
     progress_format: ProgressFormat,
     special_tokens: Vec<AddedToken>,
+    byte_fallback: bool,
     limit_alphabet: Option<usize>,
     initial_alphabet: AHashSet<char>,
     continuing_subword_prefix: Option<String>,
@@ -80,6 +81,7 @@ impl Default for BpeTrainerBuilder {
                 show_progress: true,
                 progress_format: ProgressFormat::default(),
                 special_tokens: vec![],
+                byte_fallback: false,
                 limit_alphabet: None,
                 initial_alphabet: AHashSet::new(),
                 continuing_subword_prefix: None,
@@ -136,6 +138,17 @@ impl BpeTrainerBuilder {
         self
     }
 
+    /// Reserve 256 ordinary tokens (`<0x00>` through `<0xFF>`) for unseen characters.
+    ///
+    /// Disabled by default. The bytes count towards `vocab_size` and follow the special
+    /// tokens in byte order. Training fails if a byte token is special or the initial
+    /// vocabulary exceeds the budget. Pair the model with a `ByteFallback` decoder.
+    #[must_use]
+    pub fn byte_fallback(mut self, enabled: bool) -> Self {
+        self.config.byte_fallback = enabled;
+        self
+    }
+
     /// Set whether to limit the alphabet
     #[must_use]
     pub fn limit_alphabet(mut self, limit: usize) -> Self {
@@ -180,6 +193,7 @@ impl BpeTrainerBuilder {
             show_progress: self.config.show_progress,
             progress_format: self.config.progress_format,
             special_tokens: self.config.special_tokens,
+            byte_fallback: self.config.byte_fallback,
             limit_alphabet: self.config.limit_alphabet,
             initial_alphabet: self.config.initial_alphabet,
             continuing_subword_prefix: self.config.continuing_subword_prefix,
@@ -204,13 +218,9 @@ impl BpeTrainerBuilder {
 /// let mut trainer = BpeTrainer::default();
 /// trainer.feed(sequences.iter(), |s| Ok(vec![s.to_owned()]));
 ///
-/// // `BPE` has no empty state to train *into* -- it only exists once there is a
-/// // vocabulary and a merge list -- so take the parts and build it.
-/// let (vocab, merges, special_tokens) = trainer.train_vocab().unwrap();
-/// let mut config = BpeConfig::default();
-/// config.vocab = vocab;
-/// config.merges = merges;
-/// let model = BPE::from_config(config).unwrap();
+/// // Training also carries the trainer's affixes and byte fallback into the model.
+/// let mut model = BPE::from_config(BpeConfig::default()).unwrap();
+/// let special_tokens = trainer.train(&mut model).unwrap();
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
@@ -230,6 +240,9 @@ pub struct BpeTrainer {
     /// A list of special tokens that the model should know of
     #[serde(with = "crate::added_token_serde")]
     pub special_tokens: Vec<AddedToken>,
+    /// Reserve ordinary byte tokens and enable byte fallback in the trained model.
+    #[serde(default)]
+    pub byte_fallback: bool,
     /// Whether to limit the number of initial tokens that can be kept before computing merges
     pub limit_alphabet: Option<usize>,
     /// The initial alphabet we want absolutely to include. This allows to cover
@@ -470,20 +483,19 @@ impl BpeTrainer {
 
     /// Train and hand back the raw parts, for a caller that wants them rather than a built model.
     ///
-    /// The WordPiece trainer is the one caller: it trains a BPE and reinterprets the vocabulary as
-    /// WordPiece pieces, so building a `BPE` first -- merge tables and all -- would be work
-    /// thrown away.
+    /// This includes the byte tokens when enabled. If building a `BPE` from the parts,
+    /// set [`BpeConfig::byte_fallback`] to match the trainer.
     pub fn train_vocab(&self) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
         self.do_train(&self.words)
     }
 
     /// The runtime options a trained model is built with.
     ///
-    /// The two affixes are the only settings a BPE trainer decides: everything else in
-    /// [`BpeConfig`] describes how to *read* a model (unknown-token handling, dropout,
-    /// caching) and is the reader's business, not the trainer's, so it stays at its default.
+    /// Carry over the settings that determine the vocabulary. Reader options such as
+    /// dropout and caching keep their defaults.
     fn model_options(&self) -> BpeConfig {
         let mut config = BpeConfig::default();
+        config.byte_fallback = self.byte_fallback;
         config.continuing_subword_prefix = self.continuing_subword_prefix.clone();
         config.end_of_word_suffix = self.end_of_word_suffix.clone();
         config
@@ -511,6 +523,20 @@ impl BpeTrainer {
         //
         self.add_special_tokens(&mut word_to_id, &mut id_to_word);
 
+        // Only the caller's special tokens should be removed by skip_special_tokens.
+        if self.byte_fallback {
+            for byte in 0..=u8::MAX {
+                let token = compact_str::format_compact!("<{byte:#04X}>");
+                if word_to_id.contains_key(&token) {
+                    return Err(
+                        format!("Byte fallback token {token} cannot be a special token").into(),
+                    );
+                }
+                word_to_id.insert(token.clone(), id_to_word.len() as u32);
+                id_to_word.push(token);
+            }
+        }
+
         //
         // 2. Compute the initial alphabet
         //
@@ -523,6 +549,13 @@ impl BpeTrainer {
         let (mut words, counts) =
             self.tokenize_words(word_counts, &mut word_to_id, &mut id_to_word, &progress);
         self.finalize_progress(&progress, words.len(), "Tokenize words");
+
+        if self.byte_fallback && id_to_word.len() > self.vocab_size {
+            return Err(format!(
+                "Byte fallback requires a vocab_size of at least {} for the special tokens, 256 bytes and alphabet",
+                id_to_word.len()
+            ).into());
+        }
 
         //
         // 4. Count pairs in words
@@ -580,6 +613,13 @@ impl BpeTrainer {
 
             // Insert new token if it does not already exist
             let new_token = format!("{part_a}{part_b}");
+            // The decoder would turn a literal "<0x41>" learned from the corpus into "A".
+            if self.byte_fallback
+                && matches!(new_token.as_bytes(), [b'<', b'0', b'x', hi, lo, b'>']
+                    if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit())
+            {
+                continue;
+            }
             let new_token_id = word_to_id
                 .get(&CompactString::from(&new_token))
                 .copied()
@@ -728,8 +768,104 @@ impl Trainer for BpeTrainer {
 #[cfg(test)]
 mod tests {
     use super::{BpeTrainer, Merges};
+    use crate::Trainer;
     use ahash::AHashMap;
     use compact_str::CompactString;
+    use tk_encode::decoders::{ByteFallback, Decoder};
+    use tk_encode::models::bpe::{BPE, BpeConfig};
+    use tk_encode::pipeline::{
+        DecodeOptions, EncodeOptions, Model, Normalizer, PreTokenizer, Tokenizer,
+    };
+    use tk_encode::vocab::{AddedToken, AddedVocabulary};
+
+    #[test]
+    fn byte_fallback_survives_skipping_special_tokens() {
+        let bos = AddedToken::from("<s>", true);
+        let mut trainer = BpeTrainer::builder()
+            .special_tokens(vec![bos.clone()])
+            .byte_fallback(true)
+            .vocab_size(260)
+            .build();
+        trainer
+            .feed(["ab"].into_iter(), |s| Ok(vec![s.to_owned()]))
+            .unwrap();
+        let mut model = BPE::from_config(BpeConfig::default()).unwrap();
+        let special = trainer.train(&mut model).unwrap();
+        assert_eq!(special, [bos]);
+
+        let config = model.to_config().unwrap();
+        assert!(config.byte_fallback);
+        assert_eq!(config.vocab.len(), 260);
+        assert_eq!(config.vocab["<s>"], 0);
+        for byte in 0..=255u32 {
+            assert_eq!(config.vocab[&format!("<0x{byte:02X}>")], byte + 1);
+        }
+        assert_eq!(config.vocab["ab"], 259);
+
+        let mut added = AddedVocabulary::new();
+        added
+            .add_tokens::<Normalizer>(
+                special,
+                config.vocab.len(),
+                |s| config.vocab.get(s).copied(),
+                None,
+            )
+            .unwrap();
+        let tokenizer = Tokenizer::from_parts(
+            added,
+            vec![],
+            None,
+            PreTokenizer::None,
+            Model::BPE(model),
+            Default::default(),
+            Some(Decoder::ByteFallback(ByteFallback::new())),
+            Default::default(),
+            None,
+            None,
+        );
+        let encoded = tokenizer
+            .encode("<s>abé🤗", &EncodeOptions::default())
+            .wait()
+            .unwrap();
+        let ids = encoded[0].ids();
+        assert_eq!(&ids[..2], &[0, 259]);
+        assert_eq!(
+            tokenizer.decode(ids, &DecodeOptions::default()).unwrap(),
+            "abé🤗"
+        );
+    }
+
+    #[test]
+    fn byte_fallback_keeps_literal_byte_spellings_out_of_merges() {
+        let mut trainer = BpeTrainer::builder().byte_fallback(true).build();
+        trainer
+            .feed(["<0x41>", "<0xab>"].into_iter(), |s| Ok(vec![s.to_owned()]))
+            .unwrap();
+        let (vocab, merges, _) = trainer.train_vocab().unwrap();
+        assert_eq!(vocab["<0x41>"], 65);
+        assert!(!vocab.contains_key("<0xab>"));
+        assert!(!merges.iter().any(|(a, b)| format!("{a}{b}") == "<0x41>"));
+    }
+
+    #[test]
+    fn byte_fallback_requires_room_for_all_bytes_as_ordinary_tokens() {
+        let trainer = BpeTrainer::builder()
+            .byte_fallback(true)
+            .special_tokens(vec![AddedToken::from("<0xFF>", true)])
+            .build();
+        let error = trainer.train_vocab().unwrap_err();
+        assert!(error.to_string().contains("<0xFF>"));
+
+        let mut trainer = BpeTrainer::builder()
+            .byte_fallback(true)
+            .vocab_size(256)
+            .build();
+        trainer
+            .feed(["a"].into_iter(), |s| Ok(vec![s.to_owned()]))
+            .unwrap();
+        let error = trainer.train_vocab().unwrap_err();
+        assert!(error.to_string().contains("257"));
+    }
 
     #[test]
     fn test_train() {
