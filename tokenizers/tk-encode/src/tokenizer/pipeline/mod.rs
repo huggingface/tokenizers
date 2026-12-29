@@ -1683,6 +1683,36 @@ mod tests {
         assert_eq!(encoding.type_ids().unwrap(), [0, 0, 0, 0, 0, 0, 1, 1]);
     }
 
+    #[test]
+    fn one_sided_truncation_keeps_the_other_sequence_or_errors() {
+        use TruncationStrategy::{OnlyFirst, OnlySecond};
+
+        // "h" and "hello" each take one token. The pair template adds three more.
+        for (strategy, empty_other, ids, type_ids) in [
+            (OnlyFirst, ("h", ""), [CLS, SEP, 7, SEP], [0, 0, 1, 1]),
+            (OnlySecond, ("", "hello"), [CLS, 0, SEP, SEP], [0, 0, 0, 1]),
+        ] {
+            let encode = |pair, max_length| {
+                pipeline_with(bert_post_processor(), truncation(max_length, strategy))
+                    .encode(pair, &EncodeOptions::default())
+                    .wait()
+            };
+
+            let pair = ("h", "hello");
+            let encodings = encode(pair, 4).unwrap();
+            assert_eq!(encodings[0].ids(), ids);
+            assert_eq!(encodings[0].type_ids().unwrap(), type_ids);
+            assert_eq!(encode(empty_other, 3).unwrap()[0].ids(), [CLS, SEP, SEP]);
+
+            for result in [encode(pair, 3), encode(empty_other, 2)] {
+                assert!(matches!(
+                    result.err().unwrap().downcast_ref::<TruncationError>(),
+                    Some(TruncationError::SequenceTooShort)
+                ));
+            }
+        }
+    }
+
     // `OnlySecond` names the sequence to cut, so a lone sequence has nothing to cut. The error has
     // to come back out of `post_process` rather than the first sequence being cut instead.
     #[test]
