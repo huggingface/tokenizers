@@ -455,6 +455,7 @@ fn token_set_hash(vocab: &[(String, f64)]) -> String {
 
 /// Escape a string for interpolation into the hand-built JSON rows: corpus
 /// labels are file paths and can hold backslashes or quotes.
+#[cfg(feature = "unigram")]
 fn json_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -585,7 +586,13 @@ impl Args {
                 "--expect-hash" => args.expect_hash = Some(value!()),
                 "--json-out" => args.json_out = Some(value!()),
                 "--dump-vocab" => args.dump_vocab = Some(value!()),
-                "--score-tolerance" => args.score_tolerance = Some(value!().parse()?),
+                "--score-tolerance" => {
+                    let tol: f64 = value!().parse()?;
+                    if !tol.is_finite() {
+                        return Err("--score-tolerance must be finite".into());
+                    }
+                    args.score_tolerance = Some(tol);
+                }
                 other => return Err(format!("unknown argument {other} (try --help)").into()),
             }
         }
