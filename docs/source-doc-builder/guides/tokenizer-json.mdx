@@ -33,7 +33,9 @@ The upgrade is a JSON-to-JSON rewrite. It produces the same tokenizer in the `2.
 | `(?:\r?\n)+(?!\r?\n)` regex pattern | `(?:\r?\n)+` regex pattern: same behavior without look-arounds |
 
 `0.x` releases compiled every regex with Oniguruma.
-v1 compiles them with fancy-regex, which reads a few constructs differently: `\d{3}+` repeats `\d{3}` in Oniguruma and is possessive in fancy-regex.
+v1 builds new patterns with fancy-regex, and compiles the patterns it upgrades from a `1.0` file in fancy-regex's Oniguruma mode, so such a file keeps the reading `0.x` gave it.
+The two syntaxes read a few constructs differently: `\d{3}+` repeats `\d{3}` in Oniguruma and is possessive in fancy-regex.
+A possessive interval quantifier is the case that changes token ids: `\p{N}{1,3}+`, the digit rule of tiktoken's `cl100k_base` pattern, cuts `1234567` into `123|456|7` in a pattern built in v1, as tiktoken does, and keeps the whole run in one piece in a pattern upgraded from a `1.0` file.
 A pattern such as `{"Regex": {"pattern": "\\d{3}+", "syntax": "oniguruma"}}` is compiled in fancy-regex's Oniguruma mode,
 which reads those constructs as Oniguruma does, with `^` and `$` matching at every line.
 `\w`, `\W`, `\b` and `\B` use Oniguruma's set of word characters, which takes `½` and leaves out the zero-width joiner.

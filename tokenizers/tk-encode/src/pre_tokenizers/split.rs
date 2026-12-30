@@ -371,4 +371,46 @@ mod tests {
             vec![("a", (0, 1)), ("-", (1, 2)), ("b", (2, 3))],
         );
     }
+
+    /// tiktoken 0.14's `cl100k_base` pattern, possessive quantifiers included.
+    #[cfg(feature = "fancy-regex")] // needs a system-regex backend
+    const TIKTOKEN_CL100K: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s";
+
+    /// `{1,3}+` is the only quantifier of that pattern the two syntaxes read differently: fancy-regex
+    /// (the default) reads it as possessive, so digits come out in threes as in tiktoken, while
+    /// Oniguruma reads it as `(?:\p{N}{1,3})+` and keeps the run whole. Without the `+` both agree.
+    /// Oniguruma mode also makes `$` match at every line, which a single-line input cannot tell apart.
+    #[cfg(feature = "fancy-regex")] // needs a system-regex backend
+    #[test]
+    fn possessive_interval_quantifier_follows_the_syntax() {
+        use crate::{RegexPattern, RegexSyntax};
+
+        let text = "1234567";
+        let split = |pattern: RegexPattern| {
+            pipeline_split(SplitPattern::Regex(pattern), Isolated, false, text)
+        };
+        let threes = [("123", (0, 3)), ("456", (3, 6)), ("7", (6, 7))];
+
+        // A pattern built from a string, as `Regex(pat)` does, is the default syntax.
+        let default = RegexPattern::from(TIKTOKEN_CL100K);
+        assert_eq!(default.syntax, RegexSyntax::FancyRegex);
+        // tiktoken: `['123', '456', '7']`.
+        assert_eq!(split(default), threes);
+        assert_eq!(
+            split(RegexPattern::new(
+                TIKTOKEN_CL100K.to_string(),
+                RegexSyntax::Oniguruma
+            )),
+            [(text, (0, 7))]
+        );
+
+        let plain = TIKTOKEN_CL100K.replace(r"\p{N}{1,3}+", r"\p{N}{1,3}");
+        for syntax in [RegexSyntax::FancyRegex, RegexSyntax::Oniguruma] {
+            assert_eq!(
+                split(RegexPattern::new(plain.clone(), syntax)),
+                threes,
+                "{syntax:?}"
+            );
+        }
+    }
 }
