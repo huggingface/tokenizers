@@ -655,6 +655,164 @@ fn byte_level_drops_bytes_real_text_can_contain() {
 }
 
 #[test]
+fn fold_with_end_of_word_suffix() {
+    // "hi</w>" (5 bytes, inline key <= 7) and "elephant</w>" (12 bytes, long key > 7)
+    // should both prove foldable and emit in a single lookup without running merges.
+    let model = BPE::from_config(BpeConfig {
+        vocab: v(&[
+            ("h", 0),
+            ("i", 1),
+            ("i</w>", 2),
+            ("hi</w>", 3),
+            ("e", 4),
+            ("l", 5),
+            ("p", 6),
+            ("a", 7),
+            ("n", 8),
+            ("t", 9),
+            ("t</w>", 10),
+            ("el", 11),
+            ("ep", 12),
+            ("ha", 13),
+            ("nt</w>", 14),
+            ("elep", 15),
+            ("hant</w>", 16),
+            ("elephant</w>", 17),
+            // Bare "hi" without suffix must NOT fold for pretoken "hi" when suffix is "</w>"
+            ("hi", 18),
+        ]),
+        merges: m(&[
+            ("h", "i</w>"),
+            ("e", "l"),
+            ("e", "p"),
+            ("h", "a"),
+            ("n", "t</w>"),
+            ("el", "ep"),
+            ("ha", "nt</w>"),
+            ("elep", "hant</w>"),
+        ]),
+        end_of_word_suffix: Some("</w>".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Single-atom with suffix ("i" -> "i</w>"), short folded ("hi" -> "hi</w>"),
+    // and long folded ("elephant" -> "elephant</w>")
+    assert_eq!(pipeline_ids(&model, "i"), vec![2]);
+    assert_eq!(pipeline_ids(&model, "hi"), vec![3]);
+    assert_eq!(pipeline_ids(&model, "elephant"), vec![17]);
+}
+
+#[test]
+fn fold_with_prefix_and_suffix() {
+    // Continuing subword prefix applies only after the first atom; end_of_word_suffix
+    // applies to the last atom. Whole word "ab" -> atoms ["a", "##b</w>"] -> "ab</w>".
+    let model = BPE::from_config(BpeConfig {
+        vocab: v(&[("a", 0), ("a</w>", 1), ("##b</w>", 2), ("ab</w>", 3)]),
+        merges: m(&[("a", "##b</w>")]),
+        continuing_subword_prefix: Some("##".into()),
+        end_of_word_suffix: Some("</w>".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(pipeline_ids(&model, "a"), vec![1]);
+    assert_eq!(pipeline_ids(&model, "ab"), vec![3]);
+}
+
+#[test]
+fn fold_with_suffix_and_ignore_merges() {
+    // `ignore_merges` looks the bare pretoken up, as tokenizers 0.x does, so "cat" is 4 and
+    // not "cat</w>" (3). A word with no bare entry falls through to the merges, which do add
+    // the suffix.
+    let build = |vocab: &[(&str, u32)]| {
+        BPE::from_config(BpeConfig {
+            vocab: v(vocab),
+            merges: m(&[("c", "a"), ("ca", "t</w>")]),
+            end_of_word_suffix: Some("</w>".into()),
+            ignore_merges: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let base = [
+        ("c", 0),
+        ("a", 1),
+        ("t</w>", 2),
+        ("cat</w>", 3),
+        ("ca", 5),
+        ("a</w>", 6),
+    ];
+
+    let mut with_bare = base.to_vec();
+    with_bare.push(("cat", 4));
+    let model = build(&with_bare);
+    assert_eq!(pipeline_ids(&model, "cat"), vec![4]);
+    assert_eq!(pipeline_ids(&model, "a"), vec![1]);
+
+    let model = build(&base);
+    assert_eq!(pipeline_ids(&model, "cat"), vec![3]);
+}
+
+#[test]
+fn suffix_fold_is_off_under_ignore_merges() {
+    // The suffix fold only probes `word + suffix` for proven entries; under `ignore_merges`
+    // every entry is foldable, so the probe has to stay on the bare word.
+    let config = |ignore_merges| BpeConfig {
+        vocab: v(&[("h", 0), ("i</w>", 1), ("hi</w>", 2)]),
+        merges: m(&[("h", "i</w>")]),
+        end_of_word_suffix: Some("</w>".into()),
+        ignore_merges,
+        ..Default::default()
+    };
+    assert!(
+        BPE::from_config(config(false))
+            .unwrap()
+            .fold_suffix
+            .is_some()
+    );
+    assert!(
+        BPE::from_config(config(true))
+            .unwrap()
+            .fold_suffix
+            .is_none()
+    );
+}
+
+#[test]
+fn tokenize_spans_folds_with_end_of_word_suffix() {
+    use crate::pipeline::{PreTokenizer, PreTokenizerScratch, Span};
+    use crate::pre_tokenizers::whitespace::WhitespaceSplit;
+
+    let model = BPE::from_config(BpeConfig {
+        vocab: v(&[
+            ("h", 0),
+            ("i", 1),
+            ("i</w>", 2),
+            ("hi</w>", 3),
+            ("a", 4),
+            ("a</w>", 5),
+        ]),
+        merges: m(&[("h", "i</w>")]),
+        end_of_word_suffix: Some("</w>".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let chunk = "hi a i";
+    let pt = PreTokenizer::WhitespaceSplit(WhitespaceSplit);
+    let mut spans: Vec<Span> = Vec::new();
+    let mut pt_scratch = PreTokenizerScratch::default();
+    let pre_tokens = pt.pre_tokens(chunk, &mut pt_scratch, &mut spans).unwrap();
+
+    let mut scratch = model.init_scratch();
+    let mut out = Vec::new();
+    pipeline::Tokenize::tokenize_spans(&model, pre_tokens, &mut scratch, &mut out).unwrap();
+    let got: Vec<u32> = out.iter().map(|t| t.id()).collect();
+    assert_eq!(got, vec![3, 5, 2]);
+}
+
+#[test]
 fn byte_level_does_not_fold_unreachable_single_multibyte_char() {
     let proj = |bytes: &[u8]| -> String {
         bytes
