@@ -57,8 +57,8 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             .build()?;
 
         let feed_start = Instant::now();
-        trainer.feed(corpus.iter().map(String::as_str), |sentence| {
-            Ok(vec![sentence.to_owned()])
+        trainer.feed_borrowed(corpus.iter().map(String::as_str), |sentence| {
+            Ok(vec![std::borrow::Cow::Borrowed(sentence)])
         })?;
         let feed_secs = feed_start.elapsed().as_secs_f64();
 
@@ -597,7 +597,7 @@ impl Args {
                     if !tol.is_finite() {
                         return Err("--score-tolerance must be finite".into());
                     }
-                    if tol<0.0 {
+                    if tol < 0.0 {
                         return Err("--score-tolerance must be non-negative".into());
                     }
                     args.score_tolerance = Some(tol);

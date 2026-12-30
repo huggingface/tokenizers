@@ -4,6 +4,7 @@ use ahash::{AHashMap, AHashSet};
 use log::debug;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::convert::Infallible;
@@ -16,6 +17,11 @@ type SentencePiece = (String, f64);
 
 // A full sentence or word + it's count within the dataset
 type Sentence = (String, u32);
+
+// Upper bound on the dense per-chunk `Vec<f64>` scratch (one array per
+// parallel chunk, each vocab-sized) in the E-step and prune frequency
+// pass: chunk count is at most `BUDGET / (8 * vocab)`, at least one.
+const SCRATCH_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 // The same, borrowing the word instead of owning a clone of it. The
 // training loops only ever read the words, so `train` can hand them the
@@ -166,7 +172,10 @@ impl UnigramTrainerBuilder {
         self
     }
 
-    pub fn build(&self) -> std::result::Result<UnigramTrainer, Infallible> {
+    fn finish(
+        &self,
+        words: AHashMap<String, u32>,
+    ) -> std::result::Result<UnigramTrainer, Infallible> {
         Ok(UnigramTrainer {
             show_progress: self.show_progress.unwrap_or(true),
             vocab_size: self.vocab_size.unwrap_or(8000),
@@ -177,8 +186,19 @@ impl UnigramTrainerBuilder {
             unk_token: self.unk_token.clone().unwrap_or(None),
             max_piece_length: self.max_piece_length.unwrap_or(16),
             seed_size: self.seed_size.unwrap_or(1_000_000),
-            words: self.words.clone().unwrap_or_default(),
+            words,
         })
+    }
+
+    pub fn build(&self) -> std::result::Result<UnigramTrainer, Infallible> {
+        self.finish(self.words.clone().unwrap_or_default())
+    }
+
+    /// Like [`Self::build`], but consumes the builder so a pre-counted
+    /// corpus set via `words()` moves into the trainer instead of cloning.
+    pub fn build_owned(mut self) -> std::result::Result<UnigramTrainer, Infallible> {
+        let words = self.words.take().unwrap_or_default();
+        self.finish(words)
     }
 }
 
@@ -600,7 +620,7 @@ impl UnigramTrainer {
     fn prune_sentence_pieces(
         &self,
         model: &Unigram,
-        sentences: &[BorrowedSentence],
+        chunks: &[&[BorrowedSentence]],
     ) -> (Vec<u32>, Vec<f64>) {
         let pieces = model.vocab();
         let bos_id = pieces.len() + 1;
@@ -610,7 +630,6 @@ impl UnigramTrainer {
         // with a unigram language model. `freq[i]` is the total count of the
         // sentences whose Viterbi path uses sentencepiece[i], which is also
         // the `f` the loss below needs, so no per-piece sentence lists are kept.
-        let chunks = Self::balanced_chunks(sentences, rayon::current_num_threads());
         let (vsum, freq): (f64, Vec<f64>) = chunks
             .par_iter()
             .map(|&sentences_chunk| {
@@ -703,6 +722,7 @@ impl UnigramTrainer {
                 PruneOutcome::Candidate(loss) => candidates.push((id, *loss)),
             }
         }
+        drop(outcomes);
 
         // Only the highest-loss candidates up to `pruned_size` survive.
         // Selecting that prefix and sorting it by (loss descending, id
@@ -792,13 +812,19 @@ impl UnigramTrainer {
         bounds.windows(2).map(|w| &sentences[w[0]..w[1]]).collect()
     }
 
+    /// Parallel chunk count bounded so the vocab-sized dense scratch
+    /// arrays stay within `SCRATCH_BUDGET_BYTES` in total.
+    fn scratch_parts(vocab_len: usize) -> usize {
+        let per_array = vocab_len.saturating_mul(std::mem::size_of::<f64>()).max(1);
+        rayon::current_num_threads().min((SCRATCH_BUDGET_BYTES / per_array).max(1))
+    }
+
     fn run_e_step(
         &self,
         model: &Unigram,
-        sentences: &[BorrowedSentence],
+        chunks: &[&[BorrowedSentence]],
         all_sentence_freq: u32,
     ) -> (f64, u32, Vec<f64>) {
-        let chunks = Self::balanced_chunks(sentences, rayon::current_num_threads());
         let collected: (f64, u32, Vec<f64>) = chunks
             .par_iter()
             .map(|&sentences_chunk| {
@@ -938,12 +964,22 @@ impl UnigramTrainer {
         }
         let all_sentence_freq: u32 = sentences.iter().map(|(_, c)| *c).sum();
         let mut new_model = Unigram::from_for_training(pieces, Some(0))?;
+        // Partition once per distinct scratch-bounded chunk count; the
+        // corpus and thread count do not change across EM rounds, only
+        // the vocab size (hence the bound) does.
+        let mut chunks: Vec<&[BorrowedSentence]> = Vec::new();
+        let mut chunk_parts = 0usize;
         loop {
             // Sub-EM iteration.
             for _iter in 0..self.n_sub_iterations {
+                let parts = Self::scratch_parts(new_model.len());
+                if parts != chunk_parts {
+                    chunks = Self::balanced_chunks(sentences, parts);
+                    chunk_parts = parts;
+                }
                 // Executes E step
                 let (_objective, _num_tokens, expected) =
-                    self.run_e_step(&new_model, sentences, all_sentence_freq);
+                    self.run_e_step(&new_model, &chunks, all_sentence_freq);
 
                 // Executes M step.
                 let (kept_ids, scores) = self.run_m_step(new_model.vocab(), &expected);
@@ -969,7 +1005,12 @@ impl UnigramTrainer {
             }
 
             // Prunes pieces.
-            let (kept_ids, scores) = self.prune_sentence_pieces(&new_model, sentences);
+            let parts = Self::scratch_parts(new_model.len());
+            if parts != chunk_parts {
+                chunks = Self::balanced_chunks(sentences, parts);
+                chunk_parts = parts;
+            }
+            let (kept_ids, scores) = self.prune_sentence_pieces(&new_model, &chunks);
             new_model.retrain_scores(&kept_ids, scores)?;
         }
         self.finalize_progress(&progress, expected_updates);
@@ -978,6 +1019,67 @@ impl UnigramTrainer {
         *model = self.finalize(new_model, required_chars)?;
 
         Ok(self.special_tokens.clone())
+    }
+
+    /// Count tokens from a parallel iterator. A borrowed token already in
+    /// the map is counted in place; an owned `String` is allocated only
+    /// for a token seen for the first time.
+    fn collect_counts<P, S, F>(iter: P, process: &F) -> Result<AHashMap<String, u32>>
+    where
+        P: ParallelIterator<Item = S>,
+        S: AsRef<str> + Send,
+        F: for<'a> Fn(&'a str) -> Result<Vec<Cow<'a, str>>> + Sync,
+    {
+        iter.fold(
+            || Ok(AHashMap::new()),
+            |acc, sequence| {
+                let mut acc = acc?;
+                for word in process(sequence.as_ref())? {
+                    match acc.get_mut(word.as_ref()) {
+                        Some(count) => *count += 1,
+                        None => {
+                            acc.insert(word.into_owned(), 1);
+                        }
+                    }
+                }
+                Ok(acc)
+            },
+        )
+        .reduce(
+            || Ok(AHashMap::new()),
+            |acc, ws| {
+                let mut acc = acc?;
+                for (k, v) in ws? {
+                    *acc.entry(k).or_default() += v;
+                }
+                Ok(acc)
+            },
+        )
+    }
+
+    /// Like `Trainer::feed`, but `process` may return tokens borrowed from
+    /// the input (`Cow::Borrowed`, e.g. sub-slices of the sequence), so a
+    /// repeated token costs no allocation.
+    pub fn feed_borrowed<I, S, F>(&mut self, iterator: I, process: F) -> Result<()>
+    where
+        I: Iterator<Item = S> + Send,
+        S: AsRef<str> + Send,
+        F: for<'a> Fn(&'a str) -> Result<Vec<Cow<'a, str>>> + Sync,
+    {
+        self.words = Self::collect_counts(iterator.par_bridge(), &process)?;
+        Ok(())
+    }
+
+    /// [`Self::feed_borrowed`] without the `par_bridge`: for input that is
+    /// already materialized (or otherwise parallelizable) by the caller.
+    pub fn feed_parallel<I, S, F>(&mut self, iterator: I, process: F) -> Result<()>
+    where
+        I: IntoParallelIterator<Item = S>,
+        S: AsRef<str> + Send,
+        F: for<'a> Fn(&'a str) -> Result<Vec<Cow<'a, str>>> + Sync,
+    {
+        self.words = Self::collect_counts(iterator.into_par_iter(), &process)?;
+        Ok(())
     }
 }
 
@@ -1007,30 +1109,9 @@ impl Trainer for UnigramTrainer {
         S: AsRef<str> + Send,
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
-        let words: Result<AHashMap<String, u32>> = iterator
-            .par_bridge()
-            .fold(
-                || Ok(AHashMap::new()),
-                |acc, sequence| {
-                    let mut acc = acc?;
-                    for word in process(sequence.as_ref())? {
-                        *acc.entry(word).or_default() += 1;
-                    }
-                    Ok(acc)
-                },
-            )
-            .reduce(
-                || Ok(AHashMap::new()),
-                |acc, ws| {
-                    let mut acc = acc?;
-                    for (k, v) in ws? {
-                        *acc.entry(k).or_default() += v;
-                    }
-                    Ok(acc)
-                },
-            );
-
-        self.words = words?;
+        self.words = Self::collect_counts(iterator.par_bridge(), &|sequence| {
+            process(sequence).map(|words| words.into_iter().map(Cow::Owned).collect())
+        })?;
         Ok(())
     }
 }
@@ -1400,6 +1481,39 @@ mod tests {
         assert!(chunks.iter().all(|c| c.len() == 1));
         assert!(UnigramTrainer::balanced_chunks(&[], 4).is_empty());
         assert!(UnigramTrainer::balanced_chunks(&borrowed, 0).is_empty());
+    }
+
+    fn split_borrowed(s: &str) -> Result<Vec<Cow<'_, str>>> {
+        Ok(s.split_whitespace().map(Cow::Borrowed).collect())
+    }
+
+    #[test]
+    fn feed_borrowed_and_parallel_count_borrowed_tokens() {
+        let split = split_borrowed;
+        let mut trainer = UnigramTrainer::builder()
+            .show_progress(false)
+            .build()
+            .unwrap();
+        trainer
+            .feed_borrowed(["the cat", "the dog"].iter().copied(), split)
+            .unwrap();
+        assert_eq!(trainer.words.get("the"), Some(&2));
+        assert_eq!(trainer.words.get("cat"), Some(&1));
+        assert_eq!(trainer.words.get("dog"), Some(&1));
+
+        trainer.feed_parallel(vec!["a b", "a"], split).unwrap();
+        assert_eq!(trainer.words.len(), 2);
+        assert_eq!(trainer.words.get("a"), Some(&2));
+    }
+
+    #[test]
+    fn build_owned_moves_words() {
+        let words: AHashMap<String, u32> = [("x".to_string(), 3)].into_iter().collect();
+        let expected = words.clone();
+        let mut builder = UnigramTrainerBuilder::default();
+        builder.words(words);
+        let trainer = builder.build_owned().unwrap();
+        assert_eq!(trainer.words, expected);
     }
 
     #[test]

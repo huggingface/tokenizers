@@ -389,6 +389,19 @@ impl Trie {
         self.scratch_new_id = new_id;
         self.scratch_survives = survives;
         self.scratch_stack = stack;
+        // shortcut: spare buffers sized for the pre-shrink trie are kept
+        // for reuse only while within 4x the live trie, else dropped (the
+        // next retain reallocates at the new size).
+        fn release_if_oversized<T>(buf: &mut Vec<T>, live: usize) {
+            if buf.capacity() > live.saturating_mul(4).max(4096) {
+                *buf = Vec::new();
+            }
+        }
+        release_if_oversized(&mut self.scratch_nodes, self.nodes.len());
+        release_if_oversized(&mut self.scratch_edges, self.edges.len());
+        release_if_oversized(&mut self.scratch_order, self.nodes.len());
+        release_if_oversized(&mut self.scratch_new_id, self.nodes.len());
+        release_if_oversized(&mut self.scratch_survives, self.nodes.len());
 
         let root = self.nodes[0];
         if root.flags & BRANCHING == 0 {
