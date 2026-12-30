@@ -32,10 +32,13 @@ impl Sequence {
             }
             _ => None,
         };
-        matches!(
-            (regex(0), regex(1), regex(2)),
-            (Some(a), Some(b), Some(c)) if crate::utils::is_deepseek(a, b, c)
-        )
+        self.pre_tokenizers
+            .get(3..)
+            .is_some_and(|rest| rest.iter().all(|c| matches!(c, PreTokenizer::None)))
+            && matches!(
+                (regex(0), regex(1), regex(2)),
+                (Some(a), Some(b), Some(c)) if crate::utils::is_deepseek(a, b, c)
+            )
     }
 }
 
@@ -128,5 +131,77 @@ unsafe impl pipeline::PreTokenize for Sequence {
         }
         scratch.put_pair([current, next]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RegexPattern;
+    #[cfg(feature = "fancy-regex")]
+    use crate::pipeline::PreTokenize;
+    use crate::pre_tokenizers::fixed_length::FixedLength;
+    use crate::pre_tokenizers::split::{Split, SplitPattern};
+    use crate::tokenizer::SplitDelimiterBehavior::Isolated;
+    use crate::utils::DEEPSEEK_PATTERNS;
+
+    #[test]
+    fn deepseek_fast_path_does_not_drop_trailing_non_none_children() {
+        let [num, cjk, big] = DEEPSEEK_PATTERNS;
+        let ds_split = |pat: &str| {
+            PreTokenizer::Split(
+                Split::native(
+                    SplitPattern::Regex(RegexPattern::from(pat)),
+                    Isolated,
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+
+        let seq_only_three = Sequence::new(vec![ds_split(num), ds_split(cjk), ds_split(big)]);
+        assert!(seq_only_three.is_deepseek());
+
+        let seq_with_none = Sequence::new(vec![
+            ds_split(num),
+            ds_split(cjk),
+            ds_split(big),
+            PreTokenizer::None,
+        ]);
+        assert!(seq_with_none.is_deepseek());
+
+        let seq_with_extra = Sequence::new(vec![
+            ds_split(num),
+            ds_split(cjk),
+            ds_split(big),
+            PreTokenizer::FixedLength(FixedLength::new(1)),
+        ]);
+        assert!(!seq_with_extra.is_deepseek());
+
+        #[cfg(feature = "fancy-regex")]
+        {
+            let ds_regex_split = |pat: &str| {
+                PreTokenizer::Split(
+                    Split::new(
+                        SplitPattern::Regex(RegexPattern::from(pat)),
+                        Isolated,
+                        false,
+                    )
+                    .unwrap(),
+                )
+            };
+            let seq = Sequence::new(vec![
+                ds_regex_split(num),
+                ds_regex_split(cjk),
+                ds_regex_split(big),
+                PreTokenizer::FixedLength(FixedLength::new(1)),
+            ]);
+            let text = "hello";
+            let mut scratch = pipeline::PreTokenizerScratch::default();
+            let mut spans = Vec::new();
+            seq.pre_tokenize(text, &mut scratch, &mut spans).unwrap();
+            let pieces: Vec<&str> = spans.iter().map(|s| &text[s.range()]).collect();
+            assert_eq!(pieces, vec!["h", "e", "l", "l", "o"]);
+        }
     }
 }
