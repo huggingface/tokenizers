@@ -69,6 +69,11 @@ fn match_bits(text: &[u8], needle: &[u8], base: usize) -> u64 {
     if room == 0 {
         return 0;
     }
+    #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+    if room == 64 && needle.len() > 1 && crate::has_rvv() {
+        // SAFETY: all 64 start positions have room for the whole needle, and RVV is available.
+        return unsafe { crate::simd::rvv::match64(text, base, needle) };
+    }
     // The bitmap of `needle[k]` at position `i + k` is just the compare taken at `base + k`, so a
     // multi-byte needle is k folds AND-ed together -- no shifts, and no per-candidate byte check.
     // That is what makes it constant-time in the number of candidates: this used to test the first
