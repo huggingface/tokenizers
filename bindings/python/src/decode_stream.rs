@@ -88,4 +88,17 @@ impl DecodeStream {
     fn step(&mut self, id: StepIds) -> PyResult<Option<String>> {
         self.0.step(id.as_slice()).map_err(err)
     }
+
+    /// Returns the text that `step` holds back, without consuming it.
+    ///
+    /// `step` returns `None` while the text ends with an incomplete character. When the stream
+    /// ends there, `flush` returns that text, trailing U+FFFD included. The stream does not
+    /// change, so a later `step` still completes the character and returns it whole.
+    ///
+    /// Returns:
+    ///     str | None
+    ///         The held-back text, or `None` when nothing is held back.
+    fn flush(&self) -> PyResult<Option<String>> {
+        self.0.flush().map_err(err)
+    }
 }
