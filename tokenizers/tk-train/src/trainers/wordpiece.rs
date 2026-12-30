@@ -69,6 +69,19 @@ impl WordPieceTrainerBuilder {
         self
     }
 
+    /// Include continuation-prefixed forms of retained initial-alphabet characters,
+    /// even if they never appeared as continuations in the training data.
+    ///
+    /// This is useful with a byte-level alphabet, where every byte may appear after
+    /// another byte in an unseen word. Defaults to false.
+    #[must_use]
+    pub fn include_initial_alphabet_continuations(mut self, include: bool) -> Self {
+        self.bpe_trainer_builder = self
+            .bpe_trainer_builder
+            .include_initial_alphabet_continuations(include);
+        self
+    }
+
     /// Set the continuing_subword_prefix
     #[must_use]
     pub fn continuing_subword_prefix(mut self, prefix: String) -> Self {
@@ -121,6 +134,10 @@ impl WordPieceTrainer {
         self.bpe_trainer.initial_alphabet.iter().copied()
     }
 
+    pub fn include_initial_alphabet_continuations(&self) -> bool {
+        self.bpe_trainer.include_initial_alphabet_continuations
+    }
+
     pub fn continuing_subword_prefix(&self) -> Option<&str> {
         self.bpe_trainer.continuing_subword_prefix.as_deref()
     }
@@ -168,5 +185,76 @@ impl Trainer for WordPieceTrainer {
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
         self.bpe_trainer.feed(iterator, process)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tk_encode::models::wordpiece::WordPiece;
+    use tk_encode::normalizers::ByteLevel;
+    use tk_encode::pipeline::{
+        EncodeOptions, Model, Normalizer, PostProcessor, PreTokenizer, Tokenizer,
+    };
+    use tk_encode::vocab::AddedVocabulary;
+
+    #[test]
+    fn initial_alphabet_continuations_encode_unseen_byte_pairs() {
+        // U+0739 U+0741 becomes Ü¹Ýģ under the byte-level mapping. None of these
+        // characters occurs in the training corpus.
+        let text = "\u{0739}\u{0741}";
+        let alphabet: HashSet<char> = ['Ü', '¹', 'Ý', 'ģ'].into_iter().collect();
+        assert!(
+            !WordPieceTrainer::builder()
+                .build()
+                .include_initial_alphabet_continuations()
+        );
+
+        for include in [false, true] {
+            let mut trainer = WordPieceTrainer::builder()
+                .show_progress(false)
+                .special_tokens(vec![AddedToken::from("[UNK]", true)])
+                .initial_alphabet(alphabet.clone())
+                .include_initial_alphabet_continuations(include)
+                .build();
+            assert_eq!(trainer.include_initial_alphabet_continuations(), include);
+            trainer
+                .feed(["a"].into_iter(), |s| Ok(vec![s.to_owned()]))
+                .unwrap();
+            let mut config = WordPieceConfig::default();
+            trainer.train(&mut config).unwrap();
+
+            // The normalizer is applied to original UTF-8 in the public encode path.
+            let tokenizer = Tokenizer::from_parts(
+                AddedVocabulary::new(),
+                vec![Normalizer::ByteLevel(ByteLevel)],
+                None,
+                PreTokenizer::None,
+                Model::WordPiece(WordPiece::from_config(config).unwrap()),
+                PostProcessor::default(),
+                None,
+                Default::default(),
+                None,
+                None,
+            );
+            let ids = tokenizer
+                .encode(text, &EncodeOptions::no_specials())
+                .wait()
+                .unwrap();
+            let expected = if include {
+                ["Ü", "##¹", "##Ý", "##ģ"]
+                    .iter()
+                    .map(|t| tokenizer.token_to_id(t).unwrap())
+                    .collect::<Vec<_>>()
+            } else {
+                vec![tokenizer.token_to_id("[UNK]").unwrap()]
+            };
+            assert_eq!(ids[0].ids(), expected.as_slice());
+            if include {
+                assert_eq!(ids[0].ids(), [3, 6, 8, 9]);
+            } else {
+                assert_eq!(ids[0].ids(), [0]);
+            }
+        }
     }
 }
