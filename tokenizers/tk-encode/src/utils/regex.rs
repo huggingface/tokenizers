@@ -42,6 +42,10 @@ impl<S: Into<String>> From<S> for RegexPattern {
 /// Releases up to 0.23 compiled every regex with Oniguruma. fancy-regex reads a few constructs
 /// differently: `\d{3}+` repeats `\d{3}` in Oniguruma and is possessive in fancy-regex.
 ///
+/// The difference reaches token ids for tiktoken's `cl100k_base` pattern, whose digit rule is
+/// `\p{N}{1,3}+`: fancy-regex cuts `1234567` into `123`, `456` and `7`, as tiktoken does, and
+/// Oniguruma keeps the whole run in one piece.
+///
 /// [`RegexSyntax::Oniguruma`] compiles the pattern in fancy-regex's Oniguruma mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
