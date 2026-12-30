@@ -60,6 +60,7 @@ struct Config {
     special_tokens: Vec<AddedToken>,
     limit_alphabet: Option<usize>,
     initial_alphabet: AHashSet<char>,
+    include_initial_alphabet_continuations: bool,
     continuing_subword_prefix: Option<String>,
     end_of_word_suffix: Option<String>,
     max_token_length: Option<usize>,
@@ -82,6 +83,7 @@ impl Default for BpeTrainerBuilder {
                 special_tokens: vec![],
                 limit_alphabet: None,
                 initial_alphabet: AHashSet::new(),
+                include_initial_alphabet_continuations: false,
                 continuing_subword_prefix: None,
                 end_of_word_suffix: None,
                 max_token_length: None,
@@ -152,6 +154,18 @@ impl BpeTrainerBuilder {
         self
     }
 
+    /// Include continuation-prefixed forms of the explicitly supplied initial alphabet.
+    ///
+    /// Only characters retained after applying `limit_alphabet` are eligible, and the
+    /// setting has no effect without a nonempty `continuing_subword_prefix`.
+    /// These seed tokens count towards the vocabulary size, like the initial alphabet.
+    /// Defaults to false to preserve existing training results.
+    #[must_use]
+    pub fn include_initial_alphabet_continuations(mut self, include: bool) -> Self {
+        self.config.include_initial_alphabet_continuations = include;
+        self
+    }
+
     /// Set the continuing_subword_prefix
     #[must_use]
     pub fn continuing_subword_prefix(mut self, prefix: String) -> Self {
@@ -182,6 +196,9 @@ impl BpeTrainerBuilder {
             special_tokens: self.config.special_tokens,
             limit_alphabet: self.config.limit_alphabet,
             initial_alphabet: self.config.initial_alphabet,
+            include_initial_alphabet_continuations: self
+                .config
+                .include_initial_alphabet_continuations,
             continuing_subword_prefix: self.config.continuing_subword_prefix,
             end_of_word_suffix: self.config.end_of_word_suffix,
             max_token_length: self.config.max_token_length,
@@ -235,6 +252,9 @@ pub struct BpeTrainer {
     /// The initial alphabet we want absolutely to include. This allows to cover
     /// some characters that are not necessarily in the training set
     pub initial_alphabet: AHashSet<char>,
+    /// Whether to seed continuation forms of retained explicit initial-alphabet characters.
+    #[serde(default)]
+    pub include_initial_alphabet_continuations: bool,
     /// An optional prefix to use on any subword that exist only behind another one
     pub continuing_subword_prefix: Option<String>,
     /// An optional suffix to characterize and end-of-word subword
@@ -363,7 +383,7 @@ impl BpeTrainer {
 
         // Keep the initial alphabet (sorted for determinism)
         kept.sort_unstable_by_key(|k| *k.0 as u32);
-        kept.into_iter().for_each(|(c, _)| {
+        kept.iter().for_each(|(c, _)| {
             let s = c.to_string();
             /*
             if !w2id.contains_key(&s) {
@@ -377,6 +397,23 @@ impl BpeTrainer {
                 w2id.insert(CompactString::from(&s), (id2w.len() - 1) as u32);
             }
         });
+
+        // Seed continuation forms after the plain alphabet, even when a character has
+        // never occurred after another character in the training data.
+        if self.include_initial_alphabet_continuations
+            && let Some(prefix) = &self.continuing_subword_prefix
+            && !prefix.is_empty()
+        {
+            for (c, _) in kept {
+                if self.initial_alphabet.contains(c) {
+                    let symbol = CompactString::from(format!("{prefix}{c}"));
+                    if !w2id.contains_key(&symbol) {
+                        w2id.insert(symbol.clone(), id2w.len() as u32);
+                        id2w.push(symbol);
+                    }
+                }
+            }
+        }
     }
 
     /// Tokenize words and add subwords to the vocabulary when relevant
@@ -799,6 +836,55 @@ mod tests {
         ];
         assert_eq!(merges, expected_merges);
     }
+    #[test]
+    fn initial_alphabet_continuations_respect_limit_and_existing_ids() {
+        let counts = [("zz".into(), 5)].into_iter().collect();
+        let trainer = BpeTrainer::builder()
+            .show_progress(false)
+            .special_tokens(vec![super::AddedToken::from("@@a", true)])
+            .initial_alphabet(['a', 'b'].into_iter().collect())
+            .limit_alphabet(2)
+            .continuing_subword_prefix("@@".into())
+            .include_initial_alphabet_continuations(true)
+            .build();
+
+        let (vocab, merges, _) = trainer.do_train(&counts).unwrap();
+        // z was eliminated by the alphabet limit. @@a already has a special token id,
+        // and the other seed symbols should have unique deterministic ids.
+        let expected = [
+            ("@@a".into(), 0),
+            ("a".into(), 1),
+            ("b".into(), 2),
+            ("@@b".into(), 3),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(vocab, expected);
+        assert!(merges.is_empty());
+    }
+
+    #[test]
+    fn initial_alphabet_continuations_without_prefix_leave_training_unchanged() {
+        let counts = [("a".into(), 5)].into_iter().collect();
+        for prefix in [None, Some(String::new())] {
+            let trainer = BpeTrainer::builder()
+                .show_progress(false)
+                .initial_alphabet(['a', 'b'].into_iter().collect())
+                .include_initial_alphabet_continuations(true)
+                .build();
+            let trainer = BpeTrainer {
+                continuing_subword_prefix: prefix,
+                ..trainer
+            };
+            let (vocab, merges, _) = trainer.do_train(&counts).unwrap();
+            assert_eq!(
+                vocab,
+                [("a".into(), 0), ("b".into(), 1)].into_iter().collect()
+            );
+            assert!(merges.is_empty());
+        }
+    }
+
     #[test]
     fn bpe_test_max_token_length_16() {
         /* bpe_test_max_token_length series of tests test the max_token_length flag of bpetrainer
