@@ -117,26 +117,61 @@ impl Metaspace {
                 }
             }
             WhitespaceMatch::AnyUnicode => {
-                words.clear();
-                // bitcannon split
-                scratch.split_on_bits(
-                    piece.as_bytes(),
-                    |text, tags, starts, fake, _, out| {
-                        class_runs_into::<{ mask::WS }, 0, 0>(text, tags, starts, fake, out)
-                    },
-                    words,
-                );
-                for (index, word) in words.iter().enumerate() {
-                    let word = &piece[word.range()];
-                    let should_prefix = index > 0 || add_prefix;
-                    if should_prefix && !word.starts_with(self.delimiter) {
-                        out.push(self.delimiter);
+                // ASCII pieces never need bitcannon's atom classes: the
+                // whitespace runs are the same six bytes `char::is_whitespace`
+                // reports on ASCII, so a byte scan finds the words directly
+                // and skips the classify/bitstream setup in `split_on_bits`.
+                if piece.is_ascii() {
+                    let bytes = piece.as_bytes();
+                    let mut index = 0;
+                    let mut at = 0;
+                    while at < bytes.len() {
+                        while at < bytes.len() && is_ascii_whitespace(bytes[at]) {
+                            at += 1;
+                        }
+                        let start = at;
+                        while at < bytes.len() && !is_ascii_whitespace(bytes[at]) {
+                            at += 1;
+                        }
+                        if start == at {
+                            break;
+                        }
+                        let word = &piece[start..at];
+                        let should_prefix = index > 0 || add_prefix;
+                        if should_prefix && !word.starts_with(self.delimiter) {
+                            out.push(self.delimiter);
+                        }
+                        out.push_str(word);
+                        index += 1;
                     }
-                    out.push_str(word);
+                } else {
+                    words.clear();
+                    // bitcannon split
+                    scratch.split_on_bits(
+                        piece.as_bytes(),
+                        |text, tags, starts, fake, _, out| {
+                            class_runs_into::<{ mask::WS }, 0, 0>(text, tags, starts, fake, out)
+                        },
+                        words,
+                    );
+                    for (index, word) in words.iter().enumerate() {
+                        let word = &piece[word.range()];
+                        let should_prefix = index > 0 || add_prefix;
+                        if should_prefix && !word.starts_with(self.delimiter) {
+                            out.push(self.delimiter);
+                        }
+                        out.push_str(word);
+                    }
                 }
             }
         }
     }
+}
+
+/// Whitespace in ASCII, which is what `char::is_whitespace` reports for those bytes.
+#[inline]
+fn is_ascii_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
 /// The parts of `piece` between its spaces, as `piece.split(' ')` gives them.
@@ -196,7 +231,78 @@ mod tests {
         // A word that opens with the delimiter gets no other, and a trailing one stays.
         (PrependScheme::Always, true,  true,  "hello ▁ world", "▁hello▁▁world"),
         (PrependScheme::Always, true,  true,  "hello▁",        "▁hello▁"),
+        (PrependScheme::Always, true,  true,  "  aa bb  ",     "▁aa▁bb"),
+        (PrependScheme::Always, true,  true,  "   ",           ""),
+        (PrependScheme::Always, true,  true,  "",              ""),
+        (PrependScheme::Never,  true,  true,  " aa",           "aa"),
+        (PrependScheme::First,  true,  false, "aa bb",         "aa▁bb"),
+        (PrependScheme::First,  true,  true,  "aa bb",         "▁aa▁bb"),
     ];
+
+    /// The ASCII fast path must agree with the released semantics on every
+    /// short ASCII input: `split_whitespace` words, prefixed as the bitcannon
+    /// path prefixes them. `_` in the alphabet exercises the "word already
+    /// starts with the delimiter" check when the delimiter itself is ASCII.
+    #[test]
+    fn ascii_fast_path_matches_split_whitespace_semantics() {
+        let alphabet = ['a', ' ', '\t', '_'];
+        let mut inputs = vec![String::new()];
+        for len in 1..=6 {
+            for code in 0..alphabet.len().pow(len) {
+                let mut input = String::with_capacity(len as usize);
+                let mut code = code;
+                for _ in 0..len {
+                    input.push(alphabet[code % alphabet.len()]);
+                    code /= alphabet.len();
+                }
+                inputs.push(input);
+            }
+        }
+
+        for delimiter in ['▁', '_'] {
+            for prepend in [
+                PrependScheme::Always,
+                PrependScheme::Never,
+                PrependScheme::First,
+            ] {
+                let metaspace = Metaspace::new(delimiter, prepend, WhitespaceMatch::AnyUnicode);
+                let add_prefix = match prepend {
+                    PrependScheme::Always => true,
+                    PrependScheme::Never => false,
+                    PrependScheme::First => false, // replaced per-call below
+                };
+                for opens_sequence in [true, false] {
+                    let first_prefix = match prepend {
+                        PrependScheme::First => opens_sequence,
+                        _ => add_prefix,
+                    };
+                    for input in &inputs {
+                        let mut out = String::new();
+                        metaspace.normalize_into(
+                            input,
+                            opens_sequence,
+                            &mut PreTokenizerScratch::default(),
+                            &mut Vec::new(),
+                            &mut out,
+                        );
+
+                        let mut expected = String::new();
+                        for (index, word) in input.split_whitespace().enumerate() {
+                            let should_prefix = index > 0 || first_prefix;
+                            if should_prefix && !word.starts_with(delimiter) {
+                                expected.push(delimiter);
+                            }
+                            expected.push_str(word);
+                        }
+                        assert_eq!(
+                            out, expected,
+                            "delimiter={delimiter:?} prepend={prepend:?} opens={opens_sequence} input={input:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_delimiter_lands_where_the_released_crate_puts_it() {
