@@ -51,9 +51,9 @@ impl Decode for WordPiece {
                     *token = format!(" {token}");
                 }
             }
-            if self.cleanup {
-                *token = cleanup(token);
-            }
+        }
+        if self.cleanup && !tokens.is_empty() {
+            return Ok(vec![cleanup(&tokens.concat())]);
         }
         Ok(tokens)
     }
@@ -62,6 +62,41 @@ impl Decode for WordPiece {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wordpiece_decoder_cleanup_spans_tokens() {
+        let decoder = WordPiece::new("##".to_string(), true);
+
+        assert_eq!(
+            decoder
+                .decode(vec![
+                    "wasn".to_string(),
+                    "'".to_string(),
+                    "t".to_string(),
+                    "it".to_string(),
+                    "?".to_string()
+                ])
+                .unwrap(),
+            "wasn't it?"
+        );
+        assert_eq!(
+            decoder
+                .decode(vec![
+                    "it".to_string(),
+                    "'".to_string(),
+                    "s".to_string(),
+                    "fine".to_string(),
+                    ",".to_string(),
+                    "i".to_string(),
+                    "'".to_string(),
+                    "m".to_string(),
+                    "sure".to_string(),
+                    ".".to_string()
+                ])
+                .unwrap(),
+            "it's fine, i'm sure."
+        );
+    }
 
     #[test]
     fn wordpiece_decoder() {
