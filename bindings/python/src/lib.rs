@@ -14,6 +14,7 @@ mod options;
 mod parallelism;
 mod regex;
 mod repr;
+mod stream;
 mod tokenizer;
 mod type_hints;
 
@@ -43,6 +44,8 @@ mod tokenizers {
     use crate::parallelism::{get_max_threads, set_max_threads};
     #[pymodule_export]
     use crate::regex::Regex;
+    #[pymodule_export]
+    use crate::stream::EncodeStream;
     #[pymodule_export]
     use crate::tokenizer::Tokenizer;
 
