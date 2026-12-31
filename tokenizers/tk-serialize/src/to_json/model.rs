@@ -62,14 +62,7 @@ pub(super) fn write_model(out: &mut Out, model: &Model) -> Result<()> {
         Model::WordPiece(wordpiece) => {
             out.obj_open();
             out.type_tag("WordPiece");
-            // The reader requires all four fields, so a missing `unk_token` is an error rather than
-            // a `null`: the lowering keeps the id, and a name it could not resolve is unrecoverable.
-            let unk_token = wordpiece.unk_token().ok_or_else(|| -> tk_encode::Error {
-                "this `WordPiece` model's `unk_token` is not in its vocabulary, so the name it was \
-                 configured with is gone and cannot be written back"
-                    .into()
-            })?;
-            out.field_str("unk_token", unk_token);
+            out.field_str("unk_token", wordpiece.configured_unk_token());
             out.field_str(
                 "continuing_subword_prefix",
                 wordpiece.continuing_subword_prefix(),

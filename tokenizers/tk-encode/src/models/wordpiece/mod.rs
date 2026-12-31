@@ -91,6 +91,7 @@ pub struct WordPiece {
     /// The longest token, in bytes.
     max_token_len: usize,
     unk_token: Option<u32>,
+    configured_unk_token: String,
     continuing_subword_prefix: String,
     max_input_chars_per_word: Option<usize>,
 }
@@ -101,12 +102,12 @@ impl WordPiece {
     pub fn from_config(config: WordPieceConfig) -> Result<Self> {
         let WordPieceConfig {
             vocab,
-            unk_token,
+            unk_token: configured_unk_token,
             continuing_subword_prefix,
             max_input_chars_per_word,
             ..
         } = config;
-        let unk_token = vocab.get(&unk_token).copied();
+        let unk_token = vocab.get(&configured_unk_token).copied();
 
         let keyset: Vec<(String, u32)> = vocab.into_iter().collect();
         let (vocab_trie, max_token_len) = {
@@ -146,6 +147,7 @@ impl WordPiece {
             vocab_r: vocab_r.into_boxed_slice(),
             vocab_size,
             max_token_len,
+            configured_unk_token,
         })
     }
 
@@ -234,8 +236,12 @@ impl WordPiece {
             .filter_map(|(id, token)| Some((token.as_deref()?, id as u32)))
     }
 
-    /// The unknown token, or `None` when the config named one that is not in the vocabulary -- the
-    /// lowering keeps the id, so a name it could not resolve is not recoverable.
+    /// The name to write back to the config, even when the vocabulary has no id for it.
+    pub fn configured_unk_token(&self) -> &str {
+        &self.configured_unk_token
+    }
+
+    /// The unknown token, or `None` when it is not in the vocabulary.
     pub fn unk_token(&self) -> Option<&str> {
         self.vocab_r.get(self.unk_token? as usize)?.as_deref()
     }
