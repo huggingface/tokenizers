@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use pyo3::PyClass;
 use pyo3::prelude::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::components::component_spec::ComponentSpec;
 use crate::error::err;
@@ -96,6 +97,33 @@ impl Merges {
     }
 }
 
+/// Returns the id of the `unk_token` of `model`, whose vocab is a `{token: id}` object. It returns
+/// `None` when the model has no `unk_token`, or the vocab doesn't hold it.
+fn unk_id<C: PyClass<BaseType = Model>>(model: &Bound<'_, C>) -> PyResult<Option<u32>> {
+    // Snapshot once so `unk_token` and `vocab` are read consistently.
+    let json = Model::spec(model.as_super()).json();
+    let unk_token = match json.get("unk_token") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(token)) => token.as_str(),
+        Some(other) => {
+            return Err(err(format!(
+                "`unk_token`: invalid type: expected a string, got {other}"
+            )));
+        }
+    };
+    let Some(id) = json.get("vocab").and_then(|vocab| vocab.get(unk_token)) else {
+        return Ok(None);
+    };
+    id.as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            err(format!(
+                "`vocab`: id of {unk_token:?}: expected a u32, got {id}"
+            ))
+        })
+}
+
 /// A byte-pair encoding model.
 #[pyclass(frozen, extends = Model, name = "BPE", module = "tokenizers.models")]
 pub struct Bpe;
@@ -155,6 +183,13 @@ impl Bpe {
         slf.field("unk_token")
     }
 
+    /// The id of `unk_token` in the vocab, or `None` when the model has no `unk_token` or
+    /// the vocab doesn't hold it.
+    #[getter]
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<u32>> {
+        unk_id(slf)
+    }
+
     #[getter]
     fn continuing_subword_prefix(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
         slf.field("continuing_subword_prefix")
@@ -212,6 +247,17 @@ impl WordPiece {
     }
 
     #[getter]
+    fn unk_token(slf: &Bound<'_, Self>) -> PyResult<String> {
+        slf.field("unk_token")
+    }
+
+    /// The id of `unk_token` in the vocab, or `None` when the vocab doesn't hold it.
+    #[getter]
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<u32>> {
+        unk_id(slf)
+    }
+
+    #[getter]
     fn continuing_subword_prefix(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
         slf.field("continuing_subword_prefix")
     }
@@ -241,6 +287,35 @@ impl Unigram {
             Self,
         )
     }
+
+    /// The index of the unknown token in the vocab, or `None`.
+    #[getter]
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<u32>> {
+        slf.field("unk_id")
+    }
+
+    /// The vocab entry at `unk_id`, or `None` when the model has no `unk_id`.
+    #[getter]
+    fn unk_token(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
+        // Snapshot once so `unk_id` and `vocab` are read consistently.
+        let json = Model::spec(slf.as_super()).json();
+        let unk_id = match json.get("unk_id") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(value) => value
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| err(format!("`unk_id`: expected a u32, got {value}")))?,
+        };
+        let token = json
+            .get("vocab")
+            .and_then(|vocab| vocab.get(unk_id as usize)?.get(0)?.as_str());
+        match token {
+            Some(token) => Ok(Some(token.to_owned())),
+            None => Err(err(format!(
+                "`unk_id`: no token at index {unk_id} of the vocab"
+            ))),
+        }
+    }
 }
 
 /// Maps each word to its id, or to `unk_token`.
@@ -260,6 +335,17 @@ impl WordLevel {
             })),
             Self,
         ))
+    }
+
+    #[getter]
+    fn unk_token(slf: &Bound<'_, Self>) -> PyResult<String> {
+        slf.field("unk_token")
+    }
+
+    /// The id of `unk_token` in the vocab, or `None` when the vocab doesn't hold it.
+    #[getter]
+    fn unk_id(slf: &Bound<'_, Self>) -> PyResult<Option<u32>> {
+        unk_id(slf)
     }
 }
 
