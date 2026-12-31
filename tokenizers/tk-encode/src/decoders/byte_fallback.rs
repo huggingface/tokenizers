@@ -20,10 +20,14 @@ impl Decode for ByteFallback {
         let mut previous_byte_tokens: Vec<u8> = vec![];
 
         for token in tokens {
-            let bytes = if token.len() == 6 && token.starts_with("<0x") && token.ends_with('>') {
-                u8::from_str_radix(&token[3..5], 16).ok()
-            } else {
-                None
+            let bytes = match token.as_bytes() {
+                // from_str_radix also accepts a leading '+', but byte tokens require two digits.
+                [b'<', b'0', b'x', hi, lo, b'>']
+                    if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() =>
+                {
+                    u8::from_str_radix(&token[3..5], 16).ok()
+                }
+                _ => None,
             };
             if let Some(bytes) = bytes {
                 previous_byte_tokens.push(bytes);
@@ -58,6 +62,13 @@ impl Decode for ByteFallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_hex_is_a_literal_between_byte_runs() {
+        let tokens = ["<0x61>", "<0x+A>", "<0x62>"].map(String::from);
+        let decoded = ByteFallback::new().decode_chain(tokens.into()).unwrap();
+        assert_eq!(decoded, ["a", "<0x+A>", "b"]);
+    }
 
     #[test]
     fn decode() {
