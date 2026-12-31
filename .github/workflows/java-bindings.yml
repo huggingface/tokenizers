@@ -1,0 +1,117 @@
+name: java-bindings
+
+on:
+  push:
+    paths:
+      - 'bindings/java/**'
+      - 'tokenizers/**'
+      - '.github/workflows/java-bindings.yml'
+  pull_request:
+    paths:
+      - 'bindings/java/**'
+      - 'tokenizers/**'
+      - '.github/workflows/java-bindings.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            classifier: linux-x86_64
+          - os: macos-13
+            classifier: macosx-x86_64
+          - os: macos-latest
+            classifier: macosx-arm64
+          - os: windows-latest
+            classifier: windows-x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '22'
+          cache: maven
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Rust core static library
+        shell: bash
+        run: cargo build --release --manifest-path tokenizers/Cargo.toml --features http,fancy-regex
+
+      - name: Stage committed native archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p bindings/java/native/lib
+          if [ -f tokenizers/target/release/libtokenizers.a ]; then
+            cp tokenizers/target/release/libtokenizers.a bindings/java/native/lib/tokenizers_jni.a
+          else
+            echo "missing tokenizers/target/release/libtokenizers.a" >&2
+            exit 1
+          fi
+
+      - name: Stage committed native archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bindings/java/native/lib | Out-Null
+          $archive = "tokenizers/target/release/libtokenizers.a"
+          if (-not (Test-Path $archive)) { throw "missing $archive" }
+          Copy-Item -Force $archive "bindings/java/native/lib/tokenizers_jni.a"
+
+      - name: Build native bridge (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bindings/java/tools/build-committed-native.sh "$RUNNER_TEMP/hf-tokenizers-java" tokenizers_jni
+
+      - name: Build native bridge (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: bindings/java/tools/build-committed-native.ps1 -OutputDir "$env:RUNNER_TEMP\hf-tokenizers-java"
+
+      - name: Install Maven artifacts
+        shell: bash
+        run: |
+          classifier=$(cat "$RUNNER_TEMP/hf-tokenizers-java/native-classifier.txt")
+          native_file=$(cat "$RUNNER_TEMP/hf-tokenizers-java/native-file.txt")
+          test "$classifier" = "${{ matrix.classifier }}"
+          mvn -B -f bindings/java/pom.xml install \
+            -Dtokenizers.native.classifier="$classifier" \
+            -Dtokenizers.native.file="$native_file" \
+            -Dtokenizers.stage.dir="$RUNNER_TEMP/hf-tokenizers-java"
+
+      - name: Verify classifier artifact
+        shell: bash
+        run: |
+          classifier="${{ matrix.classifier }}"
+          jar tf "$HOME/.m2/repository/ai/huggingface/tokenizers/0.22.1/tokenizers-0.22.1-${classifier}.jar" | grep '^native/'
+
+      - name: Compile smoke test
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/java-smoke"
+          GSON=$(find "$HOME/.m2/repository/com/google/code/gson/gson" -name 'gson-*.jar' | head -1)
+          javac -cp "$HOME/.m2/repository/ai/huggingface/tokenizers/0.22.1/tokenizers-0.22.1.jar:$GSON" \
+            -d "$RUNNER_TEMP/java-smoke" bindings/java/examples/TokenizerBench.java
+
+      - name: Run smoke test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          java -cp "$HOME/.m2/repository/ai/huggingface/tokenizers/0.22.1/tokenizers-0.22.1.jar:$HOME/.m2/repository/ai/huggingface/tokenizers/0.22.1/tokenizers-0.22.1-${{ matrix.classifier }}.jar:$RUNNER_TEMP/java-smoke" \
+            TokenizerBench
+
+      - name: Run smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $main = "$env:USERPROFILE\.m2\repository\ai\huggingface\tokenizers\0.22.1\tokenizers-0.22.1.jar"
+          $native = "$env:USERPROFILE\.m2\repository\ai\huggingface\tokenizers\0.22.1\tokenizers-0.22.1-${{ matrix.classifier }}.jar"
+          java -cp "$main;$native;$env:RUNNER_TEMP\java-smoke" TokenizerBench

@@ -1,0 +1,23 @@
+[package]
+name = "nb_tokenizers"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nb_tokenizers"
+crate-type = ["cdylib", "staticlib"]
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 8
+debug = false
+strip = true
+
+[dependencies]
+serde_json = "1"
+tokenizers = { path = "../../../../tokenizers", features = ["http", "regex", "unicode-scripts"] }
+
+[features]
+default = ["enabled"]
+enabled = ["tokenizers/http", "tokenizers/regex", "tokenizers/unicode-scripts"]

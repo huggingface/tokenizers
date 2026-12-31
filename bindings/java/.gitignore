@@ -1,0 +1,8 @@
+target/
+*.class
+*.so
+*.dll
+*.dylib
+Cargo.lock
+tokenizers_jni.h
+native/lib/*.a
