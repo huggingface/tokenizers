@@ -261,6 +261,8 @@ const BERT: &[(&str, &str)] = &[];
 const WORDPIECE: &[(&str, &str)] = &[
     ("model", r###"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##", "max_input_chars_per_word": 100, "vocab": {"[UNK]": 0, "a": 1, "##b": 2}}"###),
     ("model", r###"{"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##", "max_input_chars_per_word": null, "vocab": {"[UNK]": 0, "a": 1, "##b": 2}}"###),
+    // A trainer can leave the configured unknown token out of the vocabulary.
+    ("model", r###"{"type": "WordPiece", "unk_token": "<oov>", "continuing_subword_prefix": "##", "max_input_chars_per_word": 100, "vocab": {"a": 0, "##b": 1}}"###),
 ];
 #[cfg(not(feature = "wordpiece"))]
 const WORDPIECE: &[(&str, &str)] = &[];
