@@ -28,6 +28,9 @@ impl Default for BPEDecoder {
 
 impl Decode for BPEDecoder {
     fn decode_chain(&self, tokens: Vec<String>) -> Result<Vec<String>> {
+        if tokens.is_empty() {
+            return Ok(tokens);
+        }
         let n = tokens.len() - 1;
         Ok(tokens
             .into_iter()
@@ -37,5 +40,25 @@ impl Decode for BPEDecoder {
                 token.replace(&self.suffix, replacement)
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_empty() {
+        let decoder = BPEDecoder::default();
+        assert_eq!(decoder.decode_chain(vec![]).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn decode_replaces_suffix() {
+        let decoder = BPEDecoder::default();
+        let res = decoder
+            .decode_chain(vec!["he".into(), "llo</w>".into(), "world</w>".into()])
+            .unwrap();
+        assert_eq!(res, vec!["he", "llo ", "world"]);
     }
 }
