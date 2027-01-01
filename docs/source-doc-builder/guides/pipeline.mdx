@@ -108,6 +108,8 @@ For the most common LLM pre-tokenization regexes (**GPT-2**, **cl100k** / GPT-4,
 
 See the [Pre-tokenizers API Reference](../api/python/pre-tokenizers) for all available pre-tokenizers.
 
+To see the chunks that reach the model, call `compiled.preprocess_str(text)` in Python. It runs every step up to and including pre-tokenization, and returns each added token as one item.
+
 ## Model
 
 The **Model** is the core tokenization algorithm. It takes each pre-tokenized chunk, splits it into subword tokens from its vocabulary, and looks up each token's integer ID.

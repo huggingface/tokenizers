@@ -230,6 +230,14 @@ impl<'a, 'b, M: PatternMatcher> Iterator for SpecialSegmentIterator<'a, 'b, M> {
     }
 }
 
+/// A segment of the input that went through every step before the model.
+enum PreparedSegment<'a> {
+    /// A matched added token, identified by its vocabulary id.
+    AddedToken(u32),
+    /// Normalized text, split into pre-tokens.
+    PreTokens(PreTokens<'a>),
+}
+
 struct TokenizerInner {
     added_vocabulary: BucketAddedVocabulary,
     normalizers: Vec<Normalizer>,
@@ -786,13 +794,120 @@ impl Tokenizer {
         })
     }
 
+    /// Runs every step before the model on `input`, and calls `visit` on each segment, in order.
+    ///
+    /// `visit` also gets the model's working buffers, which these steps leave alone.
+    ///
+    /// `offset` is where `input` starts in its sequence: the parallel encoder hands over slices of
+    /// a longer sequence, and `PrependScheme::First` needs to know which slice opens it.
+    #[inline(always)]
+    fn for_each_prepared_segment(
+        &self,
+        input: &str,
+        offset: usize,
+        encode_special_tokens: bool,
+        scratch: &mut EncodeScratch,
+        mut visit: impl FnMut(PreparedSegment<'_>, &mut ModelScratch) -> Result<()>,
+    ) -> Result<()> {
+        let EncodeScratch {
+            model: model_scratch,
+            pre_tokens: spans,
+            split: pre_tokenizer_scratch,
+            normalized_piece,
+        } = scratch;
+        // First, we extract all special tokens from the non-normalized input
+        for segment in SpecialSegmentIterator::new(
+            input,
+            &self.inner.added_vocabulary,
+            false,
+            encode_special_tokens,
+        ) {
+            let (chunk, input_offset) = match segment {
+                Segment::SpecialToken(token) => {
+                    visit(PreparedSegment::AddedToken(token), model_scratch)?;
+                    continue;
+                }
+                Segment::Text { text, input_offset } => (text, input_offset),
+            };
+            let normalized = normalize_all(&self.inner.normalizers, chunk)?;
+
+            // Extract special tokens from the normalized input
+            for segment in SpecialSegmentIterator::new(
+                &normalized,
+                &self.inner.added_vocabulary,
+                true,
+                encode_special_tokens,
+            ) {
+                let (piece, piece_offset) = match segment {
+                    Segment::SpecialToken(token) => {
+                        visit(PreparedSegment::AddedToken(token), model_scratch)?;
+                        continue;
+                    }
+                    Segment::Text { text, input_offset } => (text, input_offset),
+                };
+                let piece = match &self.inner.piece_normalizer {
+                    None => piece,
+                    Some(piece_normalizer) => {
+                        let opens_sequence = offset == 0 && input_offset == 0 && piece_offset == 0;
+                        normalized_piece.clear();
+                        // The pre-tokenizer's buffers are free until it runs on the result.
+                        piece_normalizer.normalize_into(
+                            piece,
+                            opens_sequence,
+                            pre_tokenizer_scratch,
+                            spans,
+                            normalized_piece,
+                        );
+                        normalized_piece.as_str()
+                    }
+                };
+                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
+                // so the length limit of `pre_tokens` applies to the normalized chunk.
+                let pre_tokens =
+                    self.inner
+                        .pre_tokenizer
+                        .pre_tokens(piece, pre_tokenizer_scratch, spans)?;
+                visit(PreparedSegment::PreTokens(pre_tokens), model_scratch)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the pre-tokens of `input`: the pieces of normalized text that the model tokenizes
+    /// one by one.
+    ///
+    /// Each added token found in `input` is one item, spelled as [`Self::id_to_token`] returns it.
+    /// Set `encode_special_tokens` to `true` to treat special tokens as plain text, as
+    /// [`EncodeOptions::encode_special_tokens`] does.
+    ///
+    /// The post-processor and truncation do not run.
+    pub fn preprocess(&self, input: &str, encode_special_tokens: bool) -> Result<Vec<String>> {
+        let mut scratch = self.inner.scratch_pool.get(&self.inner.model);
+        let mut output = Vec::new();
+        self.for_each_prepared_segment(
+            input,
+            0,
+            encode_special_tokens,
+            &mut scratch,
+            |segment, _| {
+                match segment {
+                    PreparedSegment::AddedToken(id) => output.extend(self.id_to_token(id)),
+                    PreparedSegment::PreTokens(pre_tokens) => {
+                        output.extend(pre_tokens.iter().map(|(_, text)| text.to_owned()));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(output)
+    }
+
     /// Encode one sequence, appending its ids to `output`.
     ///
     /// Takes the buffer rather than returning one, so a caller that already owns somewhere to put
     /// the ids -- [`Self::encode_into`] -- pays neither an allocation nor a copy for them.
     ///
-    /// `offset` is where `input` starts in its sequence: the parallel encoder hands over slices of
-    /// a longer sequence, and `PrependScheme::First` needs to know which slice opens it.
+    /// `offset` is where `input` starts in its sequence, see [`Self::for_each_prepared_segment`].
     fn encode_sequence_into(
         &self,
         input: &str,
@@ -801,81 +916,24 @@ impl Tokenizer {
         scratch: &mut EncodeScratch,
         output: &mut Vec<Token>,
     ) -> Result<()> {
-        // First, we extract all special tokens from the non-normalized input
-        for segment in SpecialSegmentIterator::new(
+        self.for_each_prepared_segment(
             input,
-            &self.inner.added_vocabulary,
-            false,
+            offset,
             options.encode_special_tokens,
-        ) {
-            match segment {
-                Segment::SpecialToken(token) => {
-                    output.push(Token::from(token));
-                }
-                Segment::Text {
-                    text: chunk,
-                    input_offset,
-                } => {
-                    let normalized = normalize_all(&self.inner.normalizers, chunk)?;
-
-                    // Extract special tokens from the normalized input
-                    for segment in SpecialSegmentIterator::new(
-                        &normalized,
-                        &self.inner.added_vocabulary,
-                        true,
-                        options.encode_special_tokens,
-                    ) {
-                        match segment {
-                            Segment::SpecialToken(token) => {
-                                output.push(Token::from(token));
-                            }
-                            Segment::Text {
-                                text: piece,
-                                input_offset: piece_offset,
-                            } => {
-                                let EncodeScratch {
-                                    model: model_scratch,
-                                    pre_tokens,
-                                    split: pre_tokenizer_scratch,
-                                    normalized_piece,
-                                } = &mut *scratch;
-                                let piece = match &self.inner.piece_normalizer {
-                                    None => piece,
-                                    Some(piece_normalizer) => {
-                                        let opens_sequence =
-                                            offset == 0 && input_offset == 0 && piece_offset == 0;
-                                        normalized_piece.clear();
-                                        // The pre-tokenizer's buffers are free until it runs on the result.
-                                        piece_normalizer.normalize_into(
-                                            piece,
-                                            opens_sequence,
-                                            pre_tokenizer_scratch,
-                                            pre_tokens,
-                                            normalized_piece,
-                                        );
-                                        normalized_piece.as_str()
-                                    }
-                                };
-                                // Normalization can grow the text (`Metaspace` widens every space to a 3-byte delimiter),
-                                // so the length limit of `pre_tokens` applies to the normalized chunk.
-                                let pre_tokens = self.inner.pre_tokenizer.pre_tokens(
-                                    piece,
-                                    pre_tokenizer_scratch,
-                                    pre_tokens,
-                                )?;
-                                output.reserve(pre_tokens.spans().len());
-                                self.inner.model.tokenize_spans(
-                                    pre_tokens,
-                                    model_scratch,
-                                    output,
-                                )?;
-                            }
-                        }
+            scratch,
+            |segment, model_scratch| {
+                match segment {
+                    PreparedSegment::AddedToken(id) => output.push(Token::from(id)),
+                    PreparedSegment::PreTokens(pre_tokens) => {
+                        output.reserve(pre_tokens.spans().len());
+                        self.inner
+                            .model
+                            .tokenize_spans(pre_tokens, model_scratch, output)?;
                     }
                 }
-            };
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     /// [`Self::encode_sequence_into`] into a fresh buffer, for the callers that want one back.
@@ -1396,6 +1454,46 @@ mod tests {
 
         assert_eq!(ids(&carved), vec![8, 7]);
         assert_eq!(ids(&encoded), vec![2, 3, 2, 7]);
+    }
+
+    #[test]
+    fn preprocess_returns_what_the_model_sees() {
+        use crate::normalizers::utils::Lowercase;
+        use crate::piece_normalizers::{Metaspace, PrependScheme, WhitespaceMatch};
+        use crate::pre_tokenizers::whitespace::WhitespaceSplit;
+
+        let mut added_vocabulary = BucketAddedVocabulary::new();
+        added_vocabulary
+            .add_tokens(
+                [AddedToken::from("<S>", true)],
+                8,
+                |_| None,
+                None::<&Normalizer>,
+            )
+            .unwrap();
+        let pipeline = Tokenizer::from_parts(
+            added_vocabulary,
+            vec![Normalizer::Lowercase(Lowercase)],
+            Some(PieceNormalizer::Metaspace(Metaspace::new(
+                '▁',
+                PrependScheme::First,
+                WhitespaceMatch::OnlySpace,
+            ))),
+            PreTokenizer::WhitespaceSplit(WhitespaceSplit),
+            Model::BPE(hello_bpe()),
+            PostProcessor::default(),
+            None,
+            Default::default(),
+            None,
+            truncation(1, TruncationStrategy::LongestFirst),
+        );
+
+        assert_eq!(
+            pipeline.preprocess("He llo\tHELLO<S>Hello", false).unwrap(),
+            ["▁he▁llo", "hello", "<S>", "hello"]
+        );
+        assert_eq!(pipeline.preprocess("He<S>", true).unwrap(), ["▁he<s>"]);
+        assert!(pipeline.preprocess("", false).unwrap().is_empty());
     }
 
     #[test]

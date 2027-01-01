@@ -84,6 +84,7 @@ Some `0.x` features, such as offsets, truncation stride and training, aren't in 
 - **Pairs** are one tuple: `compiled.encode((a, b))`, not `encode(a, b)`. `is_pretokenized` is gone.
 - **`decode_batch`**, **`num_special_tokens_to_add`** and **`Tokenizer.from_buffer`** are gone.
 - **`Tokenizer.from_pretrained(auth_token=...)`** is now `token=...`. Downloads go through `huggingface_hub`.
+- **`normalizer.normalize_str(text)`** and **`pre_tokenizer.pre_tokenize_str(text)`** are replaced by `compiled.preprocess_str(text)`, which runs both and returns the pre-tokens as a list of strings, without offsets. Byte-level tokenizers return plain text (`" world"`, not `"Ġworld"`).
 - **`encode`** and **`decode`** live on `CompiledTokenizer`: call `tokenizer.compile()` first.
 
 ## Removed and replaced components
