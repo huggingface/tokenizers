@@ -280,6 +280,24 @@ class CompiledTokenizer:
         Returns:
             str or None: `None` when the id is not in the vocabulary.
         """
+    def preprocess_str(self, /, text: str, *, encode_special_tokens: bool = False) -> list[str]:
+        """
+        Normalizes and pre-tokenizes the given text, and returns the pieces that the model tokenizes
+        one by one.
+
+        Runs the added token matching, `normalizer`, `piece_normalizer` and `pre_tokenizer`. The
+        model, the post-processor and truncation do not run.
+
+        Args:
+            text: str
+                The text to preprocess.
+            encode_special_tokens: bool
+                Whether special tokens should be treated as plain text (`True`) or be returned as
+                one item each. Added tokens that are not special are always one item each.
+
+        Returns:
+            list[str]
+        """
     def token_to_id(self, /, token: str) -> int | None:
         """
         Converts a token to its id.

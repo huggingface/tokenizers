@@ -173,6 +173,33 @@ impl CompiledTokenizer {
         .map_err(err)
     }
 
+    /// Normalizes and pre-tokenizes the given text, and returns the pieces that the model tokenizes
+    /// one by one.
+    ///
+    /// Runs the added token matching, `normalizer`, `piece_normalizer` and `pre_tokenizer`. The
+    /// model, the post-processor and truncation do not run.
+    ///
+    /// Args:
+    ///     text: str
+    ///         The text to preprocess.
+    ///     encode_special_tokens: bool
+    ///         Whether special tokens should be treated as plain text (`True`) or be returned as
+    ///         one item each. Added tokens that are not special are always one item each.
+    ///
+    /// Returns:
+    ///     list[str]
+    #[pyo3(signature = (text, *, encode_special_tokens=false))]
+    fn preprocess_str(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        encode_special_tokens: bool,
+    ) -> PyResult<Vec<String>> {
+        // py.detach releases the GIL while the Rust code runs.
+        py.detach(|| self.pipeline.preprocess(text, encode_special_tokens))
+            .map_err(err)
+    }
+
     /// Encodes a batch of texts, or pairs of texts.
     /// The encodings come back in input order.
     ///

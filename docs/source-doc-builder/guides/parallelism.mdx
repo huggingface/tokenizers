@@ -138,6 +138,7 @@ Before entering heavy Rust work, the Python bindings call PyO3's `py.detach()`, 
 | `CompiledTokenizer.encode()` | **Yes** | Releases the GIL for the entire encode. |
 | `CompiledTokenizer.encode_batch()` | **Mostly yes** | Releases the GIL for all Rust encoding, **but holds the GIL** while copying Python strings into Rust inputs beforehand and wrapping `Encoding` objects afterwards. |
 | `CompiledTokenizer.tokenize()` | **Yes** | Releases the GIL while encoding and decoding tokens. |
+| `CompiledTokenizer.preprocess_str()` | **Yes** | Releases the GIL for the entire call. |
 | `CompiledTokenizer.decode()` | **Yes** | Releases the GIL while decoding IDs to a string. |
 | `CompiledTokenizer.decode_tokens()` | **Yes** | Releases the GIL while looking up vocabulary strings. |
 | `CompiledTokenizer.get_vocab()` | **Partially** | Releases the GIL while collecting the Rust map, **but holds the GIL** while building the Python `dict` (which can be noticeable for 100k–250k+ token vocabularies). |
