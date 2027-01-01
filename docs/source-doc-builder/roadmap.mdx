@@ -23,7 +23,7 @@ For APIs that were renamed or moved rather than removed, see [Migrating to Token
 
 | Feature | Bindings | Status | What to do in the meantime |
 | --- | --- | --- | --- |
-| Training (`tokenizers.trainers`, `Tokenizer.train`) | Python | Planned | Train with `0.23` and load the saved `tokenizer.json` in v1, which upgrades it on load. |
+| Training (`tokenizers.trainers`, `Tokenizer.train`) | Python | Planned | Train with `0.23` and call `tokenizer.save("tokenizer.json")`. v1 upgrades the file on load. The vocabulary and merges from `ByteLevelBPETokenizer.save_model()` don't record which tokens are special. |
 | Training | JavaScript | Not decided | Train with `0.23` in Python, as above. |
 | Training | Rust | Not decided | Use the [`tk-train`](https://docs.rs/tk-train) crate. Its API is unstable, and the `tokenizers` crate doesn't re-export it. |
 | Loading a model from its own files (`vocab.json` and `merges.txt`, `vocab.txt`) with `from_file` | All | Not decided | Pass the vocabulary and merges to the model's constructor in Python, or convert the files to a `tokenizer.json` with `0.23`. |
