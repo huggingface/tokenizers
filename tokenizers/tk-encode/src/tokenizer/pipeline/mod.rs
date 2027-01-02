@@ -922,8 +922,9 @@ impl Tokenizer {
     ///
     /// Two routes, picked by what the model's vocab store actually holds:
     ///
-    /// * **byte-level BPE** -- the vocab already holds decoded raw bytes from when the model was
-    ///   built, so decoding is a concatenation of borrowed slices.
+    /// * **byte-level BPE** -- when the decoder is absent or a plain [`Decoder::ByteLevel`], the
+    ///   vocab already holds decoded raw bytes from when the model was built, so decoding is a
+    ///   concatenation of borrowed slices.
     /// * **everything else** -- the store holds the token strings as written, so the configured
     ///   [`Decoder`] still has to invert whatever the pre-tokenizer did. Same shape as the
     ///   released `Tokenizer::decode`.
@@ -934,6 +935,7 @@ impl Tokenizer {
         #[allow(irrefutable_let_patterns)]
         if let Model::BPE(bpe) = &self.inner.model
             && bpe.is_byte_level()
+            && matches!(self.inner.decoder, None | Some(Decoder::ByteLevel(_)))
         {
             return Ok(self.decode_byte_level(bpe, ids, options));
         }
@@ -2061,6 +2063,45 @@ mod tests {
         assert_eq!(
             pipeline.decode(&ids, &DecodeOptions::default()).unwrap(),
             "hi<x>"
+        );
+    }
+
+    #[test]
+    fn byte_level_decode_runs_custom_decoder() {
+        use crate::decoders::{ByteLevelDecoder, Strip};
+        use crate::models::bpe::{BpeConfig, Vocab};
+        use crate::utils::byte_level::BYTES_CHAR_LOOKUP;
+
+        let byte_atoms: Vocab = (0..=255u8)
+            .map(|b| (BYTES_CHAR_LOOKUP[b as usize].to_string(), u32::from(b)))
+            .collect();
+        let bpe = BPE::from_config(BpeConfig {
+            vocab: byte_atoms,
+            byte_level: true,
+            ..BpeConfig::default()
+        })
+        .unwrap();
+        let decoder = Decoder::Sequence(vec![
+            Decoder::ByteLevel(ByteLevelDecoder::new()),
+            Decoder::Strip(Strip::new(' ', 1, 0)),
+        ]);
+        let pipeline = Tokenizer::from_parts(
+            BucketAddedVocabulary::new(),
+            Vec::new(),
+            None,
+            PreTokenizer::None,
+            Model::BPE(bpe),
+            PostProcessor::default(),
+            Some(decoder),
+            Default::default(),
+            None,
+            None,
+        );
+
+        let ids = [u32::from(b' '), u32::from(b'h'), u32::from(b'i')];
+        assert_eq!(
+            pipeline.decode(&ids, &DecodeOptions::default()).unwrap(),
+            "hi"
         );
     }
 
