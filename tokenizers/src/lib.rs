@@ -109,6 +109,7 @@ pub use tk_encode::pipeline::{
 pub use tk_encode::{
     Error, PaddingDirection, PaddingParams, PaddingStrategy, RegexPattern, RegexSyntax, Result,
     SplitDelimiterBehavior, TruncationDirection, TruncationParams, TruncationStrategy,
+    pad_encodings,
 };
 
 // ---------------------------------------------------------------------------
@@ -300,6 +301,34 @@ mod tests {
         )));
         std::fs::write(&path.0, LEGACY_V1_JSON).unwrap();
         assert!(from_file(&path.0).is_err());
+    }
+
+    #[test]
+    fn pad_encodings_matches_batch_padding() {
+        let tok = from_str(CANONICAL_V2_JSON).unwrap();
+        let padding = PaddingParams::batch_longest().with_pad_id(99);
+        let texts = ["hhello", "hello"];
+
+        // Padding applied by `encode` to a whole batch.
+        let options = EncodeOptions::default().with_padding(padding.clone());
+        let batch = tok.encode(texts.as_slice(), &options).wait().unwrap();
+
+        // Padding applied afterwards to encodings that were made one at a time.
+        let mut collected: Vec<Encoding> = texts
+            .iter()
+            .flat_map(|text| {
+                tok.encode(*text, &EncodeOptions::default().without_padding())
+                    .wait()
+                    .unwrap()
+            })
+            .collect();
+        assert!(collected.iter().all(|e| e.attention_mask().is_none()));
+        pad_encodings(&mut collected, &padding).unwrap();
+
+        assert_eq!(collected, batch);
+        assert_eq!(collected[0].ids(), [0, 7]);
+        assert_eq!(collected[1].ids(), [7, 99]);
+        assert_eq!(collected[1].attention_mask().unwrap(), [1, 0]);
     }
 
     #[cfg(feature = "serialize")]

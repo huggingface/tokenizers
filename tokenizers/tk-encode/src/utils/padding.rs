@@ -93,7 +93,18 @@ pub enum PaddingStrategy {
     Fixed(usize),
 }
 
-pub(crate) fn pad_encodings(encodings: &mut [Encoding], params: &PaddingParams) -> Result<()> {
+/// Pad `encodings` in place as described by `params`.
+///
+/// This is what [`EncodeHandle::wait`](crate::pipeline::EncodeHandle::wait) does when padding is
+/// on. Call it yourself when the encodings come from separate `encode` calls, for example when
+/// single requests are collected into one batch later: with
+/// [`PaddingStrategy::BatchLongest`] every encoding is padded to the longest one in `encodings`.
+///
+/// Encode those requests with
+/// [`EncodeOptions::without_padding`](crate::pipeline::EncodeOptions::without_padding). Otherwise a
+/// tokenizer that has padding in its settings, such as a fixed length, pads each request on its
+/// own, and padding the batch afterwards cannot make the encodings shorter.
+pub fn pad_encodings(encodings: &mut [Encoding], params: &PaddingParams) -> Result<()> {
     if encodings.is_empty() {
         return Ok(());
     }
