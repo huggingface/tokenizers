@@ -271,13 +271,27 @@ pub struct Unigram;
 #[pymethods]
 impl Unigram {
     #[new]
-    #[pyo3(signature = (vocab, unk_id=None, byte_fallback=false))]
+    #[pyo3(signature = (vocab, unk_id=None, byte_fallback=false, *, unk_token=None))]
     fn new(
         vocab: Vec<(String, f64)>,
         unk_id: Option<usize>,
         byte_fallback: bool,
-    ) -> PyClassInitializer<Self> {
-        Model::initializer(
+        unk_token: Option<&str>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let unk_id = match (unk_id, unk_token) {
+            (Some(_), Some(_)) => {
+                return Err(err("cannot specify both `unk_id` and `unk_token`"));
+            }
+            (Some(id), None) => Some(id),
+            (None, Some(token)) => Some(
+                vocab
+                    .iter()
+                    .position(|(t, _)| t == token)
+                    .ok_or_else(|| err(format!("`unk_token`: {token:?} is not in the vocab")))?,
+            ),
+            (None, None) => None,
+        };
+        Ok(Model::initializer(
             ComponentSpec::from_literal(json!({
                 "type": "Unigram",
                 "unk_id": unk_id,
@@ -285,7 +299,7 @@ impl Unigram {
                 "byte_fallback": byte_fallback,
             })),
             Self,
-        )
+        ))
     }
 
     /// The index of the unknown token in the vocab, or `None`.
