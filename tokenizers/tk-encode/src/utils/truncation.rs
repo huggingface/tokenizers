@@ -1,7 +1,5 @@
 use crate::pipeline::Token;
 use crate::tokenizer::Result;
-use std::cmp;
-use std::mem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TruncationDirection {
@@ -98,6 +96,36 @@ impl std::convert::AsRef<str> for TruncationStrategy {
     }
 }
 
+/// Split `truncate_to_length` between the two sequences of a pair.
+///
+/// The shorter sequence keeps all of its tokens when it is at most half the
+/// budget; otherwise the budget is split evenly, with the odd token going to
+/// the longer sequence.
+fn longest_first_keep_lengths(
+    len1: usize,
+    len2: usize,
+    truncate_to_length: usize,
+) -> (usize, usize) {
+    let (short_len, len1_is_shorter) = if len1 <= len2 {
+        (len1, true)
+    } else {
+        (len2, false)
+    };
+    let (short_keep, long_keep) = if short_len > truncate_to_length / 2 {
+        (
+            truncate_to_length / 2,
+            truncate_to_length - truncate_to_length / 2,
+        )
+    } else {
+        (short_len, truncate_to_length - short_len)
+    };
+    if len1_is_shorter {
+        (short_keep, long_keep)
+    } else {
+        (long_keep, short_keep)
+    }
+}
+
 pub(crate) fn truncate_pair(
     mut s1: Vec<Token>,
     maybe_s2: Option<Vec<Token>>,
@@ -124,36 +152,8 @@ pub(crate) fn truncate_pair(
             match truncation.strategy {
                 TruncationStrategy::LongestFirst => {
                     if let Some(mut s2) = maybe_s2 {
-                        // XXX: this algorithm is ported from the legacy truncation code, verbatim
-                        // Could probably be rewritten to be simpler / clearer
-                        let mut n1 = s1.len();
-                        let mut n2 = s2.len();
-                        let mut swap = false;
-
-                        // Ensure n1 is the length of the shortest input
-                        if n1 > n2 {
-                            swap = true;
-                            mem::swap(&mut n1, &mut n2);
-                        }
-
-                        if n1 > truncate_to_length {
-                            // This needs to be a special case
-                            // to avoid max_length - n1 < 0
-                            // since n1 and n2 are unsigned
-                            n2 = n1;
-                        } else {
-                            n2 = cmp::max(n1, truncate_to_length - n1);
-                        }
-
-                        if n1 + n2 > truncate_to_length {
-                            n1 = truncate_to_length / 2;
-                            n2 = n1 + truncate_to_length % 2;
-                        }
-
-                        // Swap lengths if we swapped previously
-                        if swap {
-                            mem::swap(&mut n1, &mut n2);
-                        }
+                        let (n1, n2) =
+                            longest_first_keep_lengths(s1.len(), s2.len(), truncate_to_length);
                         truncate_tokens(&mut s1, n1, truncation.direction);
                         truncate_tokens(&mut s2, n2, truncation.direction);
                         Ok((s1, Some(s2)))
@@ -275,6 +275,49 @@ mod tests {
         truncate_and_assert(long(), short(), &params, 5, 2);
         truncate_and_assert(long(), medium(), &params, 4, 3);
         truncate_and_assert(long(), long(), &params, 3, 4);
+    }
+
+    /// The length calculation that `longest_first_keep_lengths` replaced.
+    fn legacy_longest_first_keep_lengths(
+        mut n1: usize,
+        mut n2: usize,
+        truncate_to_length: usize,
+    ) -> (usize, usize) {
+        let mut swap = false;
+        if n1 > n2 {
+            swap = true;
+            std::mem::swap(&mut n1, &mut n2);
+        }
+        if n1 > truncate_to_length {
+            n2 = n1;
+        } else {
+            n2 = std::cmp::max(n1, truncate_to_length - n1);
+        }
+        if n1 + n2 > truncate_to_length {
+            n1 = truncate_to_length / 2;
+            n2 = n1 + truncate_to_length % 2;
+        }
+        if swap {
+            std::mem::swap(&mut n1, &mut n2);
+        }
+        (n1, n2)
+    }
+
+    #[test]
+    fn test_longest_first_keep_lengths_matches_legacy() {
+        // Exhaustive over small inputs: the branches meet around zero, half
+        // the budget, and the budget itself.
+        for truncate_to_length in 1..=50 {
+            for len1 in 0..=60 {
+                for len2 in 0..=60 {
+                    assert_eq!(
+                        longest_first_keep_lengths(len1, len2, truncate_to_length),
+                        legacy_longest_first_keep_lengths(len1, len2, truncate_to_length),
+                        "len1={len1}, len2={len2}, truncate_to_length={truncate_to_length}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]
