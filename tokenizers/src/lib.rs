@@ -316,7 +316,11 @@ mod tests {
         // Padding applied afterwards to encodings that were made one at a time.
         let mut collected: Vec<Encoding> = texts
             .iter()
-            .flat_map(|text| tok.encode(*text, &EncodeOptions::default()).wait().unwrap())
+            .flat_map(|text| {
+                tok.encode(*text, &EncodeOptions::default().without_padding())
+                    .wait()
+                    .unwrap()
+            })
             .collect();
         assert!(collected.iter().all(|e| e.attention_mask().is_none()));
         pad_encodings(&mut collected, &padding).unwrap();
