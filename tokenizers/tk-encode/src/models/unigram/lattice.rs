@@ -27,7 +27,7 @@ impl Hypothesis {
 }
 impl PartialEq for Hypothesis {
     fn eq(&self, other: &Self) -> bool {
-        self.fx == other.fx
+        self.fx.total_cmp(&other.fx).is_eq()
     }
 }
 impl Eq for Hypothesis {}
@@ -36,14 +36,9 @@ impl PartialOrd for Hypothesis {
         Some(self.cmp(other))
     }
 }
-// TODO Maybe use Ordered Floats (https://docs.rs/ordered-float/1.0.2/ordered_float/)
 impl Ord for Hypothesis {
     fn cmp(&self, other: &Self) -> Ordering {
-        if self.fx < other.fx {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        }
+        self.fx.total_cmp(&other.fx)
     }
 }
 
@@ -421,11 +416,16 @@ impl<'a> Lattice<'a> {
             return self.viterbi();
         }
 
-        let mut probs: Vec<f64> = Vec::with_capacity(nbest_paths.len());
-        for p in &nbest_paths {
-            let path_score: f64 = p.iter().map(|node| node.borrow().score).sum();
-            probs.push((theta * path_score).exp());
-        }
+        let scores: Vec<f64> = nbest_paths
+            .iter()
+            .map(|p| theta * p.iter().map(|node| node.borrow().score).sum::<f64>())
+            .collect();
+        let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let probs: Vec<f64> = if max_score.is_finite() {
+            scores.iter().map(|&s| (s - max_score).exp()).collect()
+        } else {
+            scores.iter().map(|&s| s.exp()).collect()
+        };
 
         if let Ok(dist) = WeightedIndex::new(&probs) {
             let mut rng = rng();
@@ -704,5 +704,71 @@ mod tests {
         assert_approx_eq!(probs[6], (p2) / z, 0.001);
         assert_approx_eq!(probs[7], (p3) / z, 0.001);
         assert_approx_eq!(probs[8], (p4) / z, 0.001);
+    }
+
+    #[test]
+    fn hypothesis_ord_total_order_and_eq_consistency() {
+        let lattice = Lattice::from("a", 1, 2);
+        let bos = lattice.bos_node();
+        let h1 = Hypothesis::new(Rc::clone(&bos), None, -5.0, -5.0);
+        let h2 = Hypothesis::new(Rc::clone(&bos), None, -5.0, -5.0);
+        let h3 = Hypothesis::new(Rc::clone(&bos), None, -3.0, -3.0);
+
+        assert_eq!(h1.cmp(&h1), Ordering::Equal);
+        assert_eq!(h1.cmp(&h2), Ordering::Equal);
+        assert_eq!(h1 == h2, h1.cmp(&h2) == Ordering::Equal);
+        assert_eq!(h1.cmp(&h3), Ordering::Less);
+        assert_eq!(h3.cmp(&h1), Ordering::Greater);
+    }
+
+    #[test]
+    fn sample_nbest_handles_underflow_and_overflow_scores() {
+        // Two equal-score paths whose log-scores underflow exp(-800.0) == 0.0 without max-shift.
+        let mut underflow_lattice = Lattice::from("AB", 1, 2);
+        underflow_lattice.insert(0, 1, -400.0, 3); // A
+        underflow_lattice.insert(1, 1, -400.0, 4); // B
+        underflow_lattice.insert(0, 2, -800.0, 5); // AB
+
+        let mut saw_split = false;
+        let mut saw_merged = false;
+        for _ in 0..128 {
+            let sampled = underflow_lattice.sample_nbest(2, 1.0);
+            if sampled.len() == 2 {
+                saw_split = true;
+            } else if sampled.len() == 1 {
+                saw_merged = true;
+            }
+            if saw_split && saw_merged {
+                break;
+            }
+        }
+        assert!(
+            saw_split && saw_merged,
+            "sample_nbest collapsed to greedy path on underflowing log-scores"
+        );
+
+        // Symmetric check for positive scores that overflow exp(800.0) == inf without max-shift.
+        let mut overflow_lattice = Lattice::from("AB", 1, 2);
+        overflow_lattice.insert(0, 1, 400.0, 3); // A
+        overflow_lattice.insert(1, 1, 400.0, 4); // B
+        overflow_lattice.insert(0, 2, 800.0, 5); // AB
+
+        let mut saw_split_hi = false;
+        let mut saw_merged_hi = false;
+        for _ in 0..128 {
+            let sampled = overflow_lattice.sample_nbest(2, 1.0);
+            if sampled.len() == 2 {
+                saw_split_hi = true;
+            } else if sampled.len() == 1 {
+                saw_merged_hi = true;
+            }
+            if saw_split_hi && saw_merged_hi {
+                break;
+            }
+        }
+        assert!(
+            saw_split_hi && saw_merged_hi,
+            "sample_nbest collapsed to greedy path on overflowing scores"
+        );
     }
 }
