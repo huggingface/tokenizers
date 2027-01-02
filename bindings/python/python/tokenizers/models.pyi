@@ -64,7 +64,13 @@ class Unigram(Model):
     tokens with the best total score.
     """
     def __new__(
-        cls, /, vocab: Sequence[tuple[str, float]], unk_id: int | None = None, byte_fallback: bool = False
+        cls,
+        /,
+        vocab: Sequence[tuple[str, float]],
+        unk_id: int | None = None,
+        byte_fallback: bool = False,
+        *,
+        unk_token: str | None = None,
     ) -> Unigram: ...
     @property
     def unk_id(self, /) -> int | None:

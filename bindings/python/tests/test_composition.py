@@ -231,6 +231,49 @@ def test_unigram_without_unk():
     assert unigram.unk_token is None
 
 
+def test_unigram_unk_token():
+    vocab = [("a", -1.0), ("<unk>", 0.0)]
+    unigram = models.Unigram(vocab, unk_token="<unk>", byte_fallback=True)
+    assert (unigram.unk_id, unigram.unk_token) == (1, "<unk>")
+    assert json.loads(unigram.__getstate__()) == {
+        "type": "Unigram",
+        "unk_id": 1,
+        "vocab": [["a", -1.0], ["<unk>", 0.0]],
+        "byte_fallback": True,
+    }
+    round_tripped = pickle.loads(pickle.dumps(unigram))
+    assert isinstance(round_tripped, models.Unigram)
+    assert (round_tripped.unk_id, round_tripped.unk_token) == (1, "<unk>")
+
+    tokenizer = Tokenizer(models.Unigram(vocab, unk_token="<unk>"))
+    compiled = tokenizer.compile()
+    encoding = compiled.encode("az")
+    assert encoding.ids == [0, 1]
+    assert [compiled.id_to_token(i) for i in encoding.ids] == ["a", "<unk>"]
+
+    reloaded = Tokenizer.from_str(tokenizer.to_str())
+    assert isinstance(reloaded.model, models.Unigram)
+    assert (reloaded.model.unk_id, reloaded.model.unk_token) == (1, "<unk>")
+
+    positional = models.Unigram([("<unk>", 0.0), ("a", -1.0)], 0, True)
+    assert (positional.unk_id, positional.unk_token) == (0, "<unk>")
+
+    assert models.Unigram(vocab, unk_id=None, unk_token="<unk>").unk_id == 1
+    assert models.Unigram(vocab, unk_id=1, unk_token=None).unk_id == 1
+
+
+@pytest.mark.parametrize("vocab", [[("a", -1.0)], []])
+def test_unigram_unk_token_not_in_vocab(vocab):
+    with pytest.raises(ValueError, match="not in the vocab"):
+        models.Unigram(vocab, unk_token="<unk>")
+
+
+@pytest.mark.parametrize("unk_id", [0, 1])
+def test_unigram_rejects_both_unk_id_and_unk_token(unk_id):
+    with pytest.raises(ValueError, match="cannot specify both"):
+        models.Unigram([("a", -1.0), ("<unk>", 0.0)], unk_id=unk_id, unk_token="<unk>")
+
+
 @pytest.mark.parametrize(
     "state",
     [
