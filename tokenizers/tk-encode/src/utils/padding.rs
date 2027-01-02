@@ -93,7 +93,13 @@ pub enum PaddingStrategy {
     Fixed(usize),
 }
 
-pub(crate) fn pad_encodings(encodings: &mut [Encoding], params: &PaddingParams) -> Result<()> {
+/// Pad `encodings` in place as described by `params`.
+///
+/// This is what [`EncodeHandle::wait`](crate::pipeline::EncodeHandle::wait) does when padding is
+/// on. Call it yourself when the encodings come from separate `encode` calls, for example when
+/// single requests are collected into one batch later: with
+/// [`PaddingStrategy::BatchLongest`] every encoding is padded to the longest one in `encodings`.
+pub fn pad_encodings(encodings: &mut [Encoding], params: &PaddingParams) -> Result<()> {
     if encodings.is_empty() {
         return Ok(());
     }
